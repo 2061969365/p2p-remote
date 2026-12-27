@@ -113,6 +113,151 @@ data class PowerResult(
     val message: String
 )
 
+data class BindPayload(
+    val controllerUrl: String,
+    val token: String
+)
+
+data class DeviceCapabilities(
+    val fileManager: Boolean = false,
+    val powerControl: Boolean = false,
+    val tunSupported: Boolean = false
+)
+
+data class DeviceItem(
+    val deviceId: String,
+    val name: String,
+    val os: String,
+    val arch: String = "",
+    val version: String = "",
+    val online: Boolean = false,
+    val natType: String = "",
+    val portStep: Int = 0,
+    val ipv4Candidates: List<String> = emptyList(),
+    val ipv6Candidates: List<String> = emptyList(),
+    val virtualIp: String? = null,
+    val lastSeenUnix: Long = 0L,
+    val capabilities: DeviceCapabilities = DeviceCapabilities()
+) {
+    val bestIpv6: String?
+        get() = ipv6Candidates.firstOrNull { it.isNotBlank() }
+
+    val bestIpv4: String?
+        get() = ipv4Candidates.firstOrNull { it.isNotBlank() }
+
+    val preferredPeerAddr: String?
+        get() = bestIpv6 ?: bestIpv4
+
+    val isWindows: Boolean
+        get() = os.equals("windows", ignoreCase = true)
+
+    val isLinux: Boolean
+        get() = os.equals("linux", ignoreCase = true)
+}
+
+data class LinkItem(
+    val fromDeviceId: String,
+    val toDeviceId: String,
+    val state: String,
+    val pathKind: String,
+    val peerEndpoint: String,
+    val rttMs: Double,
+    val lossPct: Double,
+    val txBytes: Long,
+    val rxBytes: Long,
+    val retransmits: Long,
+    val udpFecSent: Long,
+    val udpFecRecovered: Long,
+    val updatedAtUnix: Long
+) {
+    val isIpv6: Boolean
+        get() = pathKind.equals("direct_ipv6", ignoreCase = true)
+
+    val isConnected: Boolean
+        get() = state.equals("connected", ignoreCase = true)
+}
+
+data class MemberConfigItem(
+    val deviceId: String,
+    val name: String,
+    val virtualIp: String? = null,
+    val sharedRoutes: List<String> = emptyList(),
+    val roleHint: String? = null
+) {
+    fun toJsonObject(): JSONObject {
+        val obj = JSONObject()
+        obj.put("device_id", deviceId)
+        obj.put("name", name)
+        if (virtualIp != null) obj.put("virtual_ip", virtualIp) else obj.put("virtual_ip", JSONObject.NULL)
+        val routes = JSONArray()
+        sharedRoutes.forEach { routes.put(it) }
+        obj.put("shared_routes", routes)
+        if (roleHint != null) obj.put("role_hint", roleHint) else obj.put("role_hint", JSONObject.NULL)
+        return obj
+    }
+}
+
+data class PortMappingRule(
+    val id: String,
+    val name: String,
+    val preset: String? = null,
+    val sourceDeviceId: String,
+    val targetDeviceId: String,
+    val proto: String,
+    val listenAddr: String,
+    val targetAddr: String,
+    val enabled: Boolean = true
+) {
+    fun toJsonObject(): JSONObject {
+        val obj = JSONObject()
+        obj.put("id", id)
+        obj.put("name", name)
+        if (preset != null) obj.put("preset", preset) else obj.put("preset", JSONObject.NULL)
+        obj.put("source_device_id", sourceDeviceId)
+        obj.put("target_device_id", targetDeviceId)
+        obj.put("proto", proto.lowercase())
+        obj.put("listen_addr", listenAddr)
+        obj.put("target_addr", targetAddr)
+        obj.put("enabled", enabled)
+        return obj
+    }
+}
+
+data class NetworkConfig(
+    val mode: String = "port_forward",
+    val virtualCidr: String = "10.3.2.0/24",
+    val transportPref: String = "ipv6_first",
+    val udpFecK: Int = 4,
+    val denseLargeStepWindow: Int = 256,
+    val allowRelay: Boolean = false,
+    val members: List<MemberConfigItem> = emptyList(),
+    val portMappings: List<PortMappingRule> = emptyList(),
+    val updatedAtUnix: Long = 0L
+) {
+    fun toJson(): String {
+        val obj = JSONObject()
+        obj.put("mode", mode)
+        obj.put("virtual_cidr", virtualCidr)
+        obj.put("transport_pref", transportPref)
+        obj.put("udp_fec_k", udpFecK)
+        obj.put("dense_large_step_window", denseLargeStepWindow)
+        obj.put("allow_relay", allowRelay)
+        val memberArr = JSONArray()
+        members.forEach { memberArr.put(it.toJsonObject()) }
+        obj.put("members", memberArr)
+        val mappingArr = JSONArray()
+        portMappings.forEach { mappingArr.put(it.toJsonObject()) }
+        obj.put("port_mappings", mappingArr)
+        obj.put("updated_at_unix", updatedAtUnix)
+        return obj.toString()
+    }
+}
+
+data class NetworkJson(
+    val rawJson: String,
+    val config: NetworkConfig
+)
+
 object P2pPresets {
     fun sunshineMoonlight(): List<PortMapping> = listOf(
         PortMapping("tcp", 47984, "127.0.0.1:47984", "Sunshine HTTPS"),
@@ -209,5 +354,124 @@ object P2pJsonParser {
             executedCommand = obj.optString("executed_command", ""),
             message = obj.optString("message", "")
         )
+    }
+
+    fun parseDevices(json: String): List<DeviceItem> {
+        val arr = JSONArray(json)
+        val result = ArrayList<DeviceItem>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.getJSONObject(i)
+            val capsObj = obj.optJSONObject("capabilities")
+            val caps = DeviceCapabilities(
+                fileManager = capsObj?.optBoolean("file_manager", false) ?: false,
+                powerControl = capsObj?.optBoolean("power_control", false) ?: false,
+                tunSupported = capsObj?.optBoolean("tun_supported", false) ?: false
+            )
+            result.add(
+                DeviceItem(
+                    deviceId = obj.optString("device_id", ""),
+                    name = obj.optString("name", ""),
+                    os = obj.optString("os", ""),
+                    arch = obj.optString("arch", ""),
+                    version = obj.optString("version", ""),
+                    online = obj.optBoolean("online", false),
+                    natType = obj.optString("nat_type", ""),
+                    portStep = obj.optInt("port_step", 0),
+                    ipv4Candidates = parseStringArray(obj.optJSONArray("ipv4_candidates")),
+                    ipv6Candidates = parseStringArray(obj.optJSONArray("ipv6_candidates")),
+                    virtualIp = if (obj.isNull("virtual_ip")) null else obj.optString("virtual_ip").ifBlank { null },
+                    lastSeenUnix = obj.optLong("last_seen_unix", 0L),
+                    capabilities = caps
+                )
+            )
+        }
+        return result
+    }
+
+    fun parseLinks(json: String): List<LinkItem> {
+        val arr = JSONArray(json)
+        val result = ArrayList<LinkItem>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.getJSONObject(i)
+            result.add(
+                LinkItem(
+                    fromDeviceId = obj.optString("from_device_id", ""),
+                    toDeviceId = obj.optString("to_device_id", ""),
+                    state = obj.optString("state", "unknown"),
+                    pathKind = obj.optString("path_kind", "direct_ipv4"),
+                    peerEndpoint = obj.optString("peer_endpoint", ""),
+                    rttMs = obj.optDouble("rtt_ms", 0.0).let { if (it.isFinite()) it else 0.0 },
+                    lossPct = obj.optDouble("loss_pct", 0.0).let { if (it.isFinite()) it else 0.0 },
+                    txBytes = obj.optLong("tx_bytes", 0L),
+                    rxBytes = obj.optLong("rx_bytes", 0L),
+                    retransmits = obj.optLong("retransmits", 0L),
+                    udpFecSent = obj.optLong("udp_fec_sent", 0L),
+                    udpFecRecovered = obj.optLong("udp_fec_recovered", 0L),
+                    updatedAtUnix = obj.optLong("updated_at_unix", 0L)
+                )
+            )
+        }
+        return result
+    }
+
+    fun parseNetwork(json: String): NetworkConfig {
+        val obj = JSONObject(json)
+        val membersArr = obj.optJSONArray("members")
+        val members = ArrayList<MemberConfigItem>()
+        if (membersArr != null) {
+            for (i in 0 until membersArr.length()) {
+                val m = membersArr.getJSONObject(i)
+                members.add(
+                    MemberConfigItem(
+                        deviceId = m.optString("device_id", ""),
+                        name = m.optString("name", ""),
+                        virtualIp = if (m.isNull("virtual_ip")) null else m.optString("virtual_ip").ifBlank { null },
+                        sharedRoutes = parseStringArray(m.optJSONArray("shared_routes")),
+                        roleHint = if (m.isNull("role_hint")) null else m.optString("role_hint").ifBlank { null }
+                    )
+                )
+            }
+        }
+        val mappingsArr = obj.optJSONArray("port_mappings")
+        val mappings = ArrayList<PortMappingRule>()
+        if (mappingsArr != null) {
+            for (i in 0 until mappingsArr.length()) {
+                val r = mappingsArr.getJSONObject(i)
+                mappings.add(
+                    PortMappingRule(
+                        id = r.optString("id", ""),
+                        name = r.optString("name", ""),
+                        preset = if (r.isNull("preset")) null else r.optString("preset").ifBlank { null },
+                        sourceDeviceId = r.optString("source_device_id", ""),
+                        targetDeviceId = r.optString("target_device_id", ""),
+                        proto = r.optString("proto", "tcp"),
+                        listenAddr = r.optString("listen_addr", ""),
+                        targetAddr = r.optString("target_addr", ""),
+                        enabled = r.optBoolean("enabled", true)
+                    )
+                )
+            }
+        }
+        return NetworkConfig(
+            mode = obj.optString("mode", "port_forward"),
+            virtualCidr = obj.optString("virtual_cidr", "10.3.2.0/24"),
+            transportPref = obj.optString("transport_pref", "ipv6_first"),
+            udpFecK = obj.optInt("udp_fec_k", 4),
+            denseLargeStepWindow = obj.optInt("dense_large_step_window", 256),
+            allowRelay = obj.optBoolean("allow_relay", false),
+            members = members,
+            portMappings = mappings,
+            updatedAtUnix = obj.optLong("updated_at_unix", 0L)
+        )
+    }
+
+    private fun parseStringArray(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val list = ArrayList<String>(arr.length())
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "")
+            if (s.isNotEmpty()) list.add(s)
+        }
+        return list
     }
 }

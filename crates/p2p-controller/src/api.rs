@@ -41,7 +41,7 @@ pub struct NetworkUpdateResponse {
     pub pushed_to: usize,
 }
 
-fn unauthorized() -> Response {
+pub(crate) fn unauthorized() -> Response {
     (
         StatusCode::UNAUTHORIZED,
         Json(json!({ "ok": false, "error": "unauthorized" })),
@@ -49,7 +49,7 @@ fn unauthorized() -> Response {
         .into_response()
 }
 
-fn internal_error(message: impl Into<String>) -> Response {
+pub(crate) fn internal_error(message: impl Into<String>) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
         Json(json!({ "ok": false, "error": "internal_error", "message": message.into() })),

@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::rpc::{RpcData, RpcOp};
 use crate::types::{DeviceInfo, LinkStatus, NetworkConfig};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,6 +33,14 @@ pub enum AgentToController {
     LinkReport {
         links: Vec<LinkStatus>,
     },
+    FileProxyResponse {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        data: Option<RpcData>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +71,10 @@ pub enum ControllerToAgent {
     TriggerPowerCheck {
         task_id: String,
         target_device_id: String,
+    },
+    FileProxyRequest {
+        request_id: String,
+        op: RpcOp,
     },
     Error {
         code: String,

@@ -6,15 +6,16 @@
 
 use std::sync::Arc;
 
-use axum::body::{to_bytes, Body};
+use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Query, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use futures_util::stream;
 use futures_util::StreamExt;
 use p2p_proto::{LinkStatus, NetworkMode, PowerActionKind, RpcData, RpcOp};
 use p2p_rpc::{
@@ -30,6 +31,22 @@ use crate::ws_client::ControllerHandle;
 
 /// Maximum upload size accepted by `/local-api/fs/upload` (128 MiB).
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+
+/// Non-Range downloads at or below this threshold are buffered so `x-content-sha256`
+/// can be returned for integrity-checking callers (such as `run-matrix-e2e.py`).
+/// Range requests and files larger than this stream chunks directly without buffering.
+const SHA256_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
+
+const X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-sha256");
+
+const USER_SHORTCUT_FOLDERS: &[(&str, &str, &str)] = &[
+    ("Downloads", "Downloads", "downloads"),
+    ("Desktop", "Desktop", "desktop"),
+    ("Documents", "Documents", "documents"),
+    ("Pictures", "Pictures", "pictures"),
+    ("Videos", "Videos", "videos"),
+    ("Music", "Music", "music"),
+];
 
 /// Shared Axum state for the loopback management API.
 #[derive(Clone)]
@@ -51,7 +68,15 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
             },
         ))
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::CONTENT_DISPOSITION,
+            header::ETAG,
+            X_CONTENT_SHA256,
+        ]);
 
     let upload_route = post(fs_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES));
 
@@ -59,9 +84,13 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
         .route("/local-api/status", get(get_status))
         .route("/local-api/reconnect", post(post_reconnect))
         .route("/local-api/fs/roots", get(fs_roots))
+        .route("/local-api/fs/shortcuts", get(fs_shortcuts))
         .route("/local-api/fs/list", get(fs_list))
         .route("/local-api/fs/stat", get(fs_stat))
-        .route("/local-api/fs/download", get(fs_download))
+        .route(
+            "/local-api/fs/download",
+            get(fs_download).head(fs_download_head),
+        )
         .route("/local-api/fs/upload", upload_route)
         .route("/local-api/fs/mkdir", post(fs_mkdir))
         .route("/local-api/fs/rename", post(fs_rename))
@@ -378,6 +407,424 @@ async fn post_reconnect(State(state): State<LocalApiState>) -> Response {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct FsShortcut {
+    label: String,
+    path: String,
+    kind: &'static str,
+}
+
+#[derive(Debug)]
+struct DownloadPlan {
+    status: StatusCode,
+    start: u64,
+    end: u64,
+    len: u64,
+    total_size: u64,
+    is_range: bool,
+    etag: String,
+    disposition: String,
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Parse a single HTTP byte `Range` header (`bytes=<start>-<end>`, `bytes=<start>-`,
+/// or `bytes=-<suffix>`) against `total_size`, returning inclusive `(start, end)`.
+/// Multi-range, malformed, zero-suffix, empty-file, or out-of-bounds ranges return `None`.
+fn parse_byte_range(raw: &str, total_size: u64) -> Option<(u64, u64)> {
+    if total_size == 0 {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return None;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.contains(',') {
+        return None;
+    }
+    let (start_str, end_str) = spec.split_once('-')?;
+
+    match (start_str.is_empty(), end_str.is_empty()) {
+        (true, true) => None,
+        (true, false) => {
+            let suffix = parse_ascii_u64(end_str)?;
+            if suffix == 0 {
+                return None;
+            }
+            let start = total_size.saturating_sub(suffix);
+            Some((start, total_size - 1))
+        }
+        (false, true) => {
+            let start = parse_ascii_u64(start_str)?;
+            if start >= total_size {
+                return None;
+            }
+            Some((start, total_size - 1))
+        }
+        (false, false) => {
+            let start = parse_ascii_u64(start_str)?;
+            let end = parse_ascii_u64(end_str)?;
+            if start >= total_size || start > end {
+                return None;
+            }
+            Some((start, end.min(total_size - 1)))
+        }
+    }
+}
+
+fn is_windows_drive_root(root: &str) -> bool {
+    let bytes = root.as_bytes();
+    matches!(bytes, [drive, b':'] | [drive, b':', b'\\'] | [drive, b':', b'/'] if drive.is_ascii_alphabetic())
+}
+
+fn join_windows_path(base: &str, child: &str) -> String {
+    let trimmed = base.trim_end_matches(['\\', '/']);
+    format!("{trimmed}\\{child}")
+}
+
+fn build_download_response(plan: &DownloadPlan, sha256: Option<&str>, body: Body) -> Response {
+    let content_len = plan.len;
+    let mut builder = Response::builder()
+        .status(plan.status)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, content_len.to_string())
+        .header(header::ETAG, &plan.etag)
+        .header(header::CONTENT_DISPOSITION, &plan.disposition);
+
+    if plan.is_range {
+        builder = builder.header(
+            header::CONTENT_RANGE,
+            format!("bytes {}-{}/{}", plan.start, plan.end, plan.total_size),
+        );
+    }
+    if let Some(sha) = sha256 {
+        builder = builder.header(X_CONTENT_SHA256, sha);
+    }
+
+    builder
+        .body(body)
+        .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn range_not_satisfiable_response(total_size: u64, etag: &str, is_head: bool) -> Response {
+    let builder = Response::builder()
+        .status(StatusCode::RANGE_NOT_SATISFIABLE)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+        .header(header::ETAG, etag);
+
+    if is_head {
+        builder
+            .body(Body::empty())
+            .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    } else {
+        let payload = serde_json::json!({
+            "ok": false,
+            "error": "range not satisfiable"
+        })
+        .to_string();
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload))
+            .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    }
+}
+
+fn head_error_response(resp: Response) -> Response {
+    let (parts, _) = resp.into_parts();
+    Response::from_parts(parts, Body::empty())
+}
+
+async fn prepare_download(
+    state: &LocalApiState,
+    q: &PeerPathQuery,
+    headers: &HeaderMap,
+    is_head: bool,
+) -> Result<(RpcTarget, DownloadPlan), Response> {
+    let mut rpc = match open_rpc_target(state, &q.peer).await {
+        Ok(c) => c,
+        Err(resp) => {
+            return Err(if is_head {
+                head_error_response(resp)
+            } else {
+                resp
+            })
+        }
+    };
+
+    let entry = match rpc
+        .call(RpcOp::Stat {
+            path: q.path.clone(),
+        })
+        .await
+    {
+        Ok(RpcData::FileStat { entry }) => entry,
+        Ok(_) => {
+            rpc.close().await;
+            let resp = api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
+            return Err(if is_head {
+                head_error_response(resp)
+            } else {
+                resp
+            });
+        }
+        Err(e) => {
+            rpc.close().await;
+            let resp = rpc_err_response(e);
+            return Err(if is_head {
+                head_error_response(resp)
+            } else {
+                resp
+            });
+        }
+    };
+
+    if entry.is_dir {
+        rpc.close().await;
+        let resp = api_err(
+            StatusCode::BAD_REQUEST,
+            format!("'{}' is a directory", q.path),
+        );
+        return Err(if is_head {
+            head_error_response(resp)
+        } else {
+            resp
+        });
+    }
+
+    let total_size = entry.size;
+    let etag = format!("\"{}-{}\"", entry.size, entry.modified_unix);
+    let disposition = build_content_disposition(&q.path);
+
+    let plan = if let Some(range_hv) = headers.get(header::RANGE) {
+        let Some((start, end)) = range_hv
+            .to_str()
+            .ok()
+            .and_then(|raw| parse_byte_range(raw, total_size))
+        else {
+            rpc.close().await;
+            return Err(range_not_satisfiable_response(total_size, &etag, is_head));
+        };
+        DownloadPlan {
+            status: StatusCode::PARTIAL_CONTENT,
+            start,
+            end,
+            len: end.saturating_sub(start).saturating_add(1),
+            total_size,
+            is_range: true,
+            etag,
+            disposition,
+        }
+    } else {
+        DownloadPlan {
+            status: StatusCode::OK,
+            start: 0,
+            end: total_size.saturating_sub(1),
+            len: total_size,
+            total_size,
+            is_range: false,
+            etag,
+            disposition,
+        }
+    };
+
+    Ok((rpc, plan))
+}
+
+async fn probe_dir_shortcut(
+    rpc: &mut RpcTarget,
+    path: String,
+    label: &str,
+    kind: &'static str,
+) -> Option<FsShortcut> {
+    match rpc.call(RpcOp::Stat { path }).await {
+        Ok(RpcData::FileStat { entry }) if entry.is_dir => Some(FsShortcut {
+            label: label.to_string(),
+            path: entry.path,
+            kind,
+        }),
+        _ => None,
+    }
+}
+
+fn push_unique_shortcut(
+    shortcuts: &mut Vec<FsShortcut>,
+    seen: &mut std::collections::HashSet<String>,
+    sc: FsShortcut,
+    case_insensitive: bool,
+) {
+    let key = if case_insensitive {
+        sc.path.to_ascii_lowercase()
+    } else {
+        sc.path.clone()
+    };
+    if seen.insert(key) {
+        shortcuts.push(sc);
+    }
+}
+
+async fn probe_windows_home_shortcuts(
+    rpc: &mut RpcTarget,
+    home: &str,
+    shortcuts: &mut Vec<FsShortcut>,
+    seen: &mut std::collections::HashSet<String>,
+) -> bool {
+    let before = shortcuts.len();
+    if let Some(sc) = probe_dir_shortcut(rpc, home.to_string(), "Home", "home").await {
+        push_unique_shortcut(shortcuts, seen, sc, true);
+    } else {
+        return false;
+    }
+    for (folder, label, kind) in USER_SHORTCUT_FOLDERS {
+        let candidate = join_windows_path(home, folder);
+        if let Some(sc) = probe_dir_shortcut(rpc, candidate, label, kind).await {
+            push_unique_shortcut(shortcuts, seen, sc, true);
+        }
+    }
+    shortcuts.len() > before
+}
+
+async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQuery>) -> Response {
+    let is_local = q.peer == state.manager.device_id();
+    let mut rpc = match open_rpc_target(&state, &q.peer).await {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    let roots = match rpc.call(RpcOp::ListRoots).await {
+        Ok(RpcData::Roots { roots }) => roots,
+        Ok(_) => {
+            rpc.close().await;
+            return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
+        }
+        Err(e) => {
+            rpc.close().await;
+            return rpc_err_response(e);
+        }
+    };
+
+    let mut shortcuts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if roots.iter().any(|r| is_windows_drive_root(r)) {
+        let mut probed_profile = false;
+        if is_local {
+            if let Ok(profile) = std::env::var("USERPROFILE") {
+                let profile = profile.trim();
+                if !profile.is_empty() {
+                    probed_profile =
+                        probe_windows_home_shortcuts(&mut rpc, profile, &mut shortcuts, &mut seen)
+                            .await;
+                }
+            }
+        }
+
+        if !probed_profile {
+            let users_drive = roots
+                .iter()
+                .find(|r| {
+                    r.as_bytes()
+                        .first()
+                        .is_some_and(|b| b.eq_ignore_ascii_case(&b'C'))
+                        && is_windows_drive_root(r)
+                })
+                .or_else(|| roots.iter().find(|r| is_windows_drive_root(r)));
+
+            if let Some(drive) = users_drive {
+                let users_dir = join_windows_path(drive, "Users");
+                if let Ok(RpcData::DirEntries { entries }) =
+                    rpc.call(RpcOp::ListDir { path: users_dir }).await
+                {
+                    let mut probed_users = 0usize;
+                    for entry in entries {
+                        if !entry.is_dir {
+                            continue;
+                        }
+                        let lower = entry.name.to_ascii_lowercase();
+                        if matches!(
+                            lower.as_str(),
+                            "public" | "default" | "default user" | "all users" | "desktop.ini"
+                        ) {
+                            continue;
+                        }
+                        probed_users += 1;
+                        let start_len = shortcuts.len();
+                        let _ = probe_windows_home_shortcuts(
+                            &mut rpc,
+                            &entry.path,
+                            &mut shortcuts,
+                            &mut seen,
+                        )
+                        .await;
+                        // Stop once we find a user profile with at least one standard folder,
+                        // or after probing 3 candidate directories.
+                        if shortcuts.len() > start_len + 1 || probed_users >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if roots.iter().any(|r| r == "/") {
+        if let Some(sc) = probe_dir_shortcut(&mut rpc, "/home".to_string(), "Home", "home").await {
+            push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
+            if let Ok(RpcData::DirEntries { entries }) = rpc
+                .call(RpcOp::ListDir {
+                    path: "/home".to_string(),
+                })
+                .await
+            {
+                if let Some(user_entry) = entries
+                    .into_iter()
+                    .find(|e| e.is_dir && !e.name.starts_with('.') && e.name != "lost+found")
+                {
+                    let user_home = user_entry.path.trim_end_matches('/').to_string();
+                    push_unique_shortcut(
+                        &mut shortcuts,
+                        &mut seen,
+                        FsShortcut {
+                            label: user_entry.name,
+                            path: user_home.clone(),
+                            kind: "home",
+                        },
+                        false,
+                    );
+                    for (folder, label, kind) in USER_SHORTCUT_FOLDERS {
+                        let candidate = format!("{user_home}/{folder}");
+                        if let Some(sc) = probe_dir_shortcut(&mut rpc, candidate, label, kind).await
+                        {
+                            push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(sc) = probe_dir_shortcut(&mut rpc, "/root".to_string(), "root", "home").await {
+            push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
+        }
+        if let Some(sc) = probe_dir_shortcut(&mut rpc, "/tmp".to_string(), "tmp", "tmp").await {
+            push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
+        }
+    }
+
+    rpc.close().await;
+    Json(serde_json::json!({
+        "ok": true,
+        "roots": roots,
+        "shortcuts": shortcuts,
+    }))
+    .into_response()
+}
+
 async fn fs_roots(State(state): State<LocalApiState>, Query(q): Query<PeerQuery>) -> Response {
     let mut rpc = match open_rpc_target(&state, &q.peer).await {
         Ok(c) => c,
@@ -426,74 +873,176 @@ async fn fs_stat(State(state): State<LocalApiState>, Query(q): Query<PeerPathQue
     }
 }
 
+async fn fs_download_head(
+    State(state): State<LocalApiState>,
+    Query(q): Query<PeerPathQuery>,
+    headers: HeaderMap,
+) -> Response {
+    let (rpc, plan) = match prepare_download(&state, &q, &headers, true).await {
+        Ok(res) => res,
+        Err(resp) => return resp,
+    };
+    rpc.close().await;
+    build_download_response(&plan, None, Body::empty())
+}
+
 async fn fs_download(
     State(state): State<LocalApiState>,
     Query(q): Query<PeerPathQuery>,
+    headers: HeaderMap,
 ) -> Response {
-    let mut rpc = match open_rpc_target(&state, &q.peer).await {
-        Ok(c) => c,
+    let (mut rpc, mut plan) = match prepare_download(&state, &q, &headers, false).await {
+        Ok(res) => res,
         Err(resp) => return resp,
     };
 
-    let mut content = Vec::new();
-    let mut offset = 0u64;
-    let err: Option<(StatusCode, String)> = loop {
-        match rpc
-            .call(RpcOp::ReadChunk {
-                path: q.path.clone(),
-                offset,
-                len: DEFAULT_CHUNK_SIZE as u32,
-            })
-            .await
-        {
-            Ok(RpcData::ChunkData { data_b64, eof, .. }) => {
-                match BASE64.decode(&data_b64) {
-                    Ok(chunk) => {
-                        offset = offset.saturating_add(chunk.len() as u64);
-                        content.extend_from_slice(&chunk);
-                    }
-                    Err(e) => {
-                        break Some((
-                            StatusCode::BAD_GATEWAY,
-                            format!("invalid base64 chunk: {e}"),
-                        ));
-                    }
-                }
-                if eof {
-                    break None;
-                }
-            }
-            Ok(_) => {
-                break Some((
-                    StatusCode::BAD_GATEWAY,
-                    "unexpected RPC response".to_string(),
-                ));
-            }
-            Err(RpcError::Remote(msg)) => {
-                let status = classify_rpc_message(&msg);
-                break Some((status, msg));
-            }
-            Err(e) => break Some((StatusCode::BAD_GATEWAY, e.to_string())),
+    // Preserve `x-content-sha256` on small non-Range downloads (<= 2 MiB) for compatibility.
+    if !plan.is_range && plan.total_size <= SHA256_BUFFER_LIMIT {
+        if plan.total_size == 0 {
+            rpc.close().await;
+            let sha = hex::encode(Sha256::digest([]));
+            return build_download_response(&plan, Some(&sha), Body::empty());
         }
-    };
-    rpc.close().await;
 
-    if let Some((status, msg)) = err {
-        return api_err(status, msg);
+        let mut content = Vec::with_capacity(plan.total_size as usize);
+        let mut offset = 0u64;
+        let err: Option<(StatusCode, String)> = loop {
+            match rpc
+                .call(RpcOp::ReadChunk {
+                    path: q.path.clone(),
+                    offset,
+                    len: DEFAULT_CHUNK_SIZE as u32,
+                })
+                .await
+            {
+                Ok(RpcData::ChunkData { data_b64, eof, .. }) => {
+                    match BASE64.decode(&data_b64) {
+                        Ok(chunk) => {
+                            offset = offset.saturating_add(chunk.len() as u64);
+                            content.extend_from_slice(&chunk);
+                        }
+                        Err(e) => {
+                            break Some((
+                                StatusCode::BAD_GATEWAY,
+                                format!("invalid base64 chunk: {e}"),
+                            ));
+                        }
+                    }
+                    if eof {
+                        break None;
+                    }
+                }
+                Ok(_) => {
+                    break Some((
+                        StatusCode::BAD_GATEWAY,
+                        "unexpected RPC response".to_string(),
+                    ));
+                }
+                Err(RpcError::Remote(msg)) => {
+                    let status = classify_rpc_message(&msg);
+                    break Some((status, msg));
+                }
+                Err(e) => break Some((StatusCode::BAD_GATEWAY, e.to_string())),
+            }
+        };
+        rpc.close().await;
+
+        if let Some((status, msg)) = err {
+            return api_err(status, msg);
+        }
+
+        plan.len = content.len() as u64;
+        let sha = hex::encode(Sha256::digest(&content));
+        return build_download_response(&plan, Some(&sha), Body::from(content));
     }
 
-    let sha = hex::encode(Sha256::digest(&content));
-    let disposition = build_content_disposition(&q.path);
-    (
-        StatusCode::OK,
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (header::CONTENT_DISPOSITION, disposition),
-            ("x-content-sha256".parse().unwrap(), sha),
-        ],
-        content,
-    )
-        .into_response()
+    // Stream Range requests and files > 2 MiB chunk-by-chunk with bounded memory.
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let path = q.path.clone();
+    let start = plan.start;
+    let remaining_init = plan.len;
+
+    tokio::spawn(async move {
+        let mut offset = start;
+        let mut remaining = remaining_init;
+        while remaining > 0 {
+            if tx.is_closed() {
+                break;
+            }
+            let want = remaining.min(DEFAULT_CHUNK_SIZE as u64) as u32;
+            match rpc
+                .call(RpcOp::ReadChunk {
+                    path: path.clone(),
+                    offset,
+                    len: want,
+                })
+                .await
+            {
+                Ok(RpcData::ChunkData { data_b64, eof, .. }) => {
+                    let chunk = match BASE64.decode(&data_b64) {
+                        Ok(bytes) => bytes,
+                        Err(e) => {
+                            let _ = tx
+                                .send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    format!("invalid base64 chunk: {e}"),
+                                )))
+                                .await;
+                            break;
+                        }
+                    };
+                    if chunk.is_empty() {
+                        let _ = tx
+                            .send(Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "file shrunk during streaming download",
+                            )))
+                            .await;
+                        break;
+                    }
+                    let take = (chunk.len() as u64).min(remaining) as usize;
+                    offset = offset.saturating_add(take as u64);
+                    remaining = remaining.saturating_sub(take as u64);
+                    let payload = if take == chunk.len() {
+                        Bytes::from(chunk)
+                    } else {
+                        Bytes::copy_from_slice(&chunk[..take])
+                    };
+                    if tx.send(Ok(payload)).await.is_err() {
+                        break;
+                    }
+                    if eof && remaining > 0 {
+                        let _ = tx
+                            .send(Err(std::io::Error::new(
+                                std::io::ErrorKind::UnexpectedEof,
+                                "unexpected EOF during streaming download",
+                            )))
+                            .await;
+                        break;
+                    }
+                }
+                Ok(_) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "unexpected RPC response",
+                        )))
+                        .await;
+                    break;
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    break;
+                }
+            }
+        }
+        rpc.close().await;
+    });
+
+    let body_stream = stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    build_download_response(&plan, None, Body::from_stream(body_stream))
 }
 
 async fn write_single_chunk(
@@ -770,5 +1319,44 @@ async fn post_power(State(state): State<LocalApiState>, Json(req): Json<PowerReq
         }
         Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
         Err(e) => rpc_err_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_byte_range_handles_valid_and_invalid_inputs() {
+        assert_eq!(parse_byte_range("bytes=0-65535", 100_000), Some((0, 65535)));
+        assert_eq!(
+            parse_byte_range("bytes=65536-131071", 131_072),
+            Some((65536, 131_071))
+        );
+        assert_eq!(parse_byte_range("bytes=0-999999", 100), Some((0, 99)));
+        assert_eq!(parse_byte_range("bytes=50-", 100), Some((50, 99)));
+        assert_eq!(parse_byte_range("bytes=-128", 1000), Some((872, 999)));
+        assert_eq!(parse_byte_range("bytes=-128", 50), Some((0, 49)));
+        assert_eq!(parse_byte_range("Bytes=0-0", 1), Some((0, 0)));
+
+        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
+        assert_eq!(parse_byte_range("bytes=-10", 0), None);
+        assert_eq!(parse_byte_range("bytes=-0", 100), None);
+        assert_eq!(parse_byte_range("bytes=100-", 100), None);
+        assert_eq!(parse_byte_range("bytes=100-200", 100), None);
+        assert_eq!(parse_byte_range("bytes=20-10", 100), None);
+        assert_eq!(parse_byte_range("bytes=-", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
+        assert_eq!(parse_byte_range("bytes=+0-10", 100), None);
+        assert_eq!(parse_byte_range("items=0-10", 100), None);
+    }
+
+    #[test]
+    fn windows_drive_root_detection() {
+        assert!(is_windows_drive_root("C:\\"));
+        assert!(is_windows_drive_root("d:/"));
+        assert!(is_windows_drive_root("E:"));
+        assert!(!is_windows_drive_root("/"));
+        assert!(!is_windows_drive_root("C:\\Users"));
     }
 }

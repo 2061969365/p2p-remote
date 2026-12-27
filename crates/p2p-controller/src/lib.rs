@@ -2,6 +2,7 @@
 
 pub mod api;
 pub mod auth;
+pub mod proxy_fs;
 pub mod state;
 pub mod store;
 pub mod ws;
@@ -9,6 +10,8 @@ pub mod ws;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use axum::extract::DefaultBodyLimit;
+use axum::http::header;
 use axum::routing::{delete, get, post};
 use axum::Router;
 use tokio::net::TcpListener;
@@ -16,7 +19,7 @@ use tokio::sync::oneshot;
 use tower_http::cors::{Any, CorsLayer};
 
 pub use auth::MasterToken;
-pub use state::AppState;
+pub use state::{AppState, FileProxyReply, ProxyError};
 pub use store::{Store, StoreError};
 
 /// Builds the full Axum router for `p2p-controller` (REST API, WebSocket signaling, static UI).
@@ -24,7 +27,17 @@ pub async fn build_router(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(Any)
         .allow_methods(Any)
-        .allow_headers(Any);
+        .allow_headers(Any)
+        .expose_headers([
+            header::CONTENT_LENGTH,
+            header::CONTENT_RANGE,
+            header::ACCEPT_RANGES,
+            header::CONTENT_DISPOSITION,
+            header::ETAG,
+        ]);
+
+    let proxy_upload_route =
+        post(proxy_fs::proxy_fs_upload).layer(DefaultBodyLimit::max(proxy_fs::MAX_UPLOAD_BYTES));
 
     Router::new()
         .route("/api/v1/health", get(api::health))
@@ -39,6 +52,21 @@ pub async fn build_router(state: AppState) -> Router {
         .route("/api/v1/links", get(api::list_links))
         .route("/api/v1/install/:platform", get(api::get_install_payload))
         .route("/api/v1/releases", get(api::list_releases))
+        .route("/api/v1/proxy-fs/roots", get(proxy_fs::proxy_fs_roots))
+        .route(
+            "/api/v1/proxy-fs/shortcuts",
+            get(proxy_fs::proxy_fs_shortcuts),
+        )
+        .route("/api/v1/proxy-fs/list", get(proxy_fs::proxy_fs_list))
+        .route("/api/v1/proxy-fs/stat", get(proxy_fs::proxy_fs_stat))
+        .route(
+            "/api/v1/proxy-fs/download",
+            get(proxy_fs::proxy_fs_download).head(proxy_fs::proxy_fs_download_head),
+        )
+        .route("/api/v1/proxy-fs/upload", proxy_upload_route)
+        .route("/api/v1/proxy-fs/mkdir", post(proxy_fs::proxy_fs_mkdir))
+        .route("/api/v1/proxy-fs/rename", post(proxy_fs::proxy_fs_rename))
+        .route("/api/v1/proxy-fs/delete", post(proxy_fs::proxy_fs_delete))
         .route("/install/windows.ps1", get(api::install_windows_script))
         .route("/install/linux.sh", get(api::install_linux_script))
         .route("/ws/agent", get(ws::ws_agent_handler))

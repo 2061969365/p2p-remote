@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use p2p_proto::{AgentToController, ControllerToAgent};
+use p2p_proto::{AgentToController, ControllerToAgent, RpcOp};
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
@@ -145,7 +145,7 @@ async fn connect_once(
     info!(device_id = %manager.device_id(), "Connected to controller WebSocket");
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<AgentToController>(64);
+    let (out_tx, mut out_rx) = mpsc::channel::<AgentToController>(128);
     manager.set_ws_sender(Some(out_tx.clone())).await;
 
     // Immediately register device metadata + capabilities (with discovered candidates/NAT).
@@ -209,7 +209,7 @@ async fn connect_once(
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_server_message(manager, &text).await;
+                        handle_server_message(manager, &out_tx, &text).await;
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         let _ = ws_tx.send(Message::Pong(payload)).await;
@@ -228,7 +228,11 @@ async fn connect_once(
     }
 }
 
-async fn handle_server_message(manager: &Arc<SessionManager>, text: &str) {
+async fn handle_server_message(
+    manager: &Arc<SessionManager>,
+    out_tx: &mpsc::Sender<AgentToController>,
+    text: &str,
+) {
     let msg: ControllerToAgent = match serde_json::from_str(text) {
         Ok(m) => m,
         Err(e) => {
@@ -293,6 +297,40 @@ async fn handle_server_message(manager: &Arc<SessionManager>, text: &str) {
             target_device_id,
         } => {
             info!(%task_id, %target_device_id, "Received TriggerPowerCheck");
+        }
+        ControllerToAgent::FileProxyRequest { request_id, op } => {
+            let mgr = Arc::clone(manager);
+            let tx = out_tx.clone();
+            tokio::spawn(async move {
+                let (ok, error, data) = if !mgr.network_config().await.allow_file_proxy {
+                    (false, Some("file proxy is disabled".to_string()), None)
+                } else if matches!(op, RpcOp::PowerAction { .. }) {
+                    (
+                        false,
+                        Some("power actions are forbidden over file proxy".to_string()),
+                        None,
+                    )
+                } else {
+                    match p2p_rpc::fs_server::handle_fs_op(&mgr.config().fs_policy(), op).await {
+                        Some(Ok(data)) => (true, None, Some(data)),
+                        Some(Err(err)) => (false, Some(err), None),
+                        None => (
+                            false,
+                            Some("unsupported file proxy operation".to_string()),
+                            None,
+                        ),
+                    }
+                };
+
+                let _ = tx
+                    .send(AgentToController::FileProxyResponse {
+                        request_id,
+                        ok,
+                        error,
+                        data,
+                    })
+                    .await;
+            });
         }
         ControllerToAgent::Error { code, message } => {
             warn!(%code, %message, "Controller reported error");

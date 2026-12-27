@@ -84,10 +84,51 @@ mod tests {
         assert_eq!(cfg.udp_fec_k, 4);
         assert_eq!(cfg.dense_large_step_window, 256);
         assert!(!cfg.allow_relay);
+        assert!(!cfg.allow_file_proxy);
+        assert!(cfg.validate().is_ok());
+
+        cfg.allow_file_proxy = true;
         assert!(cfg.validate().is_ok());
 
         cfg.allow_relay = true;
         assert_eq!(cfg.validate(), Err(ProtoError::RelayForbidden));
+    }
+
+    #[test]
+    fn network_config_allow_file_proxy_backwards_compat_and_validation() {
+        let legacy_json = r#"{
+            "mode": "port_forward",
+            "virtual_cidr": "10.3.2.0/24",
+            "transport_pref": "ipv6_first",
+            "udp_fec_k": 4,
+            "dense_large_step_window": 256,
+            "allow_relay": false,
+            "members": [],
+            "port_mappings": [],
+            "updated_at_unix": 0
+        }"#;
+        let decoded: NetworkConfig =
+            serde_json::from_str(legacy_json).expect("deserialize legacy NetworkConfig");
+        assert!(!decoded.allow_file_proxy);
+        assert!(decoded.validate().is_ok());
+
+        let enabled_json = r#"{
+            "mode": "port_forward",
+            "virtual_cidr": "10.3.2.0/24",
+            "transport_pref": "ipv6_first",
+            "udp_fec_k": 4,
+            "dense_large_step_window": 256,
+            "allow_relay": false,
+            "allow_file_proxy": true,
+            "members": [],
+            "port_mappings": [],
+            "updated_at_unix": 0
+        }"#;
+        let enabled: NetworkConfig =
+            serde_json::from_str(enabled_json).expect("deserialize NetworkConfig with file proxy");
+        assert!(enabled.allow_file_proxy);
+        assert!(!enabled.allow_relay);
+        assert!(enabled.validate().is_ok());
     }
 
     #[test]
@@ -225,6 +266,20 @@ mod tests {
                     updated_at_unix: 1_700_000_030,
                 }],
             },
+            AgentToController::FileProxyResponse {
+                request_id: "req-1".to_string(),
+                ok: true,
+                error: None,
+                data: Some(RpcData::Roots {
+                    roots: vec!["C:\\".to_string()],
+                }),
+            },
+            AgentToController::FileProxyResponse {
+                request_id: "req-2".to_string(),
+                ok: false,
+                error: Some("denied".to_string()),
+                data: None,
+            },
         ];
         for msg in &a2c {
             roundtrip(msg);
@@ -260,6 +315,12 @@ mod tests {
                 task_id: "task-2".to_string(),
                 target_device_id: "dev-02".to_string(),
             },
+            ControllerToAgent::FileProxyRequest {
+                request_id: "req-1".to_string(),
+                op: RpcOp::ListDir {
+                    path: "C:\\".to_string(),
+                },
+            },
             ControllerToAgent::Error {
                 code: "relay_forbidden".to_string(),
                 message: "allow_relay must be false".to_string(),
@@ -269,8 +330,23 @@ mod tests {
             roundtrip(msg);
         }
 
-        let err_json = serde_json::to_value(&c2a[5]).unwrap();
+        let err_json = serde_json::to_value(&c2a[6]).unwrap();
         assert_eq!(err_json["type"], "error");
+        let proxy_req_json = serde_json::to_value(&c2a[5]).unwrap();
+        assert_eq!(proxy_req_json["type"], "file_proxy_request");
+        let minimal_proxy_resp: AgentToController = serde_json::from_str(
+            r#"{"type":"file_proxy_response","request_id":"req-3","ok":true}"#,
+        )
+        .expect("deserialize minimal FileProxyResponse");
+        assert_eq!(
+            minimal_proxy_resp,
+            AgentToController::FileProxyResponse {
+                request_id: "req-3".to_string(),
+                ok: true,
+                error: None,
+                data: None,
+            }
+        );
     }
 
     #[test]

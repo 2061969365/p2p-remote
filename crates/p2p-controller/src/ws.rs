@@ -9,7 +9,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::auth::is_authorized;
-use crate::state::{unix_now, AppState};
+use crate::state::{unix_now, AppState, FileProxyReply};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct WsAuthQuery {
@@ -253,6 +253,26 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
 
             AgentToController::LinkReport { links } => {
                 state.upsert_links(links).await;
+            }
+
+            AgentToController::FileProxyResponse {
+                request_id,
+                ok,
+                error,
+                data,
+            } => {
+                let Some(registered_id) = device_id.as_deref() else {
+                    let _ = tx.send(ControllerToAgent::Error {
+                        code: "not_registered".to_string(),
+                        message: "send register before file_proxy_response".to_string(),
+                    });
+                    continue;
+                };
+                state.resolve_file_proxy_response_for_device(
+                    registered_id,
+                    &request_id,
+                    FileProxyReply { ok, error, data },
+                );
             }
         }
     }

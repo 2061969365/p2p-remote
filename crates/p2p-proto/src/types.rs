@@ -94,6 +94,8 @@ pub struct NetworkConfig {
     pub udp_fec_k: u8,
     pub dense_large_step_window: usize,
     pub allow_relay: bool,
+    #[serde(default)]
+    pub allow_file_proxy: bool,
     pub members: Vec<MemberConfig>,
     pub port_mappings: Vec<PortMappingRule>,
     pub updated_at_unix: u64,
@@ -108,6 +110,7 @@ impl Default for NetworkConfig {
             udp_fec_k: DEFAULT_UDP_FEC_K,
             dense_large_step_window: DEFAULT_DENSE_LARGE_STEP_WINDOW,
             allow_relay: false,
+            allow_file_proxy: false,
             members: Vec::new(),
             port_mappings: Vec::new(),
             updated_at_unix: 0,

@@ -1,4 +1,4 @@
-// P2P Remote Unified Web Console SPA Controller (ES2022, zero dependencies)
+// P2P Remote Unified Web Console SPA Controller — D1 Cloud Precision (ES2022, zero dependencies)
 
 import {
   ConsoleApi,
@@ -14,6 +14,7 @@ import {
   formatDateTime,
   formatRelativeTime,
   formatRtt,
+  formatSpeed,
   isSafeHttpUrl,
   joinRemotePath,
   parentRemotePath,
@@ -24,18 +25,16 @@ import {
 } from "./api.js";
 import { renderQrSvg } from "./qr.js";
 
-const ROUTE_TITLES = {
-  home: "首页",
-  devices: "设备",
-  network: "组网与映射",
-  files: "文件管理",
-  install: "安装与升级",
-};
+const VALID_ROUTES = new Set(["home", "network", "files", "install"]);
+
+const SUNSHINE_PORTS = new Set([47984, 47989, 47990, 48010, 47998, 47999, 48000]);
 
 const state = {
   route: "home",
   devices: [],
   links: [],
+  selectedDeviceId: "",
+  showHostDetails: false,
   network: buildNetworkPayload({
     mode: "port_forward",
     virtual_cidr: DEFAULT_VIRTUAL_CIDR,
@@ -46,10 +45,16 @@ const state = {
   }),
   networkDirty: false,
   fileDeviceId: "",
+  fileChannelMode: "auto",
+  fileActiveChannel: "direct",
+  fileChannelReason: "",
   fileRoots: [],
+  fileShortcuts: [],
   filePath: "",
   fileEntries: [],
   fileRequestSeq: 0,
+  transfers: [],
+  transferSeq: 0,
   installPlatform: "windows",
   installCommand: "",
   installBindPayload: "",
@@ -78,11 +83,11 @@ function handleUnauthorized(message = "Master Token 未授权或已过期，请�
   state.unauthorizedHandled = true;
   state.devices = [];
   state.links = [];
+  state.selectedDeviceId = "";
   state.network = emptyNetworkState();
   state.networkDirty = false;
-  setConnStatus("未授权", "pill-danger");
+  setConnStatus("未授权", "is-danger");
   renderHome();
-  renderDevices();
   renderNetwork();
   syncFileDeviceSelect();
   openTokenModal({ allowCancel: false, error: message });
@@ -94,7 +99,7 @@ const api = new ConsoleApi({
   },
 });
 
-// ---- DOM Helpers ----
+// ---- DOM & SVG Helpers ----
 const $ = (id) => document.getElementById(id);
 
 function escapeHtml(val) {
@@ -114,10 +119,28 @@ function toast(message, type = "success") {
   setTimeout(() => el.remove(), 3600);
 }
 
-function setConnStatus(label, cls = "pill-online") {
+function setConnStatus(label, cls = "") {
   const pill = $("connStatusPill");
-  pill.textContent = label;
-  pill.className = `pill ${cls}`;
+  const text = $("connStatusText");
+  if (pill) pill.className = cls ? `status-pill ${cls}` : "status-pill";
+  if (text) text.textContent = label;
+}
+
+function osIconSvg(os) {
+  const key = String(os || "").toLowerCase();
+  if (key === "windows") {
+    return `<svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>`;
+  }
+  if (key === "linux") {
+    return `<svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="6" rx="1.8"/><rect x="4" y="13" width="16" height="6" rx="1.8"/><path d="M8 8h.01M8 16h.01"/></svg>`;
+  }
+  if (key === "android") {
+    return `<svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/></svg>`;
+  }
+  if (key === "macos") {
+    return `<svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="4" y="5" width="16" height="11" rx="2"/><path d="M2 19h20"/></svg>`;
+  }
+  return `<svg class="icon icon-sm" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>`;
 }
 
 function osBadge(os) {
@@ -131,7 +154,84 @@ function osBadge(os) {
 
 function deviceLabel(deviceId) {
   const found = state.devices.find((d) => d.device_id === deviceId);
-  return found ? found.name : deviceId || "未指定";
+  return found ? found.name || found.device_id : deviceId || "未指定";
+}
+
+function deviceSupportsPower(dev) {
+  if (!dev) return false;
+  if (typeof dev.capabilities?.power_control === "boolean") {
+    return dev.capabilities.power_control;
+  }
+  return String(dev.os || "").toLowerCase() === "windows";
+}
+
+function isSunshineRule(rule) {
+  if (!rule) return false;
+  if (String(rule.preset || "").toLowerCase() === "sunshine") return true;
+  const port = Number(String(rule.target_addr || "").split(":").pop());
+  return SUNSHINE_PORTS.has(port);
+}
+
+function activeSunshineTargetId() {
+  const counts = new Map();
+  for (const r of state.network.port_mappings || []) {
+    if (!isSunshineRule(r) || r.enabled === false) continue;
+    const target = String(r.target_device_id || "").trim();
+    if (!target) continue;
+    counts.set(target, (counts.get(target) || 0) + 1);
+  }
+  let best = "";
+  let bestCount = 0;
+  for (const [id, c] of counts.entries()) {
+    if (c > bestCount) {
+      best = id;
+      bestCount = c;
+    }
+  }
+  return best;
+}
+
+function devicePrimaryLink(deviceId) {
+  if (!deviceId || !state.links.length) return null;
+  const related = state.links.filter(
+    (l) => l.from_device_id === deviceId || l.to_device_id === deviceId,
+  );
+  if (!related.length) return null;
+  const rank = (l) => {
+    const isConnected = String(l.state || "").toLowerCase() === "connected" ? 2 : 0;
+    const isV6 = l.path_kind === "direct_ipv6" ? 1 : 0;
+    return isConnected + isV6;
+  };
+  return related.sort((a, b) => {
+    const rd = rank(b) - rank(a);
+    if (rd !== 0) return rd;
+    return (Number(a.rtt_ms) || Infinity) - (Number(b.rtt_ms) || Infinity);
+  })[0];
+}
+
+function ensureSelectedDevice() {
+  if (!state.devices.length) {
+    state.selectedDeviceId = "";
+    return null;
+  }
+  const existing = state.devices.find((d) => d.device_id === state.selectedDeviceId);
+  if (existing) return existing;
+
+  const sunshineTarget = activeSunshineTargetId();
+  if (sunshineTarget) {
+    const targetDev = state.devices.find((d) => d.device_id === sunshineTarget);
+    if (targetDev) {
+      state.selectedDeviceId = targetDev.device_id;
+      return targetDev;
+    }
+  }
+
+  const preferred =
+    state.devices.find((d) => d.online && String(d.os || "").toLowerCase() === "windows") ||
+    state.devices.find((d) => d.online) ||
+    state.devices[0];
+  state.selectedDeviceId = preferred.device_id;
+  return preferred;
 }
 
 function defaultPeerPair() {
@@ -152,6 +252,15 @@ function defaultPeerPair() {
     return [nonSelf.device_id, selfDev.device_id];
   }
   return [pool[0].device_id, pool[1].device_id];
+}
+
+function pickSourceForTarget(targetId) {
+  const others = state.devices.filter((d) => d.device_id !== targetId);
+  const selfOther = others.find((d) => Boolean(d.is_self));
+  if (selfOther) return selfOther.device_id;
+  const onlineOther = others.find((d) => Boolean(d.online));
+  if (onlineOther) return onlineOther.device_id;
+  return others[0]?.device_id || targetId;
 }
 
 function addPresetPair(builder) {
@@ -190,6 +299,22 @@ function closeModal(id) {
   $(id)?.classList.remove("open");
 }
 
+async function copyText(text) {
+  if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    await navigator.clipboard.writeText(text);
+    return;
+  }
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  const ok = document.execCommand("copy");
+  ta.remove();
+  if (!ok) throw new Error("剪贴板复制失败");
+}
+
 // ---- Token Gate ----
 function openTokenModal({ allowCancel = false, error = "" } = {}) {
   $("masterTokenInput").value = api.token || "";
@@ -205,31 +330,28 @@ function openTokenModal({ allowCancel = false, error = "" } = {}) {
   setTimeout(() => $("masterTokenInput").focus(), 40);
 }
 
-// ---- Routing ----
-function navigate(route) {
-  const target = ROUTE_TITLES[route] ? route : "home";
+// ---- Routing (#devices redirects cleanly to #home) ----
+function navigate(rawRoute) {
+  const normalized = rawRoute === "devices" ? "home" : rawRoute;
+  const target = VALID_ROUTES.has(normalized) ? normalized : "home";
   state.route = target;
   if (window.location.hash !== `#${target}`) {
     window.location.hash = `#${target}`;
   }
-  $("pageTitle").textContent = ROUTE_TITLES[target];
 
-  document.querySelectorAll(".nav-item").forEach((el) => {
+  document.querySelectorAll(".seg-item[data-route]").forEach((el) => {
     el.classList.toggle("active", el.dataset.route === target);
   });
   document.querySelectorAll(".page-view").forEach((el) => {
     el.classList.toggle("active", el.dataset.view === target);
   });
 
-  // Close mobile sidebar drawer
-  $("sidebar").classList.remove("open");
-  $("sidebarBackdrop").classList.remove("open");
-
   if (target === "install") {
     loadInstallInfo(state.installPlatform);
     loadReleases();
   } else if (target === "files") {
     syncFileDeviceSelect();
+    updateFileChannelUi();
   }
 }
 
@@ -284,20 +406,23 @@ async function refreshAll({ confirmDiscard = false } = {}) {
 
     const anyOk = devRes.status === "fulfilled" || netRes.status === "fulfilled" || linkRes.status === "fulfilled";
     if (anyOk) {
-      setConnStatus("已连接", "pill-online");
+      const hasIpv6Direct = state.links.some(
+        (l) => l.path_kind === "direct_ipv6" && String(l.state || "").toLowerCase() === "connected",
+      );
+      setConnStatus(hasIpv6Direct ? "IPv6 直连 · 零中继" : "已连接", "");
     } else if (!state.unauthorizedHandled) {
-      setConnStatus("控制中心不可达", "pill-warn");
+      setConnStatus("控制中心不可达", "is-warn");
     }
 
     renderHome();
-    renderDevices();
     renderNetwork();
     syncFileDeviceSelect();
+    updateFileChannelUi();
   } catch (err) {
     if (err.status === 401) {
       handleUnauthorized();
     } else {
-      setConnStatus("连接异常", "pill-danger");
+      setConnStatus("不可达", "is-danger");
       toast(err.message || "加载状态失败", "error");
     }
   }
@@ -308,7 +433,6 @@ async function refreshDevices() {
     const res = await api.getDevices();
     state.devices = Array.isArray(res) ? res : Array.isArray(res?.devices) ? res.devices : [];
     renderHome();
-    renderDevices();
     syncFileDeviceSelect();
   } catch (err) {
     if (err.status !== 401) toast(err.message, "error");
@@ -319,33 +443,270 @@ async function refreshLinks() {
   try {
     const res = await api.getLinks();
     state.links = Array.isArray(res) ? res : Array.isArray(res?.links) ? res.links : [];
+    const hasIpv6Direct = state.links.some(
+      (l) => l.path_kind === "direct_ipv6" && String(l.state || "").toLowerCase() === "connected",
+    );
+    if (api.token && !state.unauthorizedHandled) {
+      setConnStatus(hasIpv6Direct ? "IPv6 直连 · 零中继" : "已连接", "");
+    }
     renderHome();
-    renderLinksTable($("networkLinksBody"), false);
+    renderLinksTable($("networkLinksBody"));
   } catch (err) {
     if (err.status !== 401) toast(err.message, "error");
   }
 }
 
-// ---- Render: Home ----
-function renderHome() {
-  const online = state.devices.filter((d) => d.online).length;
-  const ipv6Count = state.links.filter((l) => l.path_kind === "direct_ipv6").length;
-  const validRtts = state.links.map((l) => Number(l.rtt_ms)).filter((v) => Number.isFinite(v) && v > 0);
-  const avgRtt = validRtts.length ? validRtts.reduce((a, b) => a + b, 0) / validRtts.length : null;
+// ---- Render: Unified Multi-Host Stage (#home) ----
+function renderDeviceRail(selectedDev, sunshineTargetId) {
+  const railEl = $("deviceRailList");
+  if (!state.devices.length) {
+    railEl.innerHTML = `<div class="rail-empty">暂无已注册设备<br />点击右上角 + 接入节点</div>`;
+    return;
+  }
 
-  $("kpiOnlineDevices").textContent = String(online);
-  $("kpiTotalDevicesHint").textContent = `共 ${state.devices.length} 台已注册设备`;
-  $("kpiDirectTunnels").textContent = String(state.links.length);
-  $("kpiIpv6Links").textContent = String(ipv6Count);
-  $("kpiAvgRtt").textContent = avgRtt === null ? "—" : formatRtt(avgRtt);
+  const sortByName = (a, b) => String(a.name || a.device_id).localeCompare(String(b.name || b.device_id));
+  const onlineList = state.devices.filter((d) => d.online).sort(sortByName);
+  const offlineList = state.devices.filter((d) => !d.online).sort(sortByName);
 
-  renderLinksTable($("homeLinksBody"), true);
+  const renderItem = (dev) => {
+    const isActive = selectedDev && dev.device_id === selectedDev.device_id;
+    const isSunshine = sunshineTargetId && dev.device_id === sunshineTargetId;
+    const link = devicePrimaryLink(dev.device_id);
+    const pathText = link
+      ? link.path_kind === "direct_ipv6"
+        ? "IPv6"
+        : "IPv4"
+      : dev.is_self
+        ? "本机"
+        : dev.os || "在线";
+    const dotCls = !dev.online
+      ? "offline"
+      : link && link.path_kind !== "direct_ipv6"
+        ? "ipv4"
+        : "";
+    const subRight = dev.online
+      ? link
+        ? `<span class="device-rtt tabular">${escapeHtml(formatRtt(link.rtt_ms))}</span>`
+        : `<span>${dev.is_self ? "就绪" : "待直连"}</span>`
+      : `<span class="tabular">${escapeHtml(formatRelativeTime(dev.last_seen_unix))}</span>`;
+
+    return `
+      <button type="button" class="device-item ${isActive ? "active" : ""} ${dev.online ? "" : "offline"}" data-select-device="${escapeHtml(dev.device_id)}">
+        <span class="device-icon-wrap">${osIconSvg(dev.os)}</span>
+        <span class="device-body">
+          <span class="device-row-top">
+            <span class="device-name">${escapeHtml(dev.name || dev.device_id)}</span>
+            ${isSunshine ? `<span class="sunshine-chip">串流</span>` : ""}
+          </span>
+          <span class="device-sub">
+            <span class="mini-dot ${dotCls}"></span>
+            <span>${dev.online ? escapeHtml(pathText) : "离线"}</span>
+            <span>·</span>
+            ${subRight}
+          </span>
+        </span>
+      </button>
+    `;
+  };
+
+  let html = "";
+  if (onlineList.length) {
+    html += `<div class="rail-group-label"><span>在线</span><span class="tabular">${onlineList.length}</span></div>`;
+    html += `<div class="rail-list">${onlineList.map(renderItem).join("")}</div>`;
+  }
+  if (offlineList.length) {
+    html += `<div class="rail-group-label" style="margin-top:8px;"><span>离线</span><span class="tabular">${offlineList.length}</span></div>`;
+    html += `<div class="rail-list">${offlineList.map(renderItem).join("")}</div>`;
+  }
+  railEl.innerHTML = html;
+
+  const selfDev = state.devices.find((d) => Boolean(d.is_self));
+  const footer = $("railSelfFooter");
+  if (selfDev) {
+    const shortId = selfDev.device_id.length > 18
+      ? `${selfDev.device_id.slice(0, 10)}…${selfDev.device_id.slice(-4)}`
+      : selfDev.device_id;
+    footer.innerHTML = `
+      <div class="rail-footer-head">
+        <span>本机节点</span>
+        <span class="rail-footer-tag">${selfDev.online ? "打洞就绪" : "本机"}</span>
+      </div>
+      <div class="rail-footer-meta">${escapeHtml(selfDev.nat_type || "端到端加密")} · 仅直连</div>
+      <div class="rail-footer-id" title="${escapeHtml(selfDev.device_id)}">
+        <span>${escapeHtml(shortId)}</span>
+      </div>
+    `;
+  } else {
+    footer.innerHTML = `
+      <div class="rail-footer-head">
+        <span>零中继直连</span>
+        <span class="rail-footer-tag">仅直连 · 零中继</span>
+      </div>
+      <div class="rail-footer-meta">端到端加密 · 流量不经过控制中心</div>
+    `;
+  }
 }
 
-function renderLinksTable(tbody, includeState) {
-  const colSpan = includeState ? 7 : 6;
+function renderHostStage(dev, sunshineTargetId) {
+  const detailsBtn = $("btnToggleHostDetails");
+  const removeBtn = $("btnRemoveSelectedHost");
+  const detailsCard = $("hostDetailsCard");
+  const primaryBtn = $("btnHeroPrimary");
+  const primaryLabel = $("heroPrimaryLabel");
+  const secondaryLabel = $("heroSecondaryLabel");
+
+  if (!dev) {
+    $("stageHostTitle").textContent = "未选择设备";
+    $("stageHostSpec").textContent = "接入节点后即可管理串流、文件与电源";
+    detailsBtn.hidden = true;
+    removeBtn.hidden = true;
+    detailsCard.hidden = true;
+
+    $("heroLiveDot").className = "hero-live-dot is-offline";
+    $("heroLiveText").textContent = "等待设备";
+    $("heroStreamTag").textContent = "P2P 直连";
+    primaryBtn.disabled = false;
+    primaryLabel.textContent = "绑定第一台设备";
+    secondaryLabel.textContent = "前往安装配对";
+
+    $("toolFiles").disabled = true;
+    $("toolReboot").disabled = true;
+    $("toolShutdown").disabled = true;
+
+    $("metricRtt").innerHTML = "—";
+    $("metricRttDot").className = "metric-dot idle";
+    $("metricLoss").innerHTML = "—";
+    $("metricFec").innerHTML = "—";
+    $("metricPath").innerHTML = "—";
+    return;
+  }
+
+  const link = devicePrimaryLink(dev.device_id);
+  const isSunshineActive = sunshineTargetId && dev.device_id === sunshineTargetId;
+  const specParts = [
+    String(dev.os || "").toUpperCase(),
+    dev.virtual_ip || null,
+    dev.nat_type || null,
+    dev.is_self ? "本机" : null,
+  ].filter(Boolean);
+
+  $("stageHostTitle").textContent = dev.name || dev.device_id;
+  $("stageHostSpec").textContent = specParts.join(" · ") || dev.device_id;
+  detailsBtn.hidden = false;
+  removeBtn.hidden = false;
+
+  // Hero status pill & tag
+  if (!dev.online) {
+    $("heroLiveDot").className = "hero-live-dot is-offline";
+    $("heroLiveText").textContent = `离线 · 上次在线 ${formatRelativeTime(dev.last_seen_unix)}`;
+  } else if (link && link.path_kind === "direct_ipv6") {
+    $("heroLiveDot").className = "hero-live-dot";
+    $("heroLiveText").textContent = "在线 · IPv6 直连";
+  } else if (link) {
+    $("heroLiveDot").className = "hero-live-dot is-ipv4";
+    $("heroLiveText").textContent = "在线 · IPv4 直连";
+  } else {
+    $("heroLiveDot").className = "hero-live-dot";
+    $("heroLiveText").textContent = dev.is_self ? "在线 · 本机节点" : "在线 · 等待直连";
+  }
+
+  $("heroStreamTag").textContent = isSunshineActive
+    ? "当前串流主机 · Sunshine"
+    : `${dev.os || "P2P"} · ${link ? formatRtt(link.rtt_ms) : "就绪"}`;
+
+  // Hero primary CTA: switch Sunshine mapping target OR launch Moonlight info
+  primaryBtn.disabled = false;
+  if (isSunshineActive) {
+    primaryLabel.textContent = "启动 Moonlight";
+  } else {
+    primaryLabel.textContent = "设为当前串流主机";
+  }
+  secondaryLabel.textContent = dev.online || dev.is_self ? "浏览文件" : "查看端口映射";
+
+  // Quick tools state
+  $("toolFiles").disabled = !(dev.online || dev.is_self);
+  const canPower = deviceSupportsPower(dev);
+  $("toolReboot").disabled = !canPower;
+  $("toolReboot").title = canPower ? "远程重启" : "设备未声明电源控制能力";
+  $("toolShutdown").disabled = !canPower;
+  $("toolShutdown").title = canPower ? "远程关机" : "设备未声明电源控制能力";
+
+  // Telemetry strip (single datum per slot)
+  if (link) {
+    const rttNum = Number(link.rtt_ms);
+    if (Number.isFinite(rttNum) && rttNum >= 0) {
+      $("metricRtt").innerHTML = rttNum === 0
+        ? `<span>&lt;0.1</span><span class="metric-unit">ms</span>`
+        : `<span>${escapeHtml(rttNum.toFixed(rttNum < 10 ? 1 : 0))}</span><span class="metric-unit">ms</span>`;
+      $("metricRttDot").className = "metric-dot";
+    } else {
+      $("metricRtt").innerHTML = "—";
+      $("metricRttDot").className = "metric-dot idle";
+    }
+    const lossVal = Number.isFinite(Number(link.loss_pct)) ? Number(link.loss_pct).toFixed(2) : "0.00";
+    $("metricLoss").innerHTML = `<span>${escapeHtml(lossVal)}</span><span class="metric-unit">%</span>`;
+    $("metricFec").innerHTML = `<span>${escapeHtml(String(link.udp_fec_recovered ?? 0))}</span><span class="metric-unit">包</span>`;
+    $("metricPath").innerHTML = link.path_kind === "direct_ipv6"
+      ? `<span>IPv6</span><span class="metric-unit" style="color:var(--live-ink);">直连</span>`
+      : `<span>IPv4</span><span class="metric-unit" style="color:var(--accent);">直连</span>`;
+  } else {
+    $("metricRtt").innerHTML = "—";
+    $("metricRttDot").className = "metric-dot idle";
+    $("metricLoss").innerHTML = "—";
+    $("metricFec").innerHTML = "—";
+    $("metricPath").textContent = dev.online ? (dev.is_self ? "本机" : "待直连") : "离线";
+  }
+
+  // Collapsible details panel
+  if (state.showHostDetails) {
+    const v4 = Array.isArray(dev.ipv4_candidates) ? dev.ipv4_candidates.join(", ") : "";
+    const v6 = Array.isArray(dev.ipv6_candidates) ? dev.ipv6_candidates.join(", ") : "";
+    detailsCard.innerHTML = `
+      <div class="detail-grid">
+        <div class="detail-item">
+          <span class="detail-label">设备 ID</span>
+          <span class="detail-val mono">${escapeHtml(dev.device_id)}</span>
+        </div>
+        <div class="detail-item">
+          <span class="detail-label">虚拟 IPv4 / NAT</span>
+          <span class="detail-val mono">${escapeHtml(dev.virtual_ip || "—")} · ${escapeHtml(dev.nat_type || "未知")}</span>
+        </div>
+        <div class="detail-item">
+          <span class="detail-label">IPv4 候选地址</span>
+          <span class="detail-val mono">${escapeHtml(v4 || "—")}</span>
+        </div>
+        <div class="detail-item">
+          <span class="detail-label">IPv6 候选地址</span>
+          <span class="detail-val mono">${escapeHtml(v6 || "—")}</span>
+        </div>
+      </div>
+    `;
+    detailsCard.hidden = false;
+  } else {
+    detailsCard.hidden = true;
+  }
+}
+
+function renderHome() {
+  const onlineCount = state.devices.filter((d) => d.online).length;
+  const selectedDev = ensureSelectedDevice();
+  const sunshineTargetId = activeSunshineTargetId();
+
+  renderDeviceRail(selectedDev, sunshineTargetId);
+  renderHostStage(selectedDev, sunshineTargetId);
+  renderTransferQueues();
+
+  const summaryBadge = $("homeSummaryBadge");
+  if (summaryBadge) {
+    summaryBadge.textContent = `${onlineCount} 在线 · ${state.links.length} 隧道`;
+  }
+  renderLinksTable($("homeLinksBody"));
+}
+
+function renderLinksTable(tbody) {
+  if (!tbody) return;
   if (!state.links.length) {
-    tbody.innerHTML = `<tr><td colspan="${colSpan}" class="empty-state">暂无活跃直连链路</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无活跃直连链路</td></tr>`;
     return;
   }
   tbody.innerHTML = state.links
@@ -355,80 +716,150 @@ function renderLinksTable(tbody, includeState) {
           ? `<span class="pill pill-online">IPv6 直连</span>`
           : `<span class="pill pill-info">IPv4 直连</span>`;
       const loss = Number.isFinite(Number(link.loss_pct)) ? `${Number(link.loss_pct).toFixed(2)}%` : "0.00%";
-      const stateCell = includeState ? `<td>${linkStateBadge(link.state)}</td>` : "";
       const fecText = `${link.udp_fec_sent ?? 0} / ${link.udp_fec_recovered ?? 0}`;
       return `
         <tr>
           <td><strong>${escapeHtml(deviceLabel(link.from_device_id))}</strong> ↔ <strong>${escapeHtml(deviceLabel(link.to_device_id))}</strong></td>
-          ${stateCell}
+          <td>${linkStateBadge(link.state)}</td>
           <td>${pathBadge}</td>
-          <td class="mono">${escapeHtml(formatRtt(link.rtt_ms))}</td>
-          <td class="mono">${escapeHtml(loss)}</td>
-          <td class="mono">${escapeHtml(String(link.retransmits ?? 0))}</td>
-          <td class="mono">${escapeHtml(fecText)}</td>
+          <td class="mono tabular">${escapeHtml(formatRtt(link.rtt_ms))}</td>
+          <td class="mono tabular">${escapeHtml(loss)}</td>
+          <td class="mono tabular">${escapeHtml(String(link.retransmits ?? 0))}</td>
+          <td class="mono tabular">${escapeHtml(fecText)}</td>
         </tr>
       `;
     })
     .join("");
 }
 
-// ---- Render: Devices ----
-function renderDevices() {
-  const tbody = $("devicesTableBody");
-  if (!state.devices.length) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">暂无设备，请前往「安装与升级」接入节点</td></tr>`;
-    return;
+// ---- Transfer Queue (Shared between #home and #files) ----
+function renderTransferItemHtml(item) {
+  const isUploading = item.status === "uploading";
+  const isDone = item.status === "done";
+  const isError = item.status === "error";
+  const iconCls = isDone ? "done" : isError ? "error" : "";
+  const iconSvg = isDone
+    ? `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>`
+    : isError
+      ? `<svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v5M12 16h.01"/></svg>`
+      : `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 16V4m0 0l-4 4m4-4l4 4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
+
+  const subText = isUploading
+    ? `${formatBytes(item.loaded)} / ${formatBytes(item.size)} · 上传至 ${deviceLabel(item.deviceId)}`
+    : isDone
+      ? `${formatBytes(item.size)} · ${deviceLabel(item.deviceId)}`
+      : `${escapeHtml(item.error || "传输失败")} · ${deviceLabel(item.deviceId)}`;
+
+  let rightHtml = "";
+  if (isUploading) {
+    rightHtml = `
+      <span class="transfer-speed tabular">${escapeHtml(formatSpeed(item.speedBytesPerSec))}</span>
+      <span class="transfer-pct tabular">${item.percent}%</span>
+      <button type="button" class="btn btn-sm" data-transfer-cancel="${escapeHtml(item.id)}">取消</button>
+    `;
+  } else if (isDone) {
+    const doneText = item.shaVerified === true
+      ? "已完成 · SHA-256 已校验"
+      : item.shaVerified === false
+        ? "已完成 · 校验未通过"
+        : "已完成";
+    rightHtml = `
+      <span class="${item.shaVerified === false ? "error-status" : "done-status"}">
+        <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M20 6L9 17l-5-5"/></svg>
+        <span>${doneText}</span>
+      </span>
+    `;
+  } else {
+    rightHtml = `<span class="error-status">失败</span>`;
   }
 
-  const sortedDevices = [...state.devices].sort((a, b) => {
-    const onlineDiff = Number(Boolean(b.online)) - Number(Boolean(a.online));
-    if (onlineDiff !== 0) return onlineDiff;
-    return String(a.name || a.device_id).localeCompare(String(b.name || b.device_id));
+  const channelBadge = item.channel === "proxy"
+    ? `<span class="channel-tag is-proxy">应急代理</span>`
+    : item.channel === "direct"
+      ? `<span class="channel-tag is-direct">直连</span>`
+      : "";
+
+  return `
+    <div class="queue-item">
+      <div class="queue-row">
+        <div class="queue-file-info">
+          <div class="file-icon-box ${iconCls}">${iconSvg}</div>
+          <div class="file-meta">
+            <div class="file-name-line">
+              <span class="file-name" title="${escapeHtml(item.targetPath)}">${escapeHtml(item.name)}</span>
+              ${channelBadge}
+            </div>
+            <span class="file-sub tabular">${subText}</span>
+          </div>
+        </div>
+        <div class="queue-stats">${rightHtml}</div>
+      </div>
+      ${
+        isUploading
+          ? `<div class="progress-track" role="progressbar" aria-valuenow="${item.percent}" aria-valuemin="0" aria-valuemax="100"><div class="progress-fill" style="width:${item.percent}%;"></div></div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderTransferQueues() {
+  const activeCount = state.transfers.filter((t) => t.status === "uploading").length;
+  const countText = activeCount > 0 ? `${activeCount} 进行中` : state.transfers.length ? `${state.transfers.length} 条记录` : "空闲";
+  const countCls = activeCount > 0 ? "count-pill tabular" : "count-pill idle tabular";
+
+  const homeCount = $("homeTransferCount");
+  const homeList = $("homeTransferQueue");
+  if (homeCount && homeList) {
+    homeCount.textContent = countText;
+    homeCount.className = countCls;
+    homeList.innerHTML = state.transfers.length
+      ? state.transfers.slice(0, 4).map(renderTransferItemHtml).join("")
+      : `<div class="queue-empty">暂无进行中的文件传输 · 点击「文件传输」浏览远端目录或上传文件</div>`;
+  }
+
+  const filesCard = $("filesTransferCard");
+  const filesCount = $("filesTransferCount");
+  const filesList = $("filesTransferQueue");
+  if (filesCard && filesCount && filesList) {
+    filesCard.hidden = state.transfers.length === 0;
+    filesCount.textContent = countText;
+    filesCount.className = countCls;
+    filesList.innerHTML = state.transfers.map(renderTransferItemHtml).join("");
+  }
+}
+
+async function setSelectedAsSunshineHost(dev) {
+  if (!dev) return;
+  const srcId = pickSourceForTarget(dev.device_id);
+  const existingNonSunshine = state.network.port_mappings.filter((r) => !isSunshineRule(r));
+  const newSunshine = buildSunshinePreset(srcId, dev.device_id);
+  const draft = buildNetworkPayload({
+    ...state.network,
+    port_mappings: [...existingNonSunshine, ...newSunshine],
   });
 
-  tbody.innerHTML = sortedDevices
-    .map((dev) => {
-      const status = dev.online
-        ? `<span class="pill pill-online">在线</span>`
-        : `<span class="pill pill-offline">离线</span>`;
-      const v4 = Array.isArray(dev.ipv4_candidates) ? dev.ipv4_candidates.slice(0, 2).join(", ") : "";
-      const v6 = Array.isArray(dev.ipv6_candidates) ? dev.ipv6_candidates.slice(0, 1).join(", ") : "";
-      const candHtml = [v4 && `<div>v4: ${escapeHtml(v4)}</div>`, v6 && `<div>v6: ${escapeHtml(v6)}</div>`]
-        .filter(Boolean)
-        .join("") || `<span class="muted">—</span>`;
-      const hasExplicitPowerCap = typeof dev.capabilities?.power_control === "boolean";
-      const powerSupported = hasExplicitPowerCap
-        ? dev.capabilities.power_control
-        : String(dev.os).toLowerCase() === "windows";
-      const powerDisabledAttr = powerSupported
-        ? ""
-        : `disabled title="设备未声明电源控制能力 (capabilities.power_control=false)"`;
-      const fileSelectable = Boolean(dev.online || dev.is_self);
-      const fileDisabledAttr = fileSelectable ? "" : `disabled title="设备当前离线"`;
-      return `
-        <tr>
-          <td>
-            <div><strong>${escapeHtml(dev.name || dev.device_id)}</strong>${dev.is_self ? ` <span class="pill pill-info">本机</span>` : ""}</div>
-            <div class="muted mono">${escapeHtml(dev.device_id)}</div>
-          </td>
-          <td>${osBadge(dev.os)}</td>
-          <td>${status}</td>
-          <td>${escapeHtml(dev.nat_type || "未知")}</td>
-          <td class="mono" style="font-size:11.5px;">${candHtml}</td>
-          <td class="mono">${escapeHtml(dev.virtual_ip || "—")}</td>
-          <td>${escapeHtml(formatRelativeTime(dev.last_seen_unix))}</td>
-          <td>
-            <div class="btn-group">
-              <button type="button" class="btn btn-sm" data-dev-action="files" data-id="${escapeHtml(dev.device_id)}" ${fileDisabledAttr}>文件管理</button>
-              <button type="button" class="btn btn-sm" data-dev-action="reboot" data-id="${escapeHtml(dev.device_id)}" ${powerDisabledAttr}>重启</button>
-              <button type="button" class="btn btn-sm btn-danger" data-dev-action="shutdown" data-id="${escapeHtml(dev.device_id)}" ${powerDisabledAttr}>关机</button>
-              <button type="button" class="btn btn-sm btn-danger" data-dev-action="remove" data-id="${escapeHtml(dev.device_id)}">移除</button>
-            </div>
-          </td>
-        </tr>
-      `;
-    })
-    .join("");
+  const btn = $("btnHeroPrimary");
+  btn.disabled = true;
+  try {
+    const saved = await api.saveNetwork(draft);
+    const cfg = unwrapNetworkResponse(saved) || draft;
+    state.network = buildNetworkPayload(cfg);
+    state.networkDirty = false;
+    renderHome();
+    renderNetwork();
+    if (typeof saved?.pushed_to === "number") {
+      toast(`已将「${dev.name || dev.device_id}」设为当前串流主机，并下发至 ${saved.pushed_to} 台设备`);
+    } else {
+      toast(`已将「${dev.name || dev.device_id}」设为当前串流主机`);
+    }
+  } catch (err) {
+    if (err.status !== 401) {
+      toast(`切换串流主机失败：${err.message}`, "error");
+    }
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 // ---- Double-Confirm Power Action Modal with 5s Cancelable Countdown ----
@@ -565,11 +996,16 @@ async function handlePowerProceed() {
 }
 
 // ---- Render: Network & Mappings ----
+function networkStatusHint(dirty) {
+  const proxyState = state.network.allow_file_proxy ? "true" : "false";
+  return dirty
+    ? `存在未保存的更改 · 点击「保存并下发」生效 · allow_relay = false · allow_file_proxy = ${proxyState}`
+    : `配置已同步 · allow_relay = false · allow_file_proxy = ${proxyState}`;
+}
+
 function markNetworkDirty(dirty = true) {
   state.networkDirty = dirty;
-  $("networkDirtyHint").textContent = dirty
-    ? "存在未保存的更改 · 点击「保存并下发」生效 · allow_relay = false"
-    : "配置已同步 · allow_relay = false";
+  $("networkDirtyHint").textContent = networkStatusHint(dirty);
 }
 
 function syncNetworkFormToState() {
@@ -578,6 +1014,7 @@ function syncNetworkFormToState() {
   state.network.transport_pref = $("netTransport").value;
   const fecVal = Number($("netFec").value);
   state.network.udp_fec_k = Number.isFinite(fecVal) && fecVal >= 0 ? Math.trunc(fecVal) : DEFAULT_UDP_FEC_K;
+  state.network.allow_file_proxy = $("netFileProxy").value === "true";
   markNetworkDirty(true);
 }
 
@@ -585,6 +1022,7 @@ function renderNetwork() {
   $("netMode").value = state.network.mode;
   $("netCidr").value = state.network.virtual_cidr;
   $("netTransport").value = state.network.transport_pref;
+  $("netFileProxy").value = state.network.allow_file_proxy ? "true" : "false";
 
   const fecSelect = $("netFec");
   const fecNum = Number.isFinite(Number(state.network.udp_fec_k)) && Number(state.network.udp_fec_k) >= 0
@@ -608,11 +1046,8 @@ function renderNetwork() {
   $("networkUpdatedAt").textContent = state.network.updated_at_unix
     ? `上次更新：${formatDateTime(state.network.updated_at_unix)}`
     : "";
-  $("networkDirtyHint").textContent = state.networkDirty
-    ? "存在未保存的更改 · 点击「保存并下发」生效 · allow_relay = false"
-    : "配置已同步 · allow_relay = false";
+  $("networkDirtyHint").textContent = networkStatusHint(state.networkDirty);
 
-  // Members table
   const membersBody = $("membersTableBody");
   if (!state.network.members.length) {
     membersBody.innerHTML = `<tr><td colspan="5" class="empty-state">暂无网络成员，点击「+ 添加设备」加入</td></tr>`;
@@ -623,7 +1058,7 @@ function renderNetwork() {
         <tr>
           <td><strong>${escapeHtml(m.name || m.device_id)}</strong></td>
           <td class="mono">${escapeHtml(m.device_id)}</td>
-          <td class="mono">${escapeHtml(m.virtual_ip || "自动分配")}</td>
+          <td class="mono tabular">${escapeHtml(m.virtual_ip || "自动分配")}</td>
           <td class="mono">${escapeHtml((m.shared_routes || []).join(", ") || "—")}</td>
           <td><button type="button" class="btn btn-sm btn-danger" data-member-remove="${idx}">移除</button></td>
         </tr>`,
@@ -631,7 +1066,6 @@ function renderNetwork() {
       .join("");
   }
 
-  // Port mappings table
   const mapBody = $("mappingsTableBody");
   if (!state.network.port_mappings.length) {
     mapBody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无端口映射规则，可使用上方预设快速创建</td></tr>`;
@@ -652,15 +1086,15 @@ function renderNetwork() {
           </td>
           <td><span class="pill ${r.proto === "udp" ? "pill-warn" : "pill-info"}">${escapeHtml(r.proto.toUpperCase())}</span></td>
           <td>${escapeHtml(deviceLabel(r.source_device_id))} → ${escapeHtml(deviceLabel(r.target_device_id))}</td>
-          <td class="mono">${escapeHtml(r.listen_addr)}</td>
-          <td class="mono">${escapeHtml(r.target_addr)}</td>
+          <td class="mono tabular">${escapeHtml(r.listen_addr)}</td>
+          <td class="mono tabular">${escapeHtml(r.target_addr)}</td>
           <td><button type="button" class="btn btn-sm btn-danger" data-rule-remove="${idx}">删除</button></td>
         </tr>`,
       )
       .join("");
   }
 
-  renderLinksTable($("networkLinksBody"), false);
+  renderLinksTable($("networkLinksBody"));
 }
 
 function addMappingRules(rules) {
@@ -676,6 +1110,7 @@ function addMappingRules(rules) {
   }
   if (added > 0) {
     markNetworkDirty(true);
+    renderHome();
     renderNetwork();
     toast(`已添加 ${added} 条端口映射规则`);
   } else {
@@ -689,6 +1124,7 @@ async function saveNetworkConfig() {
   state.network.transport_pref = $("netTransport").value;
   const fecNum = Number($("netFec").value);
   state.network.udp_fec_k = Number.isFinite(fecNum) && fecNum >= 0 ? Math.trunc(fecNum) : DEFAULT_UDP_FEC_K;
+  state.network.allow_file_proxy = $("netFileProxy").value === "true";
 
   try {
     const btn = $("btnSaveNetwork");
@@ -697,7 +1133,9 @@ async function saveNetworkConfig() {
     const cfg = unwrapNetworkResponse(saved) || state.network;
     state.network = buildNetworkPayload(cfg);
     markNetworkDirty(false);
+    renderHome();
     renderNetwork();
+    updateFileChannelUi();
     if (typeof saved?.pushed_to === "number") {
       toast(`已保存并下发至 ${saved.pushed_to} 台在线设备`);
     } else {
@@ -710,7 +1148,135 @@ async function saveNetworkConfig() {
   }
 }
 
-// ---- Render: Files (Zero-Relay Local Agent Proxy) ----
+// ---- Render: Files (Dual-Channel: Local Direct / Opt-in Controller Proxy, Native IDM Downloads, XHR Progress) ----
+function activeFsChannel() {
+  return state.fileActiveChannel === "proxy" ? "proxy" : "direct";
+}
+
+function isLocalAgentUnreachable(err) {
+  if (!err) return true;
+  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  if (err instanceof TypeError) return true;
+  const status = Number(err.status);
+  if (Number.isFinite(status) && status > 0) return false;
+  return true;
+}
+
+function updateFileChannelUi() {
+  document.querySelectorAll("#fileChannelTabs [data-file-channel]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.fileChannel === state.fileChannelMode);
+  });
+
+  const isProxy = activeFsChannel() === "proxy";
+  const banner = $("fileChannelBanner");
+  const pill = $("fileChannelPill");
+  const desc = $("fileChannelDesc");
+  const agentCtrl = $("localAgentControl");
+  const tokenHint = $("fileProxyTokenHint");
+
+  if (banner) {
+    banner.classList.toggle("is-proxy", isProxy);
+  }
+  if (pill) {
+    pill.className = isProxy ? "channel-pill is-proxy" : "channel-pill is-direct";
+    pill.textContent = isProxy
+      ? "应急文件代理 · 经控制中心 · 支持 IDM"
+      : "本机直连 · 零中继";
+  }
+  if (desc) {
+    if (isProxy) {
+      const reasonText =
+        state.fileChannelReason === "fallback"
+          ? "未检测到本机 Agent，已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
+          : "经控制中心应急文件代理（仅限文件传输，隧道中继仍禁止）";
+      desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg><span>${escapeHtml(reasonText)}</span>`;
+    } else {
+      desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3Z"/><path d="M9.5 12l1.8 1.8 3.7-3.8"/></svg><span>零中继直连加密传输（字节不经过控制中心）</span>`;
+    }
+  }
+  if (agentCtrl) {
+    agentCtrl.hidden = state.fileChannelMode === "proxy";
+  }
+  if (tokenHint) {
+    tokenHint.hidden = !isProxy;
+  }
+}
+
+function proxyDisabledEmptyHtml(title, desc) {
+  return `
+    <div class="fs-empty-state">
+      <div class="fs-empty-title">${escapeHtml(title)}</div>
+      <div class="fs-empty-desc">${escapeHtml(desc)}</div>
+      <button type="button" class="btn btn-primary btn-sm" data-goto-enable-proxy="1">去「组网与映射」开启应急文件代理</button>
+    </div>
+  `;
+}
+
+async function fetchRootsAndShortcuts(deviceId, channel, reqSeq, { signal = null } = {}) {
+  let shortcuts = [];
+  let roots = [];
+  const isProxy = channel === "proxy";
+  try {
+    const scRes = isProxy
+      ? await api.proxyFsShortcuts(deviceId)
+      : await api.fsShortcuts(deviceId, signal ? { signal } : {});
+    if (reqSeq !== state.fileRequestSeq) return null;
+    shortcuts = normalizeShortcuts(scRes);
+    if (Array.isArray(scRes?.roots)) {
+      roots = scRes.roots;
+    }
+  } catch (err) {
+    if (!isProxy && isLocalAgentUnreachable(err)) {
+      throw err;
+    }
+    if (isProxy && err?.status === 401) {
+      throw err;
+    }
+    // Graceful fallback to roots endpoint when shortcuts endpoint is unavailable.
+  }
+
+  if (!roots.length) {
+    const res = isProxy
+      ? await api.proxyFsRoots(deviceId)
+      : await api.fsRoots(deviceId, signal ? { signal } : {});
+    if (reqSeq !== state.fileRequestSeq) return null;
+    roots = Array.isArray(res?.roots) ? res.roots : Array.isArray(res) ? res : [];
+  }
+
+  return {
+    roots,
+    shortcuts: shortcuts.length ? shortcuts : normalizeShortcuts({ roots }),
+  };
+}
+function normalizeShortcuts(res) {
+  const list = Array.isArray(res?.shortcuts)
+    ? res.shortcuts
+    : Array.isArray(res)
+      ? res
+      : Array.isArray(res?.roots)
+        ? res.roots
+        : [];
+  return list
+    .map((item) => {
+      if (typeof item === "string") {
+        const isDrive = /^[A-Za-z]:\\?$/.test(item.trim());
+        const label = isDrive ? `磁盘 (${item.trim().slice(0, 2)})` : item.trim();
+        return { label, path: item.trim(), kind: isDrive ? "drive" : "folder" };
+      }
+      if (item && typeof item === "object" && item.path) {
+        const path = String(item.path).trim();
+        const isDrive = item.kind === "drive" || /^[A-Za-z]:\\?$/.test(path);
+        return {
+          label: String(item.label || item.name || path).trim(),
+          path,
+          kind: isDrive ? "drive" : "folder",
+        };
+      }
+      return null;
+    })
+    .filter(Boolean);
+}
+
 function syncFileDeviceSelect() {
   const select = $("fileDeviceSelect");
   const prev = state.fileDeviceId || select.value;
@@ -732,6 +1298,7 @@ function syncFileDeviceSelect() {
     if (prev && prevDev && !prevDev.online && !prevDev.is_self) {
       state.fileDeviceId = "";
       state.fileRoots = [];
+      state.fileShortcuts = [];
       state.filePath = "";
       state.fileEntries = [];
       renderFiles("目标设备已离线，请切换至其他在线设备");
@@ -744,56 +1311,188 @@ async function loadFileRoots(deviceId) {
   const reqSeq = ++state.fileRequestSeq;
   state.fileDeviceId = deviceId;
   state.fileRoots = [];
+  state.fileShortcuts = [];
   state.fileEntries = [];
   state.filePath = "";
+
   if (!deviceId) {
+    if (state.fileChannelMode === "proxy") {
+      state.fileActiveChannel = "proxy";
+      state.fileChannelReason = "manual";
+    } else {
+      state.fileActiveChannel = "direct";
+      state.fileChannelReason = "";
+    }
+    updateFileChannelUi();
+    if (state.fileChannelMode === "proxy" && !state.network.allow_file_proxy) {
+      renderFiles("", {
+        emptyHtml: proxyDisabledEmptyHtml(
+          "应急文件代理未开启",
+          "当前未开启控制中心应急文件代理。开启后可在无客户端浏览器中通过控制中心传输文件（隧道中继仍严格禁止）。",
+        ),
+      });
+      return;
+    }
     renderFiles();
     return;
   }
-  renderFiles();
-  try {
-    const res = await api.fsRoots(deviceId);
-    if (reqSeq !== state.fileRequestSeq) return;
-    const roots = Array.isArray(res?.roots) ? res.roots : Array.isArray(res) ? res : [];
-    state.fileRoots = roots;
-    if (!roots.length) {
+
+  const applyAndLoad = async (channel, data) => {
+    state.fileRoots = data.roots;
+    state.fileShortcuts = data.shortcuts;
+    const initialPath = data.shortcuts[0]?.path || data.roots[0] || "";
+    if (!initialPath) {
       state.filePath = "";
       state.fileEntries = [];
       renderFiles("该设备未返回任何可访问的根目录");
       return;
     }
-    await loadFileList(deviceId, roots[0], reqSeq);
+    await loadFileList(deviceId, initialPath, reqSeq, channel);
+  };
+
+  if (state.fileChannelMode === "proxy") {
+    state.fileActiveChannel = "proxy";
+    state.fileChannelReason = "manual";
+    updateFileChannelUi();
+    if (!state.network.allow_file_proxy) {
+      renderFiles("", {
+        emptyHtml: proxyDisabledEmptyHtml(
+          "应急文件代理未开启",
+          "无客户端浏览器需要开启「应急文件代理」后才能经控制中心浏览与传输文件（隧道中继仍严格禁止）。",
+        ),
+      });
+      return;
+    }
+    renderFiles();
+    try {
+      const data = await fetchRootsAndShortcuts(deviceId, "proxy", reqSeq);
+      if (!data || reqSeq !== state.fileRequestSeq) return;
+      await applyAndLoad("proxy", data);
+    } catch (err) {
+      if (reqSeq !== state.fileRequestSeq) return;
+      if (err.status === 401) return;
+      if (err.status === 403) {
+        renderFiles("", {
+          emptyHtml: proxyDisabledEmptyHtml(
+            "控制中心未允许应急文件代理",
+            err.message || "请前往「组网与映射」确认已开启并保存下发应急文件代理。",
+          ),
+        });
+        return;
+      }
+      renderFiles(`应急文件代理连接失败：${err.message}`);
+    }
+    return;
+  }
+
+  // Direct or Auto mode: probe local agent first.
+  state.fileActiveChannel = "direct";
+  state.fileChannelReason = state.fileChannelMode === "direct" ? "manual" : "";
+  updateFileChannelUi();
+  renderFiles();
+
+  const isAuto = state.fileChannelMode === "auto";
+  const probeController = isAuto ? new AbortController() : null;
+  const probeTimer = probeController
+    ? setTimeout(() => probeController.abort(), 2500)
+    : null;
+
+  try {
+    const data = await fetchRootsAndShortcuts(
+      deviceId,
+      "direct",
+      reqSeq,
+      probeController ? { signal: probeController.signal } : {},
+    );
+    if (probeTimer) clearTimeout(probeTimer);
+    if (!data || reqSeq !== state.fileRequestSeq) return;
+    await applyAndLoad("direct", data);
   } catch (err) {
+    if (probeTimer) clearTimeout(probeTimer);
     if (reqSeq !== state.fileRequestSeq) return;
+
+    if (isAuto && isLocalAgentUnreachable(err)) {
+      if (state.network.allow_file_proxy === true) {
+        state.fileActiveChannel = "proxy";
+        state.fileChannelReason = "fallback";
+        updateFileChannelUi();
+        toast("未检测到本机 Agent，已自动切换至应急文件代理", "warn");
+        try {
+          const proxyData = await fetchRootsAndShortcuts(deviceId, "proxy", reqSeq);
+          if (!proxyData || reqSeq !== state.fileRequestSeq) return;
+          await applyAndLoad("proxy", proxyData);
+        } catch (proxyErr) {
+          if (reqSeq !== state.fileRequestSeq || proxyErr.status === 401) return;
+          renderFiles(`已切换应急文件代理，但加载失败：${proxyErr.message}`);
+        }
+        return;
+      }
+
+      renderFiles("", {
+        emptyHtml: proxyDisabledEmptyHtml(
+          `无法连接本机 Agent (${api.localAgentOrigin})`,
+          "当前浏览器未检测到本地直连客户端，且「应急文件代理」处于关闭状态。如需无客户端直接传输文件（支持 IDM），可前往开启应急文件代理（隧道中继仍禁止）。",
+        ),
+      });
+      return;
+    }
+
     state.fileRoots = [];
+    state.fileShortcuts = [];
     state.filePath = "";
     state.fileEntries = [];
     renderFiles(`无法连接本地 Agent (${api.localAgentOrigin})：${err.message}`);
   }
 }
 
-async function loadFileList(deviceId, path, reqSeq = ++state.fileRequestSeq) {
+async function loadFileList(deviceId, path, reqSeq = ++state.fileRequestSeq, channel = activeFsChannel()) {
   try {
-    const res = await api.fsList(deviceId, path);
+    const res = channel === "proxy"
+      ? await api.proxyFsList(deviceId, path)
+      : await api.fsList(deviceId, path);
     if (reqSeq !== state.fileRequestSeq) return;
     state.filePath = path;
-    state.fileEntries = Array.isArray(res?.entries) ? res.entries : Array.isArray(res) ? res : [];
+    const rawEntries = Array.isArray(res?.entries) ? res.entries : Array.isArray(res) ? res : [];
+    state.fileEntries = [...rawEntries].sort((a, b) => {
+      const dirDiff = Number(Boolean(b.is_dir)) - Number(Boolean(a.is_dir));
+      if (dirDiff !== 0) return dirDiff;
+      return String(a.name || "").localeCompare(String(b.name || ""));
+    });
     renderFiles();
   } catch (err) {
     if (reqSeq !== state.fileRequestSeq) return;
+    if (channel === "proxy" && err.status === 401) return;
     state.fileEntries = [];
     renderFiles(`读取目录失败：${err.message}`);
   }
 }
 
-function renderFiles(errorMsg = "") {
-  const rootsBar = $("fileRootsBar");
-  const activeRoot = findActiveRoot(state.fileRoots, state.filePath);
-  rootsBar.innerHTML = state.fileRoots
-    .map(
-      (r) =>
-        `<button type="button" class="root-pill ${r === activeRoot ? "active" : ""}" data-root="${escapeHtml(r)}">${escapeHtml(r)}</button>`,
-    )
+function shortcutIconSvg(kind) {
+  if (kind === "drive") {
+    return `<svg class="icon icon-xs" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 14h.01M11 14h6"/></svg>`;
+  }
+  return `<svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>`;
+}
+
+function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
+  const shortcutsBar = $("fileShortcutsBar");
+  const rootPaths = state.fileRoots.length
+    ? state.fileRoots
+    : state.fileShortcuts.map((s) => s.path);
+  const activeRoot = findActiveRoot(rootPaths, state.filePath);
+
+  shortcutsBar.innerHTML = state.fileShortcuts
+    .map((sc) => {
+      const isExact = sc.path === state.filePath;
+      const isMatchedRoot = sc.path === activeRoot && !state.fileShortcuts.some((o) => o !== sc && o.path === state.filePath);
+      const isActive = isExact || isMatchedRoot;
+      return `
+        <button type="button" class="shortcut-pill ${isActive ? "active" : ""}" data-root="${escapeHtml(sc.path)}" title="${escapeHtml(sc.path)}">
+          ${shortcutIconSvg(sc.kind)}
+          <span>${escapeHtml(sc.label)}</span>
+        </button>
+      `;
+    })
     .join("");
 
   const crumbsEl = $("fileBreadcrumbs");
@@ -804,13 +1503,17 @@ function renderFiles(errorMsg = "") {
   } else {
     const crumbs = splitBreadcrumbs(state.filePath);
     crumbsEl.innerHTML =
-      `<button type="button" class="crumb-btn" data-nav-up="1" title="返回上级">↑ 上级</button>` +
+      `<button type="button" class="crumb-btn" data-nav-up="1" title="返回上级"><svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M12 19V5m0 0l-6 6m6-6l6 6"/></svg><span>上级</span></button>` +
       crumbs
         .map((c, i) => `${i > 0 ? `<span class="muted">/</span>` : ""}<button type="button" class="crumb-btn" data-path="${escapeHtml(c.path)}">${escapeHtml(c.label)}</button>`)
         .join("");
   }
 
   const tbody = $("filesTableBody");
+  if (emptyHtml) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">${emptyHtml}</td></tr>`;
+    return;
+  }
   if (errorMsg) {
     tbody.innerHTML = `<tr><td colspan="5" class="empty-state" style="color:var(--danger);">${escapeHtml(errorMsg)}</td></tr>`;
     return;
@@ -824,29 +1527,38 @@ function renderFiles(errorMsg = "") {
     return;
   }
 
+  const folderSvg = `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>`;
+  const fileSvg = `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/></svg>`;
+  const isProxy = activeFsChannel() === "proxy";
+
   tbody.innerHTML = state.fileEntries
     .map((entry) => {
-      const icon = entry.is_dir ? "📁" : "📄";
       const typeLabel = entry.is_dir ? "目录" : "文件";
       const sizeLabel = entry.is_dir ? "—" : formatBytes(entry.size);
-      const downloadBtn = entry.is_dir
+      const dlUrl = entry.is_dir
+        ? ""
+        : isProxy
+          ? api.proxyFsDownloadUrl(state.fileDeviceId, entry.path)
+          : api.fsDownloadUrl(state.fileDeviceId, entry.path);
+      const primaryActions = entry.is_dir
         ? `<button type="button" class="btn btn-sm" data-fs-open="${escapeHtml(entry.path)}">打开</button>`
-        : `<button type="button" class="btn btn-sm" data-fs-download="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">下载</button>`;
+        : `<a href="${escapeHtml(dlUrl)}" download="${escapeHtml(entry.name)}" class="btn btn-sm">下载</a><button type="button" class="btn btn-sm" data-fs-copy-link="${escapeHtml(dlUrl)}">复制直链</button>`;
+
       return `
         <tr>
           <td>
             ${
               entry.is_dir
-                ? `<button type="button" class="crumb-btn" data-fs-open="${escapeHtml(entry.path)}" style="font-family:var(--font);font-size:13px;">${icon} ${escapeHtml(entry.name)}</button>`
-                : `<span>${icon} ${escapeHtml(entry.name)}</span>`
+                ? `<button type="button" class="fs-dir-btn" data-fs-open="${escapeHtml(entry.path)}">${folderSvg}<span>${escapeHtml(entry.name)}</span></button>`
+                : `<span class="fs-entry-name">${fileSvg}<span>${escapeHtml(entry.name)}</span></span>`
             }
           </td>
           <td>${typeLabel}</td>
-          <td class="mono">${escapeHtml(sizeLabel)}</td>
-          <td class="mono">${escapeHtml(formatDateTime(entry.modified_unix))}</td>
+          <td class="mono tabular">${escapeHtml(sizeLabel)}</td>
+          <td class="mono tabular">${escapeHtml(formatDateTime(entry.modified_unix))}</td>
           <td>
             <div class="btn-group">
-              ${downloadBtn}
+              ${primaryActions}
               <button type="button" class="btn btn-sm" data-fs-rename="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">重命名</button>
               <button type="button" class="btn btn-sm btn-danger" data-fs-delete="${escapeHtml(entry.path)}" data-dir="${entry.is_dir ? "1" : "0"}">删除</button>
             </div>
@@ -872,7 +1584,7 @@ function openPromptModal(title, label, initialValue, onConfirm, validator = null
 // ---- Render: Install & Releases ----
 async function loadInstallInfo(platform, { forceRefreshAndroid = false } = {}) {
   state.installPlatform = platform;
-  document.querySelectorAll(".tab-btn[data-platform]").forEach((el) => {
+  document.querySelectorAll(".seg-tab[data-platform]").forEach((el) => {
     el.classList.toggle("active", el.dataset.platform === platform);
   });
   const titles = {
@@ -948,7 +1660,7 @@ async function loadInstallInfo(platform, { forceRefreshAndroid = false } = {}) {
 
   const qrBox = $("androidQrContainer");
   try {
-    qrBox.innerHTML = renderQrSvg(bindPayload, { size: 176 });
+    qrBox.innerHTML = renderQrSvg(bindPayload, { size: 176, darkColor: "#111318" });
   } catch (err) {
     qrBox.innerHTML = `<div class="muted" style="padding:12px;max-width:190px;text-align:left;line-height:1.5;">二维码无法生成（${escapeHtml(err.message || "内容过长")}），请直接复制绑定地址。</div>`;
   }
@@ -978,9 +1690,9 @@ async function loadReleases() {
       return `
       <tr>
         <td>${osBadge(r.platform)} <span class="muted mono">${escapeHtml(r.arch || "")}</span></td>
-        <td class="mono">${escapeHtml(r.version)}</td>
+        <td class="mono tabular">${escapeHtml(r.version)}</td>
         <td class="mono">${escapeHtml(r.filename)}</td>
-        <td class="mono">${escapeHtml(formatBytes(r.size_bytes))}</td>
+        <td class="mono tabular">${escapeHtml(formatBytes(r.size_bytes))}</td>
         <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(r.sha256)}">${escapeHtml(r.sha256)}</td>
         <td>${dlHtml}</td>
       </tr>`;
@@ -1007,18 +1719,105 @@ function bindEvents() {
     el.addEventListener("click", () => navigate(el.dataset.nav));
   });
 
-  $("mobileMenuBtn").addEventListener("click", () => {
-    $("sidebar").classList.add("open");
-    $("sidebarBackdrop").classList.add("open");
-  });
-  $("sidebarBackdrop").addEventListener("click", () => {
-    $("sidebar").classList.remove("open");
-    $("sidebarBackdrop").classList.remove("open");
-  });
-
   // Topbar
   $("btnRefreshAll").addEventListener("click", () => refreshAll({ confirmDiscard: true }));
   $("btnOpenToken").addEventListener("click", () => openTokenModal({ allowCancel: Boolean(api.token) }));
+
+  // Device Rail selection
+  $("deviceRailList").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-select-device]");
+    if (!btn) return;
+    state.selectedDeviceId = btn.dataset.selectDevice;
+    renderHome();
+  });
+
+  // Host Stage actions
+  $("btnToggleHostDetails").addEventListener("click", () => {
+    state.showHostDetails = !state.showHostDetails;
+    renderHome();
+  });
+
+  $("btnRemoveSelectedHost").addEventListener("click", async () => {
+    const dev = ensureSelectedDevice();
+    if (!dev) return;
+    if (!window.confirm(`确定移除设备「${dev.name || dev.device_id}」吗？`)) return;
+    try {
+      await api.deleteDevice(dev.device_id);
+      toast("设备已移除");
+      state.selectedDeviceId = "";
+      await Promise.all([refreshDevices(), refreshLinks()]);
+    } catch (err) {
+      if (err.status !== 401) toast(err.message, "error");
+    }
+  });
+
+  $("btnHeroPrimary").addEventListener("click", async () => {
+    const dev = ensureSelectedDevice();
+    if (!dev) {
+      navigate("install");
+      return;
+    }
+    const sunshineTargetId = activeSunshineTargetId();
+    if (sunshineTargetId && dev.device_id === sunshineTargetId) {
+      const endpoint = "127.0.0.1:47984";
+      try {
+        await copyText(endpoint);
+      } catch {
+        // Non-fatal clipboard refusal.
+      }
+      toast(`当前串流主机已就绪：${dev.name || dev.device_id}（Moonlight 地址 ${endpoint} 已复制）`);
+      return;
+    }
+    await setSelectedAsSunshineHost(dev);
+  });
+
+  $("btnHeroSecondary").addEventListener("click", async () => {
+    const dev = ensureSelectedDevice();
+    if (!dev) {
+      navigate("install");
+      return;
+    }
+    if (dev.online || dev.is_self) {
+      state.fileDeviceId = dev.device_id;
+      navigate("files");
+      await loadFileRoots(dev.device_id);
+    } else {
+      navigate("network");
+    }
+  });
+
+  $("toolFiles").addEventListener("click", async () => {
+    const dev = ensureSelectedDevice();
+    if (!dev || !(dev.online || dev.is_self)) return;
+    state.fileDeviceId = dev.device_id;
+    navigate("files");
+    await loadFileRoots(dev.device_id);
+  });
+  $("toolMappings").addEventListener("click", () => navigate("network"));
+  $("toolReboot").addEventListener("click", () => {
+    const dev = ensureSelectedDevice();
+    if (dev && deviceSupportsPower(dev)) openPowerModal(dev.device_id, "reboot");
+  });
+  $("toolShutdown").addEventListener("click", () => {
+    const dev = ensureSelectedDevice();
+    if (dev && deviceSupportsPower(dev)) openPowerModal(dev.device_id, "shutdown");
+  });
+
+  // Transfer queue cancel / clear delegation
+  const handleQueueClick = (e) => {
+    const cancelBtn = e.target.closest("[data-transfer-cancel]");
+    if (!cancelBtn) return;
+    const item = state.transfers.find((t) => t.id === cancelBtn.dataset.transferCancel);
+    if (item && item.status === "uploading") {
+      item.abortController?.abort();
+    }
+  };
+  $("homeTransferQueue").addEventListener("click", handleQueueClick);
+  $("filesTransferQueue").addEventListener("click", handleQueueClick);
+  $("btnClearFinishedTransfers").addEventListener("click", () => {
+    state.transfers = state.transfers.filter((t) => t.status === "uploading");
+    renderTransferQueues();
+  });
 
   // Token Modal
   $("tokenForm").addEventListener("submit", async (e) => {
@@ -1082,44 +1881,12 @@ function bindEvents() {
     closeModal(top.id);
   });
 
-  // Home quick action
-  $("quickAddSunshine").addEventListener("click", () => {
-    if (addPresetPair((src, dst) => buildSunshinePreset(src, dst))) {
-      navigate("network");
-    }
-  });
-
-  // Devices
-  $("btnRefreshDevices").addEventListener("click", refreshDevices);
-  $("devicesTableBody").addEventListener("click", async (e) => {
-    const btn = e.target.closest("[data-dev-action]");
-    if (!btn || btn.disabled) return;
-    const action = btn.dataset.devAction;
-    const id = btn.dataset.id;
-    if (action === "files") {
-      state.fileDeviceId = id;
-      navigate("files");
-      await loadFileRoots(id);
-    } else if (action === "reboot" || action === "shutdown") {
-      openPowerModal(id, action);
-    } else if (action === "remove") {
-      if (!window.confirm(`确定移除设备「${deviceLabel(id)}」吗？`)) return;
-      try {
-        await api.deleteDevice(id);
-        toast("设备已移除");
-        await Promise.all([refreshDevices(), refreshLinks()]);
-      } catch (err) {
-        if (err.status !== 401) toast(err.message, "error");
-      }
-    }
-  });
-
   // Power Modal
   $("btnPowerProceed").addEventListener("click", handlePowerProceed);
   $("btnPowerCancel").addEventListener("click", cancelPowerModal);
 
   // Network Controls
-  ["netMode", "netCidr", "netTransport", "netFec"].forEach((id) => {
+  ["netMode", "netCidr", "netTransport", "netFec", "netFileProxy"].forEach((id) => {
     $(id).addEventListener("change", syncNetworkFormToState);
     $(id).addEventListener("input", syncNetworkFormToState);
   });
@@ -1238,6 +2005,7 @@ function bindEvents() {
     if (state.network.port_mappings[idx]) {
       state.network.port_mappings[idx].enabled = toggle.checked;
       markNetworkDirty(true);
+      renderHome();
     }
   });
   $("mappingsTableBody").addEventListener("click", (e) => {
@@ -1245,15 +2013,42 @@ function bindEvents() {
     if (!btn) return;
     state.network.port_mappings.splice(Number(btn.dataset.ruleRemove), 1);
     markNetworkDirty(true);
+    renderHome();
     renderNetwork();
   });
 
   // Files
+  $("fileChannelTabs").addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-file-channel]");
+    if (!btn) return;
+    const mode = btn.dataset.fileChannel;
+    if (!["auto", "direct", "proxy"].includes(mode)) return;
+    state.fileChannelMode = mode;
+    if (state.fileDeviceId) {
+      loadFileRoots(state.fileDeviceId);
+    } else {
+      state.fileActiveChannel = mode === "proxy" ? "proxy" : "direct";
+      state.fileChannelReason = mode === "auto" ? "" : "manual";
+      updateFileChannelUi();
+      if (mode === "proxy" && !state.network.allow_file_proxy) {
+        renderFiles("", {
+          emptyHtml: proxyDisabledEmptyHtml(
+            "应急文件代理未开启",
+            "当前未开启控制中心应急文件代理。开启后可在无客户端浏览器中通过控制中心传输文件（隧道中继仍严格禁止）。",
+          ),
+        });
+      } else {
+        renderFiles();
+      }
+    }
+  });
   $("btnSaveLocalAgent").addEventListener("click", () => {
     const saved = api.setLocalAgentOrigin($("localAgentOriginInput").value);
     $("localAgentOriginInput").value = saved;
     toast(`本地 Agent 地址已更新：${saved}`);
-    if (state.fileDeviceId) loadFileRoots(state.fileDeviceId);
+    if (state.fileDeviceId && state.fileChannelMode !== "proxy") {
+      loadFileRoots(state.fileDeviceId);
+    }
   });
   $("fileDeviceSelect").addEventListener("change", (e) => loadFileRoots(e.target.value));
   $("btnFileRefresh").addEventListener("click", () => {
@@ -1264,7 +2059,7 @@ function bindEvents() {
       loadFileRoots(state.fileDeviceId);
     }
   });
-  $("fileRootsBar").addEventListener("click", (e) => {
+  $("fileShortcutsBar").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-root]");
     if (btn && state.fileDeviceId) loadFileList(state.fileDeviceId, btn.dataset.root);
   });
@@ -1280,15 +2075,20 @@ function bindEvents() {
   $("btnFileMkdir").addEventListener("click", () => {
     if (!state.fileDeviceId) return toast("请先选择目标设备", "warn");
     if (!state.filePath) return toast("当前无有效目录，请先加载设备根目录", "warn");
+    const channel = activeFsChannel();
     openPromptModal(
       "新建目录",
       "目录名称",
       "",
       async (name) => {
         const target = joinRemotePath(state.filePath, name);
-        await api.fsMkdir(state.fileDeviceId, target);
+        if (channel === "proxy") {
+          await api.proxyFsMkdir(state.fileDeviceId, target);
+        } else {
+          await api.fsMkdir(state.fileDeviceId, target);
+        }
         toast("目录已创建");
-        await loadFileList(state.fileDeviceId, state.filePath);
+        await loadFileList(state.fileDeviceId, state.filePath, ++state.fileRequestSeq, channel);
       },
       validateSingleSegmentName,
     );
@@ -1302,72 +2102,120 @@ function bindEvents() {
     const file = e.target.files?.[0];
     e.target.value = "";
     if (!file || !state.fileDeviceId || !state.filePath) return;
-    const uploadBtn = $("btnFileUpload");
-    const origText = uploadBtn.textContent;
-    uploadBtn.disabled = true;
-    uploadBtn.textContent = "上传中...";
+
+    const deviceId = state.fileDeviceId;
+    const dirPath = state.filePath;
+    const channel = activeFsChannel();
+    const targetPath = joinRemotePath(dirPath, file.name);
+    const abortController = new AbortController();
+    const transfer = {
+      id: `tx-${++state.transferSeq}`,
+      name: file.name,
+      deviceId,
+      channel,
+      targetPath,
+      size: file.size || 0,
+      loaded: 0,
+      percent: 0,
+      speedBytesPerSec: 0,
+      status: "uploading",
+      shaVerified: null,
+      error: "",
+      abortController,
+    };
+
+    state.transfers.unshift(transfer);
+    if (state.transfers.length > 20) {
+      state.transfers.length = 20;
+    }
+    renderTransferQueues();
+
+    let lastRenderAt = 0;
     try {
-      const targetPath = joinRemotePath(state.filePath, file.name);
-      const res = await api.fsUpload(state.fileDeviceId, targetPath, file);
-      const sizeText = formatBytes(res?.size ?? res?.bytes_written ?? file.size);
-      let shaText = "";
-      if (res?.sha256_verified === true) {
-        shaText = "，SHA-256 已校验";
-      } else if (res?.sha256_verified === false) {
-        shaText = "，SHA-256 校验未通过";
-      } else if (res?.sha256) {
-        shaText = `，SHA-256: ${String(res.sha256).slice(0, 12)}…`;
-      }
+      const onProgress = (progress) => {
+        transfer.loaded = progress.loaded;
+        transfer.size = progress.total || transfer.size;
+        transfer.percent = progress.percent;
+        transfer.speedBytesPerSec = progress.speedBytesPerSec;
+        const now = Date.now();
+        if (progress.percent >= 100 || now - lastRenderAt >= 80) {
+          lastRenderAt = now;
+          renderTransferQueues();
+        }
+      };
+      const res = channel === "proxy"
+        ? await api.proxyFsUploadWithProgress(deviceId, targetPath, file, onProgress, { signal: abortController.signal })
+        : await api.uploadFileWithProgress(deviceId, targetPath, file, onProgress, { signal: abortController.signal });
+
+      transfer.status = "done";
+      transfer.percent = 100;
+      transfer.size = Number(res?.size ?? res?.bytes_written ?? file.size) || transfer.size;
+      transfer.loaded = transfer.size;
+      transfer.shaVerified = typeof res?.sha256_verified === "boolean" ? res.sha256_verified : null;
+      renderTransferQueues();
+
+      const sizeText = formatBytes(transfer.size);
+      const shaText = transfer.shaVerified === true
+        ? "，SHA-256 已校验"
+        : transfer.shaVerified === false
+          ? "，SHA-256 校验未通过"
+          : "";
       toast(
         `已上传：${file.name}（${sizeText}${shaText}）`,
-        res?.sha256_verified === false ? "warn" : "success",
+        transfer.shaVerified === false ? "warn" : "success",
       );
-      await loadFileList(state.fileDeviceId, state.filePath);
+
+      if (state.fileDeviceId === deviceId && state.filePath === dirPath) {
+        await loadFileList(deviceId, dirPath, ++state.fileRequestSeq, channel);
+      }
     } catch (err) {
-      toast(`上传失败：${err.message}`, "error");
-    } finally {
-      uploadBtn.disabled = false;
-      uploadBtn.textContent = origText;
+      transfer.status = "error";
+      transfer.error = err?.name === "AbortError" ? "已取消" : err.message || "上传失败";
+      renderTransferQueues();
+      if (err?.name === "AbortError") {
+        toast(`已取消上传：${file.name}`, "warn");
+      } else {
+        toast(`上传失败：${err.message}`, "error");
+      }
     }
   });
   $("filesTableBody").addEventListener("click", async (e) => {
+    const gotoProxyBtn = e.target.closest("[data-goto-enable-proxy]");
+    if (gotoProxyBtn) {
+      navigate("network");
+      setTimeout(() => {
+        const el = $("netFileProxy");
+        el?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+        el?.focus?.();
+      }, 60);
+      return;
+    }
     const openBtn = e.target.closest("[data-fs-open]");
     if (openBtn) {
       await loadFileList(state.fileDeviceId, openBtn.dataset.fsOpen);
       return;
     }
-    const dlBtn = e.target.closest("[data-fs-download]");
-    if (dlBtn) {
-      const path = dlBtn.dataset.fsDownload;
-      const name = dlBtn.dataset.name || "download";
+    const copyBtn = e.target.closest("[data-fs-copy-link]");
+    if (copyBtn) {
+      const url = copyBtn.dataset.fsCopyLink;
+      const isProxy = activeFsChannel() === "proxy";
       try {
-        const res = await fetch(api.fsDownloadUrl(state.fileDeviceId, path));
-        if (!res.ok) {
-          const contentType = res.headers.get("content-type") || "";
-          let msg = `HTTP ${res.status}`;
-          if (contentType.includes("application/json")) {
-            const payload = await res.json().catch(() => null);
-            msg = (payload && (payload.error || payload.message)) || msg;
-          } else {
-            const text = await res.text().catch(() => "");
-            if (text.trim()) msg = text.trim();
-          }
-          throw new Error(msg);
-        }
-        const blob = await res.blob();
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = name;
-        document.body.appendChild(a);
-        try {
-          a.click();
-        } finally {
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 1000);
-        }
-      } catch (err) {
-        toast(`下载失败：${err.message}`, "error");
+        await copyText(url);
+        const orig = copyBtn.textContent;
+        copyBtn.textContent = "已复制";
+        copyBtn.classList.add("btn-copied");
+        setTimeout(() => {
+          copyBtn.textContent = orig;
+          copyBtn.classList.remove("btn-copied");
+        }, 1800);
+        toast(
+          isProxy
+            ? "IDM 直链已复制（包含 Master Token，请勿外传）"
+            : "IDM 直链已复制到剪贴板",
+          isProxy ? "warn" : "success",
+        );
+      } catch {
+        toast("浏览器拒绝剪贴板访问，请右键下载链接复制", "warn");
       }
       return;
     }
@@ -1375,15 +2223,20 @@ function bindEvents() {
     if (renameBtn) {
       const oldPath = renameBtn.dataset.fsRename;
       const oldName = renameBtn.dataset.name;
+      const channel = activeFsChannel();
       openPromptModal(
         "重命名",
         "新名称",
         oldName,
         async (newName) => {
           const newPath = joinRemotePath(parentRemotePath(oldPath), newName);
-          await api.fsRename(state.fileDeviceId, oldPath, newPath);
+          if (channel === "proxy") {
+            await api.proxyFsRename(state.fileDeviceId, oldPath, newPath);
+          } else {
+            await api.fsRename(state.fileDeviceId, oldPath, newPath);
+          }
           toast("重命名成功");
-          await loadFileList(state.fileDeviceId, state.filePath);
+          await loadFileList(state.fileDeviceId, state.filePath, ++state.fileRequestSeq, channel);
         },
         validateSingleSegmentName,
       );
@@ -1393,14 +2246,19 @@ function bindEvents() {
     if (delBtn) {
       const path = delBtn.dataset.fsDelete;
       const isDir = delBtn.dataset.dir === "1";
+      const channel = activeFsChannel();
       const confirmMsg = isDir
         ? `确定删除目录 ${path} 吗？\n警告：将递归删除目录及其全部内容，且无法恢复。`
         : `确定删除文件 ${path} 吗？`;
       if (!window.confirm(confirmMsg)) return;
       try {
-        await api.fsDelete(state.fileDeviceId, path, isDir);
+        if (channel === "proxy") {
+          await api.proxyFsDelete(state.fileDeviceId, path, isDir);
+        } else {
+          await api.fsDelete(state.fileDeviceId, path, isDir);
+        }
         toast("已删除");
-        await loadFileList(state.fileDeviceId, state.filePath);
+        await loadFileList(state.fileDeviceId, state.filePath, ++state.fileRequestSeq, channel);
       } catch (err) {
         toast(`删除失败：${err.message}`, "error");
       }
@@ -1440,7 +2298,7 @@ function bindEvents() {
   });
 
   // Install & Releases
-  document.querySelectorAll(".tab-btn[data-platform]").forEach((btn) => {
+  document.querySelectorAll(".seg-tab[data-platform]").forEach((btn) => {
     btn.addEventListener("click", () => loadInstallInfo(btn.dataset.platform));
   });
   $("btnReloadInstall").addEventListener("click", () =>
@@ -1448,7 +2306,7 @@ function bindEvents() {
   );
   $("btnCopyInstallCmd").addEventListener("click", async () => {
     try {
-      await navigator.clipboard.writeText(state.installCommand);
+      await copyText(state.installCommand);
       toast("安装命令已复制到剪贴板");
     } catch {
       toast("浏览器拒绝剪贴板访问，请手动复制", "warn");

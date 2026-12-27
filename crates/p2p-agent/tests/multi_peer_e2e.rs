@@ -571,7 +571,7 @@ async fn local_api_self_device_streaming_upload_disposition_status_and_cors() {
     let roots_arr = roots_json["roots"].as_array().expect("roots array");
     assert_eq!(roots_arr.len(), 1);
 
-    // 2. Raw binary 3 MiB upload (> old 2 MiB Axum limit) succeeds & downloads back with SHA-256 + RFC 5987 Content-Disposition.
+    // 2. Raw binary 3 MiB upload (> old 2 MiB Axum limit) succeeds & streams back with exact SHA-256 + Range/Download headers.
     let payload: Vec<u8> = (0..(3 * 1024 * 1024))
         .map(|i| ((i * 31) % 251) as u8)
         .collect();
@@ -605,13 +605,28 @@ async fn local_api_self_device_streaming_upload_disposition_status_and_cors() {
         .await
         .expect("download");
     assert_eq!(dl_resp.status(), reqwest::StatusCode::OK);
-    let got_sha = dl_resp
-        .headers()
-        .get("x-content-sha256")
-        .and_then(|v| v.to_str().ok())
-        .expect("x-content-sha256 header")
-        .to_string();
-    assert_eq!(got_sha, expected_sha);
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("3145728")
+    );
+    assert_eq!(
+        dl_resp
+            .headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert!(
+        dl_resp.headers().get("etag").is_some(),
+        "expected ETag header on download"
+    );
+    assert!(
+        dl_resp.headers().get("x-content-sha256").is_none(),
+        "3 MiB streaming download must not buffer full file for x-content-sha256"
+    );
     let disposition = dl_resp
         .headers()
         .get("content-disposition")
@@ -624,6 +639,7 @@ async fn local_api_self_device_streaming_upload_disposition_status_and_cors() {
         "unexpected Content-Disposition: {disposition}"
     );
     let dl_bytes = dl_resp.bytes().await.expect("download bytes");
+    assert_eq!(hex::encode(Sha256::digest(&dl_bytes)), expected_sha);
     assert_eq!(dl_bytes.as_ref(), payload.as_slice());
 
     // 3. POST /local-api/power with empty confirm_token returns 400.
@@ -725,4 +741,752 @@ async fn local_api_self_device_streaming_upload_disposition_status_and_cors() {
     server.abort();
     mgr.shutdown().await;
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn local_api_range_head_streaming_small_sha_and_shortcuts() {
+    use p2p_agent::{build_local_api_router, LocalApiState};
+
+    let root = make_temp_dir("local-api-range");
+    let mgr = Arc::new(
+        SessionManager::new(make_config(
+            "http://127.0.0.1:9000",
+            "tok-range-test",
+            "range-node-01",
+            vec![root.clone()],
+            true,
+        ))
+        .expect("session manager"),
+    );
+
+    let router = build_local_api_router(LocalApiState {
+        manager: Arc::clone(&mgr),
+        controller: None,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+    let addr = listener.local_addr().expect("api addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // Prepare 3 MiB file and 128 KiB file and 0-byte file.
+    let big_payload: Vec<u8> = (0..(3 * 1024 * 1024))
+        .map(|i| ((i * 17 + 3) % 253) as u8)
+        .collect();
+    let big_sha = hex::encode(Sha256::digest(&big_payload));
+    let big_file = root.join("movie.bin");
+    tokio::fs::write(&big_file, &big_payload)
+        .await
+        .expect("write 3 MiB file");
+
+    let small_payload: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 13 + 7) % 251) as u8)
+        .collect();
+    let small_sha = hex::encode(Sha256::digest(&small_payload));
+    let small_file = root.join("small.bin");
+    tokio::fs::write(&small_file, &small_payload)
+        .await
+        .expect("write small file");
+
+    let empty_file = root.join("empty.bin");
+    tokio::fs::write(&empty_file, b"")
+        .await
+        .expect("write empty file");
+
+    // 1. HEAD /local-api/fs/download returns 200 with required headers and empty body.
+    let head_resp = client
+        .head(format!("{base}/local-api/fs/download"))
+        .query(&[
+            ("peer", "range-node-01"),
+            ("path", big_file.to_str().unwrap()),
+        ])
+        .send()
+        .await
+        .expect("HEAD download");
+    assert_eq!(head_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("3145728")
+    );
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    let head_etag = head_resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .expect("HEAD ETag")
+        .to_string();
+    assert!(head_etag.starts_with("\"3145728-"));
+    let head_disp = head_resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .expect("HEAD Content-Disposition");
+    assert!(head_disp.contains("movie.bin"));
+    assert!(head_resp.bytes().await.expect("HEAD body").is_empty());
+
+    // 2. Range: bytes=0-65535 and bytes=65536-131071 return 206 with exact slices.
+    let r1 = client
+        .get(format!("{base}/local-api/fs/download"))
+        .query(&[
+            ("peer", "range-node-01"),
+            ("path", big_file.to_str().unwrap()),
+        ])
+        .header("Range", "bytes=0-65535")
+        .send()
+        .await
+        .expect("range 1");
+    assert_eq!(r1.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        r1.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-65535/3145728")
+    );
+    assert_eq!(
+        r1.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("65536")
+    );
+    assert_eq!(
+        r1.headers().get("etag").and_then(|v| v.to_str().ok()),
+        Some(head_etag.as_str())
+    );
+    assert_eq!(
+        r1.bytes().await.expect("range 1 bytes").as_ref(),
+        &big_payload[0..65536]
+    );
+
+    let r2 = client
+        .get(format!("{base}/local-api/fs/download"))
+        .query(&[
+            ("peer", "range-node-01"),
+            ("path", big_file.to_str().unwrap()),
+        ])
+        .header("Range", "bytes=65536-131071")
+        .send()
+        .await
+        .expect("range 2");
+    assert_eq!(r2.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        r2.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 65536-131071/3145728")
+    );
+    assert_eq!(
+        r2.bytes().await.expect("range 2 bytes").as_ref(),
+        &big_payload[65536..131072]
+    );
+
+    // 3. Suffix range bytes=-128 returns last 128 bytes.
+    let rs = client
+        .get(format!("{base}/local-api/fs/download"))
+        .query(&[
+            ("peer", "range-node-01"),
+            ("path", big_file.to_str().unwrap()),
+        ])
+        .header("Range", "bytes=-128")
+        .send()
+        .await
+        .expect("suffix range");
+    assert_eq!(rs.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        rs.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 3145600-3145727/3145728")
+    );
+    assert_eq!(
+        rs.bytes().await.expect("suffix range bytes").as_ref(),
+        &big_payload[big_payload.len() - 128..]
+    );
+
+    // 4. Out-of-bounds range returns 416 with Content-Range: bytes */<size>.
+    let roob = client
+        .get(format!("{base}/local-api/fs/download"))
+        .query(&[
+            ("peer", "range-node-01"),
+            ("path", big_file.to_str().unwrap()),
+        ])
+        .header("Range", "bytes=9999999-10000000")
+        .send()
+        .await
+        .expect("oob range");
+    assert_eq!(roob.status(), reqwest::StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(
+        roob.headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes */3145728")
+    );
+
+    // 5. Empty file: non-Range -> 200 Content-Length: 0; Range -> 416 bytes */0.
+    let empty_ok = client
+        .get(format!("{base}/local-api/fs/download"))
+        .query(&[
+            ("peer", "range-node-01"),
+            ("path", empty_file.to_str().unwrap()),
+        ])
+        .send()
+        .await
+        .expect("empty download");
+    assert_eq!(empty_ok.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        empty_ok
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert!(empty_ok.bytes().await.expect("empty body").is_empty());
+
+    let empty_416 = client
+        .get(format!("{base}/local-api/fs/download"))
+        .query(&[
+            ("peer", "range-node-01"),
+            ("path", empty_file.to_str().unwrap()),
+        ])
+        .header("Range", "bytes=0-0")
+        .send()
+        .await
+        .expect("empty range");
+    assert_eq!(
+        empty_416.status(),
+        reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+    );
+    assert_eq!(
+        empty_416
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes */0")
+    );
+
+    // 6. Full streaming download of 3 MiB file returns exact Content-Length, Accept-Ranges, SHA-256.
+    let full = client
+        .get(format!("{base}/local-api/fs/download"))
+        .query(&[
+            ("peer", "range-node-01"),
+            ("path", big_file.to_str().unwrap()),
+        ])
+        .send()
+        .await
+        .expect("full 3 MiB stream");
+    assert_eq!(full.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        full.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("3145728")
+    );
+    assert_eq!(
+        full.headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    let full_bytes = full.bytes().await.expect("full bytes");
+    assert_eq!(hex::encode(Sha256::digest(&full_bytes)), big_sha);
+
+    // 7. Small non-Range download (<= 2 MiB) still includes x-content-sha256.
+    let small_resp = client
+        .get(format!("{base}/local-api/fs/download"))
+        .query(&[
+            ("peer", "range-node-01"),
+            ("path", small_file.to_str().unwrap()),
+        ])
+        .send()
+        .await
+        .expect("small download");
+    assert_eq!(small_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        small_resp
+            .headers()
+            .get("x-content-sha256")
+            .and_then(|v| v.to_str().ok()),
+        Some(small_sha.as_str())
+    );
+    assert_eq!(
+        small_resp
+            .headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(
+        small_resp.bytes().await.expect("small bytes").as_ref(),
+        small_payload.as_slice()
+    );
+
+    // 8. Directory download returns 400.
+    let dir_resp = client
+        .get(format!("{base}/local-api/fs/download"))
+        .query(&[("peer", "range-node-01"), ("path", root.to_str().unwrap())])
+        .send()
+        .await
+        .expect("dir download");
+    assert_eq!(dir_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 9. GET /local-api/fs/shortcuts?peer=<self> returns 200 with ok: true, roots, shortcuts.
+    let sc_resp = client
+        .get(format!("{base}/local-api/fs/shortcuts?peer=range-node-01"))
+        .send()
+        .await
+        .expect("shortcuts request");
+    assert_eq!(sc_resp.status(), reqwest::StatusCode::OK);
+    let sc_json: serde_json::Value = sc_resp.json().await.expect("shortcuts json");
+    assert_eq!(sc_json["ok"], true);
+    assert!(sc_json["roots"].is_array());
+    assert!(sc_json["shortcuts"].is_array());
+
+    // 10. CORS exposes download/Range headers.
+    let cors_resp = client
+        .request(
+            reqwest::Method::OPTIONS,
+            format!("{base}/local-api/fs/download"),
+        )
+        .header("Origin", "http://127.0.0.1:5173")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .expect("cors options");
+    assert_eq!(cors_resp.status(), reqwest::StatusCode::OK);
+    let get_resp = client
+        .get(format!("{base}/local-api/fs/download"))
+        .header("Origin", "http://127.0.0.1:5173")
+        .query(&[
+            ("peer", "range-node-01"),
+            ("path", small_file.to_str().unwrap()),
+        ])
+        .send()
+        .await
+        .expect("cors get");
+    let expose = get_resp
+        .headers()
+        .get("access-control-expose-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for expected in [
+        "content-length",
+        "content-range",
+        "accept-ranges",
+        "content-disposition",
+        "etag",
+        "x-content-sha256",
+    ] {
+        assert!(
+            expose.contains(expected),
+            "missing '{expected}' in access-control-expose-headers: {expose}"
+        );
+    }
+
+    server.abort();
+    mgr.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn controller_opt_in_file_proxy_range_upload_download_and_power_block() {
+    let controller = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+    let ctrl_url = controller.url();
+    let token = controller.master_token.clone();
+
+    let agent_root = make_temp_dir("proxy-fs-agent-a");
+    let agent = Arc::new(
+        SessionManager::new(make_config(
+            &ctrl_url,
+            &token,
+            "agent-a",
+            vec![agent_root.clone()],
+            true,
+        ))
+        .expect("agent-a manager"),
+    );
+    let (a_ctrl, _a_ws) = run_controller_client(Arc::clone(&agent));
+
+    let http = reqwest::Client::new();
+    let mut registered = false;
+    for _ in 0..50 {
+        if a_ctrl.is_connected() {
+            if let Ok(resp) = http
+                .get(format!("{ctrl_url}/api/v1/devices"))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+            {
+                if let Ok(devices) = resp.json::<Vec<DeviceInfo>>().await {
+                    if devices.iter().any(|d| d.device_id == "agent-a" && d.online) {
+                        registered = true;
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(registered, "expected agent-a to register online");
+
+    // 1. Unauthenticated request returns 401.
+    let unauth_resp = http
+        .get(format!("{ctrl_url}/api/v1/proxy-fs/roots?device=agent-a"))
+        .send()
+        .await
+        .expect("unauth proxy-fs roots");
+    assert_eq!(unauth_resp.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Default allow_file_proxy=false returns 403 file_proxy_disabled.
+    let disabled_resp = http
+        .get(format!("{ctrl_url}/api/v1/proxy-fs/roots?device=agent-a"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("disabled proxy-fs roots");
+    assert_eq!(disabled_resp.status(), reqwest::StatusCode::FORBIDDEN);
+    let disabled_json: serde_json::Value = disabled_resp.json().await.expect("disabled json");
+    assert_eq!(disabled_json["ok"], false);
+    assert_eq!(disabled_json["error"], "file_proxy_disabled");
+
+    // 3. Zero-relay invariant remains enforced: allow_relay=true is rejected.
+    let relay_cfg = NetworkConfig {
+        allow_relay: true,
+        allow_file_proxy: true,
+        ..NetworkConfig::default()
+    };
+    let relay_resp = http
+        .put(format!("{ctrl_url}/api/v1/network"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&relay_cfg)
+        .send()
+        .await
+        .expect("PUT allow_relay=true");
+    assert_eq!(relay_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Enable opt-in allow_file_proxy=true while keeping allow_relay=false.
+    let enabled_cfg = NetworkConfig {
+        allow_relay: false,
+        allow_file_proxy: true,
+        ..NetworkConfig::default()
+    };
+    let put_resp = http
+        .put(format!("{ctrl_url}/api/v1/network"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&enabled_cfg)
+        .send()
+        .await
+        .expect("PUT allow_file_proxy=true");
+    assert_eq!(put_resp.status(), reqwest::StatusCode::OK);
+
+    // Wait briefly for ConfigPush to reach agent-a (in-order WS delivery also guarantees ordering).
+    for _ in 0..30 {
+        if agent.network_config().await.allow_file_proxy {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(agent.network_config().await.allow_file_proxy);
+    assert!(!agent.network_config().await.allow_relay);
+
+    // 5. Controller strictly blocks RpcOp::PowerAction over file proxy.
+    let pwr_err = controller
+        .state
+        .send_file_proxy_request(
+            "agent-a",
+            p2p_proto::RpcOp::PowerAction {
+                action: PowerActionKind::Reboot,
+                delay_secs: 10,
+                confirm_token: "ok".to_string(),
+            },
+            Duration::from_secs(5),
+        )
+        .await;
+    assert!(matches!(
+        pwr_err,
+        Err(p2p_controller::ProxyError::PowerActionForbidden)
+    ));
+
+    // 6. roots, shortcuts, list work.
+    let roots_resp = http
+        .get(format!("{ctrl_url}/api/v1/proxy-fs/roots?device=agent-a"))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("roots");
+    assert_eq!(roots_resp.status(), reqwest::StatusCode::OK);
+    let roots_json: serde_json::Value = roots_resp.json().await.expect("roots json");
+    assert_eq!(roots_json["ok"], true);
+    assert_eq!(
+        roots_json["roots"].as_array().expect("roots array").len(),
+        1
+    );
+
+    let sc_resp = http
+        .get(format!(
+            "{ctrl_url}/api/v1/proxy-fs/shortcuts?device=agent-a"
+        ))
+        .header("Authorization", format!("Bearer {token}"))
+        .send()
+        .await
+        .expect("shortcuts");
+    assert_eq!(sc_resp.status(), reqwest::StatusCode::OK);
+    let sc_json: serde_json::Value = sc_resp.json().await.expect("shortcuts json");
+    assert_eq!(sc_json["ok"], true);
+    assert!(sc_json["roots"].is_array());
+    assert!(sc_json["shortcuts"].is_array());
+
+    // 7. POST upload (256 KiB raw binary) with SHA-256 verification.
+    let mut payload = vec![0u8; 256 * 1024];
+    rand::thread_rng().fill_bytes(&mut payload);
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let remote_file = agent_root.join("proxy-测试.bin");
+    let remote_path = remote_file.to_str().expect("utf8 path");
+
+    let up_resp = http
+        .post(format!("{ctrl_url}/api/v1/proxy-fs/upload"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("content-type", "application/octet-stream")
+        .query(&[("device", "agent-a"), ("path", remote_path)])
+        .body(payload.clone())
+        .send()
+        .await
+        .expect("upload 256 KiB");
+    assert_eq!(up_resp.status(), reqwest::StatusCode::OK);
+    let up_json: serde_json::Value = up_resp.json().await.expect("upload json");
+    assert_eq!(up_json["ok"], true);
+    assert_eq!(up_json["bytes_written"], 256 * 1024);
+    assert_eq!(up_json["sha256"], expected_sha);
+
+    let list_resp = http
+        .get(format!("{ctrl_url}/api/v1/proxy-fs/list"))
+        .header("Authorization", format!("Bearer {token}"))
+        .query(&[
+            ("device", "agent-a"),
+            ("path", agent_root.to_str().unwrap()),
+        ])
+        .send()
+        .await
+        .expect("list");
+    assert_eq!(list_resp.status(), reqwest::StatusCode::OK);
+    let list_json: serde_json::Value = list_resp.json().await.expect("list json");
+    assert_eq!(list_json["ok"], true);
+    assert!(list_json["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .any(|e| e["name"] == "proxy-测试.bin"));
+
+    // 8. HEAD download returns 200 with Accept-Ranges, Content-Length, ETag, RFC 5987 Content-Disposition.
+    let head_resp = http
+        .head(format!("{ctrl_url}/api/v1/proxy-fs/download"))
+        .header("Authorization", format!("Bearer {token}"))
+        .query(&[("device", "agent-a"), ("path", remote_path)])
+        .send()
+        .await
+        .expect("HEAD download");
+    assert_eq!(head_resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("accept-ranges")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes")
+    );
+    assert_eq!(
+        head_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("262144")
+    );
+    assert!(head_resp.headers().get("etag").is_some());
+    let disp = head_resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .expect("content-disposition");
+    assert!(
+        disp.starts_with("attachment; filename=")
+            && disp.contains("filename*=UTF-8''proxy-%E6%B5%8B%E8%AF%95.bin"),
+        "unexpected Content-Disposition: {disp}"
+    );
+    assert!(head_resp.bytes().await.expect("head body").is_empty());
+
+    // 9. GET download with Range: bytes=0-65535 returns 206 Partial Content and exact slice.
+    let range_resp = http
+        .get(format!("{ctrl_url}/api/v1/proxy-fs/download"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Range", "bytes=0-65535")
+        .query(&[("device", "agent-a"), ("path", remote_path)])
+        .send()
+        .await
+        .expect("range download");
+    assert_eq!(range_resp.status(), reqwest::StatusCode::PARTIAL_CONTENT);
+    assert_eq!(
+        range_resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes 0-65535/262144")
+    );
+    assert_eq!(
+        range_resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("65536")
+    );
+    assert_eq!(
+        range_resp.bytes().await.expect("range bytes").as_ref(),
+        &payload[0..65536]
+    );
+
+    // Out-of-bounds range returns 416.
+    let oob_resp = http
+        .get(format!("{ctrl_url}/api/v1/proxy-fs/download"))
+        .header("Authorization", format!("Bearer {token}"))
+        .header("Range", "bytes=999999-1000000")
+        .query(&[("device", "agent-a"), ("path", remote_path)])
+        .send()
+        .await
+        .expect("oob range");
+    assert_eq!(
+        oob_resp.status(),
+        reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+    );
+    assert_eq!(
+        oob_resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok()),
+        Some("bytes */262144")
+    );
+
+    // 10. Full GET download using ?token=<master_token> without Authorization header (IDM / <a download>).
+    let full_resp = http
+        .get(format!("{ctrl_url}/api/v1/proxy-fs/download"))
+        .header("Origin", "http://127.0.0.1:5173")
+        .query(&[
+            ("device", "agent-a"),
+            ("path", remote_path),
+            ("token", token.as_str()),
+        ])
+        .send()
+        .await
+        .expect("full token download");
+    assert_eq!(full_resp.status(), reqwest::StatusCode::OK);
+    let expose = full_resp
+        .headers()
+        .get("access-control-expose-headers")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for expected in [
+        "content-length",
+        "content-range",
+        "accept-ranges",
+        "content-disposition",
+        "etag",
+    ] {
+        assert!(
+            expose.contains(expected),
+            "missing '{expected}' in access-control-expose-headers: {expose}"
+        );
+    }
+    let full_bytes = full_resp.bytes().await.expect("full bytes");
+    assert_eq!(hex::encode(Sha256::digest(&full_bytes)), expected_sha);
+    assert_eq!(full_bytes.as_ref(), payload.as_slice());
+
+    // 11. mkdir, rename, delete.
+    let sub_dir = agent_root.join("sub");
+    let mkdir_resp = http
+        .post(format!("{ctrl_url}/api/v1/proxy-fs/mkdir"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "device": "agent-a",
+            "path": sub_dir.to_str().unwrap(),
+        }))
+        .send()
+        .await
+        .expect("mkdir");
+    assert_eq!(mkdir_resp.status(), reqwest::StatusCode::OK);
+
+    let renamed = sub_dir.join("renamed.bin");
+    let rename_resp = http
+        .post(format!("{ctrl_url}/api/v1/proxy-fs/rename"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "device": "agent-a",
+            "from": remote_path,
+            "to": renamed.to_str().unwrap(),
+        }))
+        .send()
+        .await
+        .expect("rename");
+    assert_eq!(rename_resp.status(), reqwest::StatusCode::OK);
+
+    let del_resp = http
+        .post(format!("{ctrl_url}/api/v1/proxy-fs/delete"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&serde_json::json!({
+            "device": "agent-a",
+            "path": renamed.to_str().unwrap(),
+            "recursive": false,
+        }))
+        .send()
+        .await
+        .expect("delete");
+    assert_eq!(del_resp.status(), reqwest::StatusCode::OK);
+    assert!(!renamed.exists());
+
+    // Verify agent-side also refuses FileProxyRequest when allow_file_proxy=false.
+    let disabled_cfg = NetworkConfig {
+        allow_relay: false,
+        allow_file_proxy: false,
+        ..NetworkConfig::default()
+    };
+    let _ = http
+        .put(format!("{ctrl_url}/api/v1/network"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&disabled_cfg)
+        .send()
+        .await
+        .expect("disable file proxy");
+    for _ in 0..30 {
+        if !agent.network_config().await.allow_file_proxy {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let agent_refused = controller
+        .state
+        .send_file_proxy_request(
+            "agent-a",
+            p2p_proto::RpcOp::ListRoots,
+            Duration::from_secs(5),
+        )
+        .await;
+    assert!(
+        matches!(agent_refused, Err(p2p_controller::ProxyError::Remote(ref msg)) if msg.contains("disabled")),
+        "expected agent to refuse when allow_file_proxy=false, got {agent_refused:?}"
+    );
+
+    a_ctrl.shutdown();
+    agent.shutdown().await;
+    controller.shutdown().await;
+    let _ = std::fs::remove_dir_all(&agent_root);
 }

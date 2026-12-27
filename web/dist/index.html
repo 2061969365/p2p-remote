@@ -3,446 +3,595 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>P2P Remote — 零中继直连控制台</title>
+  <title>P2P Remote — 晴空直连控制台</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div class="app-shell">
-    <!-- Fixed Dark Sidebar -->
-    <aside class="sidebar" id="sidebar" aria-label="主导航">
+    <!-- Single-row D1 Top Bar -->
+    <header class="topbar">
       <div class="brand">
-        <div class="brand-mark" aria-hidden="true">P2P</div>
-        <div>
-          <div class="brand-title">P2P Remote</div>
-          <div class="brand-subtitle">零中继直连控制台</div>
-        </div>
+        <a class="brand-link" href="#home" data-route="home">
+          <div class="brand-mark" aria-hidden="true">
+            <svg class="icon icon-sm" viewBox="0 0 24 24">
+              <circle cx="7" cy="12" r="2.7" />
+              <circle cx="17" cy="12" r="2.7" />
+              <path d="M9.7 12h4.6" />
+              <path d="M7 9.3V7.5a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v1.8" opacity="0.58" />
+            </svg>
+          </div>
+          <span class="brand-name">P2P Remote</span>
+        </a>
       </div>
 
-      <nav class="nav">
-        <a class="nav-item active" href="#home" data-route="home">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9.5L12 3l9 6.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1z"/></svg>
-          <span>首页</span>
-        </a>
-        <a class="nav-item" href="#devices" data-route="devices">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
-          <span>设备</span>
-        </a>
-        <a class="nav-item" href="#network" data-route="network">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v4.5M12 12l-5.5 4.8M12 12l5.5 4.8"/></svg>
-          <span>组网与映射</span>
-        </a>
-        <a class="nav-item" href="#files" data-route="files">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-          <span>文件管理</span>
-        </a>
-        <a class="nav-item" href="#install" data-route="install">
-          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v12m0 0l-4-4m4 4l4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
-          <span>安装与升级</span>
-        </a>
+      <nav class="seg-nav" aria-label="主导航">
+        <a class="seg-item active" href="#home" data-route="home">设备</a>
+        <a class="seg-item" href="#network" data-route="network">组网与映射</a>
+        <a class="seg-item" href="#files" data-route="files">文件传输</a>
+        <a class="seg-item" href="#install" data-route="install">安装配对</a>
       </nav>
 
-      <div class="sidebar-footer">
-        <div class="zero-relay-badge" title="所有数据面流量仅在设备间直连加密传输，不经过控制中心">
-          <span class="pulse-dot" aria-hidden="true"></span>
-          <span>仅直连 · 零中继</span>
-        </div>
+      <div class="topbar-right">
+        <span class="status-pill is-wait" id="connStatusPill" title="仅直连 · 零中继，所有数据流量不经过控制中心">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="connStatusText">等待连接</span>
+        </span>
+        <button type="button" class="btn btn-sm" id="btnOpenToken">Token</button>
+        <button type="button" class="ghost-icon-btn" id="btnRefreshAll" title="刷新全部" aria-label="刷新全部">
+          <svg class="icon icon-sm" viewBox="0 0 24 24">
+            <path d="M20 12a8 8 0 1 1-2.3-5.6" />
+            <path d="M20 4v4h-4" />
+          </svg>
+        </button>
       </div>
-    </aside>
+    </header>
 
-    <div class="sidebar-backdrop" id="sidebarBackdrop"></div>
-
-    <!-- Main Workspace -->
-    <div class="main">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="打开菜单">菜单</button>
-          <h1 class="page-title" id="pageTitle">首页</h1>
-        </div>
-        <div class="topbar-right">
-          <span class="pill pill-online" id="connStatusPill">等待连接</span>
-          <button type="button" class="btn btn-sm" id="btnRefreshAll">刷新</button>
-          <button type="button" class="btn btn-sm" id="btnOpenToken">切换 Token</button>
-        </div>
-      </header>
-
-      <main class="content">
-        <!-- Page 1: 首页 -->
-        <section class="page-view active" id="view-home" data-view="home">
-          <div class="kpi-grid">
-            <div class="kpi-card">
-              <div class="kpi-label">在线设备数</div>
-              <div class="kpi-value" id="kpiOnlineDevices">0</div>
-              <div class="kpi-hint" id="kpiTotalDevicesHint">共 0 台已注册设备</div>
-            </div>
-            <div class="kpi-card">
-              <div class="kpi-label">直连隧道数</div>
-              <div class="kpi-value" id="kpiDirectTunnels">0</div>
-              <div class="kpi-hint">端到端 ChaCha20-Poly1305 加密</div>
-            </div>
-            <div class="kpi-card">
-              <div class="kpi-label">IPv6 直连</div>
-              <div class="kpi-value" id="kpiIpv6Links">0</div>
-              <div class="kpi-hint">零中继公网 / 优先 IPv6</div>
-            </div>
-            <div class="kpi-card">
-              <div class="kpi-label">平均 RTT</div>
-              <div class="kpi-value" id="kpiAvgRtt">—</div>
-              <div class="kpi-hint">所有活跃直连链路均值</div>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">快捷操作</h2>
-                <p class="card-subtitle">常用组网、预设映射与远程管理入口</p>
-              </div>
-            </div>
-            <div class="quick-grid">
-              <button type="button" class="quick-tile" data-nav="network">
-                <strong>组网与端口映射</strong>
-                <span>配置免网卡端口转发或 10.3.2.0/24 虚拟组网</span>
-              </button>
-              <button type="button" class="quick-tile" id="quickAddSunshine">
-                <strong>一键添加 Sunshine 预设</strong>
-                <span>TCP 47984/47989/47990/48010 · UDP 47998–48000</span>
-              </button>
-              <button type="button" class="quick-tile" data-nav="files">
-                <strong>直连文件管理</strong>
-                <span>通过本地 Agent 零中继浏览与传输文件</span>
-              </button>
-              <button type="button" class="quick-tile" data-nav="install">
-                <strong>安装与客户端升级</strong>
-                <span>获取 Windows / Linux / Android 命令与二维码</span>
+    <main class="content">
+      <!-- Page 1: Unified Multi-Host Device Stage (#home) -->
+      <section class="page-view active" id="view-home" data-view="home">
+        <div class="workspace-card">
+          <!-- Left Slim Device Rail (232px) -->
+          <aside class="device-rail" aria-label="设备列表">
+            <div class="rail-top">
+              <span class="rail-title">设备列表</span>
+              <button type="button" class="rail-add-btn" data-nav="install" title="绑定新设备" aria-label="绑定新设备">
+                <svg class="icon icon-xs" viewBox="0 0 24 24">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
               </button>
             </div>
-          </div>
 
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">实时链路摘要</h2>
-                <p class="card-subtitle">当前活跃的设备直连状态（零中继，不经过控制中心）</p>
-              </div>
-              <button type="button" class="btn btn-sm" data-nav="network">查看全部</button>
+            <div class="rail-scroll" id="deviceRailList">
+              <div class="rail-empty">等待连接设备列表...</div>
             </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>设备 ↔ 对端</th>
-                    <th>状态</th>
-                    <th>路径</th>
-                    <th>RTT</th>
-                    <th>丢包</th>
-                    <th>重传</th>
-                    <th>FEC 发送 / 恢复</th>
-                  </tr>
-                </thead>
-                <tbody id="homeLinksBody">
-                  <tr><td colspan="7" class="empty-state">暂无活跃直连链路</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </section>
 
-        <!-- Page 2: 设备 -->
-        <section class="page-view" id="view-devices" data-view="devices">
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">已注册设备</h2>
-                <p class="card-subtitle">查看各平台节点在线状态、NAT 类型、候选地址与远程电源控制</p>
+            <div class="rail-footer" id="railSelfFooter">
+              <div class="rail-footer-head">
+                <span>零中继直连</span>
+                <span class="rail-footer-tag">仅直连 · 零中继</span>
               </div>
-              <div class="btn-group">
-                <button type="button" class="btn btn-sm" data-nav="install">+ 添加设备</button>
-                <button type="button" class="btn btn-sm" id="btnRefreshDevices">刷新列表</button>
-              </div>
+              <div class="rail-footer-meta">端到端加密 · 流量不经过控制中心</div>
             </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>设备</th>
-                    <th>平台</th>
-                    <th>状态</th>
-                    <th>NAT 类型</th>
-                    <th>IPv4 / IPv6 候选</th>
-                    <th>虚拟 IP</th>
-                    <th>最近在线</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="devicesTableBody">
-                  <tr><td colspan="8" class="empty-state">暂无设备，请前往「安装与升级」接入节点</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </section>
+          </aside>
 
-        <!-- Page 3: 组网与映射 -->
-        <section class="page-view" id="view-network" data-view="network">
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">全局组网策略</h2>
-                <p class="card-subtitle">支持免网卡端口转发、虚拟网卡组网与混合模式，严格禁止中继流量</p>
+          <!-- Center Selected Host Stage -->
+          <div class="host-stage">
+            <div class="stage-header">
+              <div class="stage-host-info">
+                <h1 class="stage-host-title" id="stageHostTitle">未选择设备</h1>
+                <span class="stage-host-spec" id="stageHostSpec">接入节点后即可管理串流、文件与电源</span>
               </div>
-              <button type="button" class="btn btn-primary" id="btnSaveNetwork">保存并下发</button>
+              <div class="stage-header-actions">
+                <button type="button" class="ghost-icon-btn" id="btnToggleHostDetails" title="节点详情" aria-label="节点详情" hidden>
+                  <svg class="icon icon-sm" viewBox="0 0 24 24">
+                    <circle cx="12" cy="12" r="3" />
+                    <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9c.2.7.8 1.1 1.5 1.1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z" />
+                  </svg>
+                </button>
+                <button type="button" class="ghost-icon-btn danger-hover" id="btnRemoveSelectedHost" title="移除设备" aria-label="移除设备" hidden>
+                  <svg class="icon icon-sm" viewBox="0 0 24 24">
+                    <path d="M3 6h18" />
+                    <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+                    <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                  </svg>
+                </button>
+              </div>
             </div>
-            <div class="control-bar">
-              <div class="field">
-                <label for="netMode">连接模式</label>
-                <select class="select" id="netMode">
-                  <option value="port_forward">端口转发 (免网卡/免VPN)</option>
-                  <option value="tun_mesh">虚拟网卡组网 (10.3.2.0/24)</option>
-                  <option value="hybrid">混合模式</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="netCidr">虚拟网段</label>
-                <input class="input mono" id="netCidr" type="text" value="10.3.2.0/24" placeholder="10.3.2.0/24" />
-              </div>
-              <div class="field">
-                <label for="netTransport">传输方式</label>
-                <select class="select" id="netTransport">
-                  <option value="ipv6_first">IPv6 优先</option>
-                  <option value="ipv4_only">仅 IPv4</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="netFec">UDP FEC</label>
-                <select class="select" id="netFec">
-                  <option value="4">k=4 (推荐)</option>
-                  <option value="0">关闭</option>
-                </select>
-              </div>
-              <div class="field">
-                <label>中继状态</label>
-                <div class="locked-pill" aria-disabled="true" title="架构级安全约束：永远禁止中继">
-                  <span>🔒</span>
-                  <span>禁止（仅直连）</span>
+
+            <!-- Hero Preview Card -->
+            <div class="hero-card" id="hostHeroCard">
+              <div class="wallpaper"></div>
+              <div class="wallpaper-grid"></div>
+              <div class="wallpaper-arc-1"></div>
+              <div class="wallpaper-arc-2"></div>
+
+              <div class="desktop-ghost-pane" aria-hidden="true">
+                <div class="ghost-pane-dots"><span></span><span></span><span></span></div>
+                <div class="ghost-pane-bars">
+                  <div class="ghost-pane-col"></div>
+                  <div class="ghost-pane-main">
+                    <div class="ghost-line short"></div>
+                    <div class="ghost-line med"></div>
+                    <div class="ghost-line long"></div>
+                    <div class="ghost-block"></div>
+                  </div>
                 </div>
               </div>
+              <div class="hero-vignette"></div>
+
+              <div class="hero-top">
+                <div class="hero-live-pill" id="heroLivePill">
+                  <span class="hero-live-dot is-offline" id="heroLiveDot"></span>
+                  <span id="heroLiveText">等待设备</span>
+                </div>
+                <div class="hero-stream-tag tabular" id="heroStreamTag">P2P 直连</div>
+              </div>
+
+              <div class="hero-cta-wrap">
+                <button type="button" class="btn-moonlight" id="btnHeroPrimary">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24" id="heroPrimaryIcon" style="fill:currentColor;stroke:none;">
+                    <path d="M8 5.5v13l10.5-6.5L8 5.5z" />
+                  </svg>
+                  <span id="heroPrimaryLabel">绑定第一台设备</span>
+                </button>
+                <button type="button" class="hero-enter-label" id="btnHeroSecondary">
+                  <span id="heroSecondaryLabel">前往安装配对</span>
+                  <svg class="icon icon-xs" viewBox="0 0 24 24">
+                    <path d="M9 18l6-6-6-6" />
+                  </svg>
+                </button>
+              </div>
             </div>
-            <div class="save-bar">
-              <span class="muted" id="networkDirtyHint">配置已同步 · allow_relay = false</span>
-              <span class="muted" id="networkUpdatedAt"></span>
+
+            <!-- 4-Item Inline Quick Tool Row -->
+            <div class="quick-tools" role="toolbar" aria-label="快捷操作">
+              <button type="button" class="tool-btn" id="toolFiles">
+                <svg class="icon icon-sm" viewBox="0 0 24 24">
+                  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
+                  <path d="M12 11v5m0 0-2-2m2 2 2-2" />
+                </svg>
+                <span>文件传输</span>
+              </button>
+              <button type="button" class="tool-btn" id="toolMappings">
+                <svg class="icon icon-sm" viewBox="0 0 24 24">
+                  <circle cx="12" cy="5" r="2.5" />
+                  <circle cx="6" cy="18" r="2.5" />
+                  <circle cx="18" cy="18" r="2.5" />
+                  <path d="M12 7.5V12m0 0-4.5 3.8M12 12l4.5 3.8" />
+                </svg>
+                <span>端口映射</span>
+              </button>
+              <button type="button" class="tool-btn" id="toolReboot">
+                <svg class="icon icon-sm" viewBox="0 0 24 24">
+                  <path d="M20 12a8 8 0 1 1-2.3-5.6" />
+                  <path d="M20 4v4h-4" />
+                </svg>
+                <span>重启</span>
+              </button>
+              <button type="button" class="tool-btn danger" id="toolShutdown">
+                <svg class="icon icon-sm" viewBox="0 0 24 24">
+                  <path d="M12 3v8" />
+                  <path d="M17.6 6.4a8 8 0 1 1-11.2 0" />
+                </svg>
+                <span>关机</span>
+              </button>
+            </div>
+
+            <!-- 4-Slot Single-Datum Telemetry Strip -->
+            <div class="telemetry-strip" aria-label="实时链路指标">
+              <div class="metric-cell">
+                <span class="metric-label">
+                  <span>延迟</span>
+                  <span class="metric-dot" id="metricRttDot"></span>
+                </span>
+                <span class="metric-value tabular" id="metricRtt">—</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-label"><span>丢包</span></span>
+                <span class="metric-value tabular" id="metricLoss">—</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-label"><span>FEC 恢复</span></span>
+                <span class="metric-value tabular" id="metricFec">—</span>
+              </div>
+              <div class="metric-cell">
+                <span class="metric-label">
+                  <span>链路方式</span>
+                  <span class="metric-dot cobalt"></span>
+                </span>
+                <span class="metric-value ready tabular" id="metricPath">—</span>
+              </div>
+            </div>
+
+            <!-- Collapsible Host Details Panel (preserves NAT / candidates / virtual IP / device_id) -->
+            <div class="host-details-card" id="hostDetailsCard" hidden></div>
+
+            <!-- Live File Transfer Queue Card -->
+            <section class="transfer-card" aria-label="文件传输队列">
+              <div class="card-head-row">
+                <div class="card-head-left">
+                  <h2 class="card-title">文件传输队列</h2>
+                  <span class="count-pill tabular" id="homeTransferCount">空闲</span>
+                </div>
+                <div class="card-head-right">
+                  <span>直连隧道 · 零中转</span>
+                  <button type="button" class="link-subtle" data-nav="files">
+                    <span>查看全部</span>
+                    <svg class="icon icon-xs" viewBox="0 0 24 24">
+                      <path d="M9 18l6-6-6-6" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+              <div class="queue-list" id="homeTransferQueue">
+                <div class="queue-empty">暂无进行中的文件传输 · 点击「文件传输」浏览远端目录或上传文件</div>
+              </div>
+            </section>
+          </div>
+        </div>
+
+        <!-- Compact Live Links Summary Card (all peers) -->
+        <section class="card" style="margin-top:16px;">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">实时链路摘要</h2>
+              <p class="card-subtitle">当前活跃的设备直连状态（仅直连 · 零中继，不经过控制中心）</p>
+            </div>
+            <div class="btn-group">
+              <span class="pill pill-info tabular" id="homeSummaryBadge">0 在线 · 0 隧道</span>
+              <button type="button" class="btn btn-sm" data-nav="network">组网与映射</button>
             </div>
           </div>
-
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">网络成员列表</h2>
-                <p class="card-subtitle">配置参与组网的设备虚拟 IPv4 与共享路由</p>
-              </div>
-              <button type="button" class="btn btn-sm" id="btnAddMember">+ 添加设备</button>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>成员名称</th>
-                    <th>设备 ID</th>
-                    <th>虚拟 IPv4</th>
-                    <th>共享路由</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="membersTableBody">
-                  <tr><td colspan="5" class="empty-state">暂无网络成员，点击「+ 添加设备」加入</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">端口映射规则</h2>
-                <p class="card-subtitle">免网卡直连 TCP/UDP 端口转发规则，支持 Sunshine/Moonlight、SSH 与 RDP 预设</p>
-              </div>
-              <div class="btn-group">
-                <button type="button" class="btn btn-sm" id="btnAddSunshine">+ 添加 Sunshine 预设</button>
-                <button type="button" class="btn btn-sm" id="btnAddSsh">+ 添加 SSH 预设</button>
-                <button type="button" class="btn btn-sm" id="btnAddRdp">+ 添加 RDP 预设</button>
-                <button type="button" class="btn btn-sm" id="btnAddCustomRule">+ 自定义规则</button>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>启用</th>
-                    <th>规则名称</th>
-                    <th>协议</th>
-                    <th>源 → 目标设备</th>
-                    <th>本地监听</th>
-                    <th>目标地址</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="mappingsTableBody">
-                  <tr><td colspan="7" class="empty-state">暂无端口映射规则，可使用上方预设快速创建</td></tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">链路状态</h2>
-                <p class="card-subtitle">实时直连质量指标：路径、RTT、丢包、重传与 UDP FEC 恢复统计</p>
-              </div>
-              <button type="button" class="btn btn-sm" id="btnRefreshLinks">刷新链路</button>
-            </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>设备 ↔ 对端</th>
-                    <th>路径</th>
-                    <th>RTT</th>
-                    <th>丢包</th>
-                    <th>重传</th>
-                    <th>FEC 发送 / 恢复</th>
-                  </tr>
-                </thead>
-                <tbody id="networkLinksBody">
-                  <tr><td colspan="6" class="empty-state">暂无直连链路数据</td></tr>
-                </tbody>
-              </table>
-            </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>设备 ↔ 对端</th>
+                  <th>状态</th>
+                  <th>路径</th>
+                  <th>RTT</th>
+                  <th>丢包</th>
+                  <th>重传</th>
+                  <th>FEC 发送 / 恢复</th>
+                </tr>
+              </thead>
+              <tbody id="homeLinksBody">
+                <tr><td colspan="7" class="empty-state">暂无活跃直连链路</td></tr>
+              </tbody>
+            </table>
           </div>
         </section>
+      </section>
 
-        <!-- Page 4: 文件管理 -->
-        <section class="page-view" id="view-files" data-view="files">
-          <div class="zero-relay-banner">
-            <span>🔒 零中继直连加密传输（字节不经过控制中心）</span>
-            <div style="display:flex;align-items:center;gap:6px;">
-              <label for="localAgentOriginInput" style="font-weight:500;">本地 Agent：</label>
-              <input class="input mono" id="localAgentOriginInput" type="text" style="height:28px;width:210px;font-size:12px;" placeholder="http://127.0.0.1:18800" />
+      <!-- Page 2: 组网与映射 (#network) -->
+      <section class="page-view" id="view-network" data-view="network">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">全局组网策略</h2>
+              <p class="card-subtitle">支持免网卡端口转发、虚拟网卡组网与混合模式，严格禁止中继流量</p>
+            </div>
+            <button type="button" class="btn btn-primary" id="btnSaveNetwork">保存并下发</button>
+          </div>
+          <div class="control-bar">
+            <div class="field">
+              <label for="netMode">连接模式</label>
+              <select class="select" id="netMode">
+                <option value="port_forward">端口转发 (免网卡/免VPN)</option>
+                <option value="tun_mesh">虚拟网卡组网 (10.3.2.0/24)</option>
+                <option value="hybrid">混合模式</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="netCidr">虚拟网段</label>
+              <input class="input mono" id="netCidr" type="text" value="10.3.2.0/24" placeholder="10.3.2.0/24" />
+            </div>
+            <div class="field">
+              <label for="netTransport">传输方式</label>
+              <select class="select" id="netTransport">
+                <option value="ipv6_first">IPv6 优先</option>
+                <option value="ipv4_only">仅 IPv4</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="netFec">UDP FEC</label>
+              <select class="select" id="netFec">
+                <option value="4">k=4 (推荐)</option>
+                <option value="0">关闭</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="netFileProxy">应急文件代理（无客户端浏览器）</label>
+              <select class="select" id="netFileProxy">
+                <option value="false">关闭（仅本机直连）</option>
+                <option value="true">开启（仅限文件传输，支持 IDM）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>隧道中继</label>
+              <div class="locked-pill" aria-disabled="true" title="架构级安全约束：永远禁止中继">
+                <svg class="icon icon-xs" viewBox="0 0 24 24">
+                  <rect x="4" y="11" width="16" height="10" rx="2" />
+                  <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+                </svg>
+                <span>禁止中继 · 仅直连</span>
+              </div>
+            </div>
+          </div>
+          <div class="save-bar">
+            <span class="muted" id="networkDirtyHint">配置已同步 · allow_relay = false</span>
+            <span class="muted tabular" id="networkUpdatedAt"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">网络成员列表</h2>
+              <p class="card-subtitle">配置参与组网的设备虚拟 IPv4 与共享路由</p>
+            </div>
+            <button type="button" class="btn btn-sm" id="btnAddMember">+ 添加设备</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>成员名称</th>
+                  <th>设备 ID</th>
+                  <th>虚拟 IPv4</th>
+                  <th>共享路由</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="membersTableBody">
+                <tr><td colspan="5" class="empty-state">暂无网络成员，点击「+ 添加设备」加入</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">端口映射规则</h2>
+              <p class="card-subtitle">免网卡直连 TCP/UDP 端口转发规则，支持 Sunshine/Moonlight、SSH 与 RDP 预设</p>
+            </div>
+            <div class="btn-group">
+              <button type="button" class="btn btn-sm" id="btnAddSunshine">Sunshine 预设</button>
+              <button type="button" class="btn btn-sm" id="btnAddSsh">SSH 预设</button>
+              <button type="button" class="btn btn-sm" id="btnAddRdp">RDP 预设</button>
+              <button type="button" class="btn btn-sm" id="btnAddCustomRule">+ 自定义规则</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>启用</th>
+                  <th>规则名称</th>
+                  <th>协议</th>
+                  <th>源 → 目标设备</th>
+                  <th>本地监听</th>
+                  <th>目标地址</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="mappingsTableBody">
+                <tr><td colspan="7" class="empty-state">暂无端口映射规则，可使用上方预设快速创建</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">链路状态</h2>
+              <p class="card-subtitle">实时直连质量指标：状态、路径、RTT、丢包、重传与 UDP FEC 恢复统计</p>
+            </div>
+            <button type="button" class="btn btn-sm" id="btnRefreshLinks">刷新链路</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>设备 ↔ 对端</th>
+                  <th>状态</th>
+                  <th>路径</th>
+                  <th>RTT</th>
+                  <th>丢包</th>
+                  <th>重传</th>
+                  <th>FEC 发送 / 恢复</th>
+                </tr>
+              </thead>
+              <tbody id="networkLinksBody">
+                <tr><td colspan="7" class="empty-state">暂无直连链路数据</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Page 3: 文件传输 (#files) -->
+      <section class="page-view" id="view-files" data-view="files">
+        <div class="zero-relay-banner" id="fileChannelBanner">
+          <div class="banner-main">
+            <span class="channel-pill is-direct" id="fileChannelPill">本机直连 · 零中继</span>
+            <span class="banner-label" id="fileChannelDesc">
+              <svg class="icon icon-sm" viewBox="0 0 24 24">
+                <path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3Z" />
+                <path d="M9.5 12l1.8 1.8 3.7-3.8" />
+              </svg>
+              <span>零中继直连加密传输（字节不经过控制中心）</span>
+            </span>
+          </div>
+          <div class="banner-controls">
+            <div class="channel-switch" role="group" aria-label="通道模式">
+              <span class="channel-switch-label">通道模式</span>
+              <div class="seg-tabs seg-tabs-compact" id="fileChannelTabs">
+                <button type="button" class="seg-tab active" data-file-channel="auto">自动</button>
+                <button type="button" class="seg-tab" data-file-channel="direct">本机直连</button>
+                <button type="button" class="seg-tab" data-file-channel="proxy">应急代理</button>
+              </div>
+            </div>
+            <div class="agent-control" id="localAgentControl">
+              <label for="localAgentOriginInput">本地 Agent</label>
+              <input class="input mono" id="localAgentOriginInput" type="text" placeholder="http://127.0.0.1:18800" />
               <button type="button" class="btn btn-sm" id="btnSaveLocalAgent">应用</button>
             </div>
           </div>
+        </div>
 
-          <div class="card">
-            <div class="card-header">
-              <div class="btn-group">
-                <select class="select" id="fileDeviceSelect" style="min-width:200px;height:34px;">
-                  <option value="">选择目标设备...</option>
-                </select>
-                <div class="root-pills" id="fileRootsBar"></div>
-              </div>
-              <div class="btn-group">
-                <input type="file" id="fileUploadInput" hidden />
-                <button type="button" class="btn btn-primary btn-sm" id="btnFileUpload">上传文件</button>
-                <button type="button" class="btn btn-sm" id="btnFileMkdir">新建目录</button>
-                <button type="button" class="btn btn-sm" id="btnFileRefresh">刷新</button>
-              </div>
+        <!-- Live Upload / Transfer Queue on Files page -->
+        <section class="card" id="filesTransferCard" hidden>
+          <div class="card-head-row" style="margin-bottom:10px;">
+            <div class="card-head-left">
+              <h2 class="card-title">文件传输队列</h2>
+              <span class="count-pill tabular" id="filesTransferCount">空闲</span>
             </div>
-
-            <div class="breadcrumb-bar" id="fileBreadcrumbs">
-              <span class="muted">请先选择在线设备</span>
-            </div>
-
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>名称</th>
-                    <th>类型</th>
-                    <th>大小</th>
-                    <th>修改时间</th>
-                    <th>操作</th>
-                  </tr>
-                </thead>
-                <tbody id="filesTableBody">
-                  <tr><td colspan="5" class="empty-state">选择目标设备后加载远端文件列表</td></tr>
-                </tbody>
-              </table>
-            </div>
+            <button type="button" class="link-subtle" id="btnClearFinishedTransfers">清空已完成</button>
           </div>
+          <div class="queue-list" id="filesTransferQueue"></div>
         </section>
 
-        <!-- Page 5: 安装与升级 -->
-        <section class="page-view" id="view-install" data-view="install">
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">接入新设备</h2>
-                <p class="card-subtitle">选择平台获取一行安装命令或 Android 扫码绑定</p>
-              </div>
+        <div class="card">
+          <div class="card-header">
+            <div class="btn-group">
+              <select class="select" id="fileDeviceSelect" style="min-width:220px;height:36px;">
+                <option value="">选择目标设备...</option>
+              </select>
+              <button type="button" class="btn btn-sm" id="btnFileRefresh">
+                <svg class="icon icon-xs" viewBox="0 0 24 24">
+                  <path d="M20 12a8 8 0 1 1-2.3-5.6" />
+                  <path d="M20 4v4h-4" />
+                </svg>
+                <span>刷新</span>
+              </button>
             </div>
-
-            <div class="tabs" role="tablist">
-              <button type="button" class="tab-btn active" data-platform="windows" role="tab">Windows</button>
-              <button type="button" class="tab-btn" data-platform="linux" role="tab">Linux</button>
-              <button type="button" class="tab-btn" data-platform="android" role="tab">Android</button>
-            </div>
-
-            <div class="install-layout">
-              <div>
-                <div class="field" style="margin-bottom:8px;">
-                  <label id="installCmdLabel">Windows 一键安装命令（PowerShell）</label>
-                </div>
-                <pre class="cmd-box" id="installCmdBox">正在加载安装命令...</pre>
-                <div class="btn-group">
-                  <button type="button" class="btn btn-primary" id="btnCopyInstallCmd">复制命令</button>
-                  <button type="button" class="btn" id="btnReloadInstall">重新获取</button>
-                </div>
-                <p class="muted" id="installNote" style="margin-top:10px;">
-                  注意：一键安装命令与绑定二维码会携带你的 Master Token，请妥善保管，仅在受信任的设备上运行或扫码。
-                </p>
-              </div>
-
-              <div class="qr-card">
-                <div class="qr-box" id="androidQrContainer" aria-label="Android 绑定二维码"></div>
-                <div class="qr-caption">
-                  <strong>Android 绑定二维码</strong><br />
-                  <span>使用 P2P Remote 客户端扫码接入</span>
-                </div>
-              </div>
+            <div class="btn-group">
+              <input type="file" id="fileUploadInput" hidden />
+              <button type="button" class="btn btn-primary btn-sm" id="btnFileUpload">
+                <svg class="icon icon-xs" viewBox="0 0 24 24">
+                  <path d="M12 16V4m0 0l-4 4m4-4l4 4" />
+                  <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+                </svg>
+                <span>上传文件</span>
+              </button>
+              <button type="button" class="btn btn-sm" id="btnFileMkdir">
+                <svg class="icon icon-xs" viewBox="0 0 24 24">
+                  <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
+                  <path d="M12 11v4m-2-2h4" />
+                </svg>
+                <span>新建目录</span>
+              </button>
             </div>
           </div>
 
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">客户端版本与 SHA-256 校验</h2>
-                <p class="card-subtitle">来自控制中心 GET /api/v1/releases 的发布清单</p>
-              </div>
-              <button type="button" class="btn btn-sm" id="btnRefreshReleases">刷新版本</button>
+          <!-- Quick-access shortcut folders & drives -->
+          <div class="shortcuts-bar" id="fileShortcutsBar" aria-label="快捷目录与磁盘"></div>
+
+          <div class="breadcrumb-bar" id="fileBreadcrumbs">
+            <span class="muted">请先选择在线设备</span>
+          </div>
+
+          <div class="proxy-token-hint" id="fileProxyTokenHint" hidden>
+            <svg class="icon icon-xs" viewBox="0 0 24 24">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 8v4M12 16h.01" />
+            </svg>
+            <span>当前为应急文件代理模式：「复制直链」包含你的 Master Token（供 IDM 直接拉取），请勿外传链接。</span>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>名称</th>
+                  <th>类型</th>
+                  <th>大小</th>
+                  <th>修改时间</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="filesTableBody">
+                <tr><td colspan="5" class="empty-state">选择目标设备后加载远端文件列表</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Page 4: 安装配对 (#install) -->
+      <section class="page-view" id="view-install" data-view="install">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">接入新设备</h2>
+              <p class="card-subtitle">选择平台获取一键安装命令或 Android 扫码配对</p>
             </div>
-            <div class="table-wrap">
-              <table>
-                <thead>
-                  <tr>
-                    <th>平台 / 架构</th>
-                    <th>版本</th>
-                    <th>文件名</th>
-                    <th>大小</th>
-                    <th>SHA-256</th>
-                    <th>下载</th>
-                  </tr>
-                </thead>
-                <tbody id="releasesTableBody">
-                  <tr><td colspan="6" class="empty-state">暂无发布制品记录</td></tr>
-                </tbody>
-              </table>
+            <div class="seg-tabs" role="tablist">
+              <button type="button" class="seg-tab active" data-platform="windows" role="tab">Windows</button>
+              <button type="button" class="seg-tab" data-platform="linux" role="tab">Linux</button>
+              <button type="button" class="seg-tab" data-platform="android" role="tab">Android</button>
             </div>
           </div>
-        </section>
-      </main>
-    </div>
+
+          <div class="install-layout">
+            <div>
+              <div class="field" style="margin-bottom:8px;">
+                <label id="installCmdLabel">Windows 一键安装命令（PowerShell）</label>
+              </div>
+              <pre class="cmd-box" id="installCmdBox">正在加载安装命令...</pre>
+              <div class="btn-group">
+                <button type="button" class="btn btn-primary" id="btnCopyInstallCmd">复制命令</button>
+                <button type="button" class="btn" id="btnReloadInstall">重新获取</button>
+              </div>
+              <p class="muted" id="installNote" style="margin-top:12px;">
+                注意：一键安装命令与绑定二维码会携带你的 Master Token，请妥善保管，仅在受信任的设备上运行或扫码。
+              </p>
+            </div>
+
+            <div class="qr-card">
+              <div class="qr-box" id="androidQrContainer" aria-label="Android 绑定二维码"></div>
+              <div class="qr-caption">
+                <strong>Android 绑定二维码</strong><br />
+                <span>使用 P2P Remote 客户端扫码接入</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">客户端版本与 SHA-256 校验</h2>
+              <p class="card-subtitle">来自控制中心 GET /api/v1/releases 的发布清单</p>
+            </div>
+            <button type="button" class="btn btn-sm" id="btnRefreshReleases">刷新版本</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>平台 / 架构</th>
+                  <th>版本</th>
+                  <th>文件名</th>
+                  <th>大小</th>
+                  <th>SHA-256</th>
+                  <th>下载</th>
+                </tr>
+              </thead>
+              <tbody id="releasesTableBody">
+                <tr><td colspan="6" class="empty-state">暂无发布制品记录</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
   </div>
 
-  <!-- Master Token Gate Modal (single token, no username/password) -->
+  <!-- Master Token Gate Modal -->
   <div class="modal-overlay" id="tokenModal" role="dialog" aria-modal="true" aria-labelledby="tokenModalTitle">
     <div class="modal">
       <div class="modal-header">

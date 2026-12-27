@@ -267,6 +267,8 @@ export function buildNetworkPayload(draft = {}) {
     dense_large_step_window: denseWindow,
     // Strictly enforced: relay traffic is forbidden in p2p-remote.
     allow_relay: false,
+    // Opt-in emergency file-only proxy through controller for agentless browsers.
+    allow_file_proxy: Boolean(draft.allow_file_proxy),
     members,
     port_mappings: portMappings,
     updated_at_unix: updatedAt,
@@ -280,6 +282,21 @@ export function formatBytes(bytes) {
   const exp = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1);
   const value = n / 1024 ** exp;
   return exp === 0 ? `${Math.round(value)} B` : `${value.toFixed(value >= 100 ? 0 : 1)} ${units[exp]}`;
+}
+
+export function formatSpeed(bytesPerSec) {
+  const n = Number(bytesPerSec);
+  if (!Number.isFinite(n) || n <= 0) return "0 B/s";
+  if (n < 1024) return `${Math.round(n)} B/s`;
+  if (n < 1024 * 1024) {
+    const kb = n / 1024;
+    return `${kb.toFixed(kb >= 100 ? 0 : 1)} KB/s`;
+  }
+  const mb = n / (1024 * 1024);
+  if (mb < 1024) {
+    return `${mb.toFixed(mb >= 100 ? 0 : 1)} MB/s`;
+  }
+  return `${(mb / 1024).toFixed(2)} GB/s`;
 }
 
 export function formatRtt(rttMs) {
@@ -557,9 +574,22 @@ export class ConsoleApi {
   }
 
   // Local Agent zero-relay file proxy endpoints (data never transits controller)
-  fsRoots(deviceId) {
+  fsRoots(deviceId, options = {}) {
     const q = new URLSearchParams({ peer: deviceId });
-    return this.request(`/local-api/fs/roots?${q}`, {}, { base: this.localAgentOrigin, includeAuth: false });
+    return this.request(
+      `/local-api/fs/roots?${q}`,
+      options?.signal ? { signal: options.signal } : {},
+      { base: this.localAgentOrigin, includeAuth: false },
+    );
+  }
+
+  fsShortcuts(deviceId, options = {}) {
+    const q = new URLSearchParams({ peer: deviceId });
+    return this.request(
+      `/local-api/fs/shortcuts?${q}`,
+      options?.signal ? { signal: options.signal } : {},
+      { base: this.localAgentOrigin, includeAuth: false },
+    );
   }
 
   fsList(deviceId, path) {
@@ -627,8 +657,207 @@ export class ConsoleApi {
     );
   }
 
+  _uploadWithXhr(url, file, onProgress = null, { signal = null, authToken = "", networkErrorMsg = "网络中断", handleUnauthorized = false } = {}) {
+    const totalFallback = Number(file?.size) || 0;
+
+    return new Promise((resolve, reject) => {
+      if (typeof XMLHttpRequest === "undefined") {
+        reject(new ApiError("当前环境不支持 XMLHttpRequest 上传", 0));
+        return;
+      }
+
+      const xhr = new XMLHttpRequest();
+      const startedAt = Date.now();
+      let lastTime = startedAt;
+      let lastLoaded = 0;
+      let smoothedSpeed = 0;
+      let settled = false;
+
+      const finish = (fn, value) => {
+        if (settled) return;
+        settled = true;
+        if (signal) {
+          signal.removeEventListener("abort", onAbort);
+        }
+        fn(value);
+      };
+
+      const onAbort = () => {
+        xhr.abort();
+        const abortErr = new ApiError("上传已取消", 0);
+        abortErr.name = "AbortError";
+        finish(reject, abortErr);
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      xhr.open("POST", url, true);
+      xhr.setRequestHeader("Content-Type", "application/octet-stream");
+      if (authToken) {
+        xhr.setRequestHeader("Authorization", `Bearer ${authToken}`);
+      }
+
+      if (xhr.upload && typeof onProgress === "function") {
+        xhr.upload.onprogress = (evt) => {
+          const loaded = Number(evt.loaded) || 0;
+          const total = evt.lengthComputable && evt.total > 0 ? Number(evt.total) : totalFallback;
+          const now = Date.now();
+          const dt = (now - lastTime) / 1000;
+          if (dt >= 0.08) {
+            const instSpeed = Math.max(0, (loaded - lastLoaded) / dt);
+            smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.65 + instSpeed * 0.35 : instSpeed;
+            lastTime = now;
+            lastLoaded = loaded;
+          } else if (smoothedSpeed === 0 && now > startedAt) {
+            smoothedSpeed = loaded / Math.max(0.05, (now - startedAt) / 1000);
+          }
+          const pct = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+          onProgress({
+            loaded,
+            total,
+            percent: pct,
+            speedBytesPerSec: smoothedSpeed,
+          });
+        };
+      }
+
+      xhr.onload = () => {
+        if (xhr.status === 401 && handleUnauthorized) {
+          if (typeof this.onUnauthorized === "function") {
+            this.onUnauthorized();
+          }
+          finish(reject, new ApiError("Master Token 未授权或已失效", 401));
+          return;
+        }
+
+        const contentType = xhr.getResponseHeader("content-type") || "";
+        const rawText = xhr.responseText || "";
+        let payload = rawText;
+        if (contentType.includes("application/json")) {
+          try {
+            payload = JSON.parse(rawText);
+          } catch {
+            payload = null;
+          }
+        }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          if (typeof onProgress === "function") {
+            const total = totalFallback || Number(payload?.size ?? payload?.bytes_written) || 0;
+            const elapsed = Math.max(0.05, (Date.now() - startedAt) / 1000);
+            onProgress({
+              loaded: total,
+              total,
+              percent: 100,
+              speedBytesPerSec: smoothedSpeed || total / elapsed,
+            });
+          }
+          finish(resolve, payload);
+        } else {
+          const msg =
+            (payload && typeof payload === "object" && (payload.error || payload.message)) ||
+            (typeof payload === "string" && payload.trim()) ||
+            `上传失败 (HTTP ${xhr.status})`;
+          finish(reject, new ApiError(msg, xhr.status, payload));
+        }
+      };
+
+      xhr.onerror = () => {
+        finish(reject, new ApiError(networkErrorMsg, 0));
+      };
+
+      xhr.onabort = () => {
+        const abortErr = new ApiError("上传已取消", 0);
+        abortErr.name = "AbortError";
+        finish(reject, abortErr);
+      };
+
+      xhr.send(file);
+    });
+  }
+
+  uploadFileWithProgress(deviceId, path, file, onProgress = null, { signal = null } = {}) {
+    const q = new URLSearchParams({ peer: deviceId, path });
+    const url = `${this.localAgentOrigin}/local-api/fs/upload?${q}`;
+    return this._uploadWithXhr(url, file, onProgress, {
+      signal,
+      networkErrorMsg: "无法连接本地 Agent 或网络中断",
+      handleUnauthorized: false,
+    });
+  }
+
   fsDownloadUrl(deviceId, path) {
     const q = new URLSearchParams({ peer: deviceId, path });
     return `${this.localAgentOrigin}/local-api/fs/download?${q}`;
+  }
+
+  // Controller opt-in emergency file-only proxy endpoints (requires allow_file_proxy = true)
+  proxyFsRoots(deviceId) {
+    const q = new URLSearchParams({ device: deviceId });
+    return this.request(`/api/v1/proxy-fs/roots?${q}`, {}, { base: this.baseUrl, includeAuth: true });
+  }
+
+  proxyFsShortcuts(deviceId) {
+    const q = new URLSearchParams({ device: deviceId });
+    return this.request(`/api/v1/proxy-fs/shortcuts?${q}`, {}, { base: this.baseUrl, includeAuth: true });
+  }
+
+  proxyFsList(deviceId, path) {
+    const q = new URLSearchParams({ device: deviceId, path });
+    return this.request(`/api/v1/proxy-fs/list?${q}`, {}, { base: this.baseUrl, includeAuth: true });
+  }
+
+  proxyFsMkdir(deviceId, path) {
+    return this.request(
+      "/api/v1/proxy-fs/mkdir",
+      {
+        method: "POST",
+        body: JSON.stringify({ device: deviceId, path }),
+      },
+      { base: this.baseUrl, includeAuth: true },
+    );
+  }
+
+  proxyFsRename(deviceId, from, to) {
+    return this.request(
+      "/api/v1/proxy-fs/rename",
+      {
+        method: "POST",
+        body: JSON.stringify({ device: deviceId, from, to }),
+      },
+      { base: this.baseUrl, includeAuth: true },
+    );
+  }
+
+  proxyFsDelete(deviceId, path, recursive = false) {
+    return this.request(
+      "/api/v1/proxy-fs/delete",
+      {
+        method: "POST",
+        body: JSON.stringify({ device: deviceId, path, recursive }),
+      },
+      { base: this.baseUrl, includeAuth: true },
+    );
+  }
+
+  proxyFsUploadWithProgress(deviceId, path, file, onProgress = null, { signal = null } = {}) {
+    const q = new URLSearchParams({ device: deviceId, path });
+    const url = `${this.baseUrl}/api/v1/proxy-fs/upload?${q}`;
+    return this._uploadWithXhr(url, file, onProgress, {
+      signal,
+      authToken: this.token,
+      networkErrorMsg: "无法连接控制中心应急文件代理或网络中断",
+      handleUnauthorized: true,
+    });
+  }
+
+  proxyFsDownloadUrl(deviceId, path) {
+    const q = new URLSearchParams({ device: deviceId, path, token: this.token });
+    return `${this.baseUrl}/api/v1/proxy-fs/download?${q}`;
   }
 }

@@ -16,6 +16,7 @@ import {
   findActiveRoot,
   formatBytes,
   formatRtt,
+  formatSpeed,
   isRootActive,
   isSafeHttpUrl,
   joinRemotePath,
@@ -84,11 +85,20 @@ test("buildNetworkPayload strictly enforces allow_relay: false and defaults", ()
   assert.equal(payload.port_mappings.length, 7);
 });
 
-test("formatBytes and formatRtt format values accurately", () => {
+test("formatBytes, formatSpeed, and formatRtt format values accurately", () => {
   assert.equal(formatBytes(0), "0 B");
   assert.equal(formatBytes(512), "512 B");
   assert.equal(formatBytes(2048), "2.0 KB");
   assert.equal(formatBytes(5 * 1024 * 1024), "5.0 MB");
+
+  assert.equal(formatSpeed(0), "0 B/s");
+  assert.equal(formatSpeed(-10), "0 B/s");
+  assert.equal(formatSpeed(512), "512 B/s");
+  assert.equal(formatSpeed(1536), "1.5 KB/s");
+  assert.equal(formatSpeed(256 * 1024), "256 KB/s");
+  assert.equal(formatSpeed(38.4 * 1024 * 1024), "38.4 MB/s");
+  assert.equal(formatSpeed(150 * 1024 * 1024), "150 MB/s");
+  assert.equal(formatSpeed(1.25 * 1024 * 1024 * 1024), "1.25 GB/s");
 
   assert.equal(formatRtt(null), "—");
   assert.equal(formatRtt(-1), "—");
@@ -120,18 +130,46 @@ test("qr.js renders deterministic valid SVG for binding payloads", () => {
   assert.ok(svg.includes("<rect "));
 });
 
-test("index.html contains all 5 navigation views and zero hardcoded secrets or personal IPs", async () => {
+test("D1 top bar capsule nav, CSS tokens, zero-relay banners, and zero secrets", async () => {
   const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
-  for (const route of ["home", "devices", "network", "files", "install"]) {
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  for (const route of ["home", "network", "files", "install"]) {
     assert.ok(html.includes(`href="#${route}"`), `Missing nav link #${route}`);
     assert.ok(html.includes(`id="view-${route}"`), `Missing view container #view-${route}`);
   }
+  assert.ok(html.includes('class="seg-nav"'), "Missing capsule segmented navigation");
+  assert.ok(html.includes('id="deviceRailList"'), "Missing multi-host device rail");
+  assert.ok(html.includes('id="homeTransferQueue"'), "Missing home transfer queue");
+  assert.ok(html.includes('id="fileShortcutsBar"'), "Missing file shortcuts bar");
+  assert.equal(html.includes('class="sidebar"'), false, "Heavy dark sidebar should be removed");
+  assert.ok(app.includes('rawRoute === "devices" ? "home" : rawRoute'), "Missing #devices -> #home redirect");
+
+  // D1 Cloud Precision CSS tokens
+  assert.ok(css.includes("--canvas: #F5F6F8;"));
+  assert.ok(css.includes("--surface: #FFFFFF;"));
+  assert.ok(css.includes("--ink: #111318;"));
+  assert.ok(css.includes("--accent: #2563EB;"));
+  assert.ok(css.includes("--live: #16A34A;"));
+
   assert.ok(html.includes("仅直连 · 零中继"));
-  assert.ok(html.includes("禁止（仅直连）"));
+  assert.ok(html.includes("禁止中继 · 仅直连"));
   assert.ok(html.includes("零中继直连加密传输（字节不经过控制中心）"));
   assert.ok(html.includes("Master Token"));
   assert.equal(html.includes("命令中不包含硬编码凭据"), false);
   assert.ok(html.includes("FEC 发送 / 恢复"));
+
+  // Native IDM-ready download & no Blob URL trap
+  assert.equal(app.includes("URL.createObjectURL"), false, "app.js must not use Blob URL downloads");
+  assert.ok(app.includes("download=\"${escapeHtml(entry.name)}\""), "app.js must use native <a download>");
+  assert.ok(app.includes("data-fs-copy-link"), "app.js must provide copy direct link action");
+
+  // No emojis in D1 UI files
+  const emojiRe = /[\u{1F300}-\u{1FAFF}]/u;
+  assert.equal(emojiRe.test(html), false, "index.html must not contain emoji");
+  assert.equal(emojiRe.test(css), false, "styles.css must not contain emoji");
+  assert.equal(emojiRe.test(app), false, "app.js must not contain emoji");
 
   const forbidden = [
     /BEGIN[A-Z0-9 ]*PRIVATE KEY/,
@@ -146,6 +184,98 @@ test("index.html contains all 5 navigation views and zero hardcoded secrets or p
     for (const pat of forbidden) {
       assert.equal(pat.test(content), false, `Forbidden pattern ${pat} found in ${file}`);
     }
+  }
+});
+
+test("ConsoleApi fsShortcuts calls GET /local-api/fs/shortcuts?peer=... with includeAuth: false", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    return new Response(
+      JSON.stringify({ shortcuts: [{ label: "下载目录", path: "C:\\Users\\Demo\\Downloads", kind: "folder" }] }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+  try {
+    const api = new ConsoleApi({ baseUrl: "http://controller.example" });
+    api.localAgentOrigin = "http://127.0.0.1:18800";
+    api.setToken("secret-token");
+
+    const res = await api.fsShortcuts("win-host-01");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "http://127.0.0.1:18800/local-api/fs/shortcuts?peer=win-host-01");
+    assert.equal(new Headers(calls[0].init.headers).has("Authorization"), false);
+    assert.equal(res.shortcuts[0].label, "下载目录");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("ConsoleApi uploadFileWithProgress uses XMLHttpRequest octet-stream without Authorization", async () => {
+  const origXhr = globalThis.XMLHttpRequest;
+  let captured = null;
+
+  class MockXHR {
+    constructor() {
+      this.headers = {};
+      this.upload = {};
+      this.status = 200;
+      this.responseText = JSON.stringify({ ok: true, size: 100, sha256_verified: true });
+      captured = this;
+    }
+    open(method, url, isAsync) {
+      this.method = method;
+      this.url = url;
+      this.isAsync = isAsync;
+    }
+    setRequestHeader(k, v) {
+      this.headers[k] = v;
+    }
+    getResponseHeader(k) {
+      return k.toLowerCase() === "content-type" ? "application/json" : null;
+    }
+    send(body) {
+      this.body = body;
+      if (typeof this.upload.onprogress === "function") {
+        this.upload.onprogress({ lengthComputable: true, loaded: 50, total: 100 });
+      }
+      if (typeof this.onload === "function") {
+        this.onload();
+      }
+    }
+    abort() {
+      this.aborted = true;
+      if (typeof this.onabort === "function") this.onabort();
+    }
+  }
+
+  globalThis.XMLHttpRequest = MockXHR;
+  try {
+    const api = new ConsoleApi({ baseUrl: "http://controller.example" });
+    api.localAgentOrigin = "http://127.0.0.1:18800";
+    api.setToken("secret-token");
+
+    const file = new Blob([new Uint8Array(100)], { type: "application/octet-stream" });
+    const events = [];
+    const res = await api.uploadFileWithProgress(
+      "peer-x",
+      "/tmp/demo.bin",
+      file,
+      (p) => events.push(p),
+    );
+
+    assert.equal(captured.method, "POST");
+    assert.equal(captured.url, "http://127.0.0.1:18800/local-api/fs/upload?peer=peer-x&path=%2Ftmp%2Fdemo.bin");
+    assert.equal(captured.headers["Content-Type"], "application/octet-stream");
+    assert.equal(captured.headers["Authorization"], undefined);
+    assert.equal(captured.body, file);
+    assert.equal(res.sha256_verified, true);
+    assert.ok(events.some((e) => e.percent === 50));
+    assert.equal(events[events.length - 1].percent, 100);
+  } finally {
+    globalThis.XMLHttpRequest = origXhr;
   }
 });
 
@@ -399,4 +529,157 @@ test("verifyToken calls POST /api/v1/auth/verify with candidate Bearer token", a
   } finally {
     globalThis.fetch = origFetch;
   }
+});
+
+test("buildNetworkPayload defaults allow_file_proxy: false, preserves true, and always enforces allow_relay: false", () => {
+  const def = buildNetworkPayload({});
+  assert.equal(def.allow_file_proxy, false);
+  assert.equal(def.allow_relay, false);
+
+  const enabled = buildNetworkPayload({ allow_file_proxy: true, allow_relay: true });
+  assert.equal(enabled.allow_file_proxy, true);
+  assert.equal(enabled.allow_relay, false);
+
+  const disabled = buildNetworkPayload({ allow_file_proxy: false, allow_relay: true });
+  assert.equal(disabled.allow_file_proxy, false);
+  assert.equal(disabled.allow_relay, false);
+});
+
+test("ConsoleApi proxyFsDownloadUrl contains device, path, and token query params", () => {
+  const api = new ConsoleApi({ baseUrl: "https://ctrl.example.com/" });
+  api.setToken("master+tok=123");
+  const url = api.proxyFsDownloadUrl("win-host-01", "C:\\Users\\Alice\\demo file.zip");
+  assert.ok(url.startsWith("https://ctrl.example.com/api/v1/proxy-fs/download?"));
+  const parsed = new URL(url);
+  assert.equal(parsed.searchParams.get("device"), "win-host-01");
+  assert.equal(parsed.searchParams.get("path"), "C:\\Users\\Alice\\demo file.zip");
+  assert.equal(parsed.searchParams.get("token"), "master+tok=123");
+  assert.equal(url.includes("device="), true);
+  assert.equal(url.includes("path="), true);
+  assert.equal(url.includes("token="), true);
+});
+
+test("ConsoleApi proxyFs endpoints send Authorization Bearer header and target /api/v1/proxy-fs/*", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    const api = new ConsoleApi({ baseUrl: "http://controller.example" });
+    api.setToken("proxy-secret-token");
+
+    await api.proxyFsRoots("dev-01");
+    await api.proxyFsShortcuts("dev-01");
+    await api.proxyFsList("dev-01", "/srv/data");
+    await api.proxyFsMkdir("dev-01", "/srv/data/new");
+    await api.proxyFsRename("dev-01", "/srv/data/a", "/srv/data/b");
+    await api.proxyFsDelete("dev-01", "/srv/data/b", true);
+
+    assert.equal(calls.length, 6);
+    for (const c of calls) {
+      assert.ok(c.url.startsWith("http://controller.example/api/v1/proxy-fs/"), `Unexpected URL: ${c.url}`);
+      assert.equal(new Headers(c.init.headers).get("Authorization"), "Bearer proxy-secret-token");
+    }
+
+    assert.equal(calls[0].url, "http://controller.example/api/v1/proxy-fs/roots?device=dev-01");
+    assert.equal(calls[1].url, "http://controller.example/api/v1/proxy-fs/shortcuts?device=dev-01");
+    assert.equal(calls[2].url, "http://controller.example/api/v1/proxy-fs/list?device=dev-01&path=%2Fsrv%2Fdata");
+    assert.equal(calls[3].url, "http://controller.example/api/v1/proxy-fs/mkdir");
+    assert.deepEqual(JSON.parse(calls[3].init.body), { device: "dev-01", path: "/srv/data/new" });
+    assert.equal(calls[4].url, "http://controller.example/api/v1/proxy-fs/rename");
+    assert.deepEqual(JSON.parse(calls[4].init.body), { device: "dev-01", from: "/srv/data/a", to: "/srv/data/b" });
+    assert.equal(calls[5].url, "http://controller.example/api/v1/proxy-fs/delete");
+    assert.deepEqual(JSON.parse(calls[5].init.body), { device: "dev-01", path: "/srv/data/b", recursive: true });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("ConsoleApi proxyFsUploadWithProgress sends Authorization Bearer and octet-stream to /api/v1/proxy-fs/upload", async () => {
+  const origXhr = globalThis.XMLHttpRequest;
+  let captured = null;
+
+  class MockXHR {
+    constructor() {
+      this.headers = {};
+      this.upload = {};
+      this.status = 200;
+      this.responseText = JSON.stringify({ ok: true, size: 64, sha256_verified: true });
+      captured = this;
+    }
+    open(method, url, isAsync) {
+      this.method = method;
+      this.url = url;
+      this.isAsync = isAsync;
+    }
+    setRequestHeader(k, v) {
+      this.headers[k] = v;
+    }
+    getResponseHeader(k) {
+      return k.toLowerCase() === "content-type" ? "application/json" : null;
+    }
+    send(body) {
+      this.body = body;
+      if (typeof this.upload.onprogress === "function") {
+        this.upload.onprogress({ lengthComputable: true, loaded: 32, total: 64 });
+      }
+      if (typeof this.onload === "function") {
+        this.onload();
+      }
+    }
+    abort() {
+      this.aborted = true;
+      if (typeof this.onabort === "function") this.onabort();
+    }
+  }
+
+  globalThis.XMLHttpRequest = MockXHR;
+  try {
+    const api = new ConsoleApi({ baseUrl: "http://controller.example" });
+    api.setToken("proxy-master-tok");
+
+    const file = new Blob([new Uint8Array(64)], { type: "application/octet-stream" });
+    const events = [];
+    const res = await api.proxyFsUploadWithProgress(
+      "win-02",
+      "/tmp/upload.bin",
+      file,
+      (p) => events.push(p),
+    );
+
+    assert.equal(captured.method, "POST");
+    assert.equal(captured.url, "http://controller.example/api/v1/proxy-fs/upload?device=win-02&path=%2Ftmp%2Fupload.bin");
+    assert.equal(captured.headers["Content-Type"], "application/octet-stream");
+    assert.equal(captured.headers["Authorization"], "Bearer proxy-master-tok");
+    assert.equal(captured.body, file);
+    assert.equal(res.sha256_verified, true);
+    assert.ok(events.some((e) => e.percent === 50));
+    assert.equal(events[events.length - 1].percent, 100);
+  } finally {
+    globalThis.XMLHttpRequest = origXhr;
+  }
+});
+
+test("D1 dual-channel file proxy UI controls are present", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  assert.ok(html.includes('id="netFileProxy"'));
+  assert.ok(html.includes("应急文件代理（无客户端浏览器）"));
+  assert.ok(html.includes("关闭（仅本机直连）"));
+  assert.ok(html.includes("开启（仅限文件传输，支持 IDM）"));
+  assert.ok(html.includes('data-file-channel="auto"'));
+  assert.ok(html.includes('data-file-channel="direct"'));
+  assert.ok(html.includes('data-file-channel="proxy"'));
+  assert.ok(html.includes('id="fileChannelPill"'));
+  assert.ok(html.includes('id="fileProxyTokenHint"'));
+  assert.ok(app.includes("去「组网与映射」开启应急文件代理"));
+  assert.ok(app.includes("本机直连 · 零中继"));
+  assert.ok(app.includes("应急文件代理 · 经控制中心 · 支持 IDM"));
 });

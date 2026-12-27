@@ -1062,6 +1062,7 @@ name = "p2p-controller"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "clap",
  "futures-util",
  "hex",
@@ -1071,6 +1072,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 2.0.24",
  "tokio",
  "tokio-tungstenite",

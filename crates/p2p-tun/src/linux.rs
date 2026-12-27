@@ -72,7 +72,9 @@ impl LinuxTun {
             .unwrap_or(req.ifr_name.len());
         let actual_name = String::from_utf8_lossy(&req.ifr_name[..actual_len]).into_owned();
 
-        let inner = AsyncFd::new(file)?;
+        // SAFETY: `file` uniquely owns the opened `/dev/net/tun` descriptor and is
+        // not duplicated or closed externally while wrapped in `AsyncFd`.
+        let inner = unsafe { AsyncFd::register(file) }.map_err(|e| TunError::Io(e.into()))?;
         tracing::info!(iface = %actual_name, mtu = config.mtu, "opened Linux TUN device");
 
         Ok(Self {
@@ -101,7 +103,7 @@ impl LinuxTun {
     pub async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
         loop {
             let mut guard = self.inner.readable().await?;
-            match guard.try_io(|inner| (&*inner.get_ref()).read(buf)) {
+            match guard.try_io(|inner| inner.get_ref().read(buf)) {
                 Ok(result) => return result,
                 Err(_would_block) => continue,
             }
@@ -112,7 +114,7 @@ impl LinuxTun {
     pub async fn write_packet(&self, pkt: &[u8]) -> io::Result<()> {
         loop {
             let mut guard = self.inner.writable().await?;
-            match guard.try_io(|inner| (&*inner.get_ref()).write(pkt)) {
+            match guard.try_io(|inner| inner.get_ref().write(pkt)) {
                 Ok(Ok(_)) => return Ok(()),
                 Ok(Err(e)) => return Err(e),
                 Err(_would_block) => continue,

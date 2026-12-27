@@ -61,6 +61,9 @@ struct ActiveForwarder {
     task: JoinHandle<()>,
 }
 
+type GuestUdpClientState = Arc<RwLock<HashMap<u16, (Arc<UdpSocket>, Option<SocketAddr>)>>>;
+type HostUdpSockets = Arc<RwLock<HashMap<u16, (String, Arc<UdpSocket>)>>>;
+
 /// Coordinates N concurrent encrypted `TunnelSession`s (Many-to-One and Mesh),
 /// hot-reloadable port mappings, RPC stream serving, and optional TUN state.
 pub struct SessionManager {
@@ -69,10 +72,12 @@ pub struct SessionManager {
     power_executor: Arc<dyn PowerExecutor>,
     sessions: Arc<RwLock<HashMap<String, Arc<PeerSessionEntry>>>>,
     network_config: Arc<RwLock<NetworkConfig>>,
-    /// Map from `rule_idx` -> `PortMappingRule` for incoming host-side TCP streams.
+    /// Map from `rule_idx` -> `PortMappingRule` for incoming host-side TCP/UDP streams.
     host_rule_map: Arc<RwLock<HashMap<u16, PortMappingRule>>>,
     /// Active guest-side listener tasks keyed by `rule.id`.
     guest_forwarders: Arc<RwLock<HashMap<String, ActiveForwarder>>>,
+    /// Active guest-side UDP sockets & last local client address keyed by `channel_id`.
+    guest_udp_clients: GuestUdpClientState,
     tun_active: Arc<RwLock<bool>>,
     /// Optional outbound WS sender for signaling responses (`PunchAnswer` / `LinkReport`).
     ws_out_tx: Arc<RwLock<Option<mpsc::Sender<AgentToController>>>>,
@@ -98,6 +103,7 @@ impl SessionManager {
             network_config: Arc::new(RwLock::new(NetworkConfig::default())),
             host_rule_map: Arc::new(RwLock::new(HashMap::new())),
             guest_forwarders: Arc::new(RwLock::new(HashMap::new())),
+            guest_udp_clients: Arc::new(RwLock::new(HashMap::new())),
             tun_active: Arc::new(RwLock::new(false)),
             ws_out_tx: Arc::new(RwLock::new(None)),
         })
@@ -504,16 +510,18 @@ impl SessionManager {
     fn spawn_event_loop(
         &self,
         peer_device_id: String,
-        _session: Arc<TunnelSession>,
+        session: Arc<TunnelSession>,
         mut events_rx: mpsc::Receiver<IncomingStreamEvent>,
     ) -> JoinHandle<()> {
         let fs_policy = self.config.fs_policy();
         let power_policy = self.config.power_policy();
         let power_executor = Arc::clone(&self.power_executor);
         let host_rule_map = Arc::clone(&self.host_rule_map);
+        let guest_udp_clients = Arc::clone(&self.guest_udp_clients);
         let tun_active = Arc::clone(&self.tun_active);
 
         tokio::spawn(async move {
+            let host_udp_sockets: HostUdpSockets = Arc::new(RwLock::new(HashMap::new()));
             while let Some(ev) = events_rx.recv().await {
                 match ev {
                     IncomingStreamEvent::TcpOpen {
@@ -550,8 +558,72 @@ impl SessionManager {
                             if *tun_active.read().await {
                                 debug!(peer = %peer_device_id, len = data.len(), "Received TUN overlay packet");
                             }
+                        } else if let Some(rule) =
+                            host_rule_map.read().await.get(&channel_id).cloned()
+                        {
+                            if rule.proto == MappingProto::Udp {
+                                let target = rule.target_addr.clone();
+                                let sock_opt = {
+                                    let guard = host_udp_sockets.read().await;
+                                    guard
+                                        .get(&channel_id)
+                                        .filter(|(t, _)| t == &target)
+                                        .map(|(_, s)| Arc::clone(s))
+                                };
+                                let sock = match sock_opt {
+                                    Some(s) => Some(s),
+                                    None => {
+                                        let bind = if target.starts_with('[') {
+                                            "[::]:0"
+                                        } else {
+                                            "0.0.0.0:0"
+                                        };
+                                        match UdpSocket::bind(bind).await {
+                                            Ok(s) => {
+                                                let s = Arc::new(s);
+                                                host_udp_sockets.write().await.insert(
+                                                    channel_id,
+                                                    (target.clone(), Arc::clone(&s)),
+                                                );
+                                                let rx_sock = Arc::clone(&s);
+                                                let sess = Arc::clone(&session);
+                                                tokio::spawn(async move {
+                                                    let mut buf = vec![0u8; 65_535];
+                                                    while let Ok((n, _)) =
+                                                        rx_sock.recv_from(&mut buf).await
+                                                    {
+                                                        if sess
+                                                            .send_udp(channel_id, &buf[..n])
+                                                            .await
+                                                            .is_err()
+                                                        {
+                                                            break;
+                                                        }
+                                                    }
+                                                });
+                                                Some(s)
+                                            }
+                                            Err(e) => {
+                                                warn!(channel_id, error = %e, "Failed to bind host UDP forward socket");
+                                                None
+                                            }
+                                        }
+                                    }
+                                };
+                                if let Some(s) = sock {
+                                    if let Err(e) = s.send_to(&data, &target).await {
+                                        debug!(peer = %peer_device_id, channel_id, target = %target, error = %e, "Host UDP forward send failed");
+                                    }
+                                }
+                            }
+                        } else if let Some((sock, Some(client_addr))) =
+                            guest_udp_clients.read().await.get(&channel_id).cloned()
+                        {
+                            if let Err(e) = sock.send_to(&data, client_addr).await {
+                                debug!(peer = %peer_device_id, channel_id, client = %client_addr, error = %e, "Guest UDP reply send failed");
+                            }
                         } else {
-                            debug!(peer = %peer_device_id, channel_id, len = data.len(), "Received UDP datagram");
+                            debug!(peer = %peer_device_id, channel_id, len = data.len(), "Received UDP datagram with no matching rule/client");
                         }
                     }
                 }
@@ -584,6 +656,7 @@ impl SessionManager {
         for id in to_remove {
             if let Some(fwd) = active.remove(&id) {
                 fwd.task.abort();
+                self.guest_udp_clients.write().await.remove(&fwd.rule_idx);
                 info!(rule_id = %id, "Stopped guest port forwarder");
             }
         }
@@ -607,13 +680,21 @@ impl SessionManager {
                         warn!(rule_id = %rule_clone.id, listen = %rule_clone.listen_addr, error = %e, "Guest TCP forwarder failed");
                     }
                 }),
-                MappingProto::Udp => tokio::spawn(async move {
-                    if let Err(e) =
-                        run_guest_udp_listener(session, rule_idx, &rule_clone.listen_addr).await
-                    {
-                        warn!(rule_id = %rule_clone.id, listen = %rule_clone.listen_addr, error = %e, "Guest UDP forwarder failed");
-                    }
-                }),
+                MappingProto::Udp => {
+                    let udp_clients = Arc::clone(&self.guest_udp_clients);
+                    tokio::spawn(async move {
+                        if let Err(e) = run_guest_udp_listener(
+                            session,
+                            rule_idx,
+                            &rule_clone.listen_addr,
+                            udp_clients,
+                        )
+                        .await
+                        {
+                            warn!(rule_id = %rule_clone.id, listen = %rule_clone.listen_addr, error = %e, "Guest UDP forwarder failed");
+                        }
+                    })
+                }
             };
             info!(rule_id = %id, listen = %rule.listen_addr, target = %rule.target_addr, "Started guest port forwarder");
             active.insert(
@@ -714,11 +795,19 @@ async fn run_guest_udp_listener(
     session: Arc<TunnelSession>,
     channel_id: u16,
     listen_addr: &str,
+    udp_clients: GuestUdpClientState,
 ) -> std::io::Result<()> {
-    let socket = UdpSocket::bind(listen_addr).await?;
+    let socket = Arc::new(UdpSocket::bind(listen_addr).await?);
+    udp_clients
+        .write()
+        .await
+        .insert(channel_id, (Arc::clone(&socket), None));
     let mut buf = vec![0u8; 65_535];
     loop {
-        let (n, _) = socket.recv_from(&mut buf).await?;
+        let (n, src_addr) = socket.recv_from(&mut buf).await?;
+        if let Some(entry) = udp_clients.write().await.get_mut(&channel_id) {
+            entry.1 = Some(src_addr);
+        }
         if session.send_udp(channel_id, &buf[..n]).await.is_err() {
             break;
         }

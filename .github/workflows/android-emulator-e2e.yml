@@ -112,6 +112,48 @@ jobs:
             sleep 1
           done
 
+      - name: Write Android E2E runner script
+        run: |
+          cat > /tmp/run-android-e2e.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          gradle -p android :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
+          adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+          adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          nohup ./target/release/p2p-agent \
+            --controller "http://127.0.0.1:${CONTROLLER_PORT}" \
+            --token "${P2P_MASTER_TOKEN}" \
+            --device-id "ci-linux-host" \
+            --name "ci-linux-host" \
+            --role host \
+            --local-api "127.0.0.1:${HOST_LOCAL_API_PORT}" \
+            --power-dry-run \
+            --fs-root "${E2E_REMOTE_DIR}" \
+            --direct-role host \
+            --direct-bind "0.0.0.0:${HOST_DIRECT_PORT}" \
+            --psk "${P2P_TEST_PSK}" \
+            >"${E2E_LOG_DIR}/agent-host.log" 2>&1 &
+          AGENT_PID=$!
+          trap 'kill "${AGENT_PID}" 2>/dev/null || true' EXIT
+          sleep 1
+          if ! kill -0 "$AGENT_PID" 2>/dev/null; then
+            echo "p2p-agent exited prematurely" >&2
+            cat "${E2E_LOG_DIR}/agent-host.log" >&2 || true
+            exit 1
+          fi
+          adb shell am instrument -w \
+            -e peer_addr "10.0.2.2:${HOST_DIRECT_PORT}" \
+            -e psk_b64 "${P2P_TEST_PSK}" \
+            -e remote_dir "${E2E_REMOTE_DIR}" \
+            com.p2premote.app.test/androidx.test.runner.AndroidJUnitRunner \
+            | tee "${E2E_LOG_DIR}/am-instrument.log"
+          if grep -q "FAILURES!!!" "${E2E_LOG_DIR}/am-instrument.log" || ! grep -q "OK (" "${E2E_LOG_DIR}/am-instrument.log"; then
+            echo "Android instrumented test failed!" >&2
+            exit 1
+          fi
+          EOF
+          chmod +x /tmp/run-android-e2e.sh
+
       - name: Run instrumented E2E tests on Android emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -121,21 +163,7 @@ jobs:
           profile: pixel_6
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
-          script: |
-            set -eu
-            gradle -p android :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
-            adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-            adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-            nohup ./target/release/p2p-agent --controller "http://127.0.0.1:${CONTROLLER_PORT}" --token "${P2P_MASTER_TOKEN}" --device-id "ci-linux-host" --name "ci-linux-host" --role host --local-api "127.0.0.1:${HOST_LOCAL_API_PORT}" --power-dry-run --fs-root "${E2E_REMOTE_DIR}" --direct-role host --direct-bind "0.0.0.0:${HOST_DIRECT_PORT}" --psk "${P2P_TEST_PSK}" >"${E2E_LOG_DIR}/agent-host.log" 2>&1 &
-            AGENT_PID=$!
-            sleep 1
-            kill -0 "$AGENT_PID" 2>/dev/null || { echo "p2p-agent exited prematurely"; cat "${E2E_LOG_DIR}/agent-host.log" || true; exit 1; }
-            adb shell am instrument -w -e peer_addr "10.0.2.2:${HOST_DIRECT_PORT}" -e psk_b64 "${P2P_TEST_PSK}" -e remote_dir "${E2E_REMOTE_DIR}" com.p2premote.app.test/androidx.test.runner.AndroidJUnitRunner | tee "${E2E_LOG_DIR}/am-instrument.log"
-            kill "$AGENT_PID" 2>/dev/null || true
-            if grep -q "FAILURES!!!" "${E2E_LOG_DIR}/am-instrument.log" || ! grep -q "OK (" "${E2E_LOG_DIR}/am-instrument.log"; then
-              echo "Android instrumented test failed!" >&2
-              exit 1
-            fi
+          script: bash /tmp/run-android-e2e.sh
 
       - name: Stop background services
         if: always()

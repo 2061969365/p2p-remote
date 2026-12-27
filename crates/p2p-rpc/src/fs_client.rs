@@ -49,6 +49,12 @@ impl RpcClient {
             .recv_response()
             .await?
             .ok_or(RpcError::UnexpectedEof)?;
+        if resp.id != req.id {
+            return Err(RpcError::ResponseIdMismatch {
+                expected: req.id,
+                got: resp.id,
+            });
+        }
         if !resp.ok {
             return Err(RpcError::Remote(
                 resp.error.unwrap_or_else(|| "unknown error".to_string()),
@@ -164,10 +170,12 @@ impl RpcClient {
         let total_size = file.metadata().await?.len();
 
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+        let mut cur_buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+        let mut next_buf = vec![0u8; DEFAULT_CHUNK_SIZE];
         let mut offset = 0u64;
 
-        if total_size == 0 {
+        let mut cur_len = file.read(&mut cur_buf).await?;
+        if cur_len == 0 {
             let expected_sha = hex::encode(hasher.finalize());
             let resp = self
                 .call(RpcOp::WriteChunk {
@@ -197,16 +205,14 @@ impl RpcClient {
             }
         }
 
+        // 1-chunk lookahead ensures `sha256_final` is sent on the true final chunk even
+        // if the local file shrinks or grows while being read.
         loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            let chunk = &buf[..n];
-            hasher.update(chunk);
+            let next_len = file.read(&mut next_buf).await?;
             let is_first = offset == 0;
-            let next_offset = offset.saturating_add(n as u64);
-            let is_last = next_offset >= total_size;
+            let is_last = next_len == 0;
+            let chunk = &cur_buf[..cur_len];
+            hasher.update(chunk);
             let sha256_final = if is_last {
                 Some(hex::encode(hasher.clone().finalize()))
             } else {
@@ -219,7 +225,7 @@ impl RpcClient {
                     offset,
                     data_b64: BASE64.encode(chunk),
                     truncate: is_first,
-                    sha256_final: sha256_final.clone(),
+                    sha256_final,
                 })
                 .await?;
 
@@ -236,10 +242,16 @@ impl RpcClient {
                 _ => return Err(RpcError::UnexpectedResponse),
             }
 
-            offset = next_offset;
+            offset = offset.saturating_add(cur_len as u64);
             if let Some(cb) = on_progress.as_mut() {
-                cb(offset, total_size);
+                cb(offset, total_size.max(offset));
             }
+
+            if is_last {
+                break;
+            }
+            std::mem::swap(&mut cur_buf, &mut next_buf);
+            cur_len = next_len;
         }
 
         Ok(hex::encode(hasher.finalize()))

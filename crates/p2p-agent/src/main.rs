@@ -206,6 +206,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let api_state = LocalApiState {
         manager: Arc::clone(&manager),
         controller: controller_handle.clone(),
+        master_token: cfg.master_token.clone(),
     };
     let router = build_local_api_router(api_state);
 

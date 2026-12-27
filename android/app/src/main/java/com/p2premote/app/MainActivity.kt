@@ -136,9 +136,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
+import java.util.UUID
 
 // D1 · 晴空工坊 · Cloud Precision Palette
 private val D1Canvas = Color(0xFFF5F6F8)
@@ -263,6 +266,10 @@ private fun P2pRemoteApp(
     var sunshineReachable by remember { mutableStateOf<Boolean?>(null) }
     var isProbingSunshine by remember { mutableStateOf(false) }
     var autoStartKey by remember { mutableStateOf<String?>(null) }
+    var qrBindError by remember { mutableStateOf<String?>(null) }
+    var qrVerifyAttemptSeq by remember { mutableIntStateOf(0) }
+    var isVerifyingQr by remember { mutableStateOf(false) }
+    val networkWriteMutex = remember { Mutex() }
 
     val selfDeviceId = remember { bindStore.deviceId }
     val clipboard = LocalClipboardManager.current
@@ -284,6 +291,7 @@ private fun P2pRemoteApp(
             context.startService(
                 Intent(context, P2pVpnService::class.java).apply {
                     action = P2pVpnService.ACTION_START_VPN
+                    putExtra(P2pVpnService.EXTRA_ENABLE_FEC, enableFec)
                 }
             )
             bannerMessage = "已开启可选虚拟网卡 VPN 模式" to false
@@ -291,6 +299,33 @@ private fun P2pRemoteApp(
             enableVpnMode = false
             bindStore.enableVpnMode = false
             bannerMessage = "未授予 VPN 权限，保持默认免 VPN 模式" to true
+        }
+    }
+
+    val mutateAndSaveNetwork: suspend (
+        controllerUrlOverride: String?,
+        tokenOverride: String?,
+        transform: (NetworkConfig) -> NetworkConfig
+    ) -> Result<Pair<NetworkConfig, Int>> = { urlOpt, tokOpt, transform ->
+        val url = (urlOpt ?: controllerUrl).trim()
+        val tok = (tokOpt ?: masterToken).trim()
+        if (url.isBlank() || tok.isBlank()) {
+            Result.failure(IllegalStateException("尚未绑定控制中心"))
+        } else {
+            networkWriteMutex.withLock {
+                val freshRes = ControllerClient.fetchNetwork(url, tok)
+                val freshConfig = freshRes.getOrElse { return@withLock Result.failure(it) }.config
+                val nextConfig = transform(freshConfig).copy(allowRelay = false)
+                val saveRes = ControllerClient.saveNetwork(
+                    controllerUrl = url,
+                    token = tok,
+                    rawJson = nextConfig.toJson()
+                )
+                saveRes.map { pushed ->
+                    networkConfig = nextConfig
+                    nextConfig to pushed
+                }
+            }
         }
     }
 
@@ -303,18 +338,29 @@ private fun P2pRemoteApp(
         }
     }
 
-    val startTunnel: (String?, String?) -> Unit = { targetPeerOverride, targetDeviceOverride ->
+    val startTunnel: (String?, String?, Boolean?) -> Unit = { targetPeerOverride, targetDeviceOverride, fecOverride ->
+        val url = controllerUrl.trim()
+        val tok = masterToken.trim()
+        val isControllerMode = url.isNotBlank() && tok.isNotBlank()
         val resolvedDevice = targetDeviceOverride?.takeIf { it.isNotBlank() } ?: activeHostId
-        val resolvedPeer = targetPeerOverride?.takeIf { it.isNotBlank() } ?: peerAddr.trim()
+        // In controller-managed mode, pass empty peerAddr and pskB64 so native
+        // from_config_json enters controller-managed mode cleanly.
+        val resolvedPeer = if (isControllerMode) {
+            ""
+        } else {
+            targetPeerOverride?.takeIf { it.isNotBlank() } ?: peerAddr.trim()
+        }
+        val resolvedPsk = if (isControllerMode) "" else pskB64.trim()
+        val useFec = fecOverride ?: enableFec
         val cfg = P2pConfig(
-            pskB64 = pskB64.trim(),
+            pskB64 = resolvedPsk,
             peerAddr = resolvedPeer,
-            signalingUrl = controllerUrl.trim(),
+            signalingUrl = url,
             deviceId = selfDeviceId,
             peerDeviceId = resolvedDevice,
-            masterToken = masterToken.trim(),
+            masterToken = tok,
             forwards = P2pPresets.sunshineMoonlight().map { it.toForwardSpec() },
-            udpFecK = if (enableFec) 4 else 0,
+            udpFecK = if (useFec) 4 else 0,
             allowRelay = false,
             enableTun = enableVpnMode
         )
@@ -333,6 +379,7 @@ private fun P2pRemoteApp(
                 context.startService(
                     Intent(context, P2pVpnService::class.java).apply {
                         action = P2pVpnService.ACTION_START_VPN
+                        putExtra(P2pVpnService.EXTRA_ENABLE_FEC, useFec)
                     }
                 )
             } else {
@@ -354,6 +401,23 @@ private fun P2pRemoteApp(
                     val linkRes = ControllerClient.fetchLinks(url, tok)
                     val netRes = ControllerClient.fetchNetwork(url, tok)
 
+                    netRes.onSuccess { netJson ->
+                        networkConfig = netJson.config
+                        if (netJson.config.members.none { it.deviceId == selfDeviceId }) {
+                            val modelName = Build.MODEL?.takeIf { it.isNotBlank() } ?: selfDeviceId
+                            mutateAndSaveNetwork(url, tok) { fresh ->
+                                BindUriParser.ensureMemberRegistered(
+                                    config = fresh,
+                                    deviceId = selfDeviceId,
+                                    deviceName = modelName,
+                                    roleHint = "client"
+                                )
+                            }.onFailure { err ->
+                                bannerMessage = "自动注册本机到网络配置失败: ${err.message}" to true
+                            }
+                        }
+                    }
+
                     devRes.onSuccess { list ->
                         devices = list
                         val availableHosts = list.filterNot {
@@ -372,14 +436,13 @@ private fun P2pRemoteApp(
 
                         // Auto-start controller-managed P2P service (no manual PSK/peerAddr required).
                         val resolvedTarget = availableHosts.firstOrNull { it.deviceId == activeHostId }
-                        val key = "$url|${activeHostId}"
-                        if (autoStartKey != key && P2pForegroundService.activeHandle == 0L) {
+                        val key = "$url|$activeHostId"
+                        if (autoStartKey != key && !P2pForegroundService.isEngineActive()) {
                             autoStartKey = key
-                            startTunnel(resolvedTarget?.preferredPeerAddr, activeHostId)
+                            startTunnel(resolvedTarget?.preferredPeerAddr, activeHostId, null)
                         }
                     }
                     linkRes.onSuccess { links = it }
-                    netRes.onSuccess { networkConfig = it.config }
 
                     if (devRes.isFailure) {
                         bannerMessage = "同步设备失败: ${devRes.exceptionOrNull()?.message}" to true
@@ -401,17 +464,10 @@ private fun P2pRemoteApp(
             bannerMessage = "请先绑定控制中心后再切换应急文件代理" to true
         } else {
             scope.launch {
-                val updatedNet = networkConfig.copy(
-                    allowRelay = false,
-                    allowFileProxy = enabled
-                )
-                val res = ControllerClient.saveNetwork(
-                    controllerUrl = url,
-                    token = tok,
-                    rawJson = updatedNet.toJson()
-                )
-                res.onSuccess { pushed ->
-                    networkConfig = updatedNet
+                val res = mutateAndSaveNetwork(url, tok) { fresh ->
+                    fresh.copy(allowRelay = false, allowFileProxy = enabled)
+                }
+                res.onSuccess { (_, pushed) ->
                     val label = if (enabled) "已开启应急文件代理（零中继保持关闭）" else "已关闭应急文件代理"
                     bannerMessage = "$label (已推送至 $pushed 台设备)" to false
                     onSuccess()
@@ -425,6 +481,8 @@ private fun P2pRemoteApp(
     val applyBindPayload: (BindPayload) -> Unit = { payload ->
         scope.launch {
             isSyncing = true
+            isVerifyingQr = true
+            qrBindError = null
             bannerMessage = "正在校验控制中心绑定..." to false
             val verify = ControllerClient.verifyToken(payload.controllerUrl, payload.token)
             if (verify.getOrDefault(false)) {
@@ -433,6 +491,7 @@ private fun P2pRemoteApp(
                 masterToken = payload.token
                 isBoundVerified = true
                 autoStartKey = null
+                qrBindError = null
                 showQrScanner = false
                 showManualBindDialog = false
                 bannerMessage = "已绑定控制中心，正在自动建立直连隧道" to false
@@ -440,8 +499,11 @@ private fun P2pRemoteApp(
             } else {
                 isBoundVerified = false
                 val msg = verify.exceptionOrNull()?.message ?: "Token 无效或无法访问控制中心"
+                qrBindError = "绑定验证失败: $msg"
+                qrVerifyAttemptSeq += 1
                 bannerMessage = "绑定失败: $msg" to true
             }
+            isVerifyingQr = false
             isSyncing = false
         }
     }
@@ -471,28 +533,30 @@ private fun P2pRemoteApp(
 
     val launchMoonlightForHost: (DeviceItem) -> Unit = { host ->
         scope.launch {
-            val prevHost = activeHostId
             activeHostId = host.deviceId
             bindStore.activeHostId = host.deviceId
-            val updatedNet = BindUriParser.switchSunshineTarget(networkConfig, selfDeviceId, host.deviceId)
-            networkConfig = updatedNet
+            val isControllerMode = controllerUrl.isNotBlank() && masterToken.isNotBlank()
 
-            if (controllerUrl.isNotBlank() && masterToken.isNotBlank()) {
-                val saveRes = ControllerClient.saveNetwork(
-                    controllerUrl = controllerUrl,
-                    token = masterToken,
-                    rawJson = updatedNet.toJson()
-                )
-                saveRes.onSuccess { pushed ->
+            if (isControllerMode) {
+                val saveRes = mutateAndSaveNetwork(controllerUrl, masterToken) { fresh ->
+                    BindUriParser.switchSunshineTarget(fresh, selfDeviceId, host.deviceId)
+                }
+                saveRes.onSuccess { (_, pushed) ->
                     bannerMessage = "已将 Sunshine 目标切换至 ${host.name} (已推送至 $pushed 台设备)" to false
                 }.onFailure { err ->
+                    networkConfig = BindUriParser.switchSunshineTarget(networkConfig, selfDeviceId, host.deviceId)
                     bannerMessage = "已本地切换目标，推送失败: ${err.message}" to true
                 }
+            } else {
+                networkConfig = BindUriParser.switchSunshineTarget(networkConfig, selfDeviceId, host.deviceId)
             }
 
-            if (status.state != "connected" || P2pForegroundService.activeHandle == 0L || prevHost != host.deviceId) {
+            // Only start the engine if it isn't running (or in standalone direct mode).
+            // In controller-managed mode, PUT /api/v1/network updates port mappings without
+            // tearing down unrelated peer tunnels.
+            if (!P2pForegroundService.isEngineActive() || !isControllerMode) {
                 autoStartKey = "$controllerUrl|${host.deviceId}"
-                startTunnel(host.preferredPeerAddr, host.deviceId)
+                startTunnel(host.preferredPeerAddr, host.deviceId, null)
             }
 
             moonlightGuideHost = host
@@ -507,15 +571,27 @@ private fun P2pRemoteApp(
 
     LaunchedEffect(controllerUrl, masterToken) {
         if (controllerUrl.isNotBlank() && masterToken.isNotBlank()) {
+            var tick = 0
             while (true) {
-                P2pForegroundService.refreshStatus()
+                val latest = withContext(Dispatchers.IO) {
+                    P2pForegroundService.refreshStatus()
+                }
+                val peerConnected = activeHostId.isNotBlank() && latest.isPeerConnected(activeHostId)
+                val shouldProbe = peerConnected && (showHostDetailId != null || tick % 2 == 0)
+                if (shouldProbe) {
+                    probeSunshine()
+                } else if (!peerConnected) {
+                    sunshineReachable = false
+                }
+                tick += 1
                 delay(3_000L)
             }
         }
     }
 
-    LaunchedEffect(status.state, showHostDetailId) {
-        if (status.state == "connected") {
+    LaunchedEffect(status.links, showHostDetailId, activeHostId) {
+        val targetId = showHostDetailId ?: activeHostId
+        if (targetId.isNotBlank() && status.isPeerConnected(targetId)) {
             probeSunshine()
         } else {
             sunshineReachable = false
@@ -533,10 +609,17 @@ private fun P2pRemoteApp(
         QrScannerScreen(
             onBindScanned = { payload -> applyBindPayload(payload) },
             onManualInput = {
+                qrBindError = null
                 showQrScanner = false
                 showManualBindDialog = true
             },
-            onBack = { showQrScanner = false }
+            onBack = {
+                qrBindError = null
+                showQrScanner = false
+            },
+            isVerifying = isVerifyingQr,
+            externalError = qrBindError,
+            verifyAttemptSeq = qrVerifyAttemptSeq
         )
     } else {
         Scaffold(
@@ -628,7 +711,7 @@ private fun P2pRemoteApp(
                         },
                         onRetryDirect = {
                             autoStartKey = "$controllerUrl|${detailHost.deviceId}"
-                            startTunnel(detailHost.preferredPeerAddr, detailHost.deviceId)
+                            startTunnel(detailHost.preferredPeerAddr, detailHost.deviceId, null)
                             bannerMessage = "正在重试与 ${detailHost.name} 的直连打洞..." to false
                         },
                         onProbeSunshine = probeSunshine,
@@ -650,12 +733,17 @@ private fun P2pRemoteApp(
                             isBoundVerified = isBoundVerified,
                             isSyncing = isSyncing,
                             activeSunshineHostId = activeSunshineTargetId ?: activeHostId,
-                            onScanBind = { showQrScanner = true },
+                            onScanBind = {
+                                qrBindError = null
+                                showQrScanner = true
+                            },
                             onManualBind = { showManualBindDialog = true },
                             onPasteBind = { payload -> applyBindPayload(payload) },
                             onRefresh = {
                                 syncFromController()
-                                if (status.state == "connected") probeSunshine()
+                                if (activeHostId.isNotBlank() && status.isPeerConnected(activeHostId)) {
+                                    probeSunshine()
+                                }
                             },
                             onSelectHost = { host -> showHostDetailId = host.deviceId },
                             onError = { msg -> bannerMessage = msg to true }
@@ -707,10 +795,11 @@ private fun P2pRemoteApp(
                                     } else {
                                         enableVpnMode = true
                                         bindStore.enableVpnMode = true
-                                        if (status.state == "connected") {
+                                        if (status.isPeerConnected(activeHostId)) {
                                             context.startService(
                                                 Intent(context, P2pVpnService::class.java).apply {
                                                     action = P2pVpnService.ACTION_START_VPN
+                                                    putExtra(P2pVpnService.EXTRA_ENABLE_FEC, enableFec)
                                                 }
                                             )
                                         }
@@ -729,10 +818,23 @@ private fun P2pRemoteApp(
                             onToggleFec = { checked ->
                                 enableFec = checked
                                 bindStore.enableFec = checked
+                                if (P2pForegroundService.isEngineActive()) {
+                                    startTunnel(null, activeHostId, checked)
+                                } else if (enableVpnMode) {
+                                    context.startService(
+                                        Intent(context, P2pVpnService::class.java).apply {
+                                            action = P2pVpnService.ACTION_START_VPN
+                                            putExtra(P2pVpnService.EXTRA_ENABLE_FEC, checked)
+                                        }
+                                    )
+                                }
                             },
                             allowFileProxy = networkConfig.allowFileProxy,
                             onToggleFileProxy = { checked -> updateFileProxyEnabled(checked) {} },
-                            onScanBind = { showQrScanner = true },
+                            onScanBind = {
+                                qrBindError = null
+                                showQrScanner = true
+                            },
                             onManualBind = { showManualBindDialog = true },
                             onDisconnectBind = {
                                 stopTunnel()
@@ -748,12 +850,16 @@ private fun P2pRemoteApp(
                                 networkConfig = NetworkConfig()
                                 bannerMessage = "已解除控制中心绑定" to false
                             },
-                            onConnectTunnel = { startTunnel(null, activeHostId) },
+                            onConnectTunnel = { startTunnel(null, activeHostId, null) },
                             onStopTunnel = stopTunnel,
                             onRefreshMetrics = {
-                                P2pForegroundService.refreshStatus()
+                                scope.launch(Dispatchers.IO) {
+                                    P2pForegroundService.refreshStatus()
+                                }
                                 syncFromController()
-                                if (status.state == "connected") probeSunshine()
+                                if (activeHostId.isNotBlank() && status.isPeerConnected(activeHostId)) {
+                                    probeSunshine()
+                                }
                             }
                         )
                     }
@@ -765,7 +871,7 @@ private fun P2pRemoteApp(
     moonlightGuideHost?.let { target ->
         MoonlightAddressDialog(
             hostName = target.name.ifBlank { target.deviceId },
-            isDirectConnected = status.connectedPeers.contains(target.deviceId) || status.state == "connected",
+            isDirectConnected = status.isPeerConnected(target.deviceId),
             sunshineReachable = sunshineReachable,
             onCopyAddress = {
                 clipboard.setText(AnnotatedString("127.0.0.1"))
@@ -1317,8 +1423,7 @@ private fun HostDetailScreen(
     var showPortsDialog by remember { mutableStateOf(false) }
     var pendingPowerAction by remember { mutableStateOf<String?>(null) }
 
-    val isDirectConnected = status.connectedPeers.contains(host.deviceId) ||
-        (P2pForegroundService.activeHandle != 0L && status.state == "connected")
+    val isDirectConnected = status.isPeerConnected(host.deviceId)
     val pathLabel = when {
         link != null && link.isIpv6 -> "IPv6 直连"
         link != null -> "IPv4 直连"
@@ -1793,19 +1898,31 @@ private fun HostDetailScreen(
                     onClick = {
                         pendingPowerAction = null
                         scope.launch {
-                            val h = P2pForegroundService.activeHandle
-                            if (h == 0L) {
+                            if (!P2pForegroundService.isEngineActive()) {
                                 onPowerFeedback("尚未建立加密直连隧道，无法发送$label 指令", true)
+                            } else if (!status.isPeerConnected(host.deviceId)) {
+                                onPowerFeedback("当前未与「${host.name}」建立直连隧道，已拒绝发送$label 指令", true)
                             } else {
                                 val raw = withContext(Dispatchers.IO) {
-                                    P2pNative.nativePowerAction(h, action, 5, "ok")
+                                    P2pForegroundService.withActiveHandle { h ->
+                                        P2pNative.nativePowerActionPeer(h, host.deviceId, action, 5, "ok")
+                                    }
                                 }
-                                val parsed = runCatching { P2pJsonParser.parsePowerResult(raw) }.getOrNull()
-                                if (parsed != null) {
-                                    val dryNote = if (parsed.dryRun) " (dry_run 演练)" else ""
-                                    onPowerFeedback("$label 指令已回执$dryNote: ${parsed.executedCommand}", !parsed.accepted)
+                                if (raw == null) {
+                                    onPowerFeedback("直连隧道已断开，无法发送$label 指令", true)
                                 } else {
-                                    onPowerFeedback("$label 指令回执: $raw", false)
+                                    val parsed = runCatching { P2pJsonParser.parsePowerResult(raw) }.getOrNull()
+                                    if (parsed != null) {
+                                        if (parsed.accepted) {
+                                            val dryNote = if (parsed.dryRun) " (dry_run 演练)" else ""
+                                            onPowerFeedback("$label 指令已回执$dryNote: ${parsed.executedCommand}", false)
+                                        } else {
+                                            val reason = parsed.error ?: parsed.message.ifBlank { "code=${parsed.errorCode}" }
+                                            onPowerFeedback("$label 指令被拒绝: $reason", true)
+                                        }
+                                    } else {
+                                        onPowerFeedback("$label 指令回执: $raw", false)
+                                    }
                                 }
                             }
                         }
@@ -1887,10 +2004,7 @@ private fun TransferTab(
     val hostDisplayName = activeHost?.name?.ifBlank { activeHost.deviceId } ?: "默认主机"
 
     var channelMode by remember { mutableStateOf("auto") } // "auto" | "direct" | "proxy"
-    val isDirectConnected = activeHost != null && (
-        status.connectedPeers.contains(activeHost.deviceId) ||
-            (P2pForegroundService.activeHandle != 0L && status.state == "connected")
-    )
+    val isDirectConnected = activeHost != null && status.isPeerConnected(activeHost.deviceId)
     val hasController = controllerUrl.isNotBlank() && masterToken.isNotBlank()
     val activeChannel = when (channelMode) {
         "direct" -> "direct"
@@ -1981,23 +2095,30 @@ private fun TransferTab(
                 }
             }
         } else if (activeChannel == "direct") {
-            val h = P2pForegroundService.activeHandle
-            if (h == 0L) {
+            val hostId = activeHost?.deviceId.orEmpty()
+            if (hostId.isBlank() || !P2pForegroundService.isEngineActive()) {
                 browserMessage = "尚未建立直连隧道"
                 onNotify("尚未连接直连隧道", true)
             } else {
                 scope.launch {
                     browserMessage = "读取目录中..."
                     val raw = withContext(Dispatchers.IO) {
-                        P2pNative.nativeFsList(h, path)
+                        P2pForegroundService.withActiveHandle { h ->
+                            P2pNative.nativeFsListPeer(h, hostId, path)
+                        }
                     }
-                    runCatching {
-                        val list = P2pJsonParser.parseFileList(raw)
-                        entries = list.sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
-                        currentPath = path
-                        browserMessage = "共 ${list.size} 项"
-                    }.onFailure {
-                        browserMessage = "读取失败: $raw"
+                    if (raw == null) {
+                        browserMessage = "直连隧道已断开"
+                        onNotify("直连隧道已断开", true)
+                    } else {
+                        runCatching {
+                            val list = P2pJsonParser.parseFileList(raw)
+                            entries = list.sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
+                            currentPath = path
+                            browserMessage = "共 ${list.size} 项"
+                        }.onFailure {
+                            browserMessage = "读取失败: $raw"
+                        }
                     }
                 }
             }
@@ -2044,7 +2165,7 @@ private fun TransferTab(
                 onNotify("请先选择目标主机", true)
             } else {
                 scope.launch {
-                    val recId = "up-${System.currentTimeMillis()}"
+                    val recId = "up-${UUID.randomUUID()}"
                     val totalSize = queryFileSize(context, uri) ?: -1L
                     onAddTransfer(
                         TransferRecord(
@@ -2097,12 +2218,11 @@ private fun TransferTab(
                 }
             }
         } else if (activeChannel == "direct") {
-            val h = P2pForegroundService.activeHandle
-            if (h == 0L) {
+            if (hostId.isBlank() || !P2pForegroundService.isEngineActive()) {
                 onNotify("尚未连接直连隧道，无法上传", true)
             } else {
                 scope.launch {
-                    val recId = "up-${System.currentTimeMillis()}"
+                    val recId = "up-${UUID.randomUUID()}"
                     onAddTransfer(
                         TransferRecord(
                             id = recId,
@@ -2114,13 +2234,15 @@ private fun TransferTab(
                             detail = currentPath
                         )
                     )
-                    val cacheFile = File(context.cacheDir, "p2p_up_$fileName")
+                    val cacheFile = File(context.cacheDir, "p2p_up_${UUID.randomUUID()}_$fileName")
                     val result = withContext(Dispatchers.IO) {
                         runCatching {
                             context.contentResolver.openInputStream(uri)?.use { input ->
                                 cacheFile.outputStream().use { output -> input.copyTo(output) }
                             } ?: error("无法读取所选文件")
-                            val raw = P2pNative.nativeFsUpload(h, cacheFile.absolutePath, remotePath)
+                            val raw = P2pForegroundService.withActiveHandle { h ->
+                                P2pNative.nativeFsUploadPeer(h, hostId, cacheFile.absolutePath, remotePath)
+                            } ?: error("直连隧道已断开")
                             P2pJsonParser.parseTransfer(raw)
                         }.also {
                             runCatching { cacheFile.delete() }
@@ -2131,8 +2253,9 @@ private fun TransferTab(
                             onUpdateTransfer(recId, "已完成", "SHA256 ${tr.sha256.take(10)}…", 100, "")
                             onNotify("已上传 $fileName 至 $hostDisplayName", false)
                         } else {
-                            onUpdateTransfer(recId, "失败", "code=${tr.errorCode}", null, "")
-                            onNotify("上传失败 (code=${tr.errorCode})", true)
+                            val errText = tr.error ?: "code=${tr.errorCode}"
+                            onUpdateTransfer(recId, "失败", errText, null, "")
+                            onNotify("上传失败 ($errText)", true)
                         }
                     }.onFailure { err ->
                         onUpdateTransfer(recId, "失败", err.message ?: "未知错误", null, "")
@@ -2154,7 +2277,7 @@ private fun TransferTab(
                 onNotify("请先选择目标主机", true)
             } else {
                 scope.launch {
-                    val recId = "dl-${System.currentTimeMillis()}"
+                    val recId = "dl-${UUID.randomUUID()}"
                     onAddTransfer(
                         TransferRecord(
                             id = recId,
@@ -2168,7 +2291,7 @@ private fun TransferTab(
                             speedText = ""
                         )
                     )
-                    val tempFile = File(context.cacheDir, "p2p_proxy_dl_${System.currentTimeMillis()}_$fileName")
+                    val tempFile = File(context.cacheDir, "p2p_proxy_dl_${UUID.randomUUID()}_$fileName")
                     val res = withContext(Dispatchers.IO) {
                         runCatching {
                             val bytes = ControllerClient.proxyFsDownloadToFile(
@@ -2206,12 +2329,11 @@ private fun TransferTab(
                 }
             }
         } else if (activeChannel == "direct") {
-            val h = P2pForegroundService.activeHandle
-            if (h == 0L) {
+            if (hostId.isBlank() || !P2pForegroundService.isEngineActive()) {
                 onNotify("尚未连接直连隧道，无法拉取", true)
             } else {
                 scope.launch {
-                    val recId = "dl-${System.currentTimeMillis()}"
+                    val recId = "dl-${UUID.randomUUID()}"
                     onAddTransfer(
                         TransferRecord(
                             id = recId,
@@ -2230,7 +2352,9 @@ private fun TransferTab(
                     val localFile = File(outDir, fileName)
                     val res = withContext(Dispatchers.IO) {
                         runCatching {
-                            val raw = P2pNative.nativeFsDownload(h, remotePath, localFile.absolutePath)
+                            val raw = P2pForegroundService.withActiveHandle { h ->
+                                P2pNative.nativeFsDownloadPeer(h, hostId, remotePath, localFile.absolutePath)
+                            } ?: error("直连隧道已断开")
                             P2pJsonParser.parseTransfer(raw)
                         }
                     }
@@ -2239,8 +2363,9 @@ private fun TransferTab(
                             onUpdateTransfer(recId, "已完成", "SHA256 ${tr.sha256.take(10)}…", 100, "")
                             onNotify("已拉取 $fileName 至 Downloads/P2PRemote", false)
                         } else {
-                            onUpdateTransfer(recId, "失败", "code=${tr.errorCode}", null, "")
-                            onNotify("拉取失败 (code=${tr.errorCode})", true)
+                            val errText = tr.error ?: "code=${tr.errorCode}"
+                            onUpdateTransfer(recId, "失败", errText, null, "")
+                            onNotify("拉取失败 ($errText)", true)
                         }
                     }.onFailure { err ->
                         onUpdateTransfer(recId, "失败", err.message ?: "未知错误", null, "")

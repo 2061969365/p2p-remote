@@ -142,7 +142,7 @@ pub async fn get_overview(
     let mut online_devices = 0usize;
     for dev in &devices {
         if state
-            .is_device_online(&dev.device_id, dev.last_seen_unix)
+            .is_device_online(&dev.device_id, dev.online, dev.last_seen_unix)
             .await
         {
             online_devices += 1;
@@ -152,7 +152,7 @@ pub async fn get_overview(
     let links = state.list_links().await;
     let active_links: Vec<_> = links
         .iter()
-        .filter(|l| l.state.eq_ignore_ascii_case("connected") || l.rtt_ms > 0.0)
+        .filter(|l| l.state.eq_ignore_ascii_case("connected"))
         .collect();
     let active_direct_links = active_links.len();
 
@@ -208,7 +208,7 @@ pub async fn list_devices(
 
     for dev in &mut devices {
         dev.online = state
-            .is_device_online(&dev.device_id, dev.last_seen_unix)
+            .is_device_online(&dev.device_id, dev.online, dev.last_seen_unix)
             .await;
     }
 
@@ -254,10 +254,7 @@ pub async fn get_network(
         return unauthorized();
     }
 
-    match state.store.get_network_config() {
-        Ok(cfg) => Json(cfg).into_response(),
-        Err(err) => internal_error(err.to_string()),
-    }
+    Json(state.cached_network_config().await).into_response()
 }
 
 /// `PUT /api/v1/network`
@@ -294,6 +291,7 @@ pub async fn put_network(
         return internal_error(err.to_string());
     }
 
+    state.set_cached_network_config(config.clone()).await;
     let pushed_to = state.broadcast_config(&config).await;
     Json(NetworkUpdateResponse { config, pushed_to }).into_response()
 }
@@ -312,6 +310,20 @@ pub async fn list_links(
     Json(links).into_response()
 }
 
+fn has_forbidden_install_char(value: &str) -> bool {
+    value
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}'))
+}
+
+fn escape_posix_single_quoted(value: &str) -> String {
+    value.replace('\'', "'\\''")
+}
+
+fn escape_ps_single_quoted(value: &str) -> String {
+    value.replace('\'', "''")
+}
+
 /// `GET /api/v1/install/:platform` (`windows`, `linux`, `android`)
 pub async fn get_install_payload(
     State(state): State<AppState>,
@@ -325,6 +337,18 @@ pub async fn get_install_payload(
 
     let controller_url = state.public_url.clone();
     let token = state.master_token.as_str();
+    if has_forbidden_install_char(&controller_url) || has_forbidden_install_char(token) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "invalid_install_parameter",
+                "message": "controller_url and token must not contain control characters or Unicode quotes",
+            })),
+        )
+            .into_response();
+    }
+
     let bind_uri = format!(
         "p2p-remote://bind?controller={}&token={}",
         percent_encode_query(&controller_url),
@@ -333,8 +357,11 @@ pub async fn get_install_payload(
 
     match platform.to_ascii_lowercase().as_str() {
         "windows" => {
+            let ps_ctrl = escape_ps_single_quoted(&controller_url);
+            let ps_tok = escape_ps_single_quoted(token);
+            let ps_script_url = escape_ps_single_quoted(&format!("{controller_url}/install/windows.ps1"));
             let command = format!(
-                "$env:P2P_CONTROLLER='{controller_url}'; $env:P2P_TOKEN='{token}'; irm '{controller_url}/install/windows.ps1' | iex"
+                "$env:P2P_CONTROLLER='{ps_ctrl}'; $env:P2P_TOKEN='{ps_tok}'; irm '{ps_script_url}' | iex"
             );
             Json(json!({
                 "platform": "windows",
@@ -347,8 +374,11 @@ pub async fn get_install_payload(
             .into_response()
         }
         "linux" => {
+            let sh_ctrl = escape_posix_single_quoted(&controller_url);
+            let sh_tok = escape_posix_single_quoted(token);
+            let sh_script_url = escape_posix_single_quoted(&format!("{controller_url}/install/linux.sh"));
             let command = format!(
-                "curl -fsSL '{controller_url}/install/linux.sh' | sh -s -- --controller '{controller_url}' --token '{token}'"
+                "curl -fsSL '{sh_script_url}' | bash -s -- --controller '{sh_ctrl}' --token '{sh_tok}'"
             );
             Json(json!({
                 "platform": "linux",
@@ -508,3 +538,18 @@ const FALLBACK_HTML: &str = r#"<!doctype html>
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_escaping_and_validation() {
+        assert!(!has_forbidden_install_char("https://a.example/tok'1"));
+        assert!(has_forbidden_install_char("https://a.example\nrm -rf /"));
+        assert!(has_forbidden_install_char("tok\0bad"));
+        assert!(has_forbidden_install_char("tok\u{2019}bad"));
+        assert_eq!(escape_posix_single_quoted("a'b'c"), "a'\\''b'\\''c");
+        assert_eq!(escape_ps_single_quoted("a'b'c"), "a''b''c");
+    }
+}

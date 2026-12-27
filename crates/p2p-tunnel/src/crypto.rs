@@ -1,5 +1,5 @@
 //! Ephemeral X25519 + PSK mutual HMAC-SHA256 handshake, HKDF-SHA256 key
-//! derivation, ChaCha20-Poly1305 AEAD framing, and 64-packet anti-replay window.
+//! derivation, ChaCha20-Poly1305 AEAD framing, and 512-packet anti-replay window.
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine;
@@ -37,7 +37,8 @@ pub const HANDSHAKE_PACKET_LEN: usize = 4 + 1 + 4 + 32 + 16 + 32;
 const HANDSHAKE_BODY_LEN: usize = 4 + 1 + 4 + 32 + 16;
 const NONCE_LEN: usize = 16;
 const HMAC_LEN: usize = 32;
-const REPLAY_WINDOW_SIZE: u64 = 64;
+const REPLAY_WINDOW_WORDS: usize = 8;
+const REPLAY_WINDOW_SIZE: u64 = (REPLAY_WINDOW_WORDS as u64) * 64; // 512 packets
 
 const INFO_I2R_PREFIX: &[u8] = b"p2p-remote-v1-i2r";
 const INFO_R2I_PREFIX: &[u8] = b"p2p-remote-v1-r2i";
@@ -99,14 +100,50 @@ pub fn is_data_packet(data: &[u8]) -> bool {
     data.len() >= DATA_HEADER_LEN + AEAD_TAG_LEN && data[..4] == DATA_MAGIC
 }
 
-/// Sliding 64-packet anti-replay bitmap window.
+/// Sliding 512-packet anti-replay bitmap window (`[u64; 8]`).
 #[derive(Debug, Clone, Default)]
 struct ReplayWindow {
     highest: u64,
-    bitmap: u64,
+    bitmap: [u64; REPLAY_WINDOW_WORDS],
 }
 
 impl ReplayWindow {
+    fn is_set(&self, diff: u64) -> bool {
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        (self.bitmap[word] & (1u64 << bit)) != 0
+    }
+
+    fn set_bit(&mut self, diff: u64) {
+        let word = (diff / 64) as usize;
+        let bit = diff % 64;
+        self.bitmap[word] |= 1u64 << bit;
+    }
+
+    fn shift_left(&mut self, shift: u64) {
+        if shift >= REPLAY_WINDOW_SIZE {
+            self.bitmap = [0u64; REPLAY_WINDOW_WORDS];
+            return;
+        }
+        let word_shift = (shift / 64) as usize;
+        let bit_shift = (shift % 64) as u32;
+        for i in (0..REPLAY_WINDOW_WORDS).rev() {
+            if i < word_shift {
+                self.bitmap[i] = 0;
+            } else if bit_shift == 0 {
+                self.bitmap[i] = self.bitmap[i - word_shift];
+            } else {
+                let lo = self.bitmap[i - word_shift] << bit_shift;
+                let hi = if i > word_shift {
+                    self.bitmap[i - word_shift - 1] >> (64 - bit_shift)
+                } else {
+                    0
+                };
+                self.bitmap[i] = lo | hi;
+            }
+        }
+    }
+
     fn check(&self, seq: u64) -> bool {
         if seq == 0 {
             return false;
@@ -118,7 +155,7 @@ impl ReplayWindow {
         if diff >= REPLAY_WINDOW_SIZE {
             return false;
         }
-        (self.bitmap & (1u64 << diff)) == 0
+        !self.is_set(diff)
     }
 
     fn accept(&mut self, seq: u64) {
@@ -127,16 +164,13 @@ impl ReplayWindow {
         }
         if seq > self.highest {
             let shift = seq - self.highest;
-            if shift >= REPLAY_WINDOW_SIZE {
-                self.bitmap = 1;
-            } else {
-                self.bitmap = (self.bitmap << shift) | 1;
-            }
+            self.shift_left(shift);
+            self.bitmap[0] |= 1;
             self.highest = seq;
         } else {
             let diff = self.highest - seq;
             if diff < REPLAY_WINDOW_SIZE {
-                self.bitmap |= 1u64 << diff;
+                self.set_bit(diff);
             }
         }
     }
@@ -446,5 +480,53 @@ impl HandshakeState {
 
         // Initiator transmits on i2r and receives on r2i.
         Ok(SessionCipher::new(key_i2r, key_r2i, self.session_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_window_512_reordering_and_bounds() {
+        let mut w = ReplayWindow::default();
+        assert!(!w.check(0));
+
+        // Jump to seq 600.
+        assert!(w.check(600));
+        w.accept(600);
+        assert!(!w.check(600));
+
+        // Within 512-packet window: diff = 511 (seq = 89) accepted; diff = 512 (seq = 88) rejected.
+        assert!(!w.check(88));
+        assert!(w.check(89));
+        w.accept(89);
+        assert!(!w.check(89));
+
+        // Cross-word boundaries inside [89, 600].
+        for seq in [599, 537, 536, 535, 472, 344, 216, 152, 90] {
+            assert!(w.check(seq), "expected seq {seq} to be accepted");
+            w.accept(seq);
+            assert!(!w.check(seq), "expected duplicate seq {seq} to be rejected");
+        }
+
+        // Advance by 65 (word_shift=1, bit_shift=1) and confirm shifted bits remain rejected.
+        assert!(w.check(665));
+        w.accept(665);
+        assert!(!w.check(600));
+        assert!(!w.check(536));
+        assert!(!w.check(153)); // diff = 512
+        assert!(w.check(154)); // diff = 511
+        assert!(!w.check(152)); // previously accepted & now outside window
+
+        // Exact shift = 64.
+        w.accept(729);
+        assert!(!w.check(665));
+        assert!(w.check(728));
+
+        // Jump >= 512 clears old window.
+        w.accept(2000);
+        assert!(!w.check(1488)); // diff = 512
+        assert!(w.check(1489)); // diff = 511
     }
 }

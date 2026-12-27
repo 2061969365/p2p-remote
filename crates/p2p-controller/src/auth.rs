@@ -52,13 +52,9 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 pub fn extract_token(headers: &HeaderMap, query_token: Option<&str>) -> Option<String> {
     if let Some(auth) = headers.get(header::AUTHORIZATION) {
         if let Ok(value) = auth.to_str() {
-            let trimmed = value.trim();
-            if let Some(rest) = trimmed
-                .strip_prefix("Bearer ")
-                .or_else(|| trimmed.strip_prefix("bearer "))
-            {
-                let token = rest.trim();
-                if !token.is_empty() {
+            let mut parts = value.split_whitespace();
+            if let (Some(scheme), Some(token), None) = (parts.next(), parts.next(), parts.next()) {
+                if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
                     return Some(token.to_string());
                 }
             }
@@ -109,5 +105,18 @@ mod tests {
         assert!(tok.verify("0123456789abcdef0123456789abcdef"));
         assert!(!tok.verify("0123456789abcdef0123456789abcdee"));
         assert!(!tok.verify("short"));
+    }
+
+    #[test]
+    fn extract_token_case_insensitive_bearer() {
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "BEARER   my-tok".parse().unwrap());
+        assert_eq!(extract_token(&h, None).as_deref(), Some("my-tok"));
+
+        h.insert(header::AUTHORIZATION, "BeArEr abc".parse().unwrap());
+        assert_eq!(extract_token(&h, None).as_deref(), Some("abc"));
+
+        h.insert(header::AUTHORIZATION, "Bearer a b".parse().unwrap());
+        assert_eq!(extract_token(&h, None), None);
     }
 }

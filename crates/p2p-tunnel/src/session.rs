@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Error, ErrorKind, Result as IoResult};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,8 @@ use crate::transport::TunnelTransport;
 const HANDSHAKE_RETRY_INTERVAL: Duration = Duration::from_millis(150);
 const STREAM_RECV_CHANNEL_CAP: usize = 256;
 const MAX_REORDER_CHUNKS: usize = 1024;
-const EVENT_CHANNEL_CAP: usize = 256;
+const EVENT_CHANNEL_CAP: usize = 512;
+const TCP_EVENT_RESERVE: usize = 64;
 const CMD_CHANNEL_CAP: usize = 512;
 const UDP_FEC_MAX_GROUPS: usize = 32;
 const UDP_FEC_MAX_SEEN: usize = 1024;
@@ -363,6 +365,17 @@ impl TunnelTcpStream {
     }
 }
 
+impl Drop for TunnelTcpStream {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.closed = true;
+            let _ = self.cmd_tx.try_send(SessionCmd::StreamAbort {
+                stream_id: self.stream_id,
+            });
+        }
+    }
+}
+
 enum SessionCmd {
     OpenTcp {
         rule_idx: u16,
@@ -374,6 +387,9 @@ enum SessionCmd {
         queued: oneshot::Sender<IoResult<()>>,
     },
     StreamFin {
+        stream_id: u32,
+    },
+    StreamAbort {
         stream_id: u32,
     },
     SendUdp {
@@ -504,6 +520,7 @@ impl StreamState {
 pub struct TunnelSession {
     cmd_tx: mpsc::Sender<SessionCmd>,
     stats: Arc<RwLock<TunnelStats>>,
+    closed: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -613,6 +630,7 @@ impl TunnelSession {
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAP);
         let rtt = RttEstimator::new(&config);
+        let closed = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(RwLock::new(TunnelStats {
             established: true,
             current_rto_ms: Some(rtt.rto_ms),
@@ -625,9 +643,11 @@ impl TunnelSession {
             config,
             rtt,
             stats: stats.clone(),
+            closed: closed.clone(),
             cmd_tx: cmd_tx.clone(),
             cmd_rx,
             event_tx,
+            pending_tcp_events: VecDeque::new(),
             next_stream_id: if is_initiator { 1 } else { 2 },
             streams: HashMap::new(),
             pending_opens: HashMap::new(),
@@ -644,10 +664,16 @@ impl TunnelSession {
             Self {
                 cmd_tx,
                 stats,
+                closed,
                 task,
             },
             event_rx,
         )
+    }
+
+    /// Returns `true` if the session worker has terminated or the command channel is closed.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire) || self.cmd_tx.is_closed() || self.task.is_finished()
     }
 
     /// Open a new reliable multiplexed TCP stream for `rule_idx`.
@@ -697,9 +723,11 @@ struct SessionWorker {
     config: TunnelConfig,
     rtt: RttEstimator,
     stats: Arc<RwLock<TunnelStats>>,
+    closed: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<SessionCmd>,
     cmd_rx: mpsc::Receiver<SessionCmd>,
     event_tx: mpsc::Sender<IncomingStreamEvent>,
+    pending_tcp_events: VecDeque<IncomingStreamEvent>,
     next_stream_id: u32,
     streams: HashMap<u32, StreamState>,
     pending_opens: HashMap<u32, PendingOpen>,
@@ -783,6 +811,15 @@ impl SessionWorker {
                                 self.flush_stream_tx(stream_id).await;
                             }
                         }
+                        Some(SessionCmd::StreamAbort { stream_id }) => {
+                            if let Some(mut st) = self.streams.remove(&stream_id) {
+                                let should_rst = !st.fin_sent;
+                                st.reset();
+                                if should_rst {
+                                    let _ = self.send_frame(&Frame::TcpRst { stream_id }).await;
+                                }
+                            }
+                        }
                         Some(SessionCmd::SendUdp { channel_id, data }) => {
                             let seq = {
                                 let entry = self.udp_tx_seq.entry(channel_id).or_insert(0);
@@ -848,6 +885,7 @@ impl SessionWorker {
                         debug!("Tunnel session idle timeout");
                         break;
                     }
+                    self.flush_pending_tcp_events();
                     self.run_retransmits().await;
                 }
                 _ = hb_tick.tick() => {
@@ -858,13 +896,58 @@ impl SessionWorker {
         }
 
         // Mark closed and wake any waiting stream opens/writes.
+        self.closed.store(true, Ordering::Release);
         self.stats.write().await.established = false;
+        self.pending_tcp_events.clear();
         for (_, pending) in self.pending_opens.drain() {
             let _ = pending.reply.send(Err(TunnelError::Closed));
         }
         for (_, mut st) in self.streams.drain() {
             st.reset();
         }
+    }
+
+    fn emit_tcp_event(&mut self, event: IncomingStreamEvent) {
+        self.flush_pending_tcp_events();
+        if self.pending_tcp_events.is_empty() {
+            match self.event_tx.try_send(event) {
+                Ok(()) => (),
+                Err(mpsc::error::TrySendError::Full(ev)) => {
+                    self.pending_tcp_events.push_back(ev);
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {}
+            }
+        } else {
+            self.pending_tcp_events.push_back(event);
+        }
+    }
+
+    fn flush_pending_tcp_events(&mut self) {
+        while let Some(ev) = self.pending_tcp_events.pop_front() {
+            match self.event_tx.try_send(ev) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(ev)) => {
+                    self.pending_tcp_events.push_front(ev);
+                    break;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.pending_tcp_events.clear();
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Emit a UDP datagram without starving `TcpOpen` events: always preserve
+    /// `TCP_EVENT_RESERVE` slots inside `event_tx` for control/TCP stream opens.
+    fn emit_udp_event(&mut self, channel_id: u16, data: Vec<u8>) {
+        self.flush_pending_tcp_events();
+        if !self.pending_tcp_events.is_empty() || self.event_tx.capacity() <= TCP_EVENT_RESERVE {
+            return;
+        }
+        let _ = self
+            .event_tx
+            .try_send(IncomingStreamEvent::UdpData { channel_id, data });
     }
 
     async fn send_frame(&mut self, frame: &Frame) -> bool {
@@ -979,7 +1062,7 @@ impl SessionWorker {
                         ok: true,
                     })
                     .await;
-                let _ = self.event_tx.try_send(IncomingStreamEvent::TcpOpen {
+                self.emit_tcp_event(IncomingStreamEvent::TcpOpen {
                     stream_id,
                     rule_idx,
                     stream,
@@ -1123,9 +1206,7 @@ impl SessionWorker {
                     (is_new, recovered)
                 };
                 if is_new {
-                    let _ = self
-                        .event_tx
-                        .try_send(IncomingStreamEvent::UdpData { channel_id, data });
+                    self.emit_udp_event(channel_id, data);
                 }
                 if let Some((rec_seq, rec_data)) = recovered {
                     let deliver = {
@@ -1136,10 +1217,7 @@ impl SessionWorker {
                         ch.mark_delivered(rec_seq)
                     };
                     if deliver {
-                        let _ = self.event_tx.try_send(IncomingStreamEvent::UdpData {
-                            channel_id,
-                            data: rec_data,
-                        });
+                        self.emit_udp_event(channel_id, rec_data);
                         self.stats.write().await.udp_fec_recovered += 1;
                     }
                 }
@@ -1167,10 +1245,7 @@ impl SessionWorker {
                             ch.mark_delivered(rec_seq)
                         };
                         if deliver {
-                            let _ = self.event_tx.try_send(IncomingStreamEvent::UdpData {
-                                channel_id,
-                                data: rec_data,
-                            });
+                            self.emit_udp_event(channel_id, rec_data);
                             self.stats.write().await.udp_fec_recovered += 1;
                         }
                     }
@@ -1298,5 +1373,60 @@ impl SessionWorker {
         {
             self.streams.remove(&stream_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::transport::{in_memory_pair, FaultConfig};
+
+    #[tokio::test]
+    async fn udp_burst_does_not_drop_tcp_open_event() {
+        let psk = [0x42u8; 32];
+        let (a, b) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+        let cfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(5),
+            ..TunnelConfig::default()
+        };
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(a), cfg.clone()),
+            TunnelSession::accept_responder(Arc::new(b), cfg),
+        );
+        let (client, _client_rx) = init_res.unwrap();
+        let (server, mut server_rx) = resp_res.unwrap();
+
+        // Blast far more UDP datagrams than EVENT_CHANNEL_CAP without reading server_rx.
+        for i in 0..800u32 {
+            client.send_udp(7, &i.to_be_bytes()).await.unwrap();
+        }
+        let open_task = tokio::spawn(async move {
+            let s = client.open_tcp(3).await.unwrap();
+            (client, s)
+        });
+
+        let mut saw_tcp_open = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(500), server_rx.recv()).await {
+                Ok(Some(IncomingStreamEvent::TcpOpen { rule_idx, .. })) => {
+                    assert_eq!(rule_idx, 3);
+                    saw_tcp_open = true;
+                    break;
+                }
+                Ok(Some(IncomingStreamEvent::UdpData { .. })) => continue,
+                _ => break,
+            }
+        }
+        assert!(saw_tcp_open, "TcpOpen must survive a large UDP burst");
+
+        let (client, stream) = open_task.await.unwrap();
+        drop(stream); // Exercise Drop -> StreamAbort without panicking.
+        assert!(!client.is_closed());
+        client.close().await;
+        server.close().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(client.is_closed());
     }
 }

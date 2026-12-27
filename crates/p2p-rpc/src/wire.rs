@@ -11,6 +11,9 @@ use crate::error::RpcError;
 /// Maximum serialized RPC frame payload size (4 MiB).
 pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
 
+/// Initial chunk size when incrementally reading an untrusted frame payload (64 KiB).
+const FRAME_READ_CHUNK: usize = 64 * 1024;
+
 /// Serialize `value` into a length-prefixed (`u32` BE) JSON frame.
 pub fn encode_frame<T: Serialize>(value: &T) -> Result<Vec<u8>, RpcError> {
     let payload = serde_json::to_vec(value)?;
@@ -66,8 +69,20 @@ where
             max: MAX_FRAME_LEN,
         });
     }
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload).await?;
+    // Grow incrementally so an untrusted length header cannot force an immediate
+    // multi-megabyte allocation before bytes actually arrive on the stream.
+    let mut payload = Vec::with_capacity(len.min(FRAME_READ_CHUNK));
+    let mut chunk_buf = [0u8; 8192];
+    let mut remaining = len;
+    while remaining > 0 {
+        let want = remaining.min(chunk_buf.len());
+        let n = reader.read(&mut chunk_buf[..want]).await?;
+        if n == 0 {
+            return Err(RpcError::UnexpectedEof);
+        }
+        payload.extend_from_slice(&chunk_buf[..n]);
+        remaining -= n;
+    }
     Ok(Some(decode_frame(&payload)?))
 }
 

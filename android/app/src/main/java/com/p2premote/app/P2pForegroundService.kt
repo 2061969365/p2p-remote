@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
@@ -20,6 +21,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import java.util.concurrent.locks.ReentrantReadWriteLock
 
 /**
  * Default No-VPN background engine service.
@@ -33,7 +35,12 @@ class P2pForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @Volatile
     private var lastConfigJson: String? = null
+
+    @Volatile
+    private var lastTransportSignature: String? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -43,10 +50,26 @@ class P2pForegroundService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        // Android may restart START_STICKY services with a null intent; always call
+        // startForeground() before stopSelf() to avoid ForegroundServiceDidNotStartInTimeException.
+        if (intent == null) {
+            val savedCfg = lastConfigJson
+            if (!savedCfg.isNullOrBlank()) {
+                startForeground(NOTIFICATION_ID, buildNotification("正在恢复直连隧道…"))
+                scope.launch { startEngine(savedCfg) }
+                return START_STICKY
+            }
+            startForeground(NOTIFICATION_ID, buildNotification("P2P Remote 服务已停止"))
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+
+        when (intent.action) {
             ACTION_STOP -> {
-                stopEngine()
-                stopSelf()
+                scope.launch {
+                    stopEngine()
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
             ACTION_START -> {
@@ -57,51 +80,59 @@ class P2pForegroundService : Service() {
                     scope.launch {
                         startEngine(cfg)
                     }
+                    return START_STICKY
                 }
+                startForeground(NOTIFICATION_ID, buildNotification("缺少连接配置"))
+                stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            else -> {
+                startForeground(NOTIFICATION_ID, buildNotification("P2P Remote 运行中"))
+                return START_NOT_STICKY
             }
         }
-        return START_STICKY
     }
 
     override fun onDestroy() {
         unregisterNetworkCallback()
-        stopEngine()
-        releaseLocks()
         scope.cancel()
+        // Stop native handle off the Main thread so onDestroy never ANRs.
+        // engineLock guarantees any subsequent startEngine waits for cleanup to finish.
+        Thread({
+            stopEngine()
+            releaseLocks()
+        }, "p2p-service-cleanup").start()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun startEngine(configJson: String) {
-        stopEngine()
-        val handle = P2pNative.nativeCreate(configJson)
-        if (handle == 0L) {
-            _statusFlow.value = P2pStatus(state = "error", lastError = "配置无效或创建句柄失败")
-            updateNotification("连接失败：配置无效")
-            return
-        }
-        activeHandle = handle
-        val code = P2pNative.nativeStart(handle)
-        if (code == P2pNative.ERR_OK) {
+        synchronized(engineLock) {
+            stopEngineLocked()
+            val handle = P2pNative.nativeCreate(configJson)
+            if (handle == 0L) {
+                _statusFlow.value = P2pStatus(state = "error", lastError = "配置无效或创建句柄失败")
+                updateNotification("连接失败：配置无效")
+                return
+            }
+            val code = P2pNative.nativeStart(handle)
+            if (code != P2pNative.ERR_OK) {
+                runCatching { P2pNative.nativeStop(handle) }
+                runCatching { P2pNative.nativeDestroy(handle) }
+                _statusFlow.value = P2pStatus(state = "error", lastError = "启动失败 (code=$code)")
+                updateNotification("连接失败 (code=$code)")
+                return
+            }
+            handleLock.writeLock().lock()
+            try {
+                activeHandle = handle
+            } finally {
+                handleLock.writeLock().unlock()
+            }
             refreshStatus()
             updateNotification("已连接直连隧道 (No-VPN)")
-        } else {
-            refreshStatus()
-            updateNotification("连接失败 (code=$code)")
         }
-    }
-
-    private fun stopEngine() {
-        val h = activeHandle
-        activeHandle = 0L
-        if (h != 0L) {
-            runCatching {
-                P2pNative.nativeStop(h)
-                P2pNative.nativeDestroy(h)
-            }
-        }
-        _statusFlow.value = P2pStatus(state = "stopped")
     }
 
     private fun acquireLocks() {
@@ -130,19 +161,53 @@ class P2pForegroundService : Service() {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val cfg = lastConfigJson ?: return
-                if (activeHandle == 0L) {
-                    scope.launch { startEngine(cfg) }
-                } else {
-                    refreshStatus()
+                val sig = buildTransportSignature(cm, network)
+                val changed = lastTransportSignature != null && lastTransportSignature != sig
+                lastTransportSignature = sig
+                scope.launch {
+                    if (!isEngineActive()) {
+                        startEngine(cfg)
+                    } else if (changed || sig.isNotEmpty()) {
+                        withActiveHandle { h -> P2pNative.nativeReconnect(h) }
+                        refreshStatus()
+                    }
+                }
+            }
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                val sig = "${network.networkHandle}:${transportLabel(caps)}"
+                val prev = lastTransportSignature
+                lastTransportSignature = sig
+                if (prev != null && prev != sig) {
+                    scope.launch {
+                        withActiveHandle { h -> P2pNative.nativeReconnect(h) }
+                        refreshStatus()
+                    }
                 }
             }
 
             override fun onLost(network: Network) {
-                refreshStatus()
+                scope.launch {
+                    refreshStatus()
+                }
             }
         }
         networkCallback = cb
         runCatching { cm.registerDefaultNetworkCallback(cb) }
+    }
+
+    private fun buildTransportSignature(cm: ConnectivityManager, network: Network): String {
+        val caps = cm.getNetworkCapabilities(network) ?: return network.networkHandle.toString()
+        return "${network.networkHandle}:${transportLabel(caps)}"
+    }
+
+    private fun transportLabel(caps: NetworkCapabilities): String {
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "eth"
+            else -> "other"
+        }
     }
 
     private fun unregisterNetworkCallback() {
@@ -185,6 +250,9 @@ class P2pForegroundService : Service() {
         private const val CHANNEL_ID = "p2p_remote_channel"
         private const val NOTIFICATION_ID = 1001
 
+        private val engineLock = Any()
+        private val handleLock = ReentrantReadWriteLock()
+
         @Volatile
         var activeHandle: Long = 0L
             private set
@@ -192,13 +260,61 @@ class P2pForegroundService : Service() {
         private val _statusFlow = MutableStateFlow(P2pStatus())
         val statusFlow: StateFlow<P2pStatus> = _statusFlow
 
-        fun refreshStatus(): P2pStatus {
-            val h = activeHandle
-            if (h == 0L) {
-                return _statusFlow.value
+        fun isEngineActive(): Boolean {
+            handleLock.readLock().lock()
+            return try {
+                activeHandle != 0L
+            } finally {
+                handleLock.readLock().unlock()
             }
-            val parsed = runCatching {
-                P2pJsonParser.parseStatus(P2pNative.nativeStatusJson(h))
+        }
+
+        /**
+         * Safely executes [block] with the active native handle under the read lock,
+         * preventing UAF/double-free races with start/stop/destroy.
+         * Always call from `Dispatchers.IO`, never from the Android Main thread.
+         */
+        fun <T> withActiveHandle(block: (Long) -> T): T? {
+            handleLock.readLock().lock()
+            return try {
+                val h = activeHandle
+                if (h == 0L) null else block(h)
+            } finally {
+                handleLock.readLock().unlock()
+            }
+        }
+
+        private fun stopEngine() {
+            synchronized(engineLock) {
+                stopEngineLocked()
+            }
+        }
+
+        private fun stopEngineLocked() {
+            handleLock.writeLock().lock()
+            try {
+                val h = activeHandle
+                activeHandle = 0L
+                if (h != 0L) {
+                    runCatching { P2pNative.nativeStop(h) }
+                    runCatching { P2pNative.nativeDestroy(h) }
+                }
+            } finally {
+                handleLock.writeLock().unlock()
+            }
+            _statusFlow.value = P2pStatus(state = "stopped")
+        }
+
+        /**
+         * Refreshes the status snapshot via JNI. Must be called from a background thread (`Dispatchers.IO`).
+         */
+        fun refreshStatus(): P2pStatus {
+            val raw = withActiveHandle { h ->
+                runCatching { P2pNative.nativeStatusJson(h) }
+            } ?: return _statusFlow.value
+
+            val parsed = raw.mapCatching { json ->
+                P2pJsonParser.parseStatus(json)
             }.getOrElse {
                 P2pStatus(state = "error", lastError = it.message)
             }

@@ -22,7 +22,10 @@ use crate::constants::{
 };
 use crate::firewall::{run_firewall_probe, FirewallResult};
 use crate::magic::{is_request, is_response, response_for};
-use crate::modes::{build_mode_plan, select_mode, ModePlan, PlanOptions, StdPortRng};
+use crate::modes::{
+    apply_non_fidelity_tuning, build_mode_plan, select_mode, ModePlan, PlanOptions, StdPortRng,
+    FAST_PROBE_EARLY_MS, FAST_PROBE_STEADY_MS,
+};
 use crate::nat::classify_candidates;
 
 const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024; // 4 MiB best-effort SO_SNDBUF / SO_RCVBUF
@@ -227,6 +230,7 @@ pub struct PunchEngine {
     pub learned_predicted_addresses: Vec<SocketAddr>,
 
     next_send_at: Option<Instant>,
+    first_send_at: Option<Instant>,
     fallback_at: Option<Instant>,
     next_fw_at: Option<Instant>,
     fw_handle: Option<JoinHandle<FirewallResult>>,
@@ -287,6 +291,7 @@ impl PunchEngine {
             learned_remote_candidates: Vec::new(),
             learned_predicted_addresses: Vec::new(),
             next_send_at: None,
+            first_send_at: None,
             fallback_at: None,
             next_fw_at: None,
             fw_handle: None,
@@ -767,6 +772,17 @@ impl PunchEngine {
         };
         self.merge_target_all_remote(&mut plan);
         self.merge_dense_large_step_targets(&mut plan);
+        if !self.config.fidelity && !for_fidelity {
+            let remote_u16: Vec<(String, u16)> = self
+                .config
+                .remote_candidates
+                .iter()
+                .map(|a| (a.ip().to_string(), a.port()))
+                .collect();
+            apply_non_fidelity_tuning(&mut plan, &remote_u16);
+            self.merge_target_all_remote(&mut plan);
+            self.merge_dense_large_step_targets(&mut plan);
+        }
         plan
     }
 
@@ -809,6 +825,7 @@ impl PunchEngine {
         self.plan = Some(plan);
         self.fallback_at = None;
         self.next_send_at = None;
+        self.first_send_at = None;
         self.ensure_extra_sockets(socket_count, false).await;
 
         let total_lead = extra_delay_ms.saturating_add(delay_ms);
@@ -833,7 +850,19 @@ impl PunchEngine {
         }
         if let Some(ref plan) = self.plan {
             if !plan.targets.is_empty() {
-                let interval = self.scaled_ms(plan.repost_ms).max(Duration::from_nanos(1));
+                let repost_ms = if !self.config.fidelity {
+                    let first = *self.first_send_at.get_or_insert(now);
+                    let elapsed = now.saturating_duration_since(first);
+                    let early_window = self.scaled_ms(2_000);
+                    if elapsed < early_window {
+                        plan.repost_ms.min(FAST_PROBE_EARLY_MS)
+                    } else {
+                        FAST_PROBE_STEADY_MS
+                    }
+                } else {
+                    plan.repost_ms
+                };
+                let interval = self.scaled_ms(repost_ms).max(Duration::from_nanos(1));
                 self.next_send_at = Some(now + interval);
                 return;
             }

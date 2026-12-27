@@ -551,6 +551,7 @@ async fn local_api_self_device_streaming_upload_disposition_status_and_cors() {
     let router = build_local_api_router(LocalApiState {
         manager: Arc::clone(&mgr),
         controller: None,
+        master_token: String::new(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
     let addr = listener.local_addr().expect("api addr");
@@ -764,6 +765,7 @@ async fn local_api_range_head_streaming_small_sha_and_shortcuts() {
     let router = build_local_api_router(LocalApiState {
         manager: Arc::clone(&mgr),
         controller: None,
+        master_token: String::new(),
     });
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
     let addr = listener.local_addr().expect("api addr");
@@ -1611,4 +1613,69 @@ async fn dual_stack_offer_falls_back_to_ipv4_for_ipv4_only_peer() {
     agent_b.shutdown().await;
     controller.shutdown().await;
     let _ = std::fs::remove_dir_all(&agent_b_root);
+}
+
+#[tokio::test]
+async fn local_api_requires_bearer_token_when_configured() {
+    use p2p_agent::{build_local_api_router, LocalApiState};
+
+    let root = make_temp_dir("local-api-auth");
+    let mgr = Arc::new(
+        SessionManager::new(make_config(
+            "http://127.0.0.1:9000",
+            "unit-test-local-token",
+            "auth-node-01",
+            vec![root.clone()],
+            true,
+        ))
+        .expect("session manager"),
+    );
+
+    let router = build_local_api_router(LocalApiState {
+        manager: Arc::clone(&mgr),
+        controller: None,
+        master_token: "unit-test-local-token".to_string(),
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+    let addr = listener.local_addr().expect("api addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let health = client
+        .get(format!("{base}/local-api/health"))
+        .send()
+        .await
+        .expect("health");
+    assert_eq!(health.status(), reqwest::StatusCode::OK);
+
+    let missing = client
+        .get(format!("{base}/local-api/status"))
+        .send()
+        .await
+        .expect("status missing token");
+    assert_eq!(missing.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let wrong = client
+        .get(format!("{base}/local-api/status"))
+        .bearer_auth("wrong-token")
+        .send()
+        .await
+        .expect("status wrong token");
+    assert_eq!(wrong.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let ok = client
+        .get(format!("{base}/local-api/status"))
+        .bearer_auth("unit-test-local-token")
+        .send()
+        .await
+        .expect("status valid token");
+    assert_eq!(ok.status(), reqwest::StatusCode::OK);
+
+    server.abort();
+    mgr.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
 }

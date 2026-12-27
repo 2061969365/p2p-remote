@@ -72,9 +72,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $expectedSha256 = "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51"
           $zipPath = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
           $extractDir = Join-Path $env:RUNNER_TEMP "wintun-0.14.1"
           Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zipPath -TimeoutSec 20
+          $actualSha256 = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "wintun-0.14.1.zip SHA-256 mismatch! expected=$expectedSha256 actual=$actualSha256"
+          }
+          Write-Host "Verified wintun-0.14.1.zip SHA-256: $actualSha256"
           Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
           $dll = Join-Path $extractDir "wintun\bin\amd64\wintun.dll"
           if (Test-Path $dll) {

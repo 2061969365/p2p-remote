@@ -70,6 +70,18 @@ data class LinkStats(
     val udpFecRecovered: Long = 0L
 )
 
+data class StatusLink(
+    val peerDeviceId: String,
+    val state: String,
+    val pathKind: String = "direct_ipv4",
+    val rttMs: Double? = null,
+    val peerAddr: String? = null,
+    val localAddr: String? = null
+) {
+    val isConnected: Boolean
+        get() = state.equals("connected", ignoreCase = true)
+}
+
 data class P2pStatus(
     val version: String = "",
     val state: String = "disconnected",
@@ -85,11 +97,17 @@ data class P2pStatus(
     val rpcConnected: Boolean = false,
     val controllerConnected: Boolean = false,
     val connectedPeers: List<String> = emptyList(),
+    val links: List<StatusLink> = emptyList(),
     val forwardsCount: Int = 0,
     val udpFecK: Int = 0,
     val stats: LinkStats? = null,
     val lastError: String? = null
-)
+) {
+    fun isPeerConnected(deviceId: String): Boolean {
+        if (deviceId.isBlank()) return false
+        return links.any { it.peerDeviceId == deviceId && it.isConnected }
+    }
+}
 
 data class ShortcutEntry(
     val label: String,
@@ -116,14 +134,17 @@ data class TransferResult(
     val localPath: String,
     val remotePath: String,
     val sha256: String,
-    val errorCode: Int = 0
+    val errorCode: Int = 0,
+    val error: String? = null
 )
 
 data class PowerResult(
     val accepted: Boolean,
     val dryRun: Boolean,
     val executedCommand: String,
-    val message: String
+    val message: String,
+    val errorCode: Int = 0,
+    val error: String? = null
 )
 
 data class BindPayload(
@@ -326,6 +347,7 @@ object P2pJsonParser {
             rpcConnected = obj.optBoolean("rpc_connected", false),
             controllerConnected = obj.optBoolean("controller_connected", false),
             connectedPeers = parseStringArray(obj.optJSONArray("connected_peers")),
+            links = parseStatusLinks(obj.optJSONArray("links")),
             forwardsCount = obj.optInt("forwards_count", 0),
             udpFecK = obj.optInt("udp_fec_k", 0),
             stats = stats,
@@ -359,7 +381,8 @@ object P2pJsonParser {
             localPath = obj.optString("local_path", ""),
             remotePath = obj.optString("remote_path", ""),
             sha256 = obj.optString("sha256", ""),
-            errorCode = obj.optInt("error_code", 0)
+            errorCode = obj.optInt("error_code", 0),
+            error = if (obj.isNull("error")) null else obj.optString("error").ifBlank { null }
         )
     }
 
@@ -369,7 +392,9 @@ object P2pJsonParser {
             accepted = obj.optBoolean("accepted", false),
             dryRun = obj.optBoolean("dry_run", false),
             executedCommand = obj.optString("executed_command", ""),
-            message = obj.optString("message", "")
+            message = obj.optString("message", ""),
+            errorCode = obj.optInt("error_code", 0),
+            error = if (obj.isNull("error")) null else obj.optString("error").ifBlank { null }
         )
     }
 
@@ -481,6 +506,25 @@ object P2pJsonParser {
             portMappings = mappings,
             updatedAtUnix = obj.optLong("updated_at_unix", 0L)
         )
+    }
+
+    private fun parseStatusLinks(arr: JSONArray?): List<StatusLink> {
+        if (arr == null) return emptyList()
+        val list = ArrayList<StatusLink>(arr.length())
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            list.add(
+                StatusLink(
+                    peerDeviceId = obj.optString("peer_device_id", ""),
+                    state = obj.optString("state", "unknown"),
+                    pathKind = obj.optString("path_kind", "direct_ipv4"),
+                    rttMs = if (obj.isNull("rtt_ms")) null else obj.optDouble("rtt_ms").takeIf { it.isFinite() },
+                    peerAddr = if (obj.isNull("peer_addr")) null else obj.optString("peer_addr").ifBlank { null },
+                    localAddr = if (obj.isNull("local_addr")) null else obj.optString("local_addr").ifBlank { null }
+                )
+            )
+        }
+        return list
     }
 
     private fun parseStringArray(arr: JSONArray?): List<String> {

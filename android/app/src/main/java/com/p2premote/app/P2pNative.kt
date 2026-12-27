@@ -42,4 +42,43 @@ object P2pNative {
     ): String
 
     external fun nativeAttachTunFd(handle: Long, fd: Int, mtu: Int): Int
+    external fun nativeReconnect(handle: Long): Int
+
+    external fun nativeFsListPeer(handle: Long, peerDeviceId: String, path: String): String
+    external fun nativeFsUploadPeer(
+        handle: Long,
+        peerDeviceId: String,
+        localPath: String,
+        remotePath: String
+    ): String
+
+    external fun nativeFsDownloadPeer(
+        handle: Long,
+        peerDeviceId: String,
+        remotePath: String,
+        localPath: String
+    ): String
+
+    external fun nativeFsMkdirPeer(handle: Long, peerDeviceId: String, path: String): Int
+    external fun nativeFsRenamePeer(
+        handle: Long,
+        peerDeviceId: String,
+        from: String,
+        to: String
+    ): Int
+
+    external fun nativeFsDeletePeer(
+        handle: Long,
+        peerDeviceId: String,
+        path: String,
+        recursive: Boolean
+    ): Int
+
+    external fun nativePowerActionPeer(
+        handle: Long,
+        peerDeviceId: String,
+        action: String,
+        delaySecs: Int,
+        confirmToken: String
+    ): String
 }

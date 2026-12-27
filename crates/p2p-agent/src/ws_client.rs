@@ -9,13 +9,21 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use p2p_proto::{AgentToController, ControllerToAgent, RpcOp};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::session_manager::SessionManager;
+
+const CTRL_CHANNEL_CAP: usize = 128;
+const PROXY_CHANNEL_CAP: usize = 64;
+const PONG_CHANNEL_CAP: usize = 16;
+const MAX_CONCURRENT_FILE_PROXY: usize = 8;
 
 /// Control handle for a running controller WebSocket client loop.
 #[derive(Clone)]
@@ -40,6 +48,48 @@ impl ControllerHandle {
     pub fn shutdown(&self) {
         self.shutdown_notify.notify_waiters();
     }
+}
+
+/// Strip the `token` query parameter from a WS URL so secrets are sent via
+/// `Authorization: Bearer` header instead of URL query strings.
+fn strip_token_query(url: &str) -> String {
+    let (base, fragment) = match url.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (url, None),
+    };
+    let Some((path, query)) = base.split_once('?') else {
+        return url.to_string();
+    };
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| !pair.is_empty() && !pair.starts_with("token="))
+        .collect();
+    let mut out = if kept.is_empty() {
+        path.to_string()
+    } else {
+        format!("{path}?{}", kept.join("&"))
+    };
+    if let Some(frag) = fragment {
+        out.push('#');
+        out.push_str(frag);
+    }
+    out
+}
+
+fn build_ws_request(
+    ws_url: &str,
+    master_token: &str,
+) -> Result<tokio_tungstenite::tungstenite::http::Request<()>, String> {
+    let clean_url = strip_token_query(ws_url);
+    let mut req = clean_url
+        .into_client_request()
+        .map_err(|e| format!("invalid websocket request URL: {e}"))?;
+    if !master_token.trim().is_empty() {
+        let header_val = HeaderValue::from_str(&format!("Bearer {}", master_token.trim()))
+            .map_err(|e| format!("invalid Authorization header value: {e}"))?;
+        req.headers_mut().insert(AUTHORIZATION, header_val);
+    }
+    Ok(req)
 }
 
 /// Spawn the background controller WebSocket client loop and return its handle + task.
@@ -128,7 +178,17 @@ async fn connect_once(
     reconnect_notify: &Arc<Notify>,
     shutdown_notify: &Arc<Notify>,
 ) -> SessionExit {
-    let connect_fut = connect_async(ws_url);
+    let request = match build_ws_request(ws_url, &manager.config().master_token) {
+        Ok(req) => req,
+        Err(e) => {
+            warn!(error = %e, "Failed to construct controller WebSocket request");
+            return SessionExit::Disconnected {
+                was_connected: false,
+            };
+        }
+    };
+
+    let connect_fut = connect_async(request);
     let ws_stream = tokio::select! {
         res = connect_fut => match res {
             Ok((stream, _)) => stream,
@@ -145,16 +205,52 @@ async fn connect_once(
     info!(device_id = %manager.device_id(), "Connected to controller WebSocket");
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<AgentToController>(128);
-    manager.set_ws_sender(Some(out_tx.clone())).await;
+    let (ctrl_tx, mut ctrl_rx) = mpsc::channel::<AgentToController>(CTRL_CHANNEL_CAP);
+    let (proxy_tx, mut proxy_rx) = mpsc::channel::<AgentToController>(PROXY_CHANNEL_CAP);
+    let (pong_tx, mut pong_rx) = mpsc::channel::<Vec<u8>>(PONG_CHANNEL_CAP);
+    let proxy_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_PROXY));
 
-    // Immediately register device metadata + capabilities (with discovered candidates/NAT).
+    manager.set_ws_sender(Some(ctrl_tx.clone())).await;
+
+    // Dedicated writer task prioritizing pong & control signaling over file proxy responses
+    // so large FileProxyResponse bursts can never stall signaling or deadlock the reader loop.
+    let writer_task = tokio::spawn(async move {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                maybe_pong = pong_rx.recv() => match maybe_pong {
+                    Some(payload) => Message::Pong(payload),
+                    None => break,
+                },
+                maybe_ctrl = ctrl_rx.recv() => match maybe_ctrl {
+                    Some(outbound) => match serde_json::to_string(&outbound) {
+                        Ok(json) => Message::Text(json),
+                        Err(_) => continue,
+                    },
+                    None => break,
+                },
+                maybe_proxy = proxy_rx.recv() => match maybe_proxy {
+                    Some(outbound) => match serde_json::to_string(&outbound) {
+                        Ok(json) => Message::Text(json),
+                        Err(_) => continue,
+                    },
+                    None => break,
+                },
+            };
+            if ws_tx.send(msg).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Immediately register device metadata + capabilities without blocking on STUN.
     let device = manager.cached_device_info(false).await;
     let reg = AgentToController::Register {
         device,
         token: manager.config().master_token.clone(),
     };
-    if out_tx.send(reg).await.is_err() {
+    if ctrl_tx.send(reg).await.is_err() {
+        writer_task.abort();
         return SessionExit::Disconnected {
             was_connected: true,
         };
@@ -170,26 +266,30 @@ async fn connect_once(
     heartbeat_tick.tick().await;
     reconcile_tick.tick().await;
 
-    loop {
+    let exit = loop {
+        if writer_task.is_finished() {
+            break SessionExit::Disconnected {
+                was_connected: true,
+            };
+        }
+
         tokio::select! {
             _ = shutdown_notify.notified() => {
-                return SessionExit::Shutdown;
+                break SessionExit::Shutdown;
             }
             _ = reconnect_notify.notified() => {
-                return SessionExit::ReconnectRequested;
-            }
-            Some(outbound) = out_rx.recv() => {
-                let Ok(json) = serde_json::to_string(&outbound) else {
-                    continue;
-                };
-                if ws_tx.send(Message::Text(json)).await.is_err() {
-                    return SessionExit::Disconnected { was_connected: true };
-                }
+                break SessionExit::ReconnectRequested;
             }
             _ = heartbeat_tick.tick() => {
                 let dev = manager.cached_device_info(false).await;
-                if out_tx.send(AgentToController::Heartbeat { device: dev }).await.is_err() {
-                    return SessionExit::Disconnected { was_connected: true };
+                match ctrl_tx.try_send(AgentToController::Heartbeat { device: dev }) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        debug!("Control WS channel full; skipping periodic Heartbeat");
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        break SessionExit::Disconnected { was_connected: true };
+                    }
                 }
             }
             _ = reconcile_tick.tick() => {
@@ -200,37 +300,47 @@ async fn connect_once(
             }
             _ = link_tick.tick() => {
                 let links = manager.link_statuses().await;
-                if !links.is_empty()
-                    && out_tx.send(AgentToController::LinkReport { links }).await.is_err()
-                {
-                    return SessionExit::Disconnected { was_connected: true };
+                if !links.is_empty() {
+                    match ctrl_tx.try_send(AgentToController::LinkReport { links }) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            debug!("Control WS channel full; skipping periodic LinkReport");
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            break SessionExit::Disconnected { was_connected: true };
+                        }
+                    }
                 }
             }
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_server_message(manager, &out_tx, &text).await;
+                        handle_server_message(manager, &proxy_tx, &proxy_sem, &text).await;
                     }
                     Some(Ok(Message::Ping(payload))) => {
-                        let _ = ws_tx.send(Message::Pong(payload)).await;
+                        let _ = pong_tx.try_send(payload);
                     }
                     Some(Ok(Message::Close(_))) | None => {
-                        return SessionExit::Disconnected { was_connected: true };
+                        break SessionExit::Disconnected { was_connected: true };
                     }
                     Some(Ok(_)) => {}
                     Some(Err(e)) => {
                         debug!(error = %e, "Controller WebSocket read error");
-                        return SessionExit::Disconnected { was_connected: true };
+                        break SessionExit::Disconnected { was_connected: true };
                     }
                 }
             }
         }
-    }
+    };
+
+    writer_task.abort();
+    exit
 }
 
 async fn handle_server_message(
     manager: &Arc<SessionManager>,
-    out_tx: &mpsc::Sender<AgentToController>,
+    proxy_tx: &mpsc::Sender<AgentToController>,
+    proxy_sem: &Arc<Semaphore>,
     text: &str,
 ) {
     let msg: ControllerToAgent = match serde_json::from_str(text) {
@@ -299,9 +409,22 @@ async fn handle_server_message(
             info!(%task_id, %target_device_id, "Received TriggerPowerCheck");
         }
         ControllerToAgent::FileProxyRequest { request_id, op } => {
+            let permit = match Arc::clone(proxy_sem).try_acquire_owned() {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = proxy_tx.try_send(AgentToController::FileProxyResponse {
+                        request_id,
+                        ok: false,
+                        error: Some("file proxy busy (max concurrent requests reached)".to_string()),
+                        data: None,
+                    });
+                    return;
+                }
+            };
             let mgr = Arc::clone(manager);
-            let tx = out_tx.clone();
+            let tx = proxy_tx.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 let (ok, error, data) = if !mgr.network_config().await.allow_file_proxy {
                     (false, Some("file proxy is disabled".to_string()), None)
                 } else if matches!(op, RpcOp::PowerAction { .. }) {
@@ -335,5 +458,42 @@ async fn handle_server_message(
         ControllerToAgent::Error { code, message } => {
             warn!(%code, %message, "Controller reported error");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_token_query_removes_only_token() {
+        assert_eq!(
+            strip_token_query("ws://127.0.0.1:18080/ws/agent?token=secret123"),
+            "ws://127.0.0.1:18080/ws/agent"
+        );
+        assert_eq!(
+            strip_token_query("wss://example.com/ws/agent?foo=1&token=secret&bar=2#frag"),
+            "wss://example.com/ws/agent?foo=1&bar=2#frag"
+        );
+        assert_eq!(
+            strip_token_query("ws://127.0.0.1:18080/ws/agent"),
+            "ws://127.0.0.1:18080/ws/agent"
+        );
+    }
+
+    #[test]
+    fn build_ws_request_uses_bearer_header_without_query_token() {
+        let req = build_ws_request(
+            "ws://127.0.0.1:18080/ws/agent?token=my-secret",
+            "my-secret",
+        )
+        .expect("build request");
+        assert_eq!(req.uri().to_string(), "ws://127.0.0.1:18080/ws/agent");
+        assert_eq!(
+            req.headers()
+                .get(AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer my-secret")
+        );
     }
 }

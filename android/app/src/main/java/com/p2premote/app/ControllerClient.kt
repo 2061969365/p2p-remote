@@ -8,6 +8,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
@@ -244,7 +245,8 @@ object ControllerClient {
                     }.orEmpty()
                     requireSuccess(statusCode, errBody)
                 }
-                val totalBytes = conn.contentLengthLong.let { if (it > 0L) it else 0L }
+                val expectedLength = conn.contentLengthLong
+                val totalBytes = if (expectedLength > 0L) expectedLength else 0L
                 destFile.parentFile?.mkdirs()
                 val buffer = ByteArray(STREAM_BUFFER_SIZE)
                 var bytesDone = 0L
@@ -268,6 +270,10 @@ object ControllerClient {
                         }
                         output.flush()
                     }
+                }
+                if (expectedLength > 0L && bytesDone != expectedLength) {
+                    runCatching { destFile.delete() }
+                    throw IOException("下载不完整: 已接收 $bytesDone / $expectedLength 字节")
                 }
                 val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
                 onProgress(bytesDone, totalBytes.coerceAtLeast(bytesDone), bytesDone / finalElapsedSec)

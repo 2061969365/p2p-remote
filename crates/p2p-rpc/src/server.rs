@@ -8,7 +8,7 @@ use tracing::debug;
 
 use crate::error::RpcError;
 use crate::fs_server::{handle_fs_op, FsPolicy};
-use crate::power_server::{handle_power_action, PowerExecutor, PowerPolicy};
+use crate::power_server::{handle_power_action_async, PowerExecutor, PowerPolicy};
 use crate::wire::TunnelFrameStream;
 
 /// Service sequential RPC requests on a `CONTROL_RPC_RULE_IDX` tunnel stream until EOF.
@@ -26,13 +26,14 @@ pub async fn handle_rpc_stream(
                 action,
                 delay_secs,
                 confirm_token,
-            } => handle_power_action(
-                &power_policy,
-                executor.as_ref(),
+            } => handle_power_action_async(
+                power_policy.clone(),
+                Arc::clone(&executor),
                 action,
                 delay_secs,
-                &confirm_token,
+                confirm_token,
             )
+            .await
             .map(|result| RpcData::Power { result }),
             other => match handle_fs_op(&fs_policy, other).await {
                 Some(res) => res,

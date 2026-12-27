@@ -26,6 +26,9 @@ pub enum RpcError {
     #[error("unexpected RPC response variant")]
     UnexpectedResponse,
 
+    #[error("RPC response id mismatch: expected {expected}, got {got}")]
+    ResponseIdMismatch { expected: u64, got: u64 },
+
     #[error("SHA-256 verification failed for {path}")]
     ChecksumMismatch { path: String },
 }

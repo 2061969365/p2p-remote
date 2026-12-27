@@ -3,18 +3,26 @@
     Installs or uninstalls the P2P Remote Windows agent and system tray companion.
 
 .DESCRIPTION
-    Writes agent.toml (no hardcoded secrets), optionally downloads release binaries
-    from -BaseUrl, optionally downloads wintun.dll ONLY when -EnableTun is explicitly
-    specified, registers the P2PRemoteAgent Scheduled Task (zero NSSM dependency),
-    and creates a Startup shortcut for p2p-tray.exe.
+    Writes agent.toml as UTF-8 without BOM using AgentConfig keys (master_token,
+    local_api_listen), downloads release binaries from the official repository
+    (or -BaseUrl / $env:P2P_BASE_URL), optionally downloads wintun.dll ONLY when
+    -EnableTun is explicitly specified, registers the P2PRemoteAgent Scheduled Task
+    (zero NSSM dependency), and creates a Startup shortcut for p2p-tray.exe.
+
+    Supports both named parameters and environment variables so
+    `irm ... | iex` works seamlessly:
+      $env:P2P_CONTROLLER = "https://controller.example.com"
+      $env:P2P_TOKEN = "<master-token>"
+      irm https://controller.example.com/install/windows.ps1 | iex
 #>
 [CmdletBinding()]
 param(
     [string]$ControllerUrl = "",
     [string]$Token = "",
-    [string]$DeviceName = $env:COMPUTERNAME,
-    [string]$InstallDir = "$env:ProgramFiles\P2PRemote",
+    [string]$DeviceName = "",
+    [string]$InstallDir = "",
     [string]$BaseUrl = "",
+    [string]$LocalApiListen = "127.0.0.1:18800",
     [switch]$EnableTun,
     [switch]$NoStart,
     [switch]$Uninstall
@@ -22,6 +30,45 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+$DefaultRepoBaseUrl = "https://github.com/2061969365/p2p-remote/releases/latest/download"
+$AgentArtifact = "p2p-agent-windows-x86_64.exe"
+$TrayArtifact = "p2p-tray-windows-x86_64.exe"
+
+# Resolve environment variable fallbacks cleanly under StrictMode.
+if ([string]::IsNullOrWhiteSpace($ControllerUrl)) {
+    $ControllerUrl = [Environment]::GetEnvironmentVariable("P2P_CONTROLLER")
+}
+if ([string]::IsNullOrWhiteSpace($Token)) {
+    $Token = [Environment]::GetEnvironmentVariable("P2P_TOKEN")
+}
+if ([string]::IsNullOrWhiteSpace($DeviceName)) {
+    $envDevice = [Environment]::GetEnvironmentVariable("P2P_DEVICE_NAME")
+    if (-not [string]::IsNullOrWhiteSpace($envDevice)) {
+        $DeviceName = $envDevice
+    } else {
+        $DeviceName = $env:COMPUTERNAME
+    }
+}
+if ([string]::IsNullOrWhiteSpace($InstallDir)) {
+    $envDir = [Environment]::GetEnvironmentVariable("P2P_INSTALL_DIR")
+    if (-not [string]::IsNullOrWhiteSpace($envDir)) {
+        $InstallDir = $envDir
+    } else {
+        $InstallDir = Join-Path $env:ProgramFiles "P2PRemote"
+    }
+}
+if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
+    $envBase = [Environment]::GetEnvironmentVariable("P2P_BASE_URL")
+    if (-not [string]::IsNullOrWhiteSpace($envBase)) {
+        $BaseUrl = $envBase
+    } else {
+        $BaseUrl = $DefaultRepoBaseUrl
+    }
+}
+if ([string]::IsNullOrWhiteSpace($LocalApiListen)) {
+    $LocalApiListen = "127.0.0.1:18800"
+}
 
 $TaskName = "P2PRemoteAgent"
 $StartupShortcut = Join-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" "P2PRemoteTray.lnk"
@@ -32,7 +79,52 @@ $WintunDll = Join-Path $InstallDir "wintun.dll"
 
 function Escape-TomlString {
     param([string]$Value)
-    return $Value.Replace('\', '\\').Replace('"', '\"').Replace("`r", '\r').Replace("`n", '\n')
+    if ($null -eq $Value) { return "" }
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in $Value.ToCharArray()) {
+        switch ([int][char]$ch) {
+            0x5C { [void]$sb.Append('\\') }   # \
+            0x22 { [void]$sb.Append('\"') }   # "
+            0x08 { [void]$sb.Append('\b') }   # backspace
+            0x0C { [void]$sb.Append('\f') }   # form feed
+            0x0A { [void]$sb.Append('\n') }   # LF
+            0x0D { [void]$sb.Append('\r') }   # CR
+            0x09 { [void]$sb.Append('\t') }   # tab
+            default {
+                if ([int][char]$ch -lt 0x20) {
+                    [void]$sb.Append(('\u{0:x4}' -f [int][char]$ch))
+                } else {
+                    [void]$sb.Append($ch)
+                }
+            }
+        }
+    }
+    return $sb.ToString()
+}
+
+function Test-Sha256IfListed {
+    param(
+        [string]$FilePath,
+        [string]$ArtifactName,
+        [string]$SumsContent
+    )
+    if ([string]::IsNullOrWhiteSpace($SumsContent)) { return }
+    foreach ($line in ($SumsContent -split "`r?`n")) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+            $expected = $Matches[1].ToLowerInvariant()
+            $name = $Matches[2].Trim()
+            if ($name -eq $ArtifactName) {
+                $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actual -ne $expected) {
+                    throw "SHA-256 mismatch for ${ArtifactName}: expected $expected, got $actual"
+                }
+                Write-Host "SHA-256 verified OK for $ArtifactName"
+                return
+            }
+        }
+    }
+    Write-Warning "$ArtifactName not listed in SHA256SUMS.txt; skipping checksum verification."
 }
 
 function Invoke-Uninstall {
@@ -64,14 +156,14 @@ function Invoke-Uninstall {
 
 if ($Uninstall) {
     Invoke-Uninstall
-    exit 0
+    return
 }
 
 if ([string]::IsNullOrWhiteSpace($ControllerUrl)) {
-    throw "Parameter -ControllerUrl is required when installing."
+    throw "Controller URL is required. Pass -ControllerUrl or set `$env:P2P_CONTROLLER."
 }
 if ([string]::IsNullOrWhiteSpace($Token)) {
-    throw "Parameter -Token is required when installing."
+    throw "Master token is required. Pass -Token or set `$env:P2P_TOKEN."
 }
 
 if (-not (Test-Path $InstallDir)) {
@@ -80,9 +172,25 @@ if (-not (Test-Path $InstallDir)) {
 
 if (-not [string]::IsNullOrWhiteSpace($BaseUrl)) {
     $TrimmedBase = $BaseUrl.TrimEnd('/')
-    Write-Host "Downloading binaries from $TrimmedBase..."
-    Invoke-WebRequest -Uri "$TrimmedBase/p2p-agent.exe" -OutFile $AgentExe -UseBasicParsing
-    Invoke-WebRequest -Uri "$TrimmedBase/p2p-tray.exe" -OutFile $TrayExe -UseBasicParsing
+    $SumsContent = ""
+    try {
+        $SumsResp = Invoke-WebRequest -Uri "$TrimmedBase/SHA256SUMS.txt" -UseBasicParsing -ErrorAction Stop
+        $SumsContent = [string]$SumsResp.Content
+    } catch {
+        Write-Warning "SHA256SUMS.txt not available at $TrimmedBase; skipping checksum verification."
+    }
+
+    Write-Host "Downloading $AgentArtifact from $TrimmedBase..."
+    Invoke-WebRequest -Uri "$TrimmedBase/$AgentArtifact" -OutFile $AgentExe -UseBasicParsing
+    Test-Sha256IfListed -FilePath $AgentExe -ArtifactName $AgentArtifact -SumsContent $SumsContent
+
+    Write-Host "Downloading $TrayArtifact from $TrimmedBase..."
+    try {
+        Invoke-WebRequest -Uri "$TrimmedBase/$TrayArtifact" -OutFile $TrayExe -UseBasicParsing
+        Test-Sha256IfListed -FilePath $TrayExe -ArtifactName $TrayArtifact -SumsContent $SumsContent
+    } catch {
+        Write-Warning "Optional tray binary $TrayArtifact could not be downloaded: $($_.Exception.Message)"
+    }
 
     if ($EnableTun) {
         Write-Host "EnableTun requested: downloading wintun.dll..."
@@ -95,15 +203,20 @@ if (-not [string]::IsNullOrWhiteSpace($BaseUrl)) {
 $TunBool = if ($EnableTun) { "true" } else { "false" }
 $TomlContent = @"
 controller_url = "$(Escape-TomlString $ControllerUrl)"
-token = "$(Escape-TomlString $Token)"
+master_token = "$(Escape-TomlString $Token)"
 device_name = "$(Escape-TomlString $DeviceName)"
-local_api_addr = "127.0.0.1:18800"
-tun_enabled = $TunBool
+role = "auto"
+local_api_listen = "$(Escape-TomlString $LocalApiListen)"
+fs_enabled = true
+fs_read_only = false
+power_enabled = true
 power_dry_run = true
-"@
+tun_enabled = $TunBool
+"@ + "`n"
 
-Set-Content -Path $ConfigPath -Value $TomlContent -Encoding UTF8
-Write-Host "Wrote configuration to $ConfigPath (tun_enabled = $TunBool)"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+[System.IO.File]::WriteAllText($ConfigPath, $TomlContent, $Utf8NoBom)
+Write-Host "Wrote configuration to $ConfigPath (UTF-8 without BOM, tun_enabled = $TunBool)"
 
 $Action = New-ScheduledTaskAction -Execute $AgentExe -Argument "--config `"$ConfigPath`"" -WorkingDirectory $InstallDir
 $Trigger = New-ScheduledTaskTrigger -AtStartup
@@ -128,7 +241,7 @@ if (Test-Path $TrayExe) {
     $WshShell = New-Object -ComObject WScript.Shell
     $Shortcut = $WshShell.CreateShortcut($StartupShortcut)
     $Shortcut.TargetPath = $TrayExe
-    $Shortcut.Arguments = "--console-url `"$ControllerUrl`""
+    $Shortcut.Arguments = "--config `"$ConfigPath`" --agent-api `"http://$LocalApiListen`" --console-url `"$ControllerUrl`""
     $Shortcut.WorkingDirectory = $InstallDir
     $Shortcut.Description = "P2P Remote System Tray"
     $Shortcut.Save()

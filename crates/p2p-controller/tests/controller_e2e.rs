@@ -358,44 +358,47 @@ async fn link_report_overview_install_and_releases() {
 
     let mut ws_a =
         connect_and_register(&handle, sample_device("dev-1", "Node 1", DeviceOs::Windows)).await;
-    let _ws_b =
+    let mut ws_b =
         connect_and_register(&handle, sample_device("dev-2", "Node 2", DeviceOs::Linux)).await;
 
-    let report = AgentToController::LinkReport {
-        links: vec![
-            LinkStatus {
-                from_device_id: "dev-1".to_string(),
-                to_device_id: "dev-2".to_string(),
-                state: "connected".to_string(),
-                path_kind: LinkPathKind::DirectIpv6,
-                peer_endpoint: "[2001:db8::2]:40000".to_string(),
-                rtt_ms: 10.0,
-                loss_pct: 0.0,
-                tx_bytes: 1000,
-                rx_bytes: 2000,
-                retransmits: 0,
-                udp_fec_sent: 40,
-                udp_fec_recovered: 1,
-                updated_at_unix: 0,
-            },
-            LinkStatus {
-                from_device_id: "dev-2".to_string(),
-                to_device_id: "dev-1".to_string(),
-                state: "connected".to_string(),
-                path_kind: LinkPathKind::DirectIpv4,
-                peer_endpoint: "203.0.113.1:40000".to_string(),
-                rtt_ms: 30.0,
-                loss_pct: 0.5,
-                tx_bytes: 2000,
-                rx_bytes: 1000,
-                retransmits: 2,
-                udp_fec_sent: 40,
-                udp_fec_recovered: 0,
-                updated_at_unix: 0,
-            },
-        ],
+    let report_a = AgentToController::LinkReport {
+        links: vec![LinkStatus {
+            from_device_id: "dev-1".to_string(),
+            to_device_id: "dev-2".to_string(),
+            state: "connected".to_string(),
+            path_kind: LinkPathKind::DirectIpv6,
+            peer_endpoint: "[2001:db8::2]:40000".to_string(),
+            rtt_ms: 10.0,
+            loss_pct: 0.0,
+            tx_bytes: 1000,
+            rx_bytes: 2000,
+            retransmits: 0,
+            udp_fec_sent: 40,
+            udp_fec_recovered: 1,
+            updated_at_unix: 0,
+        }],
     };
-    ws_a.send(WsMessage::Text(serde_json::to_string(&report).unwrap()))
+    let report_b = AgentToController::LinkReport {
+        links: vec![LinkStatus {
+            from_device_id: "dev-2".to_string(),
+            to_device_id: "dev-1".to_string(),
+            state: "connected".to_string(),
+            path_kind: LinkPathKind::DirectIpv4,
+            peer_endpoint: "203.0.113.1:40000".to_string(),
+            rtt_ms: 30.0,
+            loss_pct: 0.5,
+            tx_bytes: 2000,
+            rx_bytes: 1000,
+            retransmits: 2,
+            udp_fec_sent: 40,
+            udp_fec_recovered: 0,
+            updated_at_unix: 0,
+        }],
+    };
+    ws_a.send(WsMessage::Text(serde_json::to_string(&report_a).unwrap()))
+        .await
+        .unwrap();
+    ws_b.send(WsMessage::Text(serde_json::to_string(&report_b).unwrap()))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -518,7 +521,7 @@ async fn link_report_overview_install_and_releases() {
         "linux.sh must be served as text/plain"
     );
     let sh_body = sh_resp.text().await.unwrap();
-    assert!(sh_body.contains("#!/usr/bin/env bash"));
+    assert!(sh_body.contains("#!/bin/sh"));
 
     let missing_install = client
         .get(format!("{base}/install/unknown.sh"))
@@ -623,43 +626,49 @@ async fn ws_heartbeat_guards_disconnect_link_cleanup_and_avg_rtt() {
         other => panic!("expected device_id_mismatch error, got {other:?}"),
     }
 
-    let _ws_2 = connect_and_register(&handle, sample_device("dev-2", "Two", DeviceOs::Linux)).await;
+    let mut ws_2 =
+        connect_and_register(&handle, sample_device("dev-2", "Two", DeviceOs::Linux)).await;
 
-    // 3. avg_rtt_ms excludes 0.0 RTT links.
+    // 3. avg_rtt_ms excludes 0.0 RTT links; each device reports its own outgoing links.
     ws_1.send(WsMessage::Text(
         serde_json::to_string(&AgentToController::LinkReport {
-            links: vec![
-                LinkStatus {
-                    from_device_id: "dev-1".to_string(),
-                    to_device_id: "dev-2".to_string(),
-                    state: "connected".to_string(),
-                    path_kind: LinkPathKind::DirectIpv4,
-                    peer_endpoint: "127.0.0.1:1".to_string(),
-                    rtt_ms: 0.0,
-                    loss_pct: 0.0,
-                    tx_bytes: 0,
-                    rx_bytes: 0,
-                    retransmits: 0,
-                    udp_fec_sent: 0,
-                    udp_fec_recovered: 0,
-                    updated_at_unix: 0,
-                },
-                LinkStatus {
-                    from_device_id: "dev-2".to_string(),
-                    to_device_id: "dev-1".to_string(),
-                    state: "connected".to_string(),
-                    path_kind: LinkPathKind::DirectIpv4,
-                    peer_endpoint: "127.0.0.1:2".to_string(),
-                    rtt_ms: 24.0,
-                    loss_pct: 0.0,
-                    tx_bytes: 0,
-                    rx_bytes: 0,
-                    retransmits: 0,
-                    udp_fec_sent: 0,
-                    udp_fec_recovered: 0,
-                    updated_at_unix: 0,
-                },
-            ],
+            links: vec![LinkStatus {
+                from_device_id: "dev-1".to_string(),
+                to_device_id: "dev-2".to_string(),
+                state: "connected".to_string(),
+                path_kind: LinkPathKind::DirectIpv4,
+                peer_endpoint: "127.0.0.1:1".to_string(),
+                rtt_ms: 0.0,
+                loss_pct: 0.0,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                retransmits: 0,
+                udp_fec_sent: 0,
+                udp_fec_recovered: 0,
+                updated_at_unix: 0,
+            }],
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    ws_2.send(WsMessage::Text(
+        serde_json::to_string(&AgentToController::LinkReport {
+            links: vec![LinkStatus {
+                from_device_id: "dev-2".to_string(),
+                to_device_id: "dev-1".to_string(),
+                state: "connected".to_string(),
+                path_kind: LinkPathKind::DirectIpv4,
+                peer_endpoint: "127.0.0.1:2".to_string(),
+                rtt_ms: 24.0,
+                loss_pct: 0.0,
+                tx_bytes: 0,
+                rx_bytes: 0,
+                retransmits: 0,
+                udp_fec_sent: 0,
+                udp_fec_recovered: 0,
+                updated_at_unix: 0,
+            }],
         })
         .unwrap(),
     ))

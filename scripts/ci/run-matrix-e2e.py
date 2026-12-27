@@ -128,12 +128,14 @@ def wait_for_http(url: str, timeout: float = 20.0) -> Any:
     raise TimeoutError(f"Timed out waiting for {url}: {last_err}")
 
 
-def wait_for_peer_connected(local_api: str, peer_id: str, timeout: float = 20.0) -> Dict[str, Any]:
+def wait_for_peer_connected(
+    local_api: str, peer_id: str, timeout: float = 20.0, token: Optional[str] = None
+) -> Dict[str, Any]:
     deadline = time.monotonic() + timeout
     last_status: Any = None
     while time.monotonic() < deadline:
         try:
-            st = http_json("GET", f"{local_api}/local-api/status", timeout=2.0)
+            st = http_json("GET", f"{local_api}/local-api/status", token=token, timeout=2.0)
             last_status = st
             for link in st.get("links", []):
                 if link.get("to_device_id") == peer_id and str(link.get("state", "")).lower() == "connected":
@@ -397,11 +399,20 @@ def verify_port_mappings(
     }
 
 
-def verify_file_manager(local_api: str, peer_id: str, host_root: Path) -> Dict[str, Any]:
+def auth_headers(token: Optional[str], extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    headers: Dict[str, str] = dict(extra or {})
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+def verify_file_manager(
+    local_api: str, peer_id: str, host_root: Path, token: Optional[str] = None
+) -> Dict[str, Any]:
     qp_peer = urllib.parse.quote(peer_id, safe="")
 
     # 1. list_roots
-    roots_resp = http_json("GET", f"{local_api}/local-api/fs/roots?peer={qp_peer}")
+    roots_resp = http_json("GET", f"{local_api}/local-api/fs/roots?peer={qp_peer}", token=token)
     if not roots_resp.get("ok") or not roots_resp.get("roots"):
         raise RuntimeError(f"fs/roots failed: {roots_resp}")
 
@@ -411,6 +422,7 @@ def verify_file_manager(local_api: str, peer_id: str, host_root: Path) -> Dict[s
         "POST",
         f"{local_api}/local-api/fs/mkdir",
         payload={"peer": peer_id, "path": sub_dir},
+        token=token,
     )
     if not mkdir_resp.get("ok"):
         raise RuntimeError(f"fs/mkdir failed: {mkdir_resp}")
@@ -425,7 +437,7 @@ def verify_file_manager(local_api: str, peer_id: str, host_root: Path) -> Dict[s
         "POST",
         f"{local_api}/local-api/fs/upload?peer={qp_peer}&path={qp_orig}",
         body=data,
-        headers={"Content-Type": "application/octet-stream"},
+        headers=auth_headers(token, {"Content-Type": "application/octet-stream"}),
         timeout=60.0,
     )
     if status != 200:
@@ -436,13 +448,17 @@ def verify_file_manager(local_api: str, peer_id: str, host_root: Path) -> Dict[s
 
     # 4. list_dir
     qp_dir = urllib.parse.quote(sub_dir, safe="")
-    list_resp = http_json("GET", f"{local_api}/local-api/fs/list?peer={qp_peer}&path={qp_dir}")
+    list_resp = http_json(
+        "GET", f"{local_api}/local-api/fs/list?peer={qp_peer}&path={qp_dir}", token=token
+    )
     names = [e.get("name") for e in list_resp.get("entries", [])]
     if "payload.bin" not in names:
         raise RuntimeError(f"fs/list missing payload.bin: {names}")
 
     # 5. stat
-    stat_resp = http_json("GET", f"{local_api}/local-api/fs/stat?peer={qp_peer}&path={qp_orig}")
+    stat_resp = http_json(
+        "GET", f"{local_api}/local-api/fs/stat?peer={qp_peer}&path={qp_orig}", token=token
+    )
     entry = stat_resp.get("entry", {})
     if entry.get("size") != len(data):
         raise RuntimeError(f"fs/stat size mismatch: {entry}")
@@ -452,6 +468,7 @@ def verify_file_manager(local_api: str, peer_id: str, host_root: Path) -> Dict[s
         "POST",
         f"{local_api}/local-api/fs/rename",
         payload={"peer": peer_id, "from": orig_path, "to": renamed_path},
+        token=token,
     )
     if not ren_resp.get("ok"):
         raise RuntimeError(f"fs/rename failed: {ren_resp}")
@@ -461,6 +478,7 @@ def verify_file_manager(local_api: str, peer_id: str, host_root: Path) -> Dict[s
     dl_status, dl_headers, dl_bytes = http_request(
         "GET",
         f"{local_api}/local-api/fs/download?peer={qp_peer}&path={qp_ren}",
+        headers=auth_headers(token),
         timeout=60.0,
     )
     if dl_status != 200:
@@ -479,6 +497,7 @@ def verify_file_manager(local_api: str, peer_id: str, host_root: Path) -> Dict[s
         "POST",
         f"{local_api}/local-api/fs/delete",
         payload={"peer": peer_id, "path": renamed_path, "recursive": False},
+        token=token,
     )
     if not del_resp.get("ok"):
         raise RuntimeError(f"fs/delete failed: {del_resp}")
@@ -499,8 +518,52 @@ def verify_file_manager(local_api: str, peer_id: str, host_root: Path) -> Dict[s
     }
 
 
-def verify_power_dry_run(local_api: str, peer_id: str) -> Dict[str, Any]:
-    is_win = os.name == "nt"
+def detect_peer_os(
+    local_api: str,
+    peer_id: str,
+    *,
+    token: Optional[str] = None,
+    peer_meta: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Determine remote peer OS from peer metadata or fs_roots (never local platform.system())."""
+    if peer_meta and peer_meta.get("os"):
+        return str(peer_meta["os"]).strip().lower()
+    qp_peer = urllib.parse.quote(peer_id, safe="")
+    try:
+        roots_resp = http_json(
+            "GET", f"{local_api}/local-api/fs/roots?peer={qp_peer}", token=token, timeout=10.0
+        )
+        roots = roots_resp.get("roots", []) if isinstance(roots_resp, dict) else []
+        for root in roots:
+            r = str(root).strip()
+            if len(r) >= 2 and r[0].isalpha() and r[1] == ":":
+                return "windows"
+        if roots:
+            return "linux"
+    except Exception:  # noqa: BLE001
+        pass
+    return "unknown"
+
+
+def verify_power_dry_run(
+    local_api: str,
+    peer_id: str,
+    *,
+    token: Optional[str] = None,
+    peer_os: Optional[str] = None,
+    peer_meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    resolved_os = (peer_os or "").strip().lower() or detect_peer_os(
+        local_api, peer_id, token=token, peer_meta=peer_meta
+    )
+    if resolved_os == "windows":
+        is_win = True
+    elif resolved_os in ("linux", "macos", "android", "unix"):
+        is_win = False
+    else:
+        raise RuntimeError(
+            f"Unable to determine remote peer OS for '{peer_id}' (got '{resolved_os}')"
+        )
     cases = [
         ("reboot", 5, "shutdown /r /t 5" if is_win else "shutdown -r"),
         ("shutdown", 5, "shutdown /s /t 5" if is_win else "shutdown -h"),
@@ -517,6 +580,7 @@ def verify_power_dry_run(local_api: str, peer_id: str) -> Dict[str, Any]:
                 "delay_secs": delay,
                 "confirm_token": f"ci-confirm-{action}",
             },
+            token=token,
         )
         res = resp.get("result", {})
         if not resp.get("ok") or not res.get("accepted") or not res.get("dry_run"):
@@ -703,28 +767,36 @@ def run_local_matrix(args: argparse.Namespace) -> Dict[str, Any]:
         h2_api = f"http://127.0.0.1:{h2_api_port}"
 
         log("Waiting for direct UDP tunnels (forward + reverse pairs)...")
-        wait_for_peer_connected(g1_api, "host-01")
-        wait_for_peer_connected(h1_api, "guest-01")
-        wait_for_peer_connected(g2_api, "host-02")
-        wait_for_peer_connected(h2_api, "guest-02")
+        wait_for_peer_connected(g1_api, "host-01", token=token)
+        wait_for_peer_connected(h1_api, "guest-01", token=token)
+        wait_for_peer_connected(g2_api, "host-02", token=token)
+        wait_for_peer_connected(h2_api, "guest-02", token=token)
 
         online_devices = wait_for_devices_online(
             ctrl_url, token, ["host-01", "guest-01", "host-02", "guest-02"]
         )
         log(f"All 4 agents online on controller: {online_devices}")
 
+        devices_resp = http_json("GET", f"{ctrl_url}/api/v1/devices", token=token)
+        device_items = devices_resp.get("devices", []) if isinstance(devices_resp, dict) else devices_resp
+        device_meta = {d["device_id"]: d for d in device_items if isinstance(d, dict) and "device_id" in d}
+
         log("Verifying TCP + UDP echo port mapping over Pair 1...")
         pm_res = verify_port_mappings(ctrl_url, token, "guest-01", "host-01", echo)
 
         log("Verifying File Manager RPC E2E (1 MiB SHA-256) on Pair 1...")
-        fs_res = verify_file_manager(g1_api, "host-01", host1_root)
+        fs_res = verify_file_manager(g1_api, "host-01", host1_root, token=token)
 
         log("Verifying Power Control dry-run RPC E2E on Pair 1...")
-        pw_res = verify_power_dry_run(g1_api, "host-01")
+        pw_res = verify_power_dry_run(
+            g1_api, "host-01", token=token, peer_meta=device_meta.get("host-01")
+        )
 
         log("Verifying reverse direction (Pair 2 swapped roles) FS + Power...")
-        fs_rev_res = verify_file_manager(g2_api, "host-02", host2_root)
-        pw_rev_res = verify_power_dry_run(g2_api, "host-02")
+        fs_rev_res = verify_file_manager(g2_api, "host-02", host2_root, token=token)
+        pw_rev_res = verify_power_dry_run(
+            g2_api, "host-02", token=token, peer_meta=device_meta.get("host-02")
+        )
 
         elapsed = round(time.monotonic() - started, 3)
         return {
@@ -788,13 +860,16 @@ def run_cross_peer(args: argparse.Namespace) -> Dict[str, Any]:
         args.psk,
         "--power-dry-run",
     ]
+    if args.token:
+        cmd.extend(["--token", args.token])
     if args.role == "host":
         cmd.extend(["--fs-root", str(host_root)])
 
+    api_token = args.token or None
     proc = ManagedProcess(f"cross-{args.role}", cmd, env={"RUST_LOG": "info"})
     try:
         proc.start(log_dir)
-        wait_for_peer_connected(local_api, peer_id, timeout=args.timeout)
+        wait_for_peer_connected(local_api, peer_id, timeout=args.timeout, token=api_token)
         result: Dict[str, Any] = {
             "ok": True,
             "mode": "cross-peer",
@@ -803,7 +878,11 @@ def run_cross_peer(args: argparse.Namespace) -> Dict[str, Any]:
             "peer_id": peer_id,
         }
         if args.role == "guest":
-            result["power_dry_run"] = verify_power_dry_run(local_api, peer_id)
+            peer_os = args.peer_os or detect_peer_os(local_api, peer_id, token=api_token)
+            result["peer_os"] = peer_os
+            result["power_dry_run"] = verify_power_dry_run(
+                local_api, peer_id, token=api_token, peer_os=peer_os
+            )
         return result
     finally:
         proc.stop()
@@ -826,6 +905,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--direct-bind", default="0.0.0.0:19100")
     parser.add_argument("--direct-peer", default="127.0.0.1:19101")
     parser.add_argument("--psk", default="")
+    parser.add_argument("--token", default=os.environ.get("P2P_MASTER_TOKEN", ""))
+    parser.add_argument("--peer-os", default="", help="Remote peer OS hint for cross-peer mode")
     parser.add_argument("--timeout", type=float, default=30.0)
     return parser.parse_args()
 

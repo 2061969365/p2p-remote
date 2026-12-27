@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -5,11 +7,14 @@ use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
 use p2p_proto::{AgentToController, ControllerToAgent, PROTOCOL_VERSION};
 use serde::Deserialize;
-use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
 
 use crate::auth::is_authorized;
-use crate::state::{unix_now, AppState, FileProxyReply};
+use crate::state::{unix_now, AgentSender, AppState, FileProxyReply};
+
+const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 
 #[derive(Debug, Default, Deserialize)]
 pub struct WsAuthQuery {
@@ -35,18 +40,42 @@ pub async fn ws_agent_handler(
 async fn handle_agent_socket(socket: WebSocket, state: AppState) {
     let conn_id = state.alloc_conn_id();
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<ControllerToAgent>();
+    let (tx, mut control_rx, mut proxy_rx) = AgentSender::channel_pair();
 
     let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            match serde_json::to_string(&msg) {
-                Ok(text) => {
-                    if ws_tx.send(Message::Text(text)).await.is_err() {
+        let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+        ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        ping_interval.tick().await; // skip immediate first tick
+
+        loop {
+            let next_msg = tokio::select! {
+                biased;
+                msg = control_rx.recv() => match msg {
+                    Some(m) => Some(m),
+                    None => break,
+                },
+                msg = proxy_rx.recv() => match msg {
+                    Some(m) => Some(m),
+                    None => break,
+                },
+                _ = ping_interval.tick() => None,
+            };
+
+            match next_msg {
+                Some(msg) => match serde_json::to_string(&msg) {
+                    Ok(text) => {
+                        if ws_tx.send(Message::Text(text)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "failed to serialize controller ws message");
+                    }
+                },
+                None => {
+                    if ws_tx.send(Message::Ping(Vec::new())).await.is_err() {
                         break;
                     }
-                }
-                Err(err) => {
-                    warn!(error = %err, "failed to serialize controller ws message");
                 }
             }
         }
@@ -54,14 +83,23 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
 
     let mut device_id: Option<String> = None;
 
-    while let Some(frame) = ws_rx.next().await {
+    loop {
+        let frame = match tokio::time::timeout(WS_IDLE_TIMEOUT, ws_rx.next()).await {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(_) => {
+                warn!(conn_id, "agent websocket idle timeout exceeded; dropping socket");
+                break;
+            }
+        };
+
         let text = match frame {
             Ok(Message::Text(text)) => text,
             Ok(Message::Close(_)) => break,
             Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => continue,
             Ok(Message::Binary(_)) => {
                 // Zero-relay red line: reject binary payloads on the control channel.
-                let _ = tx.send(ControllerToAgent::Error {
+                let _ = tx.try_send(ControllerToAgent::Error {
                     code: "binary_forbidden".to_string(),
                     message: "control plane accepts JSON signaling metadata only".to_string(),
                 });
@@ -76,7 +114,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
         let envelope: AgentToController = match serde_json::from_str(&text) {
             Ok(msg) => msg,
             Err(err) => {
-                let _ = tx.send(ControllerToAgent::Error {
+                let _ = tx.try_send(ControllerToAgent::Error {
                     code: "invalid_message".to_string(),
                     message: format!("invalid JSON envelope: {err}"),
                 });
@@ -87,7 +125,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
         match envelope {
             AgentToController::Register { mut device, token } => {
                 if !state.master_token.verify(&token) {
-                    let _ = tx.send(ControllerToAgent::Error {
+                    let _ = tx.try_send(ControllerToAgent::Error {
                         code: "unauthorized".to_string(),
                         message: "invalid master token".to_string(),
                     });
@@ -96,7 +134,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
 
                 let id = device.device_id.clone();
                 if id.trim().is_empty() {
-                    let _ = tx.send(ControllerToAgent::Error {
+                    let _ = tx.try_send(ControllerToAgent::Error {
                         code: "invalid_device_id".to_string(),
                         message: "device_id must not be empty".to_string(),
                     });
@@ -108,7 +146,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
 
                 if let Err(err) = state.store.upsert_device(&device) {
                     warn!(device_id = %id, error = %err, "failed to persist device");
-                    let _ = tx.send(ControllerToAgent::Error {
+                    let _ = tx.try_send(ControllerToAgent::Error {
                         code: "store_error".to_string(),
                         message: "failed to persist device".to_string(),
                     });
@@ -122,20 +160,10 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 }
                 state.register_agent(id.clone(), conn_id, tx.clone()).await;
 
-                let config = match state.store.get_network_config() {
-                    Ok(cfg) => cfg,
-                    Err(err) => {
-                        warn!(error = %err, "failed to load network config for welcome");
-                        let _ = tx.send(ControllerToAgent::Error {
-                            code: "store_error".to_string(),
-                            message: "failed to load network config".to_string(),
-                        });
-                        continue;
-                    }
-                };
+                let config = state.cached_network_config().await;
 
                 info!(device_id = %id, conn_id, "agent registered");
-                let _ = tx.send(ControllerToAgent::Welcome {
+                let _ = tx.try_send(ControllerToAgent::Welcome {
                     protocol_version: PROTOCOL_VERSION,
                     device_id: id,
                     config,
@@ -144,7 +172,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
 
             AgentToController::Heartbeat { mut device } => {
                 let Some(registered_id) = device_id.as_deref() else {
-                    let _ = tx.send(ControllerToAgent::Error {
+                    let _ = tx.try_send(ControllerToAgent::Error {
                         code: "not_registered".to_string(),
                         message: "send register before heartbeat".to_string(),
                     });
@@ -155,7 +183,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                     continue;
                 }
                 if id != registered_id {
-                    let _ = tx.send(ControllerToAgent::Error {
+                    let _ = tx.try_send(ControllerToAgent::Error {
                         code: "device_id_mismatch".to_string(),
                         message: format!(
                             "heartbeat device_id '{id}' does not match registered '{registered_id}'"
@@ -180,7 +208,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 port_step,
             } => {
                 let Some(from_id) = device_id.clone() else {
-                    let _ = tx.send(ControllerToAgent::Error {
+                    let _ = tx.try_send(ControllerToAgent::Error {
                         code: "not_registered".to_string(),
                         message: "send register before punch_offer".to_string(),
                     });
@@ -204,7 +232,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                     .await;
 
                 if !delivered {
-                    let _ = tx.send(ControllerToAgent::Error {
+                    let _ = tx.try_send(ControllerToAgent::Error {
                         code: "peer_offline".to_string(),
                         message: format!("target device '{to_device_id}' is offline"),
                     });
@@ -220,7 +248,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 port_step,
             } => {
                 let Some(from_id) = device_id.clone() else {
-                    let _ = tx.send(ControllerToAgent::Error {
+                    let _ = tx.try_send(ControllerToAgent::Error {
                         code: "not_registered".to_string(),
                         message: "send register before punch_answer".to_string(),
                     });
@@ -244,7 +272,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                     .await;
 
                 if !delivered {
-                    let _ = tx.send(ControllerToAgent::Error {
+                    let _ = tx.try_send(ControllerToAgent::Error {
                         code: "peer_offline".to_string(),
                         message: format!("target device '{to_device_id}' is offline"),
                     });
@@ -252,7 +280,24 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
             }
 
             AgentToController::LinkReport { links } => {
-                state.upsert_links(links).await;
+                let Some(registered_id) = device_id.as_deref() else {
+                    let _ = tx.try_send(ControllerToAgent::Error {
+                        code: "not_registered".to_string(),
+                        message: "send register before link_report".to_string(),
+                    });
+                    continue;
+                };
+                if let Some(bad) = links.iter().find(|l| l.from_device_id != registered_id) {
+                    let _ = tx.try_send(ControllerToAgent::Error {
+                        code: "device_id_mismatch".to_string(),
+                        message: format!(
+                            "link_report from_device_id '{}' does not match registered '{registered_id}'",
+                            bad.from_device_id
+                        ),
+                    });
+                    continue;
+                }
+                state.replace_links_for_device(registered_id, links).await;
             }
 
             AgentToController::FileProxyResponse {
@@ -262,7 +307,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 data,
             } => {
                 let Some(registered_id) = device_id.as_deref() else {
-                    let _ = tx.send(ControllerToAgent::Error {
+                    let _ = tx.try_send(ControllerToAgent::Error {
                         code: "not_registered".to_string(),
                         message: "send register before file_proxy_response".to_string(),
                     });
@@ -270,6 +315,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 };
                 state.resolve_file_proxy_response_for_device(
                     registered_id,
+                    conn_id,
                     &request_id,
                     FileProxyReply { ok, error, data },
                 );
@@ -287,5 +333,6 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
     }
 
     drop(tx);
+    writer.abort();
     let _ = writer.await;
 }

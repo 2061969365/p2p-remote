@@ -44,6 +44,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,7 +85,10 @@ private val ScannerScrim = Color(0xA6111318)
 fun QrScannerScreen(
     onBindScanned: (BindPayload) -> Unit,
     onManualInput: () -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    isVerifying: Boolean = false,
+    externalError: String? = null,
+    verifyAttemptSeq: Int = 0
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -98,6 +103,7 @@ fun QrScannerScreen(
         )
     }
     var scanError by remember { mutableStateOf<String?>(null) }
+    val displayError = externalError ?: scanError
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -133,6 +139,8 @@ fun QrScannerScreen(
         if (hasCameraPermission) {
             CameraPreviewWithQrAnalyzer(
                 lifecycleOwner = lifecycleOwner,
+                isBusy = isVerifying,
+                resetKey = verifyAttemptSeq,
                 onRawDecoded = { raw ->
                     val parsed = BindUriParser.parse(raw)
                     if (parsed != null) {
@@ -194,14 +202,14 @@ fun QrScannerScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "将控制台「安装配对」二维码放入框内",
+                text = if (isVerifying) "正在校验控制台绑定…" else "将控制台「安装配对」二维码放入框内",
                 color = Color.White,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
                 textAlign = TextAlign.Center
             )
 
-            scanError?.let { msg ->
+            displayError?.let { msg ->
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = Color(0xCCDC2626)
@@ -262,6 +270,8 @@ fun QrScannerScreen(
 @Composable
 private fun CameraPreviewWithQrAnalyzer(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
+    isBusy: Boolean,
+    resetKey: Int,
     onRawDecoded: (String) -> Boolean,
     onCameraError: (String) -> Unit
 ) {
@@ -273,15 +283,27 @@ private fun CameraPreviewWithQrAnalyzer(
     }
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     val handled = remember { AtomicBoolean(false) }
+    val busyRef = rememberUpdatedState(isBusy)
     val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
+
+    LaunchedEffect(resetKey, isBusy) {
+        if (!isBusy) {
+            handled.set(false)
+        }
+    }
 
     DisposableEffect(lifecycleOwner) {
         val providerFuture = ProcessCameraProvider.getInstance(context)
         var cameraProvider: ProcessCameraProvider? = null
+        var disposed = false
 
         val listener = Runnable {
             runCatching {
                 val provider = providerFuture.get()
+                if (disposed) {
+                    provider.unbindAll()
+                    return@Runnable
+                }
                 cameraProvider = provider
 
                 val preview = Preview.Builder().build().also {
@@ -295,9 +317,9 @@ private fun CameraPreviewWithQrAnalyzer(
                         imageAnalysis.setAnalyzer(
                             analyzerExecutor,
                             QrYuvAnalyzer { text ->
-                                if (handled.get()) return@QrYuvAnalyzer
+                                if (handled.get() || busyRef.value) return@QrYuvAnalyzer
                                 mainExecutor.execute {
-                                    if (!handled.get() && onRawDecoded(text)) {
+                                    if (!disposed && !handled.get() && !busyRef.value && onRawDecoded(text)) {
                                         handled.set(true)
                                     }
                                 }
@@ -313,13 +335,16 @@ private fun CameraPreviewWithQrAnalyzer(
                     analysis
                 )
             }.onFailure { err ->
-                onCameraError("相机启动失败: ${err.message ?: "未知错误"}")
+                if (!disposed) {
+                    onCameraError("相机启动失败: ${err.message ?: "未知错误"}")
+                }
             }
         }
 
         providerFuture.addListener(listener, mainExecutor)
 
         onDispose {
+            disposed = true
             runCatching { cameraProvider?.unbindAll() }
             analyzerExecutor.shutdownNow()
         }

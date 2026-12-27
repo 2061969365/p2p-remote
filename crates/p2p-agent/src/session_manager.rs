@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -31,6 +32,8 @@ const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(60);
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(30);
 const PENDING_OFFER_TTL: Duration = Duration::from_secs(30);
 const PUNCH_ENGINE_TIMEOUT: Duration = Duration::from_secs(10);
+const IPV6_FAILURE_COOLDOWN: Duration = Duration::from_secs(180);
+const FORWARDER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Errors produced by `SessionManager` operations.
 #[derive(Debug, Error)]
@@ -51,6 +54,7 @@ pub enum AgentError {
 pub struct PeerSessionEntry {
     pub peer_device_id: String,
     pub session: Arc<TunnelSession>,
+    pub session_gen: u64,
     pub path_kind: LinkPathKind,
     pub peer_endpoint: String,
     pub established_at_unix: u64,
@@ -61,11 +65,17 @@ impl PeerSessionEntry {
     pub fn abort_tasks(&self) {
         self.event_task.abort();
     }
+
+    pub fn is_alive(&self) -> bool {
+        !self.session.is_closed()
+    }
 }
 
 struct ActiveForwarder {
     rule: PortMappingRule,
     rule_idx: u16,
+    session_gen: u64,
+    session: Arc<TunnelSession>,
     task: JoinHandle<()>,
 }
 
@@ -76,9 +86,21 @@ struct PendingOffer {
 }
 
 type GuestUdpClientState = Arc<RwLock<HashMap<u16, (Arc<UdpSocket>, Option<SocketAddr>)>>>;
-type HostUdpSockets = Arc<RwLock<HashMap<u16, (String, Arc<UdpSocket>, JoinHandle<()>)>>>;
+type HostUdpSockets = Arc<RwLock<HashMap<(u64, u16), (String, Arc<UdpSocket>, JoinHandle<()>)>>>;
 type PendingOffers = Arc<RwLock<HashMap<String, PendingOffer>>>;
 type InFlightPeers = Arc<RwLock<HashMap<String, (String, Instant)>>>;
+type Ipv6Cooldowns = Arc<RwLock<HashMap<String, Instant>>>;
+
+fn is_transient_udp_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    ) || err.raw_os_error() == Some(10054)
+}
 
 /// Coordinates N concurrent encrypted `TunnelSession`s (Many-to-One and Mesh),
 /// hot-reloadable port mappings, RPC stream serving, and optional TUN state.
@@ -90,7 +112,7 @@ pub struct SessionManager {
     network_config: Arc<RwLock<NetworkConfig>>,
     /// Map from `rule_idx` -> `PortMappingRule` for incoming host-side TCP/UDP streams.
     host_rule_map: Arc<RwLock<HashMap<u16, PortMappingRule>>>,
-    /// Active host-side UDP forwarding sockets & receiver tasks keyed by `channel_id`.
+    /// Active host-side UDP forwarding sockets & receiver tasks keyed by `(session_gen, channel_id)`.
     host_udp_sockets: HostUdpSockets,
     /// Active guest-side listener tasks keyed by `rule.id`.
     guest_forwarders: Arc<RwLock<HashMap<String, ActiveForwarder>>>,
@@ -103,8 +125,14 @@ pub struct SessionManager {
     pending_offers: PendingOffers,
     /// Peers currently undergoing a punch handshake (`(session_token, started_at)`).
     in_flight_peers: InFlightPeers,
+    /// Per-peer IPv6 failure cooldown deadlines; during cooldown bypass IPv6 and punch IPv4.
+    ipv6_failed_until: Ipv6Cooldowns,
+    /// Monotonic generation counter assigned to each registered `PeerSessionEntry`.
+    next_session_gen: AtomicU64,
     /// Cached IPv6 / IPv4-STUN candidate discovery metadata.
     discovered_cache: Arc<RwLock<Option<DiscoveredCandidates>>>,
+    /// Guards background non-blocking candidate discovery refreshes.
+    discovery_in_flight: Arc<AtomicBool>,
 }
 
 impl SessionManager {
@@ -133,7 +161,10 @@ impl SessionManager {
             ws_out_tx: Arc::new(RwLock::new(None)),
             pending_offers: Arc::new(RwLock::new(HashMap::new())),
             in_flight_peers: Arc::new(RwLock::new(HashMap::new())),
+            ipv6_failed_until: Arc::new(RwLock::new(HashMap::new())),
+            next_session_gen: AtomicU64::new(1),
             discovered_cache: Arc::new(RwLock::new(None)),
+            discovery_in_flight: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -179,11 +210,43 @@ impl SessionManager {
         tx.send(msg).await.is_ok()
     }
 
-    /// Build a `DeviceInfo` populated with cached (or freshly discovered) IPv6/IPv4/NAT metadata.
+    /// Build a `DeviceInfo` populated with cached IPv6/IPv4/NAT metadata without
+    /// blocking the caller (e.g. WebSocket event loop) on external STUN queries.
+    ///
+    /// Loopback controllers resolve synchronously in <1ms; non-loopback refreshes
+    /// run in a background task guarded by `discovery_in_flight`.
     pub async fn cached_device_info(&self, force_refresh: bool) -> DeviceInfo {
-        let cands =
+        let cands = if is_loopback_controller(&self.config.controller_url) {
             refresh_discovered_candidates(&self.config, &self.discovered_cache, force_refresh)
-                .await;
+                .await
+        } else {
+            let snapshot = self.discovered_cache.read().await.clone();
+            let needs_refresh = force_refresh
+                || snapshot
+                    .as_ref()
+                    .is_none_or(|c| c.is_stale(CANDIDATE_CACHE_TTL));
+            if needs_refresh
+                && self
+                    .discovery_in_flight
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let cfg = self.config.clone();
+                let cache = Arc::clone(&self.discovered_cache);
+                let flag = Arc::clone(&self.discovery_in_flight);
+                tokio::spawn(async move {
+                    let _ = refresh_discovered_candidates(&cfg, &cache, true).await;
+                    flag.store(false, Ordering::Release);
+                });
+            }
+            snapshot.unwrap_or(DiscoveredCandidates {
+                nat_type: "unknown".to_string(),
+                port_step: 1,
+                ipv4_candidates: Vec::new(),
+                ipv6_candidates: Vec::new(),
+                updated_at: Instant::now(),
+            })
+        };
         self.config.build_device_info_with_nat(
             cands.ipv4_candidates,
             cands.ipv6_candidates,
@@ -197,12 +260,26 @@ impl SessionManager {
         ReconcileCtx {
             config: self.config.clone(),
             sessions: Arc::clone(&self.sessions),
+            host_udp_sockets: Arc::clone(&self.host_udp_sockets),
+            guest_forwarders: Arc::clone(&self.guest_forwarders),
+            guest_udp_clients: Arc::clone(&self.guest_udp_clients),
             network_config: Arc::clone(&self.network_config),
             ws_out_tx: Arc::clone(&self.ws_out_tx),
             pending_offers: Arc::clone(&self.pending_offers),
             in_flight_peers: Arc::clone(&self.in_flight_peers),
+            ipv6_failed_until: Arc::clone(&self.ipv6_failed_until),
             discovered_cache: Arc::clone(&self.discovered_cache),
         }
+    }
+
+    async fn evict_dead_sessions(&self) {
+        evict_dead_sessions_inner(
+            &self.sessions,
+            &self.host_udp_sockets,
+            &self.guest_forwarders,
+            &self.guest_udp_clients,
+        )
+        .await;
     }
 
     /// Reconcile desired peer topology from `network_config` and send `PunchOffer`
@@ -222,16 +299,22 @@ impl SessionManager {
         *self.tun_active.read().await
     }
 
-    /// List currently connected peer device IDs.
+    /// List currently connected (and alive) peer device IDs, evicting any closed sessions.
     pub async fn connected_peers(&self) -> Vec<String> {
+        self.evict_dead_sessions().await;
         let mut peers: Vec<String> = self.sessions.read().await.keys().cloned().collect();
         peers.sort();
         peers
     }
 
-    /// Get a reference to an active peer session entry.
+    /// Get a reference to an active, alive peer session entry (evicting closed entries).
     pub async fn get_peer(&self, peer_device_id: &str) -> Option<Arc<PeerSessionEntry>> {
-        self.sessions.read().await.get(peer_device_id).cloned()
+        let entry = self.sessions.read().await.get(peer_device_id).cloned()?;
+        if entry.is_alive() {
+            return Some(entry);
+        }
+        self.evict_dead_sessions().await;
+        None
     }
 
     /// Open a new encrypted RPC client stream (`CONTROL_RPC_RULE_IDX`) to `peer_device_id`.
@@ -265,12 +348,18 @@ impl SessionManager {
         peer_endpoint: String,
     ) -> Arc<PeerSessionEntry> {
         let session = Arc::new(session);
-        let event_task =
-            self.spawn_event_loop(peer_device_id.clone(), Arc::clone(&session), events_rx);
+        let session_gen = self.next_session_gen.fetch_add(1, Ordering::Relaxed);
+        let event_task = self.spawn_event_loop(
+            peer_device_id.clone(),
+            Arc::clone(&session),
+            session_gen,
+            events_rx,
+        );
 
         let entry = Arc::new(PeerSessionEntry {
             peer_device_id: peer_device_id.clone(),
             session,
+            session_gen,
             path_kind,
             peer_endpoint,
             established_at_unix: now_unix(),
@@ -283,12 +372,14 @@ impl SessionManager {
             .await
             .insert(peer_device_id.clone(), Arc::clone(&entry));
         if let Some(prev) = previous {
-            info!(peer = %peer_device_id, "Replaced existing peer session");
+            info!(peer = %peer_device_id, prev_gen = prev.session_gen, new_gen = session_gen, "Replaced existing peer session");
             prev.abort_tasks();
+            abort_host_udp_for_gen(&self.host_udp_sockets, prev.session_gen).await;
             prev.session.close().await;
         }
 
-        // Reconcile guest forwarders so any rule targeting this newly connected peer activates.
+        // Reconcile guest forwarders so any rule targeting this newly connected peer
+        // re-binds cleanly to the new session generation.
         let cfg = self.network_config.read().await.clone();
         self.reconcile_guest_forwarders(&cfg).await;
 
@@ -412,20 +503,20 @@ impl SessionManager {
         // Prune and abort stale host UDP forward sockets for removed or changed rules.
         {
             let mut udp_sockets = self.host_udp_sockets.write().await;
-            let stale: Vec<u16> = udp_sockets
+            let stale: Vec<(u64, u16)> = udp_sockets
                 .iter()
-                .filter(
-                    |(channel_id, (stored_target, _, _))| match new_host_map.get(channel_id) {
+                .filter(|((_, channel_id), (stored_target, _, _))| {
+                    match new_host_map.get(channel_id) {
                         Some(rule) => {
                             rule.proto != MappingProto::Udp || &rule.target_addr != stored_target
                         }
                         None => true,
-                    },
-                )
-                .map(|(channel_id, _)| *channel_id)
+                    }
+                })
+                .map(|(&key, _)| key)
                 .collect();
-            for ch in stale {
-                if let Some((_, _, task)) = udp_sockets.remove(&ch) {
+            for key in stale {
+                if let Some((_, _, task)) = udp_sockets.remove(&key) {
                     task.abort();
                 }
             }
@@ -456,16 +547,27 @@ impl SessionManager {
         nat_type: String,
         port_step: i32,
     ) {
-        if !is_answer && self.sessions.read().await.contains_key(&from_device_id) {
-            debug!(peer = %from_device_id, session_id = %session_id, "Ignoring PunchOffer for already-connected peer");
-            return;
-        }
+        self.evict_dead_sessions().await;
 
         if !is_answer {
-            self.in_flight_peers
-                .write()
+            let has_alive = self
+                .sessions
+                .read()
                 .await
-                .insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
+                .get(&from_device_id)
+                .is_some_and(|e| e.is_alive());
+            if has_alive {
+                debug!(peer = %from_device_id, session_id = %session_id, "Ignoring PunchOffer for already-connected alive peer");
+                return;
+            }
+
+            let mut in_flight = self.in_flight_peers.write().await;
+            in_flight.retain(|_, (_, started)| started.elapsed() < IN_FLIGHT_TTL);
+            if in_flight.contains_key(&from_device_id) {
+                debug!(peer = %from_device_id, session_id = %session_id, "Ignoring duplicate responder PunchOffer while punch is in flight");
+                return;
+            }
+            in_flight.insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
         }
 
         self.handle_peer_candidates_inner(
@@ -494,13 +596,19 @@ impl SessionManager {
         port_step: i32,
     ) {
         let net = self.network_config.read().await.clone();
-        let prefer_ipv6 = net.transport_pref == TransportPreference::Ipv6First;
+        let ipv6_in_cooldown = is_ipv6_in_cooldown(&self.ipv6_failed_until, from_device_id).await;
+        let prefer_ipv6 = net.transport_pref == TransportPreference::Ipv6First && !ipv6_in_cooldown;
         let dense_window = net.dense_large_step_window;
 
-        let offered_v6: Option<SocketAddr> = ipv6_candidates
-            .iter()
-            .find_map(|s| s.parse::<SocketAddr>().ok())
-            .filter(|a| a.is_ipv6());
+        let offered_v6: Option<SocketAddr> = if ipv6_in_cooldown {
+            debug!(peer = %from_device_id, "Skipping IPv6 candidates due to active IPv6 cooldown");
+            None
+        } else {
+            ipv6_candidates
+                .iter()
+                .find_map(|s| s.parse::<SocketAddr>().ok())
+                .filter(|a| a.is_ipv6())
+        };
 
         let offered_v4: Option<SocketAddr> = candidates
             .iter()
@@ -692,29 +800,50 @@ impl SessionManager {
                 .await;
             }
             Err(e) => {
-                warn!(peer = %from_device_id, error = %e, "Direct P2P punch failed");
+                if path_kind == LinkPathKind::DirectIpv6 {
+                    let until = Instant::now() + IPV6_FAILURE_COOLDOWN;
+                    self.ipv6_failed_until
+                        .write()
+                        .await
+                        .insert(from_device_id.to_string(), until);
+                    warn!(
+                        peer = %from_device_id,
+                        cooldown_secs = IPV6_FAILURE_COOLDOWN.as_secs(),
+                        error = %e,
+                        "Direct IPv6 punch failed; cooling down IPv6 and falling back to IPv4"
+                    );
+                } else {
+                    warn!(peer = %from_device_id, error = %e, "Direct P2P punch failed");
+                }
             }
         }
     }
 
-    /// Collect live `LinkStatus` entries for every active peer session.
+    /// Collect live `LinkStatus` entries for every active alive peer session,
+    /// evicting any closed sessions first.
     pub async fn link_statuses(&self) -> Vec<LinkStatus> {
-        let entries: Vec<Arc<PeerSessionEntry>> =
-            self.sessions.read().await.values().cloned().collect();
+        self.evict_dead_sessions().await;
+        let entries: Vec<Arc<PeerSessionEntry>> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter(|e| e.is_alive())
+            .cloned()
+            .collect();
         let now = now_unix();
         let mut links = Vec::with_capacity(entries.len());
         for entry in entries {
             let stats = entry.session.stats().await;
+            if !stats.established || entry.session.is_closed() {
+                continue;
+            }
             let total_tx = stats.tx_packets.max(1) as f64;
             let loss_pct = (stats.retransmits as f64 / total_tx * 100.0).clamp(0.0, 100.0);
             links.push(LinkStatus {
                 from_device_id: self.config.device_id.clone(),
                 to_device_id: entry.peer_device_id.clone(),
-                state: if stats.established {
-                    "connected".to_string()
-                } else {
-                    "connecting".to_string()
-                },
+                state: "connected".to_string(),
                 path_kind: entry.path_kind,
                 peer_endpoint: entry.peer_endpoint.clone(),
                 rtt_ms: stats.rtt_ms.unwrap_or(0.0),
@@ -735,6 +864,7 @@ impl SessionManager {
     pub async fn shutdown(&self) {
         self.pending_offers.write().await.clear();
         self.in_flight_peers.write().await.clear();
+        self.ipv6_failed_until.write().await.clear();
 
         {
             let mut host_udp = self.host_udp_sockets.write().await;
@@ -760,13 +890,16 @@ impl SessionManager {
         &self,
         peer_device_id: String,
         session: Arc<TunnelSession>,
+        session_gen: u64,
         mut events_rx: mpsc::Receiver<IncomingStreamEvent>,
     ) -> JoinHandle<()> {
         let fs_policy = self.config.fs_policy();
         let power_policy = self.config.power_policy();
         let power_executor = Arc::clone(&self.power_executor);
+        let sessions = Arc::clone(&self.sessions);
         let host_rule_map = Arc::clone(&self.host_rule_map);
         let host_udp_sockets = Arc::clone(&self.host_udp_sockets);
+        let guest_forwarders = Arc::clone(&self.guest_forwarders);
         let guest_udp_clients = Arc::clone(&self.guest_udp_clients);
         let tun_active = Arc::clone(&self.tun_active);
 
@@ -812,10 +945,11 @@ impl SessionManager {
                         {
                             if rule.proto == MappingProto::Udp {
                                 let target = rule.target_addr.clone();
+                                let sock_key = (session_gen, channel_id);
                                 let sock_opt = {
                                     let guard = host_udp_sockets.read().await;
                                     guard
-                                        .get(&channel_id)
+                                        .get(&sock_key)
                                         .filter(|(t, _, _)| t == &target)
                                         .map(|(_, s, _)| Arc::clone(s))
                                 };
@@ -834,21 +968,31 @@ impl SessionManager {
                                                 let sess = Arc::clone(&session);
                                                 let rx_task = tokio::spawn(async move {
                                                     let mut buf = vec![0u8; 65_535];
-                                                    while let Ok((n, _)) =
-                                                        rx_sock.recv_from(&mut buf).await
-                                                    {
-                                                        if sess
-                                                            .send_udp(channel_id, &buf[..n])
-                                                            .await
-                                                            .is_err()
-                                                        {
-                                                            break;
+                                                    loop {
+                                                        match rx_sock.recv_from(&mut buf).await {
+                                                            Ok((n, _)) => {
+                                                                if sess
+                                                                    .send_udp(channel_id, &buf[..n])
+                                                                    .await
+                                                                    .is_err()
+                                                                {
+                                                                    break;
+                                                                }
+                                                            }
+                                                            Err(e) if is_transient_udp_error(&e) => {
+                                                                debug!(channel_id, error = %e, "Ignoring transient host UDP recv error");
+                                                                continue;
+                                                            }
+                                                            Err(e) => {
+                                                                debug!(channel_id, error = %e, "Host UDP recv loop ended");
+                                                                break;
+                                                            }
                                                         }
                                                     }
                                                 });
                                                 if let Some((_, _, old_task)) =
                                                     host_udp_sockets.write().await.insert(
-                                                        channel_id,
+                                                        sock_key,
                                                         (target.clone(), Arc::clone(&s), rx_task),
                                                     )
                                                 {
@@ -865,7 +1009,9 @@ impl SessionManager {
                                 };
                                 if let Some(s) = sock {
                                     if let Err(e) = s.send_to(&data, &target).await {
-                                        debug!(peer = %peer_device_id, channel_id, target = %target, error = %e, "Host UDP forward send failed");
+                                        if !is_transient_udp_error(&e) {
+                                            debug!(peer = %peer_device_id, channel_id, target = %target, error = %e, "Host UDP forward send failed");
+                                        }
                                     }
                                 }
                             }
@@ -873,7 +1019,9 @@ impl SessionManager {
                             guest_udp_clients.read().await.get(&channel_id).cloned()
                         {
                             if let Err(e) = sock.send_to(&data, client_addr).await {
-                                debug!(peer = %peer_device_id, channel_id, client = %client_addr, error = %e, "Guest UDP reply send failed");
+                                if !is_transient_udp_error(&e) {
+                                    debug!(peer = %peer_device_id, channel_id, client = %client_addr, error = %e, "Guest UDP reply send failed");
+                                }
                             }
                         } else {
                             debug!(peer = %peer_device_id, channel_id, len = data.len(), "Received UDP datagram with no matching rule/client");
@@ -881,7 +1029,28 @@ impl SessionManager {
                     }
                 }
             }
-            debug!(peer = %peer_device_id, "Peer event loop terminated");
+            debug!(peer = %peer_device_id, session_gen, "Peer event loop terminated");
+            // Self-evict only if this exact session instance is still registered.
+            let removed = {
+                let mut guard = sessions.write().await;
+                if guard
+                    .get(&peer_device_id)
+                    .is_some_and(|e| e.session_gen == session_gen && Arc::ptr_eq(&e.session, &session))
+                {
+                    guard.remove(&peer_device_id)
+                } else {
+                    None
+                }
+            };
+            if removed.is_some() {
+                abort_host_udp_for_gen(&host_udp_sockets, session_gen).await;
+                abort_forwarders_for_gen(
+                    &guest_forwarders,
+                    &guest_udp_clients,
+                    session_gen,
+                )
+                .await;
+            }
         })
     }
 
@@ -896,14 +1065,38 @@ impl SessionManager {
             }
         }
 
+        // Snapshot alive sessions first so we can detect superseded sessions or finished tasks.
+        let sessions_snapshot: HashMap<String, Arc<PeerSessionEntry>> = {
+            let guard = self.sessions.read().await;
+            guard
+                .iter()
+                .filter(|(_, e)| e.is_alive())
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+
         let mut active = self.guest_forwarders.write().await;
 
-        // Remove stale or changed forwarders.
+        // Remove stale, changed, finished, or superseded forwarders.
         let to_remove: Vec<String> = active
             .iter()
-            .filter(|(id, fwd)| match desired.get(*id) {
-                Some((idx, rule)) => *idx != fwd.rule_idx || rule != &fwd.rule,
-                None => true,
+            .filter(|(id, fwd)| {
+                let Some((idx, rule)) = desired.get(*id) else {
+                    return true;
+                };
+                if *idx != fwd.rule_idx || rule != &fwd.rule {
+                    return true;
+                }
+                if fwd.task.is_finished() {
+                    return true;
+                }
+                match sessions_snapshot.get(&rule.target_device_id) {
+                    Some(entry) => {
+                        entry.session_gen != fwd.session_gen
+                            || !Arc::ptr_eq(&entry.session, &fwd.session)
+                    }
+                    None => true,
+                }
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -911,21 +1104,22 @@ impl SessionManager {
         for id in to_remove {
             if let Some(fwd) = active.remove(&id) {
                 fwd.task.abort();
+                let _ = tokio::time::timeout(FORWARDER_STOP_TIMEOUT, fwd.task).await;
                 self.guest_udp_clients.write().await.remove(&fwd.rule_idx);
-                info!(rule_id = %id, "Stopped guest port forwarder");
+                info!(rule_id = %id, old_gen = fwd.session_gen, "Stopped guest port forwarder");
             }
         }
 
-        // Start newly added rules if the target peer session is connected.
-        let sessions = self.sessions.read().await;
+        // Start newly added or re-bound rules if the target peer session is connected & alive.
         for (id, (rule_idx, rule)) in desired {
             if active.contains_key(&id) {
                 continue;
             }
-            let Some(peer_entry) = sessions.get(&rule.target_device_id) else {
+            let Some(peer_entry) = sessions_snapshot.get(&rule.target_device_id) else {
                 continue;
             };
             let session = Arc::clone(&peer_entry.session);
+            let session_gen = peer_entry.session_gen;
             let rule_clone = rule.clone();
             let task = match rule.proto {
                 MappingProto::Tcp => tokio::spawn(async move {
@@ -951,12 +1145,14 @@ impl SessionManager {
                     })
                 }
             };
-            info!(rule_id = %id, listen = %rule.listen_addr, target = %rule.target_addr, "Started guest port forwarder");
+            info!(rule_id = %id, session_gen, listen = %rule.listen_addr, target = %rule.target_addr, "Started guest port forwarder");
             active.insert(
                 id,
                 ActiveForwarder {
                     rule,
                     rule_idx,
+                    session_gen,
+                    session: Arc::clone(&peer_entry.session),
                     task,
                 },
             );
@@ -970,15 +1166,27 @@ use crate::discovery::is_loopback_controller;
 struct ReconcileCtx {
     config: AgentConfig,
     sessions: Arc<RwLock<HashMap<String, Arc<PeerSessionEntry>>>>,
+    host_udp_sockets: HostUdpSockets,
+    guest_forwarders: Arc<RwLock<HashMap<String, ActiveForwarder>>>,
+    guest_udp_clients: GuestUdpClientState,
     network_config: Arc<RwLock<NetworkConfig>>,
     ws_out_tx: Arc<RwLock<Option<mpsc::Sender<AgentToController>>>>,
     pending_offers: PendingOffers,
     in_flight_peers: InFlightPeers,
+    ipv6_failed_until: Ipv6Cooldowns,
     discovered_cache: Arc<RwLock<Option<DiscoveredCandidates>>>,
 }
 
 impl ReconcileCtx {
     async fn reconcile(self) {
+        evict_dead_sessions_inner(
+            &self.sessions,
+            &self.host_udp_sockets,
+            &self.guest_forwarders,
+            &self.guest_udp_clients,
+        )
+        .await;
+
         let Some(tx) = self.ws_out_tx.read().await.clone() else {
             return;
         };
@@ -1003,7 +1211,7 @@ impl ReconcileCtx {
             }
         }
 
-        // Prune stale in-flight entries and expired pending offers so unanswered offers retry cleanly.
+        // Prune stale in-flight entries, expired pending offers, and expired IPv6 cooldowns.
         {
             let mut in_flight = self.in_flight_peers.write().await;
             in_flight.retain(|_, (_, started)| started.elapsed() < IN_FLIGHT_TTL);
@@ -1011,6 +1219,10 @@ impl ReconcileCtx {
         {
             let mut pending = self.pending_offers.write().await;
             pending.retain(|_, entry| entry.created_at.elapsed() < PENDING_OFFER_TTL);
+        }
+        {
+            let now = Instant::now();
+            self.ipv6_failed_until.write().await.retain(|_, until| *until > now);
         }
 
         let loopback = is_loopback_controller(&self.config.controller_url);
@@ -1026,7 +1238,14 @@ impl ReconcileCtx {
             if self.config.device_id.as_str() >= peer_id.as_str() {
                 continue;
             }
-            if self.sessions.read().await.contains_key(&peer_id) {
+            // Never tear down or re-punch an already alive session (even when IPv6 cooldown expires).
+            if self
+                .sessions
+                .read()
+                .await
+                .get(&peer_id)
+                .is_some_and(|e| e.is_alive())
+            {
                 continue;
             }
             let mut rand_bytes = [0u8; 4];
@@ -1045,7 +1264,14 @@ impl ReconcileCtx {
                 in_flight.insert(peer_id.clone(), (session_id.clone(), Instant::now()));
             }
 
-            let offer_res = self.prepare_offer(&peer_id, loopback, global_v6).await;
+            let peer_v6 = if is_ipv6_in_cooldown(&self.ipv6_failed_until, &peer_id).await {
+                debug!(peer = %peer_id, "IPv6 cooldown active; offering IPv4 candidates only");
+                None
+            } else {
+                global_v6
+            };
+
+            let offer_res = self.prepare_offer(&peer_id, loopback, peer_v6).await;
             let Some((pending_offer, candidates, ipv6_candidates, nat_type, port_step)) = offer_res
             else {
                 release_in_flight_if_matches(&self.in_flight_peers, &peer_id, &session_id).await;
@@ -1317,6 +1543,80 @@ async fn release_in_flight_if_matches(
     }
 }
 
+async fn is_ipv6_in_cooldown(cooldowns: &Ipv6Cooldowns, peer_id: &str) -> bool {
+    let guard = cooldowns.read().await;
+    guard
+        .get(peer_id)
+        .is_some_and(|&until| Instant::now() < until)
+}
+
+async fn abort_host_udp_for_gen(host_udp_sockets: &HostUdpSockets, session_gen: u64) {
+    let mut guard = host_udp_sockets.write().await;
+    let stale: Vec<(u64, u16)> = guard
+        .keys()
+        .copied()
+        .filter(|&(gen, _)| gen == session_gen)
+        .collect();
+    for key in stale {
+        if let Some((_, _, task)) = guard.remove(&key) {
+            task.abort();
+        }
+    }
+}
+
+async fn abort_forwarders_for_gen(
+    guest_forwarders: &Arc<RwLock<HashMap<String, ActiveForwarder>>>,
+    guest_udp_clients: &GuestUdpClientState,
+    session_gen: u64,
+) {
+    let removed: Vec<(u16, JoinHandle<()>)> = {
+        let mut guard = guest_forwarders.write().await;
+        let ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, fwd)| fwd.session_gen == session_gen)
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.into_iter()
+            .filter_map(|id| guard.remove(&id).map(|fwd| (fwd.rule_idx, fwd.task)))
+            .collect()
+    };
+    if removed.is_empty() {
+        return;
+    }
+    let mut clients = guest_udp_clients.write().await;
+    for (rule_idx, task) in removed {
+        task.abort();
+        let _ = tokio::time::timeout(FORWARDER_STOP_TIMEOUT, task).await;
+        clients.remove(&rule_idx);
+    }
+}
+
+async fn evict_dead_sessions_inner(
+    sessions: &Arc<RwLock<HashMap<String, Arc<PeerSessionEntry>>>>,
+    host_udp_sockets: &HostUdpSockets,
+    guest_forwarders: &Arc<RwLock<HashMap<String, ActiveForwarder>>>,
+    guest_udp_clients: &GuestUdpClientState,
+) {
+    let dead: Vec<Arc<PeerSessionEntry>> = {
+        let mut guard = sessions.write().await;
+        let dead_ids: Vec<String> = guard
+            .iter()
+            .filter(|(_, entry)| !entry.is_alive())
+            .map(|(id, _)| id.clone())
+            .collect();
+        dead_ids
+            .into_iter()
+            .filter_map(|id| guard.remove(&id))
+            .collect()
+    };
+    for entry in dead {
+        info!(peer = %entry.peer_device_id, session_gen = entry.session_gen, "Evicted closed peer session");
+        entry.abort_tasks();
+        abort_host_udp_for_gen(host_udp_sockets, entry.session_gen).await;
+        abort_forwarders_for_gen(guest_forwarders, guest_udp_clients, entry.session_gen).await;
+    }
+}
+
 /// Deterministic rule index in `0..0xFFFD` derived from `rule_id` (FNV-1a hash),
 /// avoiding reserved `CONTROL_RPC_RULE_IDX` / `TUN_CHANNEL_ID` and stable across reordering.
 pub fn stable_rule_idx(_pos: usize, rule_id: &str) -> u16 {
@@ -1441,7 +1741,14 @@ async fn run_guest_udp_listener(
         .insert(channel_id, (Arc::clone(&socket), None));
     let mut buf = vec![0u8; 65_535];
     loop {
-        let (n, src_addr) = socket.recv_from(&mut buf).await?;
+        let (n, src_addr) = match socket.recv_from(&mut buf).await {
+            Ok(pair) => pair,
+            Err(e) if is_transient_udp_error(&e) => {
+                debug!(channel_id, error = %e, "Ignoring transient guest UDP recv error");
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(entry) = udp_clients.write().await.get_mut(&channel_id) {
             entry.1 = Some(src_addr);
         }
@@ -1450,4 +1757,134 @@ async fn run_guest_udp_listener(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_udp_error_handles_win32_10054() {
+        let err_10054 = std::io::Error::from_raw_os_error(10054);
+        assert!(is_transient_udp_error(&err_10054));
+        assert!(is_transient_udp_error(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionReset
+        )));
+        assert!(is_transient_udp_error(&std::io::Error::from(
+            std::io::ErrorKind::ConnectionRefused
+        )));
+        assert!(is_transient_udp_error(&std::io::Error::from(
+            std::io::ErrorKind::WouldBlock
+        )));
+        assert!(is_transient_udp_error(&std::io::Error::from(
+            std::io::ErrorKind::Interrupted
+        )));
+        assert!(!is_transient_udp_error(&std::io::Error::from(
+            std::io::ErrorKind::AddrInUse
+        )));
+    }
+
+    #[tokio::test]
+    async fn dead_session_is_evicted_and_forwarder_rebinds_on_reconnect() {
+        let cfg = AgentConfig {
+            device_id: "guest-1".to_string(),
+            master_token: "tok".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+
+        let tcp_rule = PortMappingRule {
+            id: "r-tcp".to_string(),
+            name: "test".to_string(),
+            preset: None,
+            source_device_id: "guest-1".to_string(),
+            target_device_id: "host-1".to_string(),
+            proto: MappingProto::Tcp,
+            listen_addr: "127.0.0.1:0".to_string(),
+            target_addr: "127.0.0.1:47989".to_string(),
+            enabled: true,
+        };
+        let net = NetworkConfig {
+            port_mappings: vec![tcp_rule],
+            ..NetworkConfig::default()
+        };
+        mgr.apply_network_config(net).await.unwrap();
+
+        let (a1, b1) = p2p_tunnel::in_memory_pair(
+            p2p_tunnel::FaultConfig::default(),
+            p2p_tunnel::FaultConfig::default(),
+        );
+        let tcfg = TunnelConfig {
+            psk: mgr.psk,
+            ..TunnelConfig::default()
+        };
+        let (r1, r2) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(a1), tcfg.clone()),
+            TunnelSession::accept_responder(Arc::new(b1), tcfg.clone()),
+        );
+        let (s1, rx1) = r1.unwrap();
+        let (peer1, _prx1) = r2.unwrap();
+        let e1 = mgr
+            .register_session(
+                "host-1".to_string(),
+                s1,
+                rx1,
+                LinkPathKind::DirectIpv4,
+                "127.0.0.1:1".to_string(),
+            )
+            .await;
+        assert_eq!(e1.session_gen, 1);
+        assert!(mgr.get_peer("host-1").await.is_some());
+
+        // Close session and confirm eviction across get_peer & link_statuses.
+        e1.session.close().await;
+        peer1.close().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(mgr.get_peer("host-1").await.is_none());
+        assert!(mgr.link_statuses().await.is_empty());
+
+        // Reconnect with a fresh session -> higher generation and forwarder re-bound.
+        let (a2, b2) = p2p_tunnel::in_memory_pair(
+            p2p_tunnel::FaultConfig::default(),
+            p2p_tunnel::FaultConfig::default(),
+        );
+        let (r3, r4) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(a2), tcfg.clone()),
+            TunnelSession::accept_responder(Arc::new(b2), tcfg),
+        );
+        let (s2, rx2) = r3.unwrap();
+        let (peer2, _prx2) = r4.unwrap();
+        let e2 = mgr
+            .register_session(
+                "host-1".to_string(),
+                s2,
+                rx2,
+                LinkPathKind::DirectIpv4,
+                "127.0.0.1:2".to_string(),
+            )
+            .await;
+        assert_eq!(e2.session_gen, 2);
+        let fwd_gen = mgr
+            .guest_forwarders
+            .read()
+            .await
+            .get("r-tcp")
+            .map(|f| f.session_gen);
+        assert_eq!(fwd_gen, Some(2));
+
+        peer2.close().await;
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn ipv6_cooldown_blocks_ipv6_for_peer() {
+        let cooldowns: Ipv6Cooldowns = Arc::new(RwLock::new(HashMap::new()));
+        assert!(!is_ipv6_in_cooldown(&cooldowns, "peer-a").await);
+        cooldowns
+            .write()
+            .await
+            .insert("peer-a".to_string(), Instant::now() + Duration::from_secs(60));
+        assert!(is_ipv6_in_cooldown(&cooldowns, "peer-a").await);
+        assert!(!is_ipv6_in_cooldown(&cooldowns, "peer-b").await);
+    }
 }

@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, SocketAddr};
+
 use serde::{Deserialize, Serialize};
 
 use crate::ProtoError;
@@ -126,8 +129,84 @@ impl NetworkConfig {
         if self.allow_relay {
             return Err(ProtoError::RelayForbidden);
         }
+
+        if !is_valid_ipv4_cidr(&self.virtual_cidr) {
+            return Err(ProtoError::InvalidConfig(format!(
+                "invalid IPv4 virtual_cidr '{}'",
+                self.virtual_cidr
+            )));
+        }
+
+        if !(1..=64).contains(&self.udp_fec_k) {
+            return Err(ProtoError::InvalidConfig(format!(
+                "udp_fec_k must be in 1..=64, got {}",
+                self.udp_fec_k
+            )));
+        }
+
+        if !(1..=4096).contains(&self.dense_large_step_window) {
+            return Err(ProtoError::InvalidConfig(format!(
+                "dense_large_step_window must be in 1..=4096, got {}",
+                self.dense_large_step_window
+            )));
+        }
+
+        let mut seen_virtual_ips = HashSet::new();
+        for member in &self.members {
+            if let Some(raw_ip) = member.virtual_ip.as_deref() {
+                let ip: Ipv4Addr = raw_ip.trim().parse().map_err(|_| {
+                    ProtoError::InvalidConfig(format!(
+                        "member '{}' has invalid virtual_ip '{}'",
+                        member.device_id, raw_ip
+                    ))
+                })?;
+                if !seen_virtual_ips.insert(ip) {
+                    return Err(ProtoError::InvalidConfig(format!(
+                        "duplicate member virtual_ip '{}'",
+                        ip
+                    )));
+                }
+            }
+        }
+
+        let mut seen_listeners = HashSet::new();
+        for rule in &self.port_mappings {
+            let listen_addr: SocketAddr = rule.listen_addr.trim().parse().map_err(|_| {
+                ProtoError::InvalidConfig(format!(
+                    "port mapping '{}' has invalid listen_addr '{}'",
+                    rule.id, rule.listen_addr
+                ))
+            })?;
+            let _target_addr: SocketAddr = rule.target_addr.trim().parse().map_err(|_| {
+                ProtoError::InvalidConfig(format!(
+                    "port mapping '{}' has invalid target_addr '{}'",
+                    rule.id, rule.target_addr
+                ))
+            })?;
+            let key = (rule.source_device_id.as_str(), rule.proto, listen_addr);
+            if !seen_listeners.insert(key) {
+                return Err(ProtoError::InvalidConfig(format!(
+                    "duplicate port mapping listener ({}, {:?}, {})",
+                    rule.source_device_id, rule.proto, listen_addr
+                )));
+            }
+        }
+
         Ok(())
     }
+}
+
+fn is_valid_ipv4_cidr(cidr: &str) -> bool {
+    let Some((ip_str, prefix_str)) = cidr.trim().split_once('/') else {
+        return false;
+    };
+    if ip_str.parse::<Ipv4Addr>().is_err() {
+        return false;
+    }
+    if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(prefix_str.parse::<u8>(), Ok(prefix) if prefix <= 32)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

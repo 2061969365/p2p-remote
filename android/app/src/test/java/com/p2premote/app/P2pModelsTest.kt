@@ -312,4 +312,79 @@ class P2pModelsTest {
         assertEquals(1, switched.members.count { it.deviceId == "win-host-b" })
         assertEquals("win-host-b", BindUriParser.activeSunshineTarget(switched, "android-1"))
     }
+
+    @Test
+    fun parseStatusLinksAndPerPeerConnectionCheck() {
+        val json = """
+            {
+              "version": "0.1.0",
+              "state": "connected",
+              "controller_connected": true,
+              "connected_peers": ["win-host-a"],
+              "links": [
+                {
+                  "peer_device_id": "win-host-a",
+                  "state": "connected",
+                  "path_kind": "direct_ipv6",
+                  "rtt_ms": 11.4,
+                  "peer_addr": "[2001:db8::1]:41000",
+                  "local_addr": "[::]:51000"
+                },
+                {
+                  "peer_device_id": "win-host-b",
+                  "state": "connecting",
+                  "path_kind": "direct_ipv4",
+                  "rtt_ms": null,
+                  "peer_addr": null,
+                  "local_addr": null
+                }
+              ]
+            }
+        """.trimIndent()
+        val status = P2pJsonParser.parseStatus(json)
+        assertEquals(2, status.links.size)
+        assertTrue(status.isPeerConnected("win-host-a"))
+        assertFalse(status.isPeerConnected("win-host-b"))
+        assertFalse(status.isPeerConnected("unknown-host"))
+        assertFalse(status.isPeerConnected(""))
+        assertEquals(11.4, status.links[0].rttMs ?: -1.0, 0.001)
+        assertNull(status.links[1].rttMs)
+    }
+
+    @Test
+    fun ensureMemberRegisteredAssignsUnusedVirtualIpAndPreservesExisting() {
+        val initial = NetworkConfig(
+            virtualCidr = "10.3.2.0/24",
+            allowRelay = true,
+            members = listOf(
+                MemberConfigItem(deviceId = "host-1", name = "PC", virtualIp = "10.3.2.2", roleHint = "host"),
+                MemberConfigItem(deviceId = "host-2", name = "Linux", virtualIp = "10.3.2.3", roleHint = "host")
+            )
+        )
+        val registered = BindUriParser.ensureMemberRegistered(initial, "android-9", "Pixel 9", "client")
+        assertFalse(registered.allowRelay)
+        assertEquals(3, registered.members.size)
+        val mobile = registered.members.first { it.deviceId == "android-9" }
+        assertEquals("Pixel 9", mobile.name)
+        assertEquals("10.3.2.4", mobile.virtualIp)
+        assertEquals("client", mobile.roleHint)
+
+        // Calling again must not duplicate the member.
+        val idempotent = BindUriParser.ensureMemberRegistered(registered, "android-9", "Other Name", "client")
+        assertEquals(3, idempotent.members.size)
+        assertEquals("10.3.2.4", idempotent.members.first { it.deviceId == "android-9" }.virtualIp)
+    }
+
+    @Test
+    fun parseTransferAndPowerErrors() {
+        val trErr = P2pJsonParser.parseTransfer("""{"ok":false,"error_code":8,"error":"peer 'host-b' is not connected"}""")
+        assertFalse(trErr.ok)
+        assertEquals(8, trErr.errorCode)
+        assertEquals("peer 'host-b' is not connected", trErr.error)
+
+        val pwrErr = P2pJsonParser.parsePowerResult("""{"ok":false,"error_code":9,"error":"explicit peer_device_id is required"}""")
+        assertFalse(pwrErr.accepted)
+        assertEquals(9, pwrErr.errorCode)
+        assertEquals("explicit peer_device_id is required", pwrErr.error)
+    }
 }

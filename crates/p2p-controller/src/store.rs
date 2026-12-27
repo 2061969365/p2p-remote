@@ -56,6 +56,7 @@ impl Store {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS meta (

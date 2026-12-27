@@ -28,11 +28,16 @@ import { renderQrSvg } from "./qr.js";
 const VALID_ROUTES = new Set(["home", "network", "files", "install"]);
 
 const SUNSHINE_PORTS = new Set([47984, 47989, 47990, 48010, 47998, 47999, 48000]);
+const LOCAL_AGENT_PROBE_COOLDOWN_MS = 30_000;
 
 const state = {
   route: "home",
   devices: [],
   links: [],
+  localDeviceId: "",
+  localAgentReachable: null,
+  localAgentCheckedAt: 0,
+  localAgentCheckedOrigin: "",
   selectedDeviceId: "",
   showHostDetails: false,
   network: buildNetworkPayload({
@@ -43,6 +48,7 @@ const state = {
     members: [],
     port_mappings: [],
   }),
+  savedAllowFileProxy: false,
   networkDirty: false,
   fileDeviceId: "",
   fileChannelMode: "auto",
@@ -254,13 +260,69 @@ function defaultPeerPair() {
   return [pool[0].device_id, pool[1].device_id];
 }
 
+function annotateSelfDevices(devices) {
+  return (Array.isArray(devices) ? devices : []).map((d) => {
+    const serverSelf = typeof d._server_is_self === "boolean" ? d._server_is_self : Boolean(d.is_self);
+    return {
+      ...d,
+      _server_is_self: serverSelf,
+      is_self: serverSelf || Boolean(state.localDeviceId && d.device_id === state.localDeviceId),
+    };
+  });
+}
+
+function recordLocalAgentProbe(reachable, deviceId = "") {
+  state.localAgentReachable = reachable;
+  state.localAgentCheckedAt = Date.now();
+  state.localAgentCheckedOrigin = api.localAgentOrigin;
+  state.localDeviceId = reachable ? String(deviceId || "").trim() : "";
+  if (state.devices.length) {
+    state.devices = annotateSelfDevices(state.devices);
+  }
+}
+
+function invalidateLocalAgentProbe() {
+  state.localAgentReachable = null;
+  state.localAgentCheckedAt = 0;
+  state.localAgentCheckedOrigin = "";
+}
+
+function shouldSkipAutoProbe() {
+  return (
+    state.fileChannelMode === "auto" &&
+    state.localAgentReachable === false &&
+    state.localAgentCheckedOrigin === api.localAgentOrigin &&
+    Date.now() - state.localAgentCheckedAt < LOCAL_AGENT_PROBE_COOLDOWN_MS
+  );
+}
+
+async function probeLocalAgentStatus() {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2000);
+  try {
+    const status = await api.getLocalStatus({ signal: controller.signal });
+    clearTimeout(timer);
+    recordLocalAgentProbe(true, status?.device_id || "");
+    return status;
+  } catch (err) {
+    clearTimeout(timer);
+    if (isLocalAgentUnreachable(err)) {
+      recordLocalAgentProbe(false, "");
+    } else {
+      // Agent responded (e.g. 401 before token configured), so it IS reachable.
+      recordLocalAgentProbe(true, "");
+    }
+    return null;
+  }
+}
+
 function pickSourceForTarget(targetId) {
   const others = state.devices.filter((d) => d.device_id !== targetId);
   const selfOther = others.find((d) => Boolean(d.is_self));
   if (selfOther) return selfOther.device_id;
   const onlineOther = others.find((d) => Boolean(d.online));
   if (onlineOther) return onlineOther.device_id;
-  return others[0]?.device_id || targetId;
+  return others[0]?.device_id || "";
 }
 
 function addPresetPair(builder) {
@@ -372,6 +434,7 @@ async function refreshAll({ confirmDiscard = false } = {}) {
       api.getDevices(),
       api.getNetwork(),
       api.getLinks(),
+      probeLocalAgentStatus(),
     ]);
 
     const got401 = [devRes, netRes, linkRes].some(
@@ -383,16 +446,18 @@ async function refreshAll({ confirmDiscard = false } = {}) {
     }
 
     if (devRes.status === "fulfilled") {
-      state.devices = Array.isArray(devRes.value)
+      const rawDevices = Array.isArray(devRes.value)
         ? devRes.value
         : Array.isArray(devRes.value?.devices)
           ? devRes.value.devices
           : [];
+      state.devices = annotateSelfDevices(rawDevices);
     }
     if (netRes.status === "fulfilled") {
       const cfg = unwrapNetworkResponse(netRes.value);
       if (cfg) {
         state.network = buildNetworkPayload(cfg);
+        state.savedAllowFileProxy = Boolean(state.network.allow_file_proxy);
         state.networkDirty = false;
       }
     }
@@ -431,7 +496,8 @@ async function refreshAll({ confirmDiscard = false } = {}) {
 async function refreshDevices() {
   try {
     const res = await api.getDevices();
-    state.devices = Array.isArray(res) ? res : Array.isArray(res?.devices) ? res.devices : [];
+    const rawDevices = Array.isArray(res) ? res : Array.isArray(res?.devices) ? res.devices : [];
+    state.devices = annotateSelfDevices(rawDevices);
     renderHome();
     syncFileDeviceSelect();
   } catch (err) {
@@ -745,10 +811,10 @@ function renderTransferItemHtml(item) {
       : `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 16V4m0 0l-4 4m4-4l4 4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`;
 
   const subText = isUploading
-    ? `${formatBytes(item.loaded)} / ${formatBytes(item.size)} · 上传至 ${deviceLabel(item.deviceId)}`
+    ? `${escapeHtml(formatBytes(item.loaded))} / ${escapeHtml(formatBytes(item.size))} · 上传至 ${escapeHtml(deviceLabel(item.deviceId))}`
     : isDone
-      ? `${formatBytes(item.size)} · ${deviceLabel(item.deviceId)}`
-      : `${escapeHtml(item.error || "传输失败")} · ${deviceLabel(item.deviceId)}`;
+      ? `${escapeHtml(formatBytes(item.size))} · ${escapeHtml(deviceLabel(item.deviceId))}`
+      : `${escapeHtml(item.error || "传输失败")} · ${escapeHtml(deviceLabel(item.deviceId))}`;
 
   let rightHtml = "";
   if (isUploading) {
@@ -832,6 +898,10 @@ function renderTransferQueues() {
 async function setSelectedAsSunshineHost(dev) {
   if (!dev) return;
   const srcId = pickSourceForTarget(dev.device_id);
+  if (!srcId || srcId === dev.device_id) {
+    toast("无法将设备映射到自身，请先接入至少 2 台设备", "warn");
+    return;
+  }
   const existingNonSunshine = state.network.port_mappings.filter((r) => !isSunshineRule(r));
   const newSunshine = buildSunshinePreset(srcId, dev.device_id);
   const draft = buildNetworkPayload({
@@ -1132,6 +1202,7 @@ async function saveNetworkConfig() {
     const saved = await api.saveNetwork(state.network);
     const cfg = unwrapNetworkResponse(saved) || state.network;
     state.network = buildNetworkPayload(cfg);
+    state.savedAllowFileProxy = Boolean(state.network.allow_file_proxy);
     markNetworkDirty(false);
     renderHome();
     renderNetwork();
@@ -1212,6 +1283,30 @@ function proxyDisabledEmptyHtml(title, desc) {
   `;
 }
 
+function shortcutDedupeKey(rawPath) {
+  const path = String(rawPath || "").trim();
+  if (/^[A-Za-z]:/.test(path)) {
+    const norm = path.replace(/\//g, "\\").replace(/\\+$/, "");
+    return (/^[A-Za-z]:$/.test(norm) ? `${norm}\\` : norm).toLowerCase();
+  }
+  const norm = path.replace(/\/+$/, "");
+  return norm || "/";
+}
+
+function mergeShortcutsAndRoots(shortcuts, roots) {
+  const merged = [];
+  const seen = new Set();
+  const rootItems = normalizeShortcuts({ roots });
+  for (const item of [...shortcuts, ...rootItems]) {
+    const key = shortcutDedupeKey(item.path);
+    if (!seen.has(key)) {
+      seen.add(key);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
 async function fetchRootsAndShortcuts(deviceId, channel, reqSeq, { signal = null } = {}) {
   let shortcuts = [];
   let roots = [];
@@ -1245,7 +1340,7 @@ async function fetchRootsAndShortcuts(deviceId, channel, reqSeq, { signal = null
 
   return {
     roots,
-    shortcuts: shortcuts.length ? shortcuts : normalizeShortcuts({ roots }),
+    shortcuts: mergeShortcutsAndRoots(shortcuts, roots),
   };
 }
 function normalizeShortcuts(res) {
@@ -1324,7 +1419,7 @@ async function loadFileRoots(deviceId) {
       state.fileChannelReason = "";
     }
     updateFileChannelUi();
-    if (state.fileChannelMode === "proxy" && !state.network.allow_file_proxy) {
+    if (state.fileChannelMode === "proxy" && !state.savedAllowFileProxy) {
       renderFiles("", {
         emptyHtml: proxyDisabledEmptyHtml(
           "应急文件代理未开启",
@@ -1350,15 +1445,39 @@ async function loadFileRoots(deviceId) {
     await loadFileList(deviceId, initialPath, reqSeq, channel);
   };
 
+  const fallbackFromUnreachable = async () => {
+    if (state.savedAllowFileProxy === true) {
+      state.fileActiveChannel = "proxy";
+      state.fileChannelReason = "fallback";
+      updateFileChannelUi();
+      try {
+        const proxyData = await fetchRootsAndShortcuts(deviceId, "proxy", reqSeq);
+        if (!proxyData || reqSeq !== state.fileRequestSeq) return;
+        await applyAndLoad("proxy", proxyData);
+      } catch (proxyErr) {
+        if (reqSeq !== state.fileRequestSeq || proxyErr.status === 401) return;
+        renderFiles(`已切换应急文件代理，但加载失败：${proxyErr.message}`);
+      }
+      return;
+    }
+
+    renderFiles("", {
+      emptyHtml: proxyDisabledEmptyHtml(
+        `无法连接本机 Agent (${api.localAgentOrigin})`,
+        "当前浏览器未检测到本地直连客户端，且「应急文件代理」处于关闭状态。如需无客户端直接传输文件（支持 IDM），可前往开启并保存应急文件代理（隧道中继仍禁止）。",
+      ),
+    });
+  };
+
   if (state.fileChannelMode === "proxy") {
     state.fileActiveChannel = "proxy";
     state.fileChannelReason = "manual";
     updateFileChannelUi();
-    if (!state.network.allow_file_proxy) {
+    if (!state.savedAllowFileProxy) {
       renderFiles("", {
         emptyHtml: proxyDisabledEmptyHtml(
           "应急文件代理未开启",
-          "无客户端浏览器需要开启「应急文件代理」后才能经控制中心浏览与传输文件（隧道中继仍严格禁止）。",
+          "无客户端浏览器需要开启并保存「应急文件代理」后才能经控制中心浏览与传输文件（隧道中继仍严格禁止）。",
         ),
       });
       return;
@@ -1385,6 +1504,12 @@ async function loadFileRoots(deviceId) {
     return;
   }
 
+  // In Auto mode, avoid repeatedly re-probing an unreachable local agent within cooldown.
+  if (shouldSkipAutoProbe()) {
+    await fallbackFromUnreachable();
+    return;
+  }
+
   // Direct or Auto mode: probe local agent first.
   state.fileActiveChannel = "direct";
   state.fileChannelReason = state.fileChannelMode === "direct" ? "manual" : "";
@@ -1406,34 +1531,23 @@ async function loadFileRoots(deviceId) {
     );
     if (probeTimer) clearTimeout(probeTimer);
     if (!data || reqSeq !== state.fileRequestSeq) return;
+    state.localAgentReachable = true;
+    state.localAgentCheckedAt = Date.now();
+    state.localAgentCheckedOrigin = api.localAgentOrigin;
     await applyAndLoad("direct", data);
   } catch (err) {
     if (probeTimer) clearTimeout(probeTimer);
     if (reqSeq !== state.fileRequestSeq) return;
 
-    if (isAuto && isLocalAgentUnreachable(err)) {
-      if (state.network.allow_file_proxy === true) {
-        state.fileActiveChannel = "proxy";
-        state.fileChannelReason = "fallback";
-        updateFileChannelUi();
-        toast("未检测到本机 Agent，已自动切换至应急文件代理", "warn");
-        try {
-          const proxyData = await fetchRootsAndShortcuts(deviceId, "proxy", reqSeq);
-          if (!proxyData || reqSeq !== state.fileRequestSeq) return;
-          await applyAndLoad("proxy", proxyData);
-        } catch (proxyErr) {
-          if (reqSeq !== state.fileRequestSeq || proxyErr.status === 401) return;
-          renderFiles(`已切换应急文件代理，但加载失败：${proxyErr.message}`);
-        }
-        return;
-      }
+    if (isLocalAgentUnreachable(err)) {
+      recordLocalAgentProbe(false, "");
+    }
 
-      renderFiles("", {
-        emptyHtml: proxyDisabledEmptyHtml(
-          `无法连接本机 Agent (${api.localAgentOrigin})`,
-          "当前浏览器未检测到本地直连客户端，且「应急文件代理」处于关闭状态。如需无客户端直接传输文件（支持 IDM），可前往开启应急文件代理（隧道中继仍禁止）。",
-        ),
-      });
+    if (isAuto && isLocalAgentUnreachable(err)) {
+      if (state.savedAllowFileProxy === true) {
+        toast("未检测到本机 Agent，已自动切换至应急文件代理", "warn");
+      }
+      await fallbackFromUnreachable();
       return;
     }
 
@@ -1969,9 +2083,16 @@ function bindEvents() {
   });
   $("ruleForm").addEventListener("submit", (e) => {
     e.preventDefault();
+    const srcId = $("ruleSource").value;
+    const dstId = $("ruleTarget").value;
     const listenAddr = $("ruleListen").value.trim();
     const targetAddr = $("ruleTargetAddr").value.trim();
     const errEl = $("ruleErrorText");
+    if (srcId && dstId && srcId === dstId) {
+      errEl.textContent = "源设备与目标设备不能相同";
+      errEl.hidden = false;
+      return;
+    }
     if (!validateMappingAddr(listenAddr)) {
       errEl.textContent = "本地监听地址格式无效，请包含有效端口（例如 127.0.0.1:8080）";
       errEl.hidden = false;
@@ -1988,8 +2109,8 @@ function bindEvents() {
         id: `custom-${Date.now()}`,
         name: $("ruleName").value.trim(),
         preset: null,
-        source_device_id: $("ruleSource").value,
-        target_device_id: $("ruleTarget").value,
+        source_device_id: srcId,
+        target_device_id: dstId,
         proto: $("ruleProto").value,
         listen_addr: listenAddr,
         target_addr: targetAddr,
@@ -2024,13 +2145,16 @@ function bindEvents() {
     const mode = btn.dataset.fileChannel;
     if (!["auto", "direct", "proxy"].includes(mode)) return;
     state.fileChannelMode = mode;
+    if (mode === "direct") {
+      invalidateLocalAgentProbe();
+    }
     if (state.fileDeviceId) {
       loadFileRoots(state.fileDeviceId);
     } else {
       state.fileActiveChannel = mode === "proxy" ? "proxy" : "direct";
       state.fileChannelReason = mode === "auto" ? "" : "manual";
       updateFileChannelUi();
-      if (mode === "proxy" && !state.network.allow_file_proxy) {
+      if (mode === "proxy" && !state.savedAllowFileProxy) {
         renderFiles("", {
           emptyHtml: proxyDisabledEmptyHtml(
             "应急文件代理未开启",
@@ -2042,9 +2166,13 @@ function bindEvents() {
       }
     }
   });
-  $("btnSaveLocalAgent").addEventListener("click", () => {
+  $("btnSaveLocalAgent").addEventListener("click", async () => {
     const saved = api.setLocalAgentOrigin($("localAgentOriginInput").value);
     $("localAgentOriginInput").value = saved;
+    invalidateLocalAgentProbe();
+    await probeLocalAgentStatus();
+    renderHome();
+    syncFileDeviceSelect();
     toast(`本地 Agent 地址已更新：${saved}`);
     if (state.fileDeviceId && state.fileChannelMode !== "proxy") {
       loadFileRoots(state.fileDeviceId);
@@ -2056,6 +2184,7 @@ function bindEvents() {
     if (state.filePath) {
       loadFileList(state.fileDeviceId, state.filePath);
     } else {
+      invalidateLocalAgentProbe();
       loadFileRoots(state.fileDeviceId);
     }
   });
@@ -2197,7 +2326,10 @@ function bindEvents() {
     }
     const copyBtn = e.target.closest("[data-fs-copy-link]");
     if (copyBtn) {
-      const url = copyBtn.dataset.fsCopyLink;
+      const rawUrl = copyBtn.dataset.fsCopyLink;
+      const url = typeof window !== "undefined" && window.location?.origin
+        ? new URL(rawUrl, window.location.origin).toString()
+        : rawUrl;
       const isProxy = activeFsChannel() === "proxy";
       try {
         await copyText(url);

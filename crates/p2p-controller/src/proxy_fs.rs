@@ -16,11 +16,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::{stream, StreamExt};
 use p2p_proto::{RpcData, RpcOp};
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::api::{internal_error, unauthorized, TokenQuery};
+use crate::api::{unauthorized, TokenQuery};
 use crate::auth::is_authorized;
 use crate::state::{AppState, ProxyError};
 
@@ -29,6 +30,9 @@ pub const PROXY_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Maximum upload size accepted by `/api/v1/proxy-fs/upload` (128 MiB).
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
+
+/// Maximum JSON/base64 upload body size (16 MiB) to avoid large base64 RAM spikes.
+pub const MAX_JSON_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 
 const PROXY_OP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -104,11 +108,7 @@ fn api_err(status: StatusCode, msg: impl Into<String>) -> Response {
 }
 
 fn ensure_file_proxy_enabled(state: &AppState) -> Result<(), Response> {
-    let cfg = match state.store.get_network_config() {
-        Ok(cfg) => cfg,
-        Err(err) => return Err(internal_error(err.to_string())),
-    };
-    if !cfg.allow_file_proxy {
+    if !state.is_file_proxy_enabled() {
         return Err((
             StatusCode::FORBIDDEN,
             Json(json!({
@@ -159,6 +159,7 @@ fn classify_rpc_message(msg: &str) -> StatusCode {
 fn proxy_err_status_and_msg(err: ProxyError) -> (StatusCode, String) {
     match err {
         ProxyError::PowerActionForbidden => (StatusCode::FORBIDDEN, err.to_string()),
+        ProxyError::Backpressure(_) => (StatusCode::SERVICE_UNAVAILABLE, err.to_string()),
         ProxyError::Timeout => (StatusCode::GATEWAY_TIMEOUT, err.to_string()),
         ProxyError::AgentOffline(_) | ProxyError::Canceled => {
             (StatusCode::BAD_GATEWAY, err.to_string())
@@ -184,45 +185,107 @@ fn parse_ascii_u64(s: &str) -> Option<u64> {
     s.parse::<u64>().ok()
 }
 
-fn parse_byte_range(raw: &str, total_size: u64) -> Option<(u64, u64)> {
-    if total_size == 0 {
-        return None;
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeParse {
+    Satisfiable(u64, u64),
+    Unsatisfiable,
+    Ignore,
+}
+
+fn parse_byte_range(raw: &str, total_size: u64) -> RangeParse {
     let trimmed = raw.trim();
     if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
-        return None;
+        return RangeParse::Ignore;
     }
     let spec = trimmed[6..].trim();
     if spec.contains(',') {
-        return None;
+        return RangeParse::Ignore;
     }
-    let (start_str, end_str) = spec.split_once('-')?;
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return RangeParse::Ignore;
+    };
 
     match (start_str.is_empty(), end_str.is_empty()) {
-        (true, true) => None,
+        (true, true) => RangeParse::Ignore,
         (true, false) => {
-            let suffix = parse_ascii_u64(end_str)?;
-            if suffix == 0 {
-                return None;
+            let Some(suffix) = parse_ascii_u64(end_str) else {
+                return RangeParse::Ignore;
+            };
+            if suffix == 0 || total_size == 0 {
+                return RangeParse::Unsatisfiable;
             }
             let start = total_size.saturating_sub(suffix);
-            Some((start, total_size - 1))
+            RangeParse::Satisfiable(start, total_size - 1)
         }
         (false, true) => {
-            let start = parse_ascii_u64(start_str)?;
-            if start >= total_size {
-                return None;
+            let Some(start) = parse_ascii_u64(start_str) else {
+                return RangeParse::Ignore;
+            };
+            if total_size == 0 || start >= total_size {
+                return RangeParse::Unsatisfiable;
             }
-            Some((start, total_size - 1))
+            RangeParse::Satisfiable(start, total_size - 1)
         }
         (false, false) => {
-            let start = parse_ascii_u64(start_str)?;
-            let end = parse_ascii_u64(end_str)?;
-            if start >= total_size || start > end {
-                return None;
+            let (Some(start), Some(end)) = (parse_ascii_u64(start_str), parse_ascii_u64(end_str))
+            else {
+                return RangeParse::Ignore;
+            };
+            if start > end {
+                return RangeParse::Ignore;
             }
-            Some((start, end.min(total_size - 1)))
+            if total_size == 0 || start >= total_size {
+                return RangeParse::Unsatisfiable;
+            }
+            RangeParse::Satisfiable(start, end.min(total_size - 1))
         }
+    }
+}
+
+fn strip_weak_etag_prefix(tag: &str) -> &str {
+    let t = tag.trim();
+    t.strip_prefix("W/")
+        .or_else(|| t.strip_prefix("w/"))
+        .unwrap_or(t)
+        .trim()
+}
+
+fn if_range_matches_etag(if_range_raw: &str, current_etag: &str) -> bool {
+    let candidate = strip_weak_etag_prefix(if_range_raw);
+    let current = strip_weak_etag_prefix(current_etag);
+    candidate.starts_with('"') && candidate.ends_with('"') && candidate == current
+}
+
+fn parse_content_length_header(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn build_upload_temp_path(target_path: &str) -> Result<String, (StatusCode, String)> {
+    let trimmed = target_path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed.len() != target_path.len() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "upload path must refer to a file, not a directory".to_string(),
+        ));
+    }
+    let Some(sep_idx) = target_path.rfind(['/', '\\']) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "upload path must be an absolute path".to_string(),
+        ));
+    };
+    let sep = &target_path[sep_idx..=sep_idx];
+    let dir = &target_path[..sep_idx];
+    let mut rnd = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut rnd);
+    let suffix = hex::encode(rnd);
+    if dir.is_empty() {
+        Ok(format!("{sep}.p2p-upload-{suffix}.tmp"))
+    } else {
+        Ok(format!("{dir}{sep}.p2p-upload-{suffix}.tmp"))
     }
 }
 
@@ -363,26 +426,44 @@ async fn probe_dir_shortcut(
     }
 }
 
-async fn probe_windows_home_shortcuts(
+async fn list_dir_home_shortcuts(
     state: &AppState,
     device: &str,
     home: &str,
-    shortcuts: &mut Vec<FsShortcut>,
-    seen: &mut HashSet<String>,
-) -> bool {
-    let before = shortcuts.len();
-    if let Some(sc) = probe_dir_shortcut(state, device, home.to_string(), "Home", "home").await {
-        push_unique_shortcut(shortcuts, seen, sc, true);
-    } else {
-        return false;
-    }
+    case_insensitive: bool,
+) -> Option<Vec<FsShortcut>> {
+    let entries = match state
+        .send_file_proxy_request(
+            device,
+            RpcOp::ListDir {
+                path: home.to_string(),
+            },
+            PROXY_OP_TIMEOUT,
+        )
+        .await
+    {
+        Ok(RpcData::DirEntries { entries }) => entries,
+        _ => return None,
+    };
+
+    let mut matched = Vec::new();
     for (folder, label, kind) in USER_SHORTCUT_FOLDERS {
-        let candidate = join_windows_path(home, folder);
-        if let Some(sc) = probe_dir_shortcut(state, device, candidate, label, kind).await {
-            push_unique_shortcut(shortcuts, seen, sc, true);
+        if let Some(entry) = entries.iter().find(|e| {
+            e.is_dir
+                && if case_insensitive {
+                    e.name.eq_ignore_ascii_case(folder)
+                } else {
+                    e.name == *folder
+                }
+        }) {
+            matched.push(FsShortcut {
+                label: label.to_string(),
+                path: entry.path.clone(),
+                kind,
+            });
         }
     }
-    shortcuts.len() > before
+    Some(matched)
 }
 
 async fn prepare_download(
@@ -436,36 +517,49 @@ async fn prepare_download(
     let etag = format!("\"{}-{}\"", entry.size, entry.modified_unix);
     let disposition = build_content_disposition(&q.path);
 
-    if let Some(range_hv) = headers.get(header::RANGE) {
-        let Some((start, end)) = range_hv
-            .to_str()
-            .ok()
-            .and_then(|raw| parse_byte_range(raw, total_size))
-        else {
-            return Err(range_not_satisfiable_response(total_size, &etag, is_head));
-        };
-        Ok(DownloadPlan {
-            status: StatusCode::PARTIAL_CONTENT,
-            start,
-            end,
-            len: end.saturating_sub(start).saturating_add(1),
-            total_size,
-            is_range: true,
-            etag,
-            disposition,
-        })
-    } else {
-        Ok(DownloadPlan {
-            status: StatusCode::OK,
-            start: 0,
-            end: total_size.saturating_sub(1),
-            len: total_size,
-            total_size,
-            is_range: false,
-            etag,
-            disposition,
-        })
+    let if_range_allows = headers
+        .get(header::IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|raw| if_range_matches_etag(raw, &etag));
+
+    if if_range_allows {
+        if let Some(range_hv) = headers.get(header::RANGE) {
+            match range_hv
+                .to_str()
+                .ok()
+                .map(|raw| parse_byte_range(raw, total_size))
+                .unwrap_or(RangeParse::Ignore)
+            {
+                RangeParse::Satisfiable(start, end) => {
+                    return Ok(DownloadPlan {
+                        status: StatusCode::PARTIAL_CONTENT,
+                        start,
+                        end,
+                        len: end.saturating_sub(start).saturating_add(1),
+                        total_size,
+                        is_range: true,
+                        etag,
+                        disposition,
+                    });
+                }
+                RangeParse::Unsatisfiable => {
+                    return Err(range_not_satisfiable_response(total_size, &etag, is_head));
+                }
+                RangeParse::Ignore => {}
+            }
+        }
     }
+
+    Ok(DownloadPlan {
+        status: StatusCode::OK,
+        start: 0,
+        end: total_size.saturating_sub(1),
+        len: total_size,
+        total_size,
+        is_range: false,
+        etag,
+        disposition,
+    })
 }
 
 /// `GET /api/v1/proxy-fs/roots?device=<id>`
@@ -537,30 +631,47 @@ pub async fn proxy_fs_shortcuts(
                 )
                 .await
             {
-                let mut probed_users = 0usize;
-                for entry in entries {
-                    if !entry.is_dir {
-                        continue;
+                let mut candidates: Vec<_> = entries
+                    .into_iter()
+                    .filter(|entry| {
+                        entry.is_dir
+                            && !matches!(
+                                entry.name.to_ascii_lowercase().as_str(),
+                                "public" | "default" | "default user" | "all users" | "desktop.ini"
+                            )
+                    })
+                    .collect();
+                // Prefer non-Administrator profiles first so an empty built-in profile does not win.
+                candidates.sort_by_key(|e| e.name.eq_ignore_ascii_case("administrator"));
+
+                let mut fallback: Option<(String, Vec<FsShortcut>)> = None;
+                let mut chosen: Option<(String, Vec<FsShortcut>)> = None;
+                for entry in candidates.into_iter().take(6) {
+                    if let Some(found) =
+                        list_dir_home_shortcuts(&state, &q.device, &entry.path, true).await
+                    {
+                        if !found.is_empty() {
+                            chosen = Some((entry.path, found));
+                            break;
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((entry.path, found));
+                        }
                     }
-                    let lower = entry.name.to_ascii_lowercase();
-                    if matches!(
-                        lower.as_str(),
-                        "public" | "default" | "default user" | "all users" | "desktop.ini"
-                    ) {
-                        continue;
-                    }
-                    probed_users += 1;
-                    let start_len = shortcuts.len();
-                    let _ = probe_windows_home_shortcuts(
-                        &state,
-                        &q.device,
-                        &entry.path,
+                }
+                if let Some((home_path, found)) = chosen.or(fallback) {
+                    push_unique_shortcut(
                         &mut shortcuts,
                         &mut seen,
-                    )
-                    .await;
-                    if shortcuts.len() > start_len + 1 || probed_users >= 3 {
-                        break;
+                        FsShortcut {
+                            label: "Home".to_string(),
+                            path: home_path,
+                            kind: "home",
+                        },
+                        true,
+                    );
+                    for sc in found {
+                        push_unique_shortcut(&mut shortcuts, &mut seen, sc, true);
                     }
                 }
             }
@@ -582,28 +693,39 @@ pub async fn proxy_fs_shortcuts(
                 )
                 .await
             {
-                if let Some(user_entry) = entries
+                let mut fallback: Option<(String, String, Vec<FsShortcut>)> = None;
+                let mut chosen: Option<(String, String, Vec<FsShortcut>)> = None;
+                for user_entry in entries
                     .into_iter()
-                    .find(|e| e.is_dir && !e.name.starts_with('.') && e.name != "lost+found")
+                    .filter(|e| e.is_dir && !e.name.starts_with('.') && e.name != "lost+found")
+                    .take(6)
                 {
                     let user_home = user_entry.path.trim_end_matches('/').to_string();
+                    if let Some(found) =
+                        list_dir_home_shortcuts(&state, &q.device, &user_home, false).await
+                    {
+                        if !found.is_empty() {
+                            chosen = Some((user_entry.name, user_home, found));
+                            break;
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((user_entry.name, user_home, found));
+                        }
+                    }
+                }
+                if let Some((label, user_home, found)) = chosen.or(fallback) {
                     push_unique_shortcut(
                         &mut shortcuts,
                         &mut seen,
                         FsShortcut {
-                            label: user_entry.name,
-                            path: user_home.clone(),
+                            label,
+                            path: user_home,
                             kind: "home",
                         },
                         false,
                     );
-                    for (folder, label, kind) in USER_SHORTCUT_FOLDERS {
-                        let candidate = format!("{user_home}/{folder}");
-                        if let Some(sc) =
-                            probe_dir_shortcut(&state, &q.device, candidate, label, kind).await
-                        {
-                            push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
-                        }
+                    for sc in found {
+                        push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
                     }
                 }
             }
@@ -698,6 +820,29 @@ pub async fn proxy_fs_download_head(
     build_download_response(&plan, Body::empty())
 }
 
+fn build_virtual_download_response(plan: &DownloadPlan, body: Body) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT_RANGES, "none")
+        .header(header::CONTENT_DISPOSITION, &plan.disposition)
+        .body(body)
+        .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+async fn cleanup_temp_file(state: &AppState, device: &str, temp_path: &str) {
+    let _ = state
+        .send_file_proxy_request(
+            device,
+            RpcOp::Delete {
+                path: temp_path.to_string(),
+                recursive: false,
+            },
+            PROXY_OP_TIMEOUT,
+        )
+        .await;
+}
+
 /// `GET /api/v1/proxy-fs/download?device=<id>&path=<p>`
 ///
 /// Streams `64 KiB` chunks strictly in memory with zero controller disk writes.
@@ -718,6 +863,98 @@ pub async fn proxy_fs_download(
         Err(resp) => return resp,
     };
 
+    // Probe zero-size files so Linux virtual files (`/proc/*`, `/sys/*`) stream chunked
+    // without a bogus `Content-Length: 0`.
+    if !plan.is_range && plan.total_size == 0 {
+        let (first_chunk, first_eof) = match state
+            .send_file_proxy_request(
+                &q.device,
+                RpcOp::ReadChunk {
+                    path: q.path.clone(),
+                    offset: 0,
+                    len: PROXY_CHUNK_SIZE as u32,
+                },
+                PROXY_OP_TIMEOUT,
+            )
+            .await
+        {
+            Ok(RpcData::ChunkData { data_b64, eof, .. }) => match BASE64.decode(&data_b64) {
+                Ok(bytes) => (bytes, eof),
+                Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("invalid base64 chunk: {e}")),
+            },
+            Ok(_) => return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
+            Err(err) => return proxy_err_response(err),
+        };
+
+        if first_chunk.is_empty() {
+            return build_download_response(&plan, Body::empty());
+        }
+
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+        let device = q.device;
+        let path = q.path;
+        tokio::spawn(async move {
+            let mut offset = first_chunk.len() as u64;
+            if tx.send(Ok(Bytes::from(first_chunk))).await.is_err() || first_eof {
+                return;
+            }
+            loop {
+                let read_res = tokio::select! {
+                    _ = tx.closed() => break,
+                    res = state.send_file_proxy_request(
+                        &device,
+                        RpcOp::ReadChunk {
+                            path: path.clone(),
+                            offset,
+                            len: PROXY_CHUNK_SIZE as u32,
+                        },
+                        PROXY_OP_TIMEOUT,
+                    ) => res,
+                };
+                match read_res {
+                    Ok(RpcData::ChunkData { data_b64, eof, .. }) => {
+                        let chunk = match BASE64.decode(&data_b64) {
+                            Ok(bytes) => bytes,
+                            Err(e) => {
+                                let _ = tx
+                                    .send(Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidData,
+                                        format!("invalid base64 chunk: {e}"),
+                                    )))
+                                    .await;
+                                break;
+                            }
+                        };
+                        if chunk.is_empty() {
+                            break;
+                        }
+                        offset = offset.saturating_add(chunk.len() as u64);
+                        if tx.send(Ok(Bytes::from(chunk))).await.is_err() || eof {
+                            break;
+                        }
+                    }
+                    Ok(_) => {
+                        let _ = tx
+                            .send(Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "unexpected RPC response",
+                            )))
+                            .await;
+                        break;
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(std::io::Error::other(err.to_string()))).await;
+                        break;
+                    }
+                }
+            }
+        });
+        let body_stream = stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        return build_virtual_download_response(&plan, Body::from_stream(body_stream));
+    }
+
     if plan.len == 0 {
         return build_download_response(&plan, Body::empty());
     }
@@ -732,12 +969,10 @@ pub async fn proxy_fs_download(
         let mut offset = start;
         let mut remaining = remaining_init;
         while remaining > 0 {
-            if tx.is_closed() {
-                break;
-            }
             let want = remaining.min(PROXY_CHUNK_SIZE as u64) as u32;
-            match state
-                .send_file_proxy_request(
+            let read_res = tokio::select! {
+                _ = tx.closed() => break,
+                res = state.send_file_proxy_request(
                     &device,
                     RpcOp::ReadChunk {
                         path: path.clone(),
@@ -745,9 +980,9 @@ pub async fn proxy_fs_download(
                         len: want,
                     },
                     PROXY_OP_TIMEOUT,
-                )
-                .await
-            {
+                ) => res,
+            };
+            match read_res {
                 Ok(RpcData::ChunkData { data_b64, eof, .. }) => {
                     let chunk = match BASE64.decode(&data_b64) {
                         Ok(bytes) => bytes,
@@ -878,15 +1113,34 @@ pub async fn proxy_fs_upload(
     let is_json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("application/json"));
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
+    if let Some(cl) = parse_content_length_header(&headers) {
+        let limit = if is_json {
+            MAX_JSON_UPLOAD_BYTES as u64
+        } else {
+            MAX_UPLOAD_BYTES as u64
+        };
+        if cl > limit {
+            return api_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("upload Content-Length ({cl}) exceeds maximum allowed size ({limit} bytes)"),
+            );
+        }
+    }
+
+    let temp_path = match build_upload_temp_path(&q.path) {
+        Ok(p) => p,
+        Err((status, msg)) => return api_err(status, msg),
+    };
 
     if is_json {
-        let bytes = match to_bytes(body, MAX_UPLOAD_BYTES).await {
+        let bytes = match to_bytes(body, MAX_JSON_UPLOAD_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 return api_err(
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("upload body exceeded limit or failed: {e}"),
+                    format!("JSON upload body exceeded limit ({MAX_JSON_UPLOAD_BYTES} bytes) or failed: {e}"),
                 );
             }
         };
@@ -904,7 +1158,7 @@ pub async fn proxy_fs_upload(
             write_single_chunk(
                 &state,
                 &q.device,
-                &q.path,
+                &temp_path,
                 0,
                 &[],
                 true,
@@ -921,7 +1175,7 @@ pub async fn proxy_fs_upload(
                 res = write_single_chunk(
                     &state,
                     &q.device,
-                    &q.path,
+                    &temp_path,
                     offset as u64,
                     &payload[offset..end],
                     is_first,
@@ -940,14 +1194,36 @@ pub async fn proxy_fs_upload(
             res
         };
 
-        return match write_res {
-            Ok(()) => Json(json!({
+        if let Err((status, msg)) = write_res {
+            cleanup_temp_file(&state, &q.device, &temp_path).await;
+            return api_err(status, msg);
+        }
+
+        return match state
+            .send_file_proxy_request(
+                &q.device,
+                RpcOp::Rename {
+                    from: temp_path.clone(),
+                    to: q.path,
+                },
+                PROXY_OP_TIMEOUT,
+            )
+            .await
+        {
+            Ok(RpcData::Unit) => Json(json!({
                 "ok": true,
                 "bytes_written": payload.len(),
                 "sha256": expected_sha,
             }))
             .into_response(),
-            Err((status, msg)) => api_err(status, msg),
+            Ok(_) => {
+                cleanup_temp_file(&state, &q.device, &temp_path).await;
+                api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response")
+            }
+            Err(err) => {
+                cleanup_temp_file(&state, &q.device, &temp_path).await;
+                proxy_err_response(err)
+            }
         };
     }
 
@@ -958,6 +1234,7 @@ pub async fn proxy_fs_upload(
     let mut offset = 0u64;
     let mut total_bytes = 0usize;
     let mut write_err: Option<(StatusCode, String)> = None;
+    let mut wrote_any = false;
 
     while let Some(frame_res) = data_stream.next().await {
         let frame = match frame_res {
@@ -981,10 +1258,11 @@ pub async fn proxy_fs_upload(
         while !slice.is_empty() {
             let space = PROXY_CHUNK_SIZE.saturating_sub(pending.len());
             if space == 0 {
+                wrote_any = true;
                 if let Err(e) = write_single_chunk(
                     &state,
                     &q.device,
-                    &q.path,
+                    &temp_path,
                     offset,
                     &pending,
                     offset == 0,
@@ -1009,14 +1287,17 @@ pub async fn proxy_fs_upload(
     }
 
     if let Some((status, msg)) = write_err {
+        if wrote_any {
+            cleanup_temp_file(&state, &q.device, &temp_path).await;
+        }
         return api_err(status, msg);
     }
 
     let expected_sha = hex::encode(hasher.finalize());
-    match write_single_chunk(
+    if let Err((status, msg)) = write_single_chunk(
         &state,
         &q.device,
-        &q.path,
+        &temp_path,
         offset,
         &pending,
         offset == 0,
@@ -1024,13 +1305,35 @@ pub async fn proxy_fs_upload(
     )
     .await
     {
-        Ok(()) => Json(json!({
+        cleanup_temp_file(&state, &q.device, &temp_path).await;
+        return api_err(status, msg);
+    }
+
+    match state
+        .send_file_proxy_request(
+            &q.device,
+            RpcOp::Rename {
+                from: temp_path.clone(),
+                to: q.path,
+            },
+            PROXY_OP_TIMEOUT,
+        )
+        .await
+    {
+        Ok(RpcData::Unit) => Json(json!({
             "ok": true,
             "bytes_written": total_bytes,
             "sha256": expected_sha,
         }))
         .into_response(),
-        Err((status, msg)) => api_err(status, msg),
+        Ok(_) => {
+            cleanup_temp_file(&state, &q.device, &temp_path).await;
+            api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response")
+        }
+        Err(err) => {
+            cleanup_temp_file(&state, &q.device, &temp_path).await;
+            proxy_err_response(err)
+        }
     }
 }
 
@@ -1130,13 +1433,54 @@ mod tests {
 
     #[test]
     fn parse_byte_range_handles_valid_and_invalid_inputs() {
-        assert_eq!(parse_byte_range("bytes=0-65535", 100_000), Some((0, 65535)));
-        assert_eq!(parse_byte_range("bytes=50-", 100), Some((50, 99)));
-        assert_eq!(parse_byte_range("bytes=-128", 1000), Some((872, 999)));
-        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
-        assert_eq!(parse_byte_range("bytes=100-", 100), None);
-        assert_eq!(parse_byte_range("bytes=20-10", 100), None);
-        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
+        assert_eq!(
+            parse_byte_range("bytes=0-65535", 100_000),
+            RangeParse::Satisfiable(0, 65535)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=50-", 100),
+            RangeParse::Satisfiable(50, 99)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-128", 1000),
+            RangeParse::Satisfiable(872, 999)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=0-0", 0),
+            RangeParse::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=100-", 100),
+            RangeParse::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-0", 100),
+            RangeParse::Unsatisfiable
+        );
+        assert_eq!(parse_byte_range("bytes=20-10", 100), RangeParse::Ignore);
+        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), RangeParse::Ignore);
+        assert_eq!(parse_byte_range("items=0-10", 100), RangeParse::Ignore);
+    }
+
+    #[test]
+    fn if_range_and_temp_path_helpers() {
+        assert!(if_range_matches_etag("\"10-123\"", "\"10-123\""));
+        assert!(if_range_matches_etag("W/\"10-123\"", "\"10-123\""));
+        assert!(if_range_matches_etag("\"10-123\"", "W/\"10-123\""));
+        assert!(!if_range_matches_etag("\"10-999\"", "\"10-123\""));
+        assert!(!if_range_matches_etag(
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "\"10-123\""
+        ));
+
+        let unix_tmp = build_upload_temp_path("/tmp/sub/file.bin").unwrap();
+        assert!(unix_tmp.starts_with("/tmp/sub/.p2p-upload-"));
+        assert!(unix_tmp.ends_with(".tmp"));
+
+        let win_tmp = build_upload_temp_path(r"C:\Users\demo\file.bin").unwrap();
+        assert!(win_tmp.starts_with(r"C:\Users\demo\.p2p-upload-"));
+        assert!(win_tmp.ends_with(".tmp"));
+        assert!(build_upload_temp_path("relative.bin").is_err());
     }
 
     #[test]

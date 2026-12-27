@@ -747,3 +747,79 @@ pub fn build_mode_plan(
         ),
     }
 }
+
+/// Fast non-fidelity probe interval used during the initial phase of product punching.
+pub const FAST_PROBE_EARLY_MS: u64 = 150;
+/// Steady-state non-fidelity probe interval after the initial burst.
+pub const FAST_PROBE_STEADY_MS: u64 = 500;
+
+/// Tune a `ModePlan` for non-fidelity product mode (`fidelity == false`):
+/// - For Cone<->Cone / direct modes (`mode 0 | 1`), avoid spawning 300 extra sockets
+///   and send directly to the peer's candidate addresses so Initiator and Responder
+///   never race on a closed ephemeral `extra_k` socket.
+/// - Lower `5s`/`120s` resend intervals to fast probes (`150ms` early, `500ms` steady).
+///
+/// Legacy `build_mode_plan` remains untouched so golden-vector / fidelity tests stay exact.
+pub fn apply_non_fidelity_tuning(plan: &mut ModePlan, remote_candidates: &[(String, u16)]) {
+    if matches!(plan.mode, 0 | 1) {
+        plan.socket_count = 0;
+        plan.random_ports.clear();
+        plan.handler = "DirectConePunch".to_string();
+        let mut seen = HashSet::new();
+        let mut direct_targets = Vec::new();
+        for (ip, port) in remote_candidates {
+            if *port != 0 && seen.insert((ip.clone(), *port)) {
+                direct_targets.push((ip.clone(), *port));
+            }
+        }
+        plan.targets = direct_targets;
+    }
+
+    if plan.repost_ms >= RETRY_SHORT_MS {
+        plan.repost_ms = FAST_PROBE_EARLY_MS;
+    }
+    if plan.retry_ms >= RETRY_SHORT_MS {
+        plan.retry_ms = FAST_PROBE_STEADY_MS;
+    }
+    if let Some(ref mut fb) = plan.fallback {
+        if fb.repost_ms >= RETRY_SHORT_MS {
+            fb.repost_ms = FAST_PROBE_EARLY_MS;
+        }
+        if fb.retry_ms >= RETRY_SHORT_MS {
+            fb.retry_ms = FAST_PROBE_STEADY_MS;
+        }
+    }
+}
+
+#[cfg(test)]
+mod non_fidelity_tests {
+    use super::*;
+
+    #[test]
+    fn mode1_non_fidelity_disables_300_sockets_and_uses_fast_probes() {
+        let mut rng = StdPortRng::from_seed(42);
+        let opts = PlanOptions {
+            ice_role: Some(0),
+            ..PlanOptions::default()
+        };
+        let mut plan = build_mode_plan(
+            1,
+            "192.0.2.1",
+            &[("198.51.100.2".to_string(), 40000)],
+            1,
+            1,
+            0,
+            &mut rng,
+            &opts,
+        );
+        // Legacy plan retains 300 sockets and 5s repost interval for golden parity.
+        assert_eq!(plan.socket_count, MODE_1_LOCAL_SOCKETS);
+        assert_eq!(plan.repost_ms, RETRY_SHORT_MS);
+
+        apply_non_fidelity_tuning(&mut plan, &[("198.51.100.2".to_string(), 40000)]);
+        assert_eq!(plan.socket_count, 0);
+        assert_eq!(plan.targets, vec![("198.51.100.2".to_string(), 40000)]);
+        assert_eq!(plan.repost_ms, FAST_PROBE_EARLY_MS);
+        assert_eq!(plan.retry_ms, FAST_PROBE_STEADY_MS);
+    }
+}

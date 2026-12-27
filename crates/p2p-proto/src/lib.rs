@@ -20,6 +20,8 @@ pub const TUN_CHANNEL_ID: u16 = 0xFFFD;
 pub enum ProtoError {
     #[error("relay mode is forbidden: allow_relay must be false")]
     RelayForbidden,
+    #[error("invalid network configuration: {0}")]
+    InvalidConfig(String),
 }
 
 pub use rpc::{FileEntry, PowerActionKind, PowerResult, RpcData, RpcOp, RpcRequest, RpcResponse};
@@ -92,6 +94,103 @@ mod tests {
 
         cfg.allow_relay = true;
         assert_eq!(cfg.validate(), Err(ProtoError::RelayForbidden));
+    }
+
+    #[test]
+    fn network_config_validate_rejects_invalid_fields() {
+        let mut cfg = NetworkConfig {
+            virtual_cidr: "not-a-cidr".to_string(),
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
+
+        cfg = NetworkConfig {
+            virtual_cidr: "10.3.2.0/33".to_string(),
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
+
+        cfg = NetworkConfig {
+            udp_fec_k: 0,
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
+
+        cfg = NetworkConfig {
+            udp_fec_k: 65,
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
+
+        cfg = NetworkConfig {
+            dense_large_step_window: 0,
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
+
+        cfg = NetworkConfig {
+            dense_large_step_window: 4097,
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
+
+        cfg = NetworkConfig {
+            members: vec![
+                MemberConfig {
+                    device_id: "a".to_string(),
+                    name: "A".to_string(),
+                    virtual_ip: Some("10.3.2.10".to_string()),
+                    shared_routes: vec![],
+                    role_hint: None,
+                },
+                MemberConfig {
+                    device_id: "b".to_string(),
+                    name: "B".to_string(),
+                    virtual_ip: Some("10.3.2.10".to_string()),
+                    shared_routes: vec![],
+                    role_hint: None,
+                },
+            ],
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
+
+        cfg = NetworkConfig {
+            members: vec![MemberConfig {
+                device_id: "a".to_string(),
+                name: "A".to_string(),
+                virtual_ip: Some("not-an-ip".to_string()),
+                shared_routes: vec![],
+                role_hint: None,
+            }],
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
+
+        let rules = sunshine_preset_rules("src", "dst");
+        let mut dup_rules = vec![rules[0].clone(), rules[0].clone()];
+        dup_rules[1].id = "dup".to_string();
+        cfg = NetworkConfig {
+            port_mappings: dup_rules,
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
+
+        let mut bad_addr_rule = rules[0].clone();
+        bad_addr_rule.listen_addr = "bad-addr".to_string();
+        cfg = NetworkConfig {
+            port_mappings: vec![bad_addr_rule],
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
+
+        let mut bad_target_rule = rules[0].clone();
+        bad_target_rule.target_addr = "999.999.999.999:1".to_string();
+        cfg = NetworkConfig {
+            port_mappings: vec![bad_target_rule],
+            ..NetworkConfig::default()
+        };
+        assert!(matches!(cfg.validate(), Err(ProtoError::InvalidConfig(_))));
     }
 
     #[test]

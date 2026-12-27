@@ -146,6 +146,127 @@ fn escape_toml_string(value: &str) -> String {
     out
 }
 
+/// Minimal parsed subset of `agent.toml` used by `p2p-tray`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TrayConfig {
+    pub master_token: Option<String>,
+    pub local_api_listen: Option<String>,
+}
+
+fn parse_toml_string_value(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = rest.chars();
+        while let Some(ch) = chars.next() {
+            match ch {
+                '"' => return Some(out),
+                '\\' => match chars.next()? {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000c}'),
+                    'u' => {
+                        let hex: String = chars.by_ref().take(4).collect();
+                        if hex.len() != 4 {
+                            return None;
+                        }
+                        let code = u32::from_str_radix(&hex, 16).ok()?;
+                        out.push(char::from_u32(code)?);
+                    }
+                    other => out.push(other),
+                },
+                other => out.push(other),
+            }
+        }
+        None
+    } else if let Some(rest) = trimmed.strip_prefix('\'') {
+        let end = rest.find('\'')?;
+        Some(rest[..end].to_string())
+    } else {
+        None
+    }
+}
+
+/// Parses `master_token` and `local_api_listen` from `agent.toml` (stripping UTF-8 BOM if present).
+/// Falls back to legacy `token` / `local_api_addr` keys only when the new keys are absent.
+pub fn parse_agent_toml_config(raw: &str) -> TrayConfig {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut master_token: Option<String> = None;
+    let mut legacy_token: Option<String> = None;
+    let mut local_api_listen: Option<String> = None;
+    let mut legacy_local_api: Option<String> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Stop reading top-level keys once a TOML table header starts.
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let Some(parsed) = parse_toml_string_value(val) else {
+            continue;
+        };
+        if parsed.trim().is_empty() {
+            continue;
+        }
+        match key {
+            "master_token" => master_token = Some(parsed),
+            "token" => legacy_token = Some(parsed),
+            "local_api_listen" => local_api_listen = Some(parsed),
+            "local_api_addr" => legacy_local_api = Some(parsed),
+            _ => {}
+        }
+    }
+
+    TrayConfig {
+        master_token: master_token.or(legacy_token),
+        local_api_listen: local_api_listen.or(legacy_local_api),
+    }
+}
+
+/// Attempts to locate and parse `agent.toml` from an explicit path or standard install locations.
+pub fn load_tray_config(explicit_path: Option<&Path>) -> TrayConfig {
+    let mut candidates = Vec::new();
+    if let Some(p) = explicit_path {
+        candidates.push(p.to_path_buf());
+    } else {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("agent.toml"));
+            }
+        }
+        #[cfg(windows)]
+        {
+            if let Ok(pf) = std::env::var("ProgramFiles") {
+                candidates.push(Path::new(&pf).join("P2PRemote").join("agent.toml"));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            candidates.push(PathBuf::from("/etc/p2p-remote/agent.toml"));
+        }
+    }
+
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            tracing::debug!(config_path = %path.display(), "loaded agent config for tray");
+            return parse_agent_toml_config(&raw);
+        }
+    }
+
+    TrayConfig::default()
+}
+
 /// Generates an `agent.toml` configuration file for `p2p-agent`.
 #[allow(dead_code)]
 pub fn generate_agent_toml(
@@ -157,9 +278,9 @@ pub fn generate_agent_toml(
 ) -> String {
     format!(
         "controller_url = \"{controller_url}\"\n\
-token = \"{token}\"\n\
+master_token = \"{token}\"\n\
 device_name = \"{device_name}\"\n\
-local_api_addr = \"127.0.0.1:18800\"\n\
+local_api_listen = \"127.0.0.1:18800\"\n\
 tun_enabled = {enable_tun}\n\
 power_dry_run = {power_dry_run}\n",
         controller_url = escape_toml_string(controller_url),
@@ -172,10 +293,14 @@ power_dry_run = {power_dry_run}\n",
 pub async fn fetch_status(
     client: &reqwest::Client,
     agent_api: &str,
+    master_token: Option<&str>,
 ) -> Result<AgentStatusSnapshot, String> {
     let url = format!("{}/local-api/status", agent_api.trim_end_matches('/'));
-    let resp = client
-        .get(&url)
+    let mut req = client.get(&url);
+    if let Some(token) = master_token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("request to {url} failed: {e}"))?;
@@ -191,10 +316,17 @@ pub async fn fetch_status(
 
 /// Triggers an immediate reconnect on the local `p2p-agent` HTTP API.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub async fn trigger_reconnect(client: &reqwest::Client, agent_api: &str) -> Result<(), String> {
+pub async fn trigger_reconnect(
+    client: &reqwest::Client,
+    agent_api: &str,
+    master_token: Option<&str>,
+) -> Result<(), String> {
     let url = format!("{}/local-api/reconnect", agent_api.trim_end_matches('/'));
-    let resp = client
-        .post(&url)
+    let mut req = client.post(&url);
+    if let Some(token) = master_token.map(str::trim).filter(|t| !t.is_empty()) {
+        req = req.bearer_auth(token);
+    }
+    let resp = req
         .send()
         .await
         .map_err(|e| format!("reconnect request to {url} failed: {e}"))?;
@@ -211,9 +343,10 @@ pub async fn collect_once_report(
     client: &reqwest::Client,
     agent_api: &str,
     console_url: &str,
+    master_token: Option<&str>,
 ) -> OnceReport {
     let moonlight = find_moonlight_exe();
-    match fetch_status(client, agent_api).await {
+    match fetch_status(client, agent_api, master_token).await {
         Ok(snapshot) => {
             let health = classify_health(Some(&snapshot));
             let tooltip = summarize_tooltip(Some(&snapshot));
@@ -361,11 +494,34 @@ mod tests {
             true,
         );
         assert!(toml_text.contains(r#"controller_url = "https://controller.example.com""#));
-        assert!(toml_text.contains(r#"token = "tok_test_value""#));
+        assert!(toml_text.contains(r#"master_token = "tok_test_value""#));
         assert!(toml_text.contains(r#"device_name = "desk\"pc\\1""#));
         assert!(toml_text.contains("tun_enabled = false"));
         assert!(toml_text.contains("power_dry_run = true"));
-        assert!(toml_text.contains(r#"local_api_addr = "127.0.0.1:18800""#));
+        assert!(toml_text.contains(r#"local_api_listen = "127.0.0.1:18800""#));
+    }
+
+    #[test]
+    fn parse_agent_toml_prefers_new_keys_and_falls_back_to_legacy() {
+        let new_cfg = "\u{feff}# comment\n\
+controller_url = \"https://example.com\"\n\
+token = \"old_tok\"\n\
+master_token = \"new\\\"tok\\\\val\"\n\
+local_api_addr = \"127.0.0.1:19999\"\n\
+local_api_listen = \"127.0.0.1:18801\"\n\
+[nested]\n\
+master_token = \"ignored\"\n";
+        let parsed = parse_agent_toml_config(new_cfg);
+        assert_eq!(parsed.master_token.as_deref(), Some("new\"tok\\val"));
+        assert_eq!(parsed.local_api_listen.as_deref(), Some("127.0.0.1:18801"));
+
+        let legacy_cfg = "token = 'legacy_tok'\nlocal_api_addr = \"127.0.0.1:18802\"\n";
+        let parsed_legacy = parse_agent_toml_config(legacy_cfg);
+        assert_eq!(parsed_legacy.master_token.as_deref(), Some("legacy_tok"));
+        assert_eq!(
+            parsed_legacy.local_api_listen.as_deref(),
+            Some("127.0.0.1:18802")
+        );
     }
 
     #[test]

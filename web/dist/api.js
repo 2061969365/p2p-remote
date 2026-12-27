@@ -472,11 +472,14 @@ export class ConsoleApi {
       headers,
     });
 
-    if (res.status === 401 && includeAuth) {
+    if (res.status === 401 && includeAuth && base === this.baseUrl) {
       if (typeof this.onUnauthorized === "function") {
         this.onUnauthorized();
       }
       throw new ApiError("Master Token 未授权或已失效", 401);
+    }
+    if (res.status === 401 && includeAuth) {
+      throw new ApiError("本地 Agent Master Token 未授权或已失效", 401);
     }
 
     const contentType = res.headers.get("content-type") || "";
@@ -532,6 +535,14 @@ export class ConsoleApi {
     });
   }
 
+  getLocalStatus(options = {}) {
+    return this.request(
+      "/local-api/status",
+      options?.signal ? { signal: options.signal } : {},
+      { base: this.localAgentOrigin, includeAuth: true },
+    );
+  }
+
   sendPowerAction(deviceId, action, delaySecs = 5, confirmToken = "", options = {}) {
     return this.request(
       "/local-api/power",
@@ -545,7 +556,7 @@ export class ConsoleApi {
           confirm_token: confirmToken || "web-console-confirm",
         }),
       },
-      { base: this.localAgentOrigin, includeAuth: false },
+      { base: this.localAgentOrigin, includeAuth: true },
     );
   }
 
@@ -579,7 +590,7 @@ export class ConsoleApi {
     return this.request(
       `/local-api/fs/roots?${q}`,
       options?.signal ? { signal: options.signal } : {},
-      { base: this.localAgentOrigin, includeAuth: false },
+      { base: this.localAgentOrigin, includeAuth: true },
     );
   }
 
@@ -588,13 +599,13 @@ export class ConsoleApi {
     return this.request(
       `/local-api/fs/shortcuts?${q}`,
       options?.signal ? { signal: options.signal } : {},
-      { base: this.localAgentOrigin, includeAuth: false },
+      { base: this.localAgentOrigin, includeAuth: true },
     );
   }
 
   fsList(deviceId, path) {
     const q = new URLSearchParams({ peer: deviceId, path });
-    return this.request(`/local-api/fs/list?${q}`, {}, { base: this.localAgentOrigin, includeAuth: false });
+    return this.request(`/local-api/fs/list?${q}`, {}, { base: this.localAgentOrigin, includeAuth: true });
   }
 
   fsMkdir(deviceId, path) {
@@ -604,7 +615,7 @@ export class ConsoleApi {
         method: "POST",
         body: JSON.stringify({ peer: deviceId, path }),
       },
-      { base: this.localAgentOrigin, includeAuth: false },
+      { base: this.localAgentOrigin, includeAuth: true },
     );
   }
 
@@ -615,7 +626,7 @@ export class ConsoleApi {
         method: "POST",
         body: JSON.stringify({ peer: deviceId, from, to }),
       },
-      { base: this.localAgentOrigin, includeAuth: false },
+      { base: this.localAgentOrigin, includeAuth: true },
     );
   }
 
@@ -626,7 +637,7 @@ export class ConsoleApi {
         method: "POST",
         body: JSON.stringify({ peer: deviceId, path, recursive }),
       },
-      { base: this.localAgentOrigin, includeAuth: false },
+      { base: this.localAgentOrigin, includeAuth: true },
     );
   }
 
@@ -641,7 +652,7 @@ export class ConsoleApi {
             data_b64: bodyData,
           }),
         },
-        { base: this.localAgentOrigin, includeAuth: false },
+        { base: this.localAgentOrigin, includeAuth: true },
       );
     }
     return this.request(
@@ -653,7 +664,7 @@ export class ConsoleApi {
         },
         body: bodyData,
       },
-      { base: this.localAgentOrigin, includeAuth: false },
+      { base: this.localAgentOrigin, includeAuth: true },
     );
   }
 
@@ -786,6 +797,7 @@ export class ConsoleApi {
     const url = `${this.localAgentOrigin}/local-api/fs/upload?${q}`;
     return this._uploadWithXhr(url, file, onProgress, {
       signal,
+      authToken: this.token,
       networkErrorMsg: "无法连接本地 Agent 或网络中断",
       handleUnauthorized: false,
     });
@@ -793,6 +805,9 @@ export class ConsoleApi {
 
   fsDownloadUrl(deviceId, path) {
     const q = new URLSearchParams({ peer: deviceId, path });
+    if (this.token) {
+      q.set("token", this.token);
+    }
     return `${this.localAgentOrigin}/local-api/fs/download?${q}`;
   }
 
@@ -857,7 +872,17 @@ export class ConsoleApi {
   }
 
   proxyFsDownloadUrl(deviceId, path) {
-    const q = new URLSearchParams({ device: deviceId, path, token: this.token });
-    return `${this.baseUrl}/api/v1/proxy-fs/download?${q}`;
+    const q = new URLSearchParams({ device: deviceId, path });
+    if (this.token) {
+      q.set("token", this.token);
+    }
+    const relPath = `/api/v1/proxy-fs/download?${q}`;
+    if (this.baseUrl) {
+      return `${this.baseUrl}${relPath}`;
+    }
+    if (typeof window !== "undefined" && window.location?.origin) {
+      return new URL(relPath, window.location.origin).toString();
+    }
+    return relPath;
   }
 }

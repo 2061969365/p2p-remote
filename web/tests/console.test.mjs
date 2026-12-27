@@ -187,7 +187,7 @@ test("D1 top bar capsule nav, CSS tokens, zero-relay banners, and zero secrets",
   }
 });
 
-test("ConsoleApi fsShortcuts calls GET /local-api/fs/shortcuts?peer=... with includeAuth: false", async () => {
+test("ConsoleApi fsShortcuts calls GET /local-api/fs/shortcuts?peer=... with Bearer Authorization", async () => {
   const origFetch = globalThis.fetch;
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
@@ -206,14 +206,14 @@ test("ConsoleApi fsShortcuts calls GET /local-api/fs/shortcuts?peer=... with inc
     const res = await api.fsShortcuts("win-host-01");
     assert.equal(calls.length, 1);
     assert.equal(calls[0].url, "http://127.0.0.1:18800/local-api/fs/shortcuts?peer=win-host-01");
-    assert.equal(new Headers(calls[0].init.headers).has("Authorization"), false);
+    assert.equal(new Headers(calls[0].init.headers).get("Authorization"), "Bearer secret-token");
     assert.equal(res.shortcuts[0].label, "下载目录");
   } finally {
     globalThis.fetch = origFetch;
   }
 });
 
-test("ConsoleApi uploadFileWithProgress uses XMLHttpRequest octet-stream without Authorization", async () => {
+test("ConsoleApi uploadFileWithProgress uses XMLHttpRequest octet-stream with Bearer Authorization", async () => {
   const origXhr = globalThis.XMLHttpRequest;
   let captured = null;
 
@@ -269,7 +269,7 @@ test("ConsoleApi uploadFileWithProgress uses XMLHttpRequest octet-stream without
     assert.equal(captured.method, "POST");
     assert.equal(captured.url, "http://127.0.0.1:18800/local-api/fs/upload?peer=peer-x&path=%2Ftmp%2Fdemo.bin");
     assert.equal(captured.headers["Content-Type"], "application/octet-stream");
-    assert.equal(captured.headers["Authorization"], undefined);
+    assert.equal(captured.headers["Authorization"], "Bearer secret-token");
     assert.equal(captured.body, file);
     assert.equal(res.sha256_verified, true);
     assert.ok(events.some((e) => e.percent === 50));
@@ -288,7 +288,7 @@ test("ConsoleApi fsDownloadUrl uses peer query param instead of device_id", () =
   assert.equal(url.includes("device_id="), false);
 });
 
-test("ConsoleApi local-api file and power calls target localAgentOrigin with peer and omit Authorization", async () => {
+test("ConsoleApi local-api file and power calls target localAgentOrigin with peer and Bearer Authorization", async () => {
   const origFetch = globalThis.fetch;
   const calls = [];
   globalThis.fetch = async (url, init = {}) => {
@@ -317,7 +317,7 @@ test("ConsoleApi local-api file and power calls target localAgentOrigin with pee
     for (const c of calls) {
       assert.ok(c.url.startsWith("http://127.0.0.1:18800/local-api/"), `Unexpected URL: ${c.url}`);
       const headers = new Headers(c.init.headers);
-      assert.equal(headers.has("Authorization"), false, `Unexpected Authorization header on ${c.url}`);
+      assert.equal(headers.get("Authorization"), "Bearer test-master-token", `Expected Bearer Authorization header on ${c.url}`);
       assert.equal(c.url.includes("device_id="), false, `Unexpected device_id query param on ${c.url}`);
       if (c.init.body) {
         assert.equal(c.init.body.includes("device_id"), false, `Unexpected device_id in body of ${c.url}`);
@@ -410,16 +410,17 @@ test("fsUpload sends raw binary octet-stream for Uint8Array/Blob and JSON for ba
 
     const h0 = new Headers(calls[0].init.headers);
     assert.equal(h0.get("content-type"), "application/octet-stream");
-    assert.equal(h0.has("Authorization"), false);
+    assert.equal(h0.get("Authorization"), "Bearer secret-token");
     assert.equal(calls[0].init.body, rawBytes);
 
     const h1 = new Headers(calls[1].init.headers);
     assert.equal(h1.get("content-type"), "application/octet-stream");
-    assert.equal(h1.has("Authorization"), false);
+    assert.equal(h1.get("Authorization"), "Bearer secret-token");
     assert.equal(calls[1].init.body, blob);
 
     const h2 = new Headers(calls[2].init.headers);
     assert.equal(h2.get("content-type"), "application/json");
+    assert.equal(h2.get("Authorization"), "Bearer secret-token");
     assert.deepEqual(JSON.parse(calls[2].init.body), { data_b64: "AQIDBA==" });
   } finally {
     globalThis.fetch = origFetch;

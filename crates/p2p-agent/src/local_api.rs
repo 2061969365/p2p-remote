@@ -5,11 +5,13 @@
 //! targeting the agent's own `device_id`).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{to_bytes, Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::request::Parts;
-use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -19,9 +21,10 @@ use futures_util::stream;
 use futures_util::StreamExt;
 use p2p_proto::{LinkStatus, NetworkMode, PowerActionKind, RpcData, RpcOp};
 use p2p_rpc::{
-    fs_server::handle_fs_op, power_server::handle_power_action, FsPolicy, PowerExecutor,
-    PowerPolicy, RpcClient, RpcError, DEFAULT_CHUNK_SIZE,
+    fs_server::handle_fs_op, handle_power_action_async, FsPolicy, PowerExecutor, PowerPolicy,
+    RpcClient, RpcError, DEFAULT_CHUNK_SIZE,
 };
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
@@ -32,12 +35,24 @@ use crate::ws_client::ControllerHandle;
 /// Maximum upload size accepted by `/local-api/fs/upload` (128 MiB).
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
 
+/// Maximum JSON/base64 upload body size (16 MiB) to avoid large base64 RAM spikes.
+pub const MAX_JSON_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Timeout for individual RPC calls inside streaming downloads.
+const RPC_OP_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Non-Range downloads at or below this threshold are buffered so `x-content-sha256`
 /// can be returned for integrity-checking callers (such as `run-matrix-e2e.py`).
 /// Range requests and files larger than this stream chunks directly without buffering.
 const SHA256_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
 
 const X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-sha256");
+const X_LOCAL_API_TOKEN: HeaderName = HeaderName::from_static("x-local-api-token");
+const X_MASTER_TOKEN: HeaderName = HeaderName::from_static("x-master-token");
+const AC_REQ_PRIVATE_NETWORK: HeaderName =
+    HeaderName::from_static("access-control-request-private-network");
+const AC_ALLOW_PRIVATE_NETWORK: HeaderName =
+    HeaderName::from_static("access-control-allow-private-network");
 
 const USER_SHORTCUT_FOLDERS: &[(&str, &str, &str)] = &[
     ("Downloads", "Downloads", "downloads"),
@@ -53,22 +68,41 @@ const USER_SHORTCUT_FOLDERS: &[(&str, &str, &str)] = &[
 pub struct LocalApiState {
     pub manager: Arc<SessionManager>,
     pub controller: Option<ControllerHandle>,
+    pub master_token: String,
+}
+
+#[derive(Clone)]
+struct OriginGuardConfig {
+    allowed_controller_origin: Option<String>,
 }
 
 /// Build the Axum router for `/local-api/*`.
 pub fn build_local_api_router(state: LocalApiState) -> Router {
     let allowed_controller_origin = extract_origin(&state.manager.config().controller_url);
+    let cors_origin = allowed_controller_origin.clone();
+    let origin_guard_cfg = OriginGuardConfig {
+        allowed_controller_origin,
+    };
+
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(
             move |origin: &HeaderValue, _parts: &Parts| {
                 let Ok(raw) = origin.to_str() else {
                     return false;
                 };
-                is_allowed_origin(raw, allowed_controller_origin.as_deref())
+                is_allowed_origin(raw, cors_origin.as_deref())
             },
         ))
         .allow_methods(Any)
-        .allow_headers(Any)
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::RANGE,
+            header::IF_RANGE,
+            header::ACCEPT,
+            X_LOCAL_API_TOKEN,
+            X_MASTER_TOKEN,
+        ])
         .expose_headers([
             header::CONTENT_LENGTH,
             header::CONTENT_RANGE,
@@ -81,6 +115,7 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
     let upload_route = post(fs_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES));
 
     Router::new()
+        .route("/local-api/health", get(get_health))
         .route("/local-api/status", get(get_status))
         .route("/local-api/reconnect", post(post_reconnect))
         .route("/local-api/fs/roots", get(fs_roots))
@@ -96,31 +131,251 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
         .route("/local-api/fs/rename", post(fs_rename))
         .route("/local-api/fs/delete", post(fs_delete))
         .route("/local-api/power", post(post_power))
+        // Innermost: require master_token on non-health, non-OPTIONS requests.
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        // Middle: respond to allowed OPTIONS preflights and attach CORS headers.
         .layer(cors)
+        // Outermost: immediately reject disallowed Origin headers (incl. `mode: "no-cors"`)
+        // and emit Private Network Access header on allowed preflights.
+        .layer(middleware::from_fn_with_state(
+            origin_guard_cfg,
+            origin_guard_and_pna_middleware,
+        ))
         .with_state(state)
 }
 
-/// Extract normalized `scheme://host[:port]` origin from a URL string.
+async fn get_health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({ "ok": true }))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn percent_decode_query_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex_pair = &bytes[i + 1..i + 3];
+                if let Ok(s) = std::str::from_utf8(hex_pair) {
+                    if let Ok(val) = u8::from_str_radix(s, 16) {
+                        out.push(val);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(bytes[i]);
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_query_token(query: Option<&str>) -> Option<String> {
+    let raw_query = query?;
+    for pair in raw_query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        if k == "token" {
+            let decoded = percent_decode_query_value(v);
+            let trimmed = decoded.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_local_api_token(
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+) -> Option<String> {
+    if let Some(auth) = headers.get(header::AUTHORIZATION) {
+        if let Ok(value) = auth.to_str() {
+            let mut parts = value.split_whitespace();
+            if let (Some(scheme), Some(tok), None) = (parts.next(), parts.next(), parts.next()) {
+                if scheme.eq_ignore_ascii_case("bearer") && !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
+            }
+        }
+    }
+
+    if let Some(val) = headers.get(&X_LOCAL_API_TOKEN) {
+        if let Ok(s) = val.to_str() {
+            let tok = s.trim();
+            if !tok.is_empty() {
+                return Some(tok.to_string());
+            }
+        }
+    }
+
+    if (method == Method::GET || method == Method::HEAD) && path == "/local-api/fs/download" {
+        return extract_query_token(query);
+    }
+
+    None
+}
+
+async fn origin_guard_and_pna_middleware(
+    State(cfg): State<OriginGuardConfig>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let is_options = req.method() == Method::OPTIONS;
+    let wants_pna = req
+        .headers()
+        .get(&AC_REQ_PRIVATE_NETWORK)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+
+    let mut origin_allowed = false;
+    if let Some(origin_hv) = req.headers().get(header::ORIGIN) {
+        let allowed = origin_hv
+            .to_str()
+            .ok()
+            .is_some_and(|raw| is_allowed_origin(raw, cfg.allowed_controller_origin.as_deref()));
+        if !allowed {
+            return api_err(StatusCode::FORBIDDEN, "origin not allowed");
+        }
+        origin_allowed = true;
+    }
+
+    let mut resp = next.run(req).await;
+    if is_options && origin_allowed && wants_pna {
+        resp.headers_mut()
+            .insert(AC_ALLOW_PRIVATE_NETWORK, HeaderValue::from_static("true"));
+    }
+    resp
+}
+
+async fn auth_middleware(
+    State(state): State<LocalApiState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.method() == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    let path = req.uri().path();
+    if path == "/local-api/health" {
+        return next.run(req).await;
+    }
+    if !state.master_token.is_empty() {
+        let candidate =
+            extract_local_api_token(req.headers(), req.method(), path, req.uri().query());
+        let ok = candidate
+            .as_deref()
+            .is_some_and(|tok| constant_time_eq(state.master_token.as_bytes(), tok.as_bytes()));
+        if !ok {
+            return api_err(StatusCode::UNAUTHORIZED, "unauthorized");
+        }
+    }
+    next.run(req).await
+}
+
+fn normalize_authority(scheme_lower: &str, authority: &str) -> Option<String> {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return None;
+    }
+
+    let default_port: u16 = if scheme_lower == "https" { 443 } else { 80 };
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        let (v6_host, after_bracket) = rest.split_once(']')?;
+        if v6_host.is_empty() {
+            return None;
+        }
+        let host_lower = v6_host.to_ascii_lowercase();
+        if after_bracket.is_empty() {
+            Some(format!("{scheme_lower}://[{host_lower}]"))
+        } else {
+            let port_str = after_bracket.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = port_str.parse().ok()?;
+            if port == default_port {
+                Some(format!("{scheme_lower}://[{host_lower}]"))
+            } else {
+                Some(format!("{scheme_lower}://[{host_lower}]:{port}"))
+            }
+        }
+    } else if let Some((h, port_str)) = authority.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return None;
+        }
+        if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port: u16 = port_str.parse().ok()?;
+        let host_lower = h.to_ascii_lowercase();
+        if port == default_port {
+            Some(format!("{scheme_lower}://{host_lower}"))
+        } else {
+            Some(format!("{scheme_lower}://{host_lower}:{port}"))
+        }
+    } else {
+        Some(format!("{scheme_lower}://{}", authority.to_ascii_lowercase()))
+    }
+}
+
+/// Extract normalized `scheme://host[:port]` origin from a controller URL string.
+/// Maps `ws`/`wss` to `http`/`https`, strips default ports (`:80`, `:443`), and rejects userinfo.
 fn extract_origin(url: &str) -> Option<String> {
     let trimmed = url.trim();
     let (scheme, rest) = trimmed.split_once("://")?;
-    let scheme_lower = scheme.to_ascii_lowercase();
-    if scheme_lower != "http" && scheme_lower != "https" {
-        return None;
-    }
+    let scheme_lower = match scheme.to_ascii_lowercase().as_str() {
+        "http" | "ws" => "http",
+        "https" | "wss" => "https",
+        _ => return None,
+    };
     let authority = rest.split(['/', '?', '#']).next()?.trim();
-    if authority.is_empty() {
+    normalize_authority(scheme_lower, authority)
+}
+
+/// Parse a strict browser `Origin` header (`http`/`https` only, no userinfo, path, query, or fragment).
+fn parse_origin_header(origin: &str) -> Option<String> {
+    let trimmed = origin.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = match scheme.to_ascii_lowercase().as_str() {
+        "http" => "http",
+        "https" => "https",
+        _ => return None,
+    };
+    if rest.contains(['/', '?', '#']) {
         return None;
     }
-    Some(format!(
-        "{scheme_lower}://{}",
-        authority.to_ascii_lowercase()
-    ))
+    normalize_authority(scheme_lower, rest)
 }
 
 /// Return true if `origin` matches the configured controller origin or a loopback origin.
 fn is_allowed_origin(origin: &str, controller_origin: Option<&str>) -> bool {
-    let Some(normalized) = extract_origin(origin) else {
+    let Some(normalized) = parse_origin_header(origin) else {
         return false;
     };
     if let Some(ctrl) = controller_origin {
@@ -335,13 +590,14 @@ impl RpcTarget {
                         action,
                         delay_secs,
                         confirm_token,
-                    } => handle_power_action(
-                        power_policy,
-                        power_executor.as_ref(),
+                    } => handle_power_action_async(
+                        power_policy.clone(),
+                        Arc::clone(power_executor),
                         action,
                         delay_secs,
-                        &confirm_token,
+                        confirm_token,
                     )
+                    .await
                     .map(|result| RpcData::Power { result }),
                     other => match handle_fs_op(fs_policy, other).await {
                         Some(r) => r,
@@ -421,9 +677,17 @@ struct DownloadPlan {
     end: u64,
     len: u64,
     total_size: u64,
+    modified_unix: u64,
     is_range: bool,
     etag: String,
     disposition: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RangeParse {
+    Satisfiable(u64, u64),
+    Unsatisfiable,
+    Ignore,
 }
 
 fn parse_ascii_u64(s: &str) -> Option<u64> {
@@ -434,48 +698,123 @@ fn parse_ascii_u64(s: &str) -> Option<u64> {
 }
 
 /// Parse a single HTTP byte `Range` header (`bytes=<start>-<end>`, `bytes=<start>-`,
-/// or `bytes=-<suffix>`) against `total_size`, returning inclusive `(start, end)`.
-/// Multi-range, malformed, zero-suffix, empty-file, or out-of-bounds ranges return `None`.
-fn parse_byte_range(raw: &str, total_size: u64) -> Option<(u64, u64)> {
-    if total_size == 0 {
-        return None;
-    }
+/// or `bytes=-<suffix>`) against `total_size`.
+fn parse_byte_range(raw: &str, total_size: u64) -> RangeParse {
     let trimmed = raw.trim();
     if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
-        return None;
+        return RangeParse::Ignore;
     }
     let spec = trimmed[6..].trim();
     if spec.contains(',') {
-        return None;
+        return RangeParse::Ignore;
     }
-    let (start_str, end_str) = spec.split_once('-')?;
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return RangeParse::Ignore;
+    };
 
     match (start_str.is_empty(), end_str.is_empty()) {
-        (true, true) => None,
+        (true, true) => RangeParse::Ignore,
         (true, false) => {
-            let suffix = parse_ascii_u64(end_str)?;
-            if suffix == 0 {
-                return None;
+            let Some(suffix) = parse_ascii_u64(end_str) else {
+                return RangeParse::Ignore;
+            };
+            if suffix == 0 || total_size == 0 {
+                return RangeParse::Unsatisfiable;
             }
             let start = total_size.saturating_sub(suffix);
-            Some((start, total_size - 1))
+            RangeParse::Satisfiable(start, total_size - 1)
         }
         (false, true) => {
-            let start = parse_ascii_u64(start_str)?;
-            if start >= total_size {
-                return None;
+            let Some(start) = parse_ascii_u64(start_str) else {
+                return RangeParse::Ignore;
+            };
+            if total_size == 0 || start >= total_size {
+                return RangeParse::Unsatisfiable;
             }
-            Some((start, total_size - 1))
+            RangeParse::Satisfiable(start, total_size - 1)
         }
         (false, false) => {
-            let start = parse_ascii_u64(start_str)?;
-            let end = parse_ascii_u64(end_str)?;
-            if start >= total_size || start > end {
-                return None;
+            let (Some(start), Some(end)) = (parse_ascii_u64(start_str), parse_ascii_u64(end_str))
+            else {
+                return RangeParse::Ignore;
+            };
+            if start > end {
+                return RangeParse::Ignore;
             }
-            Some((start, end.min(total_size - 1)))
+            if total_size == 0 || start >= total_size {
+                return RangeParse::Unsatisfiable;
+            }
+            RangeParse::Satisfiable(start, end.min(total_size - 1))
         }
     }
+}
+
+fn strip_weak_etag_prefix(tag: &str) -> &str {
+    let t = tag.trim();
+    t.strip_prefix("W/")
+        .or_else(|| t.strip_prefix("w/"))
+        .unwrap_or(t)
+        .trim()
+}
+
+fn if_range_matches_etag(if_range_raw: &str, current_etag: &str) -> bool {
+    let candidate = strip_weak_etag_prefix(if_range_raw);
+    let current = strip_weak_etag_prefix(current_etag);
+    candidate.starts_with('"') && candidate.ends_with('"') && candidate == current
+}
+
+fn parse_content_length_header(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+}
+
+fn build_upload_temp_path(target_path: &str) -> Result<String, (StatusCode, String)> {
+    let trimmed = target_path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed.len() != target_path.len() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "upload path must refer to a file, not a directory".to_string(),
+        ));
+    }
+    let Some(sep_idx) = target_path.rfind(['/', '\\']) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "upload path must be an absolute path".to_string(),
+        ));
+    };
+    let sep = &target_path[sep_idx..=sep_idx];
+    let dir = &target_path[..sep_idx];
+    let mut rnd = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut rnd);
+    let suffix = hex::encode(rnd);
+    if dir.is_empty() {
+        Ok(format!("{sep}.p2p-upload-{suffix}.tmp"))
+    } else {
+        Ok(format!("{dir}{sep}.p2p-upload-{suffix}.tmp"))
+    }
+}
+
+async fn cleanup_temp_file(rpc: &mut RpcTarget, temp_path: &str) {
+    let _ = tokio::time::timeout(
+        RPC_OP_TIMEOUT,
+        rpc.call(RpcOp::Delete {
+            path: temp_path.to_string(),
+            recursive: false,
+        }),
+    )
+    .await;
+}
+
+fn build_virtual_download_response(plan: &DownloadPlan, body: Body) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::ACCEPT_RANGES, "none")
+        .header(header::CONTENT_DISPOSITION, &plan.disposition)
+        .body(body)
+        .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
 
 fn is_windows_drive_root(root: &str) -> bool {
@@ -600,27 +939,62 @@ async fn prepare_download(
     }
 
     let total_size = entry.size;
+    let modified_unix = entry.modified_unix;
     let etag = format!("\"{}-{}\"", entry.size, entry.modified_unix);
     let disposition = build_content_disposition(&q.path);
 
-    let plan = if let Some(range_hv) = headers.get(header::RANGE) {
-        let Some((start, end)) = range_hv
-            .to_str()
-            .ok()
-            .and_then(|raw| parse_byte_range(raw, total_size))
-        else {
-            rpc.close().await;
-            return Err(range_not_satisfiable_response(total_size, &etag, is_head));
-        };
-        DownloadPlan {
-            status: StatusCode::PARTIAL_CONTENT,
-            start,
-            end,
-            len: end.saturating_sub(start).saturating_add(1),
-            total_size,
-            is_range: true,
-            etag,
-            disposition,
+    let if_range_allows = headers
+        .get(header::IF_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .is_none_or(|raw| if_range_matches_etag(raw, &etag));
+
+    let plan = if if_range_allows {
+        if let Some(range_hv) = headers.get(header::RANGE) {
+            match range_hv
+                .to_str()
+                .ok()
+                .map(|raw| parse_byte_range(raw, total_size))
+                .unwrap_or(RangeParse::Ignore)
+            {
+                RangeParse::Satisfiable(start, end) => DownloadPlan {
+                    status: StatusCode::PARTIAL_CONTENT,
+                    start,
+                    end,
+                    len: end.saturating_sub(start).saturating_add(1),
+                    total_size,
+                    modified_unix,
+                    is_range: true,
+                    etag,
+                    disposition,
+                },
+                RangeParse::Unsatisfiable => {
+                    rpc.close().await;
+                    return Err(range_not_satisfiable_response(total_size, &etag, is_head));
+                }
+                RangeParse::Ignore => DownloadPlan {
+                    status: StatusCode::OK,
+                    start: 0,
+                    end: total_size.saturating_sub(1),
+                    len: total_size,
+                    total_size,
+                    modified_unix,
+                    is_range: false,
+                    etag,
+                    disposition,
+                },
+            }
+        } else {
+            DownloadPlan {
+                status: StatusCode::OK,
+                start: 0,
+                end: total_size.saturating_sub(1),
+                len: total_size,
+                total_size,
+                modified_unix,
+                is_range: false,
+                etag,
+                disposition,
+            }
         }
     } else {
         DownloadPlan {
@@ -629,6 +1003,7 @@ async fn prepare_download(
             end: total_size.saturating_sub(1),
             len: total_size,
             total_size,
+            modified_unix,
             is_range: false,
             etag,
             disposition,
@@ -670,25 +1045,39 @@ fn push_unique_shortcut(
     }
 }
 
-async fn probe_windows_home_shortcuts(
+async fn list_dir_home_shortcuts(
     rpc: &mut RpcTarget,
     home: &str,
-    shortcuts: &mut Vec<FsShortcut>,
-    seen: &mut std::collections::HashSet<String>,
-) -> bool {
-    let before = shortcuts.len();
-    if let Some(sc) = probe_dir_shortcut(rpc, home.to_string(), "Home", "home").await {
-        push_unique_shortcut(shortcuts, seen, sc, true);
-    } else {
-        return false;
-    }
+    case_insensitive: bool,
+) -> Option<Vec<FsShortcut>> {
+    let entries = match rpc
+        .call(RpcOp::ListDir {
+            path: home.to_string(),
+        })
+        .await
+    {
+        Ok(RpcData::DirEntries { entries }) => entries,
+        _ => return None,
+    };
+
+    let mut matched = Vec::new();
     for (folder, label, kind) in USER_SHORTCUT_FOLDERS {
-        let candidate = join_windows_path(home, folder);
-        if let Some(sc) = probe_dir_shortcut(rpc, candidate, label, kind).await {
-            push_unique_shortcut(shortcuts, seen, sc, true);
+        if let Some(entry) = entries.iter().find(|e| {
+            e.is_dir
+                && if case_insensitive {
+                    e.name.eq_ignore_ascii_case(folder)
+                } else {
+                    e.name == *folder
+                }
+        }) {
+            matched.push(FsShortcut {
+                label: label.to_string(),
+                path: entry.path.clone(),
+                kind,
+            });
         }
     }
-    shortcuts.len() > before
+    Some(matched)
 }
 
 async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQuery>) -> Response {
@@ -719,9 +1108,22 @@ async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQu
             if let Ok(profile) = std::env::var("USERPROFILE") {
                 let profile = profile.trim();
                 if !profile.is_empty() {
-                    probed_profile =
-                        probe_windows_home_shortcuts(&mut rpc, profile, &mut shortcuts, &mut seen)
-                            .await;
+                    if let Some(found) = list_dir_home_shortcuts(&mut rpc, profile, true).await {
+                        push_unique_shortcut(
+                            &mut shortcuts,
+                            &mut seen,
+                            FsShortcut {
+                                label: "Home".to_string(),
+                                path: profile.to_string(),
+                                kind: "home",
+                            },
+                            true,
+                        );
+                        for sc in found {
+                            push_unique_shortcut(&mut shortcuts, &mut seen, sc, true);
+                        }
+                        probed_profile = true;
+                    }
                 }
             }
         }
@@ -742,31 +1144,51 @@ async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQu
                 if let Ok(RpcData::DirEntries { entries }) =
                     rpc.call(RpcOp::ListDir { path: users_dir }).await
                 {
-                    let mut probed_users = 0usize;
-                    for entry in entries {
-                        if !entry.is_dir {
-                            continue;
+                    let mut candidates: Vec<_> = entries
+                        .into_iter()
+                        .filter(|entry| {
+                            entry.is_dir
+                                && !matches!(
+                                    entry.name.to_ascii_lowercase().as_str(),
+                                    "public"
+                                        | "default"
+                                        | "default user"
+                                        | "all users"
+                                        | "desktop.ini"
+                                )
+                        })
+                        .collect();
+                    // Prefer non-Administrator profiles first so an empty built-in profile does not win.
+                    candidates.sort_by_key(|e| e.name.eq_ignore_ascii_case("administrator"));
+
+                    let mut fallback: Option<(String, Vec<FsShortcut>)> = None;
+                    let mut chosen: Option<(String, Vec<FsShortcut>)> = None;
+                    for entry in candidates.into_iter().take(6) {
+                        if let Some(found) =
+                            list_dir_home_shortcuts(&mut rpc, &entry.path, true).await
+                        {
+                            if !found.is_empty() {
+                                chosen = Some((entry.path, found));
+                                break;
+                            }
+                            if fallback.is_none() {
+                                fallback = Some((entry.path, found));
+                            }
                         }
-                        let lower = entry.name.to_ascii_lowercase();
-                        if matches!(
-                            lower.as_str(),
-                            "public" | "default" | "default user" | "all users" | "desktop.ini"
-                        ) {
-                            continue;
-                        }
-                        probed_users += 1;
-                        let start_len = shortcuts.len();
-                        let _ = probe_windows_home_shortcuts(
-                            &mut rpc,
-                            &entry.path,
+                    }
+                    if let Some((home_path, found)) = chosen.or(fallback) {
+                        push_unique_shortcut(
                             &mut shortcuts,
                             &mut seen,
-                        )
-                        .await;
-                        // Stop once we find a user profile with at least one standard folder,
-                        // or after probing 3 candidate directories.
-                        if shortcuts.len() > start_len + 1 || probed_users >= 3 {
-                            break;
+                            FsShortcut {
+                                label: "Home".to_string(),
+                                path: home_path,
+                                kind: "home",
+                            },
+                            true,
+                        );
+                        for sc in found {
+                            push_unique_shortcut(&mut shortcuts, &mut seen, sc, true);
                         }
                     }
                 }
@@ -783,27 +1205,39 @@ async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQu
                 })
                 .await
             {
-                if let Some(user_entry) = entries
+                let mut fallback: Option<(String, String, Vec<FsShortcut>)> = None;
+                let mut chosen: Option<(String, String, Vec<FsShortcut>)> = None;
+                for user_entry in entries
                     .into_iter()
-                    .find(|e| e.is_dir && !e.name.starts_with('.') && e.name != "lost+found")
+                    .filter(|e| e.is_dir && !e.name.starts_with('.') && e.name != "lost+found")
+                    .take(6)
                 {
                     let user_home = user_entry.path.trim_end_matches('/').to_string();
+                    if let Some(found) =
+                        list_dir_home_shortcuts(&mut rpc, &user_home, false).await
+                    {
+                        if !found.is_empty() {
+                            chosen = Some((user_entry.name, user_home, found));
+                            break;
+                        }
+                        if fallback.is_none() {
+                            fallback = Some((user_entry.name, user_home, found));
+                        }
+                    }
+                }
+                if let Some((label, user_home, found)) = chosen.or(fallback) {
                     push_unique_shortcut(
                         &mut shortcuts,
                         &mut seen,
                         FsShortcut {
-                            label: user_entry.name,
-                            path: user_home.clone(),
+                            label,
+                            path: user_home,
                             kind: "home",
                         },
                         false,
                     );
-                    for (folder, label, kind) in USER_SHORTCUT_FOLDERS {
-                        let candidate = format!("{user_home}/{folder}");
-                        if let Some(sc) = probe_dir_shortcut(&mut rpc, candidate, label, kind).await
-                        {
-                            push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
-                        }
+                    for sc in found {
+                        push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
                     }
                 }
             }
@@ -899,25 +1333,151 @@ async fn fs_download(
     // Preserve `x-content-sha256` on small non-Range downloads (<= 2 MiB) for compatibility.
     if !plan.is_range && plan.total_size <= SHA256_BUFFER_LIMIT {
         if plan.total_size == 0 {
-            rpc.close().await;
-            let sha = hex::encode(Sha256::digest([]));
-            return build_download_response(&plan, Some(&sha), Body::empty());
+            // Probe once so virtual files (`/proc/*`, `/sys/*`) reporting size 0 still stream.
+            let probe = tokio::time::timeout(
+                RPC_OP_TIMEOUT,
+                rpc.call(RpcOp::ReadChunk {
+                    path: q.path.clone(),
+                    offset: 0,
+                    len: DEFAULT_CHUNK_SIZE as u32,
+                }),
+            )
+            .await;
+            let (first_chunk, first_eof) = match probe {
+                Ok(Ok(RpcData::ChunkData { data_b64, eof, .. })) => {
+                    match BASE64.decode(&data_b64) {
+                        Ok(bytes) => (bytes, eof),
+                        Err(e) => {
+                            rpc.close().await;
+                            return api_err(
+                                StatusCode::BAD_GATEWAY,
+                                format!("invalid base64 chunk: {e}"),
+                            );
+                        }
+                    }
+                }
+                Ok(Ok(_)) => {
+                    rpc.close().await;
+                    return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
+                }
+                Ok(Err(e)) => {
+                    rpc.close().await;
+                    return rpc_err_response(e);
+                }
+                Err(_) => {
+                    rpc.close().await;
+                    return api_err(StatusCode::GATEWAY_TIMEOUT, "read chunk timed out");
+                }
+            };
+
+            if first_chunk.is_empty() {
+                rpc.close().await;
+                let sha = hex::encode(Sha256::digest([]));
+                return build_download_response(&plan, Some(&sha), Body::empty());
+            }
+
+            let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+            let path = q.path.clone();
+            tokio::spawn(async move {
+                let mut offset = first_chunk.len() as u64;
+                if tx.send(Ok(Bytes::from(first_chunk))).await.is_err() || first_eof {
+                    rpc.close().await;
+                    return;
+                }
+                loop {
+                    let read_res = tokio::select! {
+                        _ = tx.closed() => {
+                            rpc.close().await;
+                            return;
+                        }
+                        res = tokio::time::timeout(
+                            RPC_OP_TIMEOUT,
+                            rpc.call(RpcOp::ReadChunk {
+                                path: path.clone(),
+                                offset,
+                                len: DEFAULT_CHUNK_SIZE as u32,
+                            }),
+                        ) => res,
+                    };
+                    match read_res {
+                        Ok(Ok(RpcData::ChunkData { data_b64, eof, .. })) => {
+                            let chunk = match BASE64.decode(&data_b64) {
+                                Ok(bytes) => bytes,
+                                Err(e) => {
+                                    let _ = tx
+                                        .send(Err(std::io::Error::new(
+                                            std::io::ErrorKind::InvalidData,
+                                            format!("invalid base64 chunk: {e}"),
+                                        )))
+                                        .await;
+                                    break;
+                                }
+                            };
+                            if chunk.is_empty() {
+                                break;
+                            }
+                            offset = offset.saturating_add(chunk.len() as u64);
+                            if tx.send(Ok(Bytes::from(chunk))).await.is_err() || eof {
+                                break;
+                            }
+                        }
+                        Ok(Ok(_)) => {
+                            let _ = tx
+                                .send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "unexpected RPC response",
+                                )))
+                                .await;
+                            break;
+                        }
+                        Ok(Err(e)) => {
+                            let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                            break;
+                        }
+                        Err(_) => {
+                            let _ = tx
+                                .send(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "read chunk timed out",
+                                )))
+                                .await;
+                            break;
+                        }
+                    }
+                }
+                rpc.close().await;
+            });
+            let body_stream = stream::unfold(rx, |mut rx| async move {
+                rx.recv().await.map(|item| (item, rx))
+            });
+            return build_virtual_download_response(&plan, Body::from_stream(body_stream));
         }
 
         let mut content = Vec::with_capacity(plan.total_size as usize);
         let mut offset = 0u64;
         let err: Option<(StatusCode, String)> = loop {
-            match rpc
-                .call(RpcOp::ReadChunk {
+            let read_res = tokio::time::timeout(
+                RPC_OP_TIMEOUT,
+                rpc.call(RpcOp::ReadChunk {
                     path: q.path.clone(),
                     offset,
                     len: DEFAULT_CHUNK_SIZE as u32,
-                })
-                .await
-            {
-                Ok(RpcData::ChunkData { data_b64, eof, .. }) => {
+                }),
+            )
+            .await;
+            match read_res {
+                Ok(Ok(RpcData::ChunkData { data_b64, eof, .. })) => {
                     match BASE64.decode(&data_b64) {
                         Ok(chunk) => {
+                            if (content.len() as u64).saturating_add(chunk.len() as u64)
+                                > SHA256_BUFFER_LIMIT
+                            {
+                                break Some((
+                                    StatusCode::BAD_GATEWAY,
+                                    "file grew beyond small-file buffer limit during download"
+                                        .to_string(),
+                                ));
+                            }
                             offset = offset.saturating_add(chunk.len() as u64);
                             content.extend_from_slice(&chunk);
                         }
@@ -932,17 +1492,23 @@ async fn fs_download(
                         break None;
                     }
                 }
-                Ok(_) => {
+                Ok(Ok(_)) => {
                     break Some((
                         StatusCode::BAD_GATEWAY,
                         "unexpected RPC response".to_string(),
                     ));
                 }
-                Err(RpcError::Remote(msg)) => {
+                Ok(Err(RpcError::Remote(msg))) => {
                     let status = classify_rpc_message(&msg);
                     break Some((status, msg));
                 }
-                Err(e) => break Some((StatusCode::BAD_GATEWAY, e.to_string())),
+                Ok(Err(e)) => break Some((StatusCode::BAD_GATEWAY, e.to_string())),
+                Err(_) => {
+                    break Some((
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "read chunk timed out".to_string(),
+                    ));
+                }
             }
         };
         rpc.close().await;
@@ -951,6 +1517,9 @@ async fn fs_download(
             return api_err(status, msg);
         }
 
+        if content.len() as u64 != plan.total_size {
+            plan.etag = format!("\"{}-{}\"", content.len(), plan.modified_unix);
+        }
         plan.len = content.len() as u64;
         let sha = hex::encode(Sha256::digest(&content));
         return build_download_response(&plan, Some(&sha), Body::from(content));
@@ -966,19 +1535,20 @@ async fn fs_download(
         let mut offset = start;
         let mut remaining = remaining_init;
         while remaining > 0 {
-            if tx.is_closed() {
-                break;
-            }
             let want = remaining.min(DEFAULT_CHUNK_SIZE as u64) as u32;
-            match rpc
-                .call(RpcOp::ReadChunk {
-                    path: path.clone(),
-                    offset,
-                    len: want,
-                })
-                .await
-            {
-                Ok(RpcData::ChunkData { data_b64, eof, .. }) => {
+            let read_res = tokio::select! {
+                _ = tx.closed() => break,
+                res = tokio::time::timeout(
+                    RPC_OP_TIMEOUT,
+                    rpc.call(RpcOp::ReadChunk {
+                        path: path.clone(),
+                        offset,
+                        len: want,
+                    }),
+                ) => res,
+            };
+            match read_res {
+                Ok(Ok(RpcData::ChunkData { data_b64, eof, .. })) => {
                     let chunk = match BASE64.decode(&data_b64) {
                         Ok(bytes) => bytes,
                         Err(e) => {
@@ -1021,7 +1591,7 @@ async fn fs_download(
                         break;
                     }
                 }
-                Ok(_) => {
+                Ok(Ok(_)) => {
                     let _ = tx
                         .send(Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -1030,8 +1600,17 @@ async fn fs_download(
                         .await;
                     break;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                    break;
+                }
+                Err(_) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "read chunk timed out",
+                        )))
+                        .await;
                     break;
                 }
             }
@@ -1094,7 +1673,26 @@ async fn fs_upload(
     let is_json = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("application/json"));
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
+
+    if let Some(cl) = parse_content_length_header(&headers) {
+        let limit = if is_json {
+            MAX_JSON_UPLOAD_BYTES as u64
+        } else {
+            MAX_UPLOAD_BYTES as u64
+        };
+        if cl > limit {
+            return api_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!("upload Content-Length ({cl}) exceeds maximum allowed size ({limit} bytes)"),
+            );
+        }
+    }
+
+    let temp_path = match build_upload_temp_path(&q.path) {
+        Ok(p) => p,
+        Err((status, msg)) => return api_err(status, msg),
+    };
 
     let mut rpc = match open_rpc_target(&state, &q.peer).await {
         Ok(c) => c,
@@ -1102,13 +1700,15 @@ async fn fs_upload(
     };
 
     if is_json {
-        let bytes = match to_bytes(body, MAX_UPLOAD_BYTES).await {
+        let bytes = match to_bytes(body, MAX_JSON_UPLOAD_BYTES).await {
             Ok(b) => b,
             Err(e) => {
                 rpc.close().await;
                 return api_err(
                     StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("upload body exceeded limit or failed: {e}"),
+                    format!(
+                        "JSON upload body exceeded limit ({MAX_JSON_UPLOAD_BYTES} bytes) or failed: {e}"
+                    ),
                 );
             }
         };
@@ -1129,7 +1729,15 @@ async fn fs_upload(
 
         let expected_sha = hex::encode(Sha256::digest(&payload));
         let write_res = if payload.is_empty() {
-            write_single_chunk(&mut rpc, &q.path, 0, &[], true, Some(expected_sha.clone())).await
+            write_single_chunk(
+                &mut rpc,
+                &temp_path,
+                0,
+                &[],
+                true,
+                Some(expected_sha.clone()),
+            )
+            .await
         } else {
             let mut offset = 0usize;
             let mut res = Ok(());
@@ -1139,7 +1747,7 @@ async fn fs_upload(
                 let is_last = end == payload.len();
                 res = write_single_chunk(
                     &mut rpc,
-                    &q.path,
+                    &temp_path,
                     offset as u64,
                     &payload[offset..end],
                     is_first,
@@ -1157,16 +1765,33 @@ async fn fs_upload(
             }
             res
         };
+
+        if let Err((status, msg)) = write_res {
+            cleanup_temp_file(&mut rpc, &temp_path).await;
+            rpc.close().await;
+            return api_err(status, msg);
+        }
+
+        let rename_res = rpc
+            .call(RpcOp::Rename {
+                from: temp_path.clone(),
+                to: q.path,
+            })
+            .await;
+        if !matches!(rename_res, Ok(RpcData::Unit)) {
+            cleanup_temp_file(&mut rpc, &temp_path).await;
+        }
         rpc.close().await;
 
-        return match write_res {
-            Ok(()) => Json(serde_json::json!({
+        return match rename_res {
+            Ok(RpcData::Unit) => Json(serde_json::json!({
                 "ok": true,
                 "bytes_written": payload.len(),
                 "sha256": expected_sha,
             }))
             .into_response(),
-            Err((status, msg)) => api_err(status, msg),
+            Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
+            Err(e) => rpc_err_response(e),
         };
     }
 
@@ -1177,6 +1802,7 @@ async fn fs_upload(
     let mut offset = 0u64;
     let mut total_bytes = 0usize;
     let mut write_err: Option<(StatusCode, String)> = None;
+    let mut wrote_any = false;
 
     while let Some(frame_res) = stream.next().await {
         let frame = match frame_res {
@@ -1201,8 +1827,10 @@ async fn fs_upload(
             let space = DEFAULT_CHUNK_SIZE.saturating_sub(pending.len());
             if space == 0 {
                 // Buffer full AND more bytes remain, so this chunk is definitely not the last.
+                wrote_any = true;
                 if let Err(e) =
-                    write_single_chunk(&mut rpc, &q.path, offset, &pending, offset == 0, None).await
+                    write_single_chunk(&mut rpc, &temp_path, offset, &pending, offset == 0, None)
+                        .await
                 {
                     write_err = Some(e);
                     break;
@@ -1221,30 +1849,49 @@ async fn fs_upload(
     }
 
     if let Some((status, msg)) = write_err {
+        if wrote_any {
+            cleanup_temp_file(&mut rpc, &temp_path).await;
+        }
         rpc.close().await;
         return api_err(status, msg);
     }
 
     let expected_sha = hex::encode(hasher.finalize());
-    let final_res = write_single_chunk(
+    if let Err((status, msg)) = write_single_chunk(
         &mut rpc,
-        &q.path,
+        &temp_path,
         offset,
         &pending,
         offset == 0,
         Some(expected_sha.clone()),
     )
-    .await;
+    .await
+    {
+        cleanup_temp_file(&mut rpc, &temp_path).await;
+        rpc.close().await;
+        return api_err(status, msg);
+    }
+
+    let rename_res = rpc
+        .call(RpcOp::Rename {
+            from: temp_path.clone(),
+            to: q.path,
+        })
+        .await;
+    if !matches!(rename_res, Ok(RpcData::Unit)) {
+        cleanup_temp_file(&mut rpc, &temp_path).await;
+    }
     rpc.close().await;
 
-    match final_res {
-        Ok(()) => Json(serde_json::json!({
+    match rename_res {
+        Ok(RpcData::Unit) => Json(serde_json::json!({
             "ok": true,
             "bytes_written": total_bytes,
             "sha256": expected_sha,
         }))
         .into_response(),
-        Err((status, msg)) => api_err(status, msg),
+        Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
+        Err(e) => rpc_err_response(e),
     }
 }
 
@@ -1328,27 +1975,147 @@ mod tests {
 
     #[test]
     fn parse_byte_range_handles_valid_and_invalid_inputs() {
-        assert_eq!(parse_byte_range("bytes=0-65535", 100_000), Some((0, 65535)));
+        assert_eq!(
+            parse_byte_range("bytes=0-65535", 100_000),
+            RangeParse::Satisfiable(0, 65535)
+        );
         assert_eq!(
             parse_byte_range("bytes=65536-131071", 131_072),
-            Some((65536, 131_071))
+            RangeParse::Satisfiable(65536, 131_071)
         );
-        assert_eq!(parse_byte_range("bytes=0-999999", 100), Some((0, 99)));
-        assert_eq!(parse_byte_range("bytes=50-", 100), Some((50, 99)));
-        assert_eq!(parse_byte_range("bytes=-128", 1000), Some((872, 999)));
-        assert_eq!(parse_byte_range("bytes=-128", 50), Some((0, 49)));
-        assert_eq!(parse_byte_range("Bytes=0-0", 1), Some((0, 0)));
+        assert_eq!(
+            parse_byte_range("bytes=0-999999", 100),
+            RangeParse::Satisfiable(0, 99)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=50-", 100),
+            RangeParse::Satisfiable(50, 99)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-128", 1000),
+            RangeParse::Satisfiable(872, 999)
+        );
+        assert_eq!(
+            parse_byte_range("bytes=-128", 50),
+            RangeParse::Satisfiable(0, 49)
+        );
+        assert_eq!(
+            parse_byte_range("Bytes=0-0", 1),
+            RangeParse::Satisfiable(0, 0)
+        );
 
-        assert_eq!(parse_byte_range("bytes=0-0", 0), None);
-        assert_eq!(parse_byte_range("bytes=-10", 0), None);
-        assert_eq!(parse_byte_range("bytes=-0", 100), None);
-        assert_eq!(parse_byte_range("bytes=100-", 100), None);
-        assert_eq!(parse_byte_range("bytes=100-200", 100), None);
-        assert_eq!(parse_byte_range("bytes=20-10", 100), None);
-        assert_eq!(parse_byte_range("bytes=-", 100), None);
-        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), None);
-        assert_eq!(parse_byte_range("bytes=+0-10", 100), None);
-        assert_eq!(parse_byte_range("items=0-10", 100), None);
+        assert_eq!(parse_byte_range("bytes=0-0", 0), RangeParse::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=-10", 0), RangeParse::Unsatisfiable);
+        assert_eq!(parse_byte_range("bytes=-0", 100), RangeParse::Unsatisfiable);
+        assert_eq!(
+            parse_byte_range("bytes=100-", 100),
+            RangeParse::Unsatisfiable
+        );
+        assert_eq!(
+            parse_byte_range("bytes=100-200", 100),
+            RangeParse::Unsatisfiable
+        );
+        assert_eq!(parse_byte_range("bytes=20-10", 100), RangeParse::Ignore);
+        assert_eq!(parse_byte_range("bytes=-", 100), RangeParse::Ignore);
+        assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), RangeParse::Ignore);
+        assert_eq!(parse_byte_range("bytes=+0-10", 100), RangeParse::Ignore);
+        assert_eq!(parse_byte_range("items=0-10", 100), RangeParse::Ignore);
+    }
+
+    #[test]
+    fn origin_normalization_and_token_extraction() {
+        assert_eq!(
+            extract_origin("http://panel.example:80/api"),
+            Some("http://panel.example".to_string())
+        );
+        assert_eq!(
+            extract_origin("https://panel.example:443/"),
+            Some("https://panel.example".to_string())
+        );
+        assert_eq!(
+            extract_origin("wss://panel.example:443/ws/agent"),
+            Some("https://panel.example".to_string())
+        );
+        assert_eq!(
+            extract_origin("ws://127.0.0.1:80/ws"),
+            Some("http://127.0.0.1".to_string())
+        );
+        assert_eq!(extract_origin("https://user:pass@panel.example"), None);
+
+        assert_eq!(parse_origin_header("https://panel.example/path"), None);
+        assert_eq!(parse_origin_header("https://user@panel.example"), None);
+        assert_eq!(parse_origin_header("ws://panel.example"), None);
+        assert!(is_allowed_origin(
+            "https://panel.example:443",
+            Some("https://panel.example")
+        ));
+        assert!(is_allowed_origin("http://localhost:5173", None));
+        assert!(!is_allowed_origin("https://evil.example", None));
+
+        let mut h = HeaderMap::new();
+        h.insert(header::AUTHORIZATION, "bEaReR  sec%201".parse().unwrap());
+        assert_eq!(
+            extract_local_api_token(&h, &Method::GET, "/local-api/status", None).as_deref(),
+            Some("sec%201")
+        );
+
+        let mut h2 = HeaderMap::new();
+        h2.insert(X_LOCAL_API_TOKEN, "hdr-tok".parse().unwrap());
+        assert_eq!(
+            extract_local_api_token(&h2, &Method::POST, "/local-api/fs/mkdir", None).as_deref(),
+            Some("hdr-tok")
+        );
+
+        let empty = HeaderMap::new();
+        assert_eq!(
+            extract_local_api_token(
+                &empty,
+                &Method::GET,
+                "/local-api/fs/download",
+                Some("peer=a&token=q%2Btok")
+            )
+            .as_deref(),
+            Some("q+tok")
+        );
+        assert_eq!(
+            extract_local_api_token(
+                &empty,
+                &Method::HEAD,
+                "/local-api/fs/download",
+                Some("token=h-tok")
+            )
+            .as_deref(),
+            Some("h-tok")
+        );
+        assert_eq!(
+            extract_local_api_token(
+                &empty,
+                &Method::GET,
+                "/local-api/status",
+                Some("token=q-tok")
+            ),
+            None
+        );
+        assert_eq!(
+            extract_local_api_token(
+                &empty,
+                &Method::POST,
+                "/local-api/fs/download",
+                Some("token=q-tok")
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn if_range_matches_weak_and_strong_etags() {
+        assert!(if_range_matches_etag("\"42-100\"", "\"42-100\""));
+        assert!(if_range_matches_etag("W/\"42-100\"", "\"42-100\""));
+        assert!(!if_range_matches_etag("\"43-100\"", "\"42-100\""));
+        assert!(!if_range_matches_etag(
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "\"42-100\""
+        ));
     }
 
     #[test]

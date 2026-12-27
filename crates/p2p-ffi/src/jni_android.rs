@@ -9,9 +9,11 @@ use jni::sys::{jboolean, jint, jlong, jstring};
 use jni::JNIEnv;
 
 use crate::{
-    p2p_attach_tun_fd, p2p_create, p2p_destroy, p2p_fs_delete, p2p_fs_download, p2p_fs_list,
-    p2p_fs_mkdir, p2p_fs_rename, p2p_fs_upload, p2p_power_action, p2p_start, p2p_status_json,
-    p2p_stop, p2p_string_free, p2p_version, P2pErrorCode, P2pHandle,
+    p2p_attach_tun_fd, p2p_create, p2p_destroy, p2p_fs_delete, p2p_fs_delete_peer,
+    p2p_fs_download, p2p_fs_download_peer, p2p_fs_list, p2p_fs_list_peer, p2p_fs_mkdir,
+    p2p_fs_mkdir_peer, p2p_fs_rename, p2p_fs_rename_peer, p2p_fs_upload, p2p_fs_upload_peer,
+    p2p_power_action, p2p_power_action_peer, p2p_reconnect, p2p_start, p2p_status_json, p2p_stop,
+    p2p_string_free, p2p_version, P2pErrorCode, P2pHandle,
 };
 
 fn jstring_to_cstring(env: &mut JNIEnv, input: &JString) -> Option<CString> {
@@ -38,7 +40,39 @@ fn c_out_to_jstring(env: &mut JNIEnv, out_ptr: *mut c_char) -> jstring {
 }
 
 fn error_json_jstring(env: &mut JNIEnv, code: P2pErrorCode) -> jstring {
-    let msg = format!(r#"{{"ok":false,"error_code":{}}}"#, code as i32);
+    let msg = serde_json::json!({
+        "ok": false,
+        "error_code": code as i32
+    })
+    .to_string();
+    env.new_string(msg)
+        .map(|s| s.into_raw())
+        .unwrap_or(ptr::null_mut())
+}
+
+fn error_json_jstring_for_handle(
+    env: &mut JNIEnv,
+    handle: jlong,
+    code: P2pErrorCode,
+) -> jstring {
+    let detail = if handle != 0 {
+        unsafe { (*(handle as *mut P2pHandle)).last_error_message() }
+    } else {
+        None
+    };
+    let msg = match detail {
+        Some(err) => serde_json::json!({
+            "ok": false,
+            "error_code": code as i32,
+            "error": err
+        })
+        .to_string(),
+        None => serde_json::json!({
+            "ok": false,
+            "error_code": code as i32
+        })
+        .to_string(),
+    };
     env.new_string(msg)
         .map(|s| s.into_raw())
         .unwrap_or(ptr::null_mut())
@@ -284,4 +318,220 @@ pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeAttachTunFd(
         return P2pErrorCode::InvalidArgument as jint;
     };
     unsafe { p2p_attach_tun_fd(handle as *mut P2pHandle, fd, mtu_u16) as jint }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeReconnect(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jint {
+    unsafe { p2p_reconnect(handle as *mut P2pHandle) as jint }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeFsListPeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    peer_device_id: JString,
+    path: JString,
+) -> jstring {
+    let Some(c_peer) = jstring_to_cstring(&mut env, &peer_device_id) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let Some(c_path) = jstring_to_cstring(&mut env, &path) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let mut out: *mut c_char = ptr::null_mut();
+    let code = unsafe {
+        p2p_fs_list_peer(
+            handle as *mut P2pHandle,
+            c_peer.as_ptr(),
+            c_path.as_ptr(),
+            &mut out,
+        )
+    };
+    if code == P2pErrorCode::Ok {
+        c_out_to_jstring(&mut env, out)
+    } else {
+        error_json_jstring_for_handle(&mut env, handle, code)
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeFsUploadPeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    peer_device_id: JString,
+    local_path: JString,
+    remote_path: JString,
+) -> jstring {
+    let Some(c_peer) = jstring_to_cstring(&mut env, &peer_device_id) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let Some(c_local) = jstring_to_cstring(&mut env, &local_path) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let Some(c_remote) = jstring_to_cstring(&mut env, &remote_path) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let mut out: *mut c_char = ptr::null_mut();
+    let code = unsafe {
+        p2p_fs_upload_peer(
+            handle as *mut P2pHandle,
+            c_peer.as_ptr(),
+            c_local.as_ptr(),
+            c_remote.as_ptr(),
+            &mut out,
+        )
+    };
+    if code == P2pErrorCode::Ok {
+        c_out_to_jstring(&mut env, out)
+    } else {
+        error_json_jstring_for_handle(&mut env, handle, code)
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeFsDownloadPeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    peer_device_id: JString,
+    remote_path: JString,
+    local_path: JString,
+) -> jstring {
+    let Some(c_peer) = jstring_to_cstring(&mut env, &peer_device_id) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let Some(c_remote) = jstring_to_cstring(&mut env, &remote_path) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let Some(c_local) = jstring_to_cstring(&mut env, &local_path) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let mut out: *mut c_char = ptr::null_mut();
+    let code = unsafe {
+        p2p_fs_download_peer(
+            handle as *mut P2pHandle,
+            c_peer.as_ptr(),
+            c_remote.as_ptr(),
+            c_local.as_ptr(),
+            &mut out,
+        )
+    };
+    if code == P2pErrorCode::Ok {
+        c_out_to_jstring(&mut env, out)
+    } else {
+        error_json_jstring_for_handle(&mut env, handle, code)
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeFsMkdirPeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    peer_device_id: JString,
+    path: JString,
+) -> jint {
+    let Some(c_peer) = jstring_to_cstring(&mut env, &peer_device_id) else {
+        return P2pErrorCode::InvalidUtf8 as jint;
+    };
+    let Some(c_path) = jstring_to_cstring(&mut env, &path) else {
+        return P2pErrorCode::InvalidUtf8 as jint;
+    };
+    unsafe { p2p_fs_mkdir_peer(handle as *mut P2pHandle, c_peer.as_ptr(), c_path.as_ptr()) as jint }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeFsRenamePeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    peer_device_id: JString,
+    from: JString,
+    to: JString,
+) -> jint {
+    let Some(c_peer) = jstring_to_cstring(&mut env, &peer_device_id) else {
+        return P2pErrorCode::InvalidUtf8 as jint;
+    };
+    let Some(c_from) = jstring_to_cstring(&mut env, &from) else {
+        return P2pErrorCode::InvalidUtf8 as jint;
+    };
+    let Some(c_to) = jstring_to_cstring(&mut env, &to) else {
+        return P2pErrorCode::InvalidUtf8 as jint;
+    };
+    unsafe {
+        p2p_fs_rename_peer(
+            handle as *mut P2pHandle,
+            c_peer.as_ptr(),
+            c_from.as_ptr(),
+            c_to.as_ptr(),
+        ) as jint
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeFsDeletePeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    peer_device_id: JString,
+    path: JString,
+    recursive: jboolean,
+) -> jint {
+    let Some(c_peer) = jstring_to_cstring(&mut env, &peer_device_id) else {
+        return P2pErrorCode::InvalidUtf8 as jint;
+    };
+    let Some(c_path) = jstring_to_cstring(&mut env, &path) else {
+        return P2pErrorCode::InvalidUtf8 as jint;
+    };
+    unsafe {
+        p2p_fs_delete_peer(
+            handle as *mut P2pHandle,
+            c_peer.as_ptr(),
+            c_path.as_ptr(),
+            recursive != 0,
+        ) as jint
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_p2premote_app_P2pNative_nativePowerActionPeer(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    peer_device_id: JString,
+    action: JString,
+    delay_secs: jint,
+    confirm_token: JString,
+) -> jstring {
+    let Some(c_peer) = jstring_to_cstring(&mut env, &peer_device_id) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let Some(c_action) = jstring_to_cstring(&mut env, &action) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let Some(c_token) = jstring_to_cstring(&mut env, &confirm_token) else {
+        return error_json_jstring(&mut env, P2pErrorCode::InvalidUtf8);
+    };
+    let mut out: *mut c_char = ptr::null_mut();
+    let code = unsafe {
+        p2p_power_action_peer(
+            handle as *mut P2pHandle,
+            c_peer.as_ptr(),
+            c_action.as_ptr(),
+            delay_secs.max(0) as u32,
+            c_token.as_ptr(),
+            &mut out,
+        )
+    };
+    if code == P2pErrorCode::Ok {
+        c_out_to_jstring(&mut env, out)
+    } else {
+        error_json_jstring_for_handle(&mut env, handle, code)
+    }
 }

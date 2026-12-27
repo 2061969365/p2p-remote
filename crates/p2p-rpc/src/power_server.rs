@@ -125,7 +125,12 @@ pub fn handle_power_action(
     let effective_delay = if matches!(action, PowerActionKind::Cancel) {
         0
     } else {
-        delay_secs.clamp(policy.min_delay_secs, policy.max_delay_secs)
+        let (min_d, max_d) = if policy.min_delay_secs <= policy.max_delay_secs {
+            (policy.min_delay_secs, policy.max_delay_secs)
+        } else {
+            (policy.max_delay_secs, policy.min_delay_secs)
+        };
+        delay_secs.clamp(min_d, max_d)
     };
 
     if policy.dry_run {
@@ -139,4 +144,48 @@ pub fn handle_power_action(
     }
 
     executor.execute(action, effective_delay)
+}
+
+/// Async wrapper around [`handle_power_action`] that offloads blocking subprocess
+/// execution onto Tokio's blocking thread pool.
+pub async fn handle_power_action_async(
+    policy: PowerPolicy,
+    executor: std::sync::Arc<dyn PowerExecutor>,
+    action: PowerActionKind,
+    delay_secs: u32,
+    confirm_token: String,
+) -> Result<PowerResult, String> {
+    tokio::task::spawn_blocking(move || {
+        handle_power_action(&policy, executor.as_ref(), action, delay_secs, &confirm_token)
+    })
+    .await
+    .map_err(|e| format!("power task panicked: {e}"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handle_power_action_guards_inverted_delay_bounds() {
+        let policy = PowerPolicy {
+            enabled: true,
+            dry_run: true,
+            min_delay_secs: 60,
+            max_delay_secs: 10,
+        };
+        let res = handle_power_action(
+            &policy,
+            &OsPowerExecutor,
+            PowerActionKind::Reboot,
+            30,
+            "confirm",
+        )
+        .expect("should not panic on inverted min/max");
+        assert!(res.dry_run);
+        assert_eq!(
+            res.executed_command,
+            format_power_command(cfg!(windows), PowerActionKind::Reboot, 30).join(" ")
+        );
+    }
 }

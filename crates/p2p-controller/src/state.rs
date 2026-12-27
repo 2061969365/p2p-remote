@@ -1,19 +1,70 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use p2p_proto::{ControllerToAgent, LinkStatus, NetworkConfig, RpcData, RpcOp};
 use thiserror::Error;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot, RwLock};
 
 use crate::auth::MasterToken;
 use crate::store::Store;
 
 /// Window in seconds after the last heartbeat during which a device is considered online
-/// if its control WebSocket is not currently tracked.
+/// if its control WebSocket is not currently tracked and it has not cleanly disconnected.
 pub const HEARTBEAT_ONLINE_SECS: u64 = 90;
+
+/// Bounded per-agent channel capacity for control/signaling frames.
+pub const AGENT_CONTROL_QUEUE_CAP: usize = 64;
+
+/// Bounded per-agent channel capacity for file-proxy frames.
+pub const AGENT_PROXY_QUEUE_CAP: usize = 64;
+
+/// Prioritized, bounded outbound channels to a connected agent WebSocket.
+#[derive(Clone)]
+pub struct AgentSender {
+    pub control_tx: mpsc::Sender<ControllerToAgent>,
+    pub proxy_tx: mpsc::Sender<ControllerToAgent>,
+}
+
+/// Lightweight send failure returned by [`AgentSender::try_send`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentSendError {
+    Full,
+    Closed,
+}
+
+impl AgentSender {
+    pub fn channel_pair() -> (
+        Self,
+        mpsc::Receiver<ControllerToAgent>,
+        mpsc::Receiver<ControllerToAgent>,
+    ) {
+        let (control_tx, control_rx) = mpsc::channel(AGENT_CONTROL_QUEUE_CAP);
+        let (proxy_tx, proxy_rx) = mpsc::channel(AGENT_PROXY_QUEUE_CAP);
+        (
+            Self {
+                control_tx,
+                proxy_tx,
+            },
+            control_rx,
+            proxy_rx,
+        )
+    }
+
+    pub fn try_send(&self, msg: ControllerToAgent) -> Result<(), AgentSendError> {
+        let res = match msg {
+            ControllerToAgent::FileProxyRequest { .. } => self.proxy_tx.try_send(msg),
+            other => self.control_tx.try_send(other),
+        };
+        res.map_err(|err| match err {
+            TrySendError::Full(_) => AgentSendError::Full,
+            TrySendError::Closed(_) => AgentSendError::Closed,
+        })
+    }
+}
 
 /// Reply payload returned by an agent for a `FileProxyRequest`.
 #[derive(Debug, Clone)]
@@ -30,6 +81,8 @@ pub enum ProxyError {
     PowerActionForbidden,
     #[error("target device '{0}' is offline")]
     AgentOffline(String),
+    #[error("target device '{0}' control queue is full (backpressure)")]
+    Backpressure(String),
     #[error("file proxy request timed out")]
     Timeout,
     #[error("file proxy request canceled (agent disconnected)")]
@@ -38,7 +91,7 @@ pub enum ProxyError {
     Remote(String),
 }
 
-type PendingProxyMap = HashMap<String, (String, oneshot::Sender<FileProxyReply>)>;
+type PendingProxyMap = HashMap<String, (String, u64, oneshot::Sender<FileProxyReply>)>;
 
 struct PendingProxyGuard {
     map: Arc<Mutex<PendingProxyMap>>,
@@ -65,7 +118,7 @@ impl Drop for PendingProxyGuard {
 #[derive(Clone)]
 struct ConnectedAgent {
     conn_id: u64,
-    tx: mpsc::UnboundedSender<ControllerToAgent>,
+    tx: AgentSender,
 }
 
 /// Shared control-plane state. Holds metadata, signaling channels, and transient in-memory
@@ -81,6 +134,8 @@ pub struct AppState {
     online_agents: Arc<RwLock<HashMap<String, ConnectedAgent>>>,
     links: Arc<RwLock<HashMap<(String, String), LinkStatus>>>,
     pending_file_proxy: Arc<Mutex<PendingProxyMap>>,
+    cached_config: Arc<RwLock<NetworkConfig>>,
+    allow_file_proxy_cached: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -90,6 +145,8 @@ impl AppState {
         public_url: String,
         web_dir: PathBuf,
     ) -> Self {
+        let initial_config = store.get_network_config().unwrap_or_default();
+        let initial_proxy = initial_config.allow_file_proxy;
         Self {
             store,
             master_token,
@@ -100,21 +157,41 @@ impl AppState {
             online_agents: Arc::new(RwLock::new(HashMap::new())),
             links: Arc::new(RwLock::new(HashMap::new())),
             pending_file_proxy: Arc::new(Mutex::new(HashMap::new())),
+            cached_config: Arc::new(RwLock::new(initial_config)),
+            allow_file_proxy_cached: Arc::new(AtomicBool::new(initial_proxy)),
         }
+    }
+
+    pub async fn cached_network_config(&self) -> NetworkConfig {
+        self.cached_config.read().await.clone()
+    }
+
+    pub async fn set_cached_network_config(&self, config: NetworkConfig) {
+        self.allow_file_proxy_cached
+            .store(config.allow_file_proxy, Ordering::Release);
+        *self.cached_config.write().await = config;
+    }
+
+    pub fn is_file_proxy_enabled(&self) -> bool {
+        self.allow_file_proxy_cached.load(Ordering::Acquire)
     }
 
     pub fn alloc_conn_id(&self) -> u64 {
         self.next_conn_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub async fn register_agent(
-        &self,
-        device_id: String,
-        conn_id: u64,
-        tx: mpsc::UnboundedSender<ControllerToAgent>,
-    ) {
-        let mut agents = self.online_agents.write().await;
-        agents.insert(device_id, ConnectedAgent { conn_id, tx });
+    pub async fn register_agent(&self, device_id: String, conn_id: u64, tx: AgentSender) {
+        let replaced_conn_id = {
+            let mut agents = self.online_agents.write().await;
+            agents
+                .insert(device_id.clone(), ConnectedAgent { conn_id, tx })
+                .map(|prev| prev.conn_id)
+        };
+        if let Some(old_conn_id) = replaced_conn_id {
+            if old_conn_id != conn_id {
+                self.cancel_pending_file_proxy_conn(&device_id, old_conn_id);
+            }
+        }
     }
 
     /// Removes the live WS entry (and its outgoing link entries + pending file-proxy waiters)
@@ -138,14 +215,22 @@ impl AppState {
                 let mut links = self.links.write().await;
                 links.retain(|(from, _), _| from != device_id);
             }
-            self.cancel_pending_file_proxy(device_id);
+            self.cancel_pending_file_proxy_conn(device_id, conn_id);
         }
         removed
     }
 
     fn cancel_pending_file_proxy(&self, device_id: &str) {
         if let Ok(mut pending) = self.pending_file_proxy.lock() {
-            pending.retain(|_, (owner, _)| owner != device_id);
+            pending.retain(|_, (owner, _, _)| owner != device_id);
+        }
+    }
+
+    fn cancel_pending_file_proxy_conn(&self, device_id: &str, conn_id: u64) {
+        if let Ok(mut pending) = self.pending_file_proxy.lock() {
+            pending.retain(|_, (owner, owner_conn, _)| {
+                !(owner == device_id && *owner_conn == conn_id)
+            });
         }
     }
 
@@ -161,6 +246,13 @@ impl AppState {
             return Err(ProxyError::PowerActionForbidden);
         }
 
+        let Some(agent) = ({
+            let agents = self.online_agents.read().await;
+            agents.get(device_id).cloned()
+        }) else {
+            return Err(ProxyError::AgentOffline(device_id.to_string()));
+        };
+
         let seq = self.next_proxy_req_id.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("fp-{seq}");
         let (tx, rx) = oneshot::channel::<FileProxyReply>();
@@ -170,7 +262,10 @@ impl AppState {
                 .pending_file_proxy
                 .lock()
                 .map_err(|_| ProxyError::Canceled)?;
-            pending.insert(request_id.clone(), (device_id.to_string(), tx));
+            pending.insert(
+                request_id.clone(),
+                (device_id.to_string(), agent.conn_id, tx),
+            );
         }
 
         let mut guard = PendingProxyGuard {
@@ -179,14 +274,17 @@ impl AppState {
             active: true,
         };
 
-        let sent = self
-            .send_to_device(
-                device_id,
-                ControllerToAgent::FileProxyRequest { request_id, op },
-            )
-            .await;
-        if !sent {
-            return Err(ProxyError::AgentOffline(device_id.to_string()));
+        match agent
+            .tx
+            .try_send(ControllerToAgent::FileProxyRequest { request_id, op })
+        {
+            Ok(()) => {}
+            Err(AgentSendError::Full) => {
+                return Err(ProxyError::Backpressure(device_id.to_string()));
+            }
+            Err(AgentSendError::Closed) => {
+                return Err(ProxyError::AgentOffline(device_id.to_string()));
+            }
         }
 
         let reply = match tokio::time::timeout(timeout, rx).await {
@@ -219,29 +317,30 @@ impl AppState {
             .lock()
             .ok()
             .and_then(|mut pending| pending.remove(request_id));
-        if let Some((_, tx)) = entry {
+        if let Some((_, _, tx)) = entry {
             let _ = tx.send(reply);
         }
     }
 
-    /// Resolve a pending file-proxy waiter only if it belongs to `device_id`.
+    /// Resolve a pending file-proxy waiter only if it belongs to `(device_id, conn_id)`.
     pub fn resolve_file_proxy_response_for_device(
         &self,
         device_id: &str,
+        conn_id: u64,
         request_id: &str,
         reply: FileProxyReply,
     ) {
         let entry = self.pending_file_proxy.lock().ok().and_then(|mut pending| {
             let matches_owner = pending
                 .get(request_id)
-                .is_some_and(|(owner, _)| owner == device_id);
+                .is_some_and(|(owner, owner_conn, _)| owner == device_id && *owner_conn == conn_id);
             if matches_owner {
                 pending.remove(request_id)
             } else {
                 None
             }
         });
-        if let Some((_, tx)) = entry {
+        if let Some((_, _, tx)) = entry {
             let _ = tx.send(reply);
         }
     }
@@ -251,9 +350,17 @@ impl AppState {
         agents.contains_key(device_id)
     }
 
-    pub async fn is_device_online(&self, device_id: &str, last_seen_unix: u64) -> bool {
+    pub async fn is_device_online(
+        &self,
+        device_id: &str,
+        online_flag: bool,
+        last_seen_unix: u64,
+    ) -> bool {
         if self.has_live_ws(device_id).await {
             return true;
+        }
+        if !online_flag {
+            return false;
         }
         let now = unix_now();
         last_seen_unix > 0 && now.saturating_sub(last_seen_unix) <= HEARTBEAT_ONLINE_SECS
@@ -265,20 +372,20 @@ impl AppState {
             agents.get(device_id).map(|a| a.tx.clone())
         };
         match tx {
-            Some(sender) => sender.send(msg).is_ok(),
+            Some(sender) => sender.try_send(msg).is_ok(),
             None => false,
         }
     }
 
     pub async fn broadcast_config(&self, config: &NetworkConfig) -> usize {
-        let senders: Vec<mpsc::UnboundedSender<ControllerToAgent>> = {
+        let senders: Vec<AgentSender> = {
             let agents = self.online_agents.read().await;
             agents.values().map(|a| a.tx.clone()).collect()
         };
         let mut delivered = 0usize;
         for tx in senders {
             if tx
-                .send(ControllerToAgent::ConfigPush {
+                .try_send(ControllerToAgent::ConfigPush {
                     config: config.clone(),
                 })
                 .is_ok()
@@ -287,6 +394,20 @@ impl AppState {
             }
         }
         delivered
+    }
+
+    /// Atomically replace all link entries owned by `from_device_id`.
+    pub async fn replace_links_for_device(&self, from_device_id: &str, report: Vec<LinkStatus>) {
+        let mut map = self.links.write().await;
+        let now = unix_now();
+        map.retain(|(from, _), _| from != from_device_id);
+        for mut link in report {
+            if link.updated_at_unix == 0 {
+                link.updated_at_unix = now;
+            }
+            let key = (link.from_device_id.clone(), link.to_device_id.clone());
+            map.insert(key, link);
+        }
     }
 
     pub async fn upsert_links(&self, report: Vec<LinkStatus>) {
@@ -330,4 +451,119 @@ pub fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p2p_proto::LinkPathKind;
+
+    fn test_state() -> AppState {
+        let store = Store::open_in_memory().expect("in-memory store");
+        AppState::new(
+            store,
+            MasterToken::new("tok"),
+            "http://127.0.0.1:18080".to_string(),
+            PathBuf::from("web/dist"),
+        )
+    }
+
+    #[tokio::test]
+    async fn register_agent_cancels_old_conn_pending_proxy_and_checks_conn_id() {
+        let state = test_state();
+        let (tx1, _c1, _p1) = AgentSender::channel_pair();
+        state.register_agent("dev-a".to_string(), 1, tx1).await;
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        state.pending_file_proxy.lock().unwrap().insert(
+            "fp-old".to_string(),
+            ("dev-a".to_string(), 1, reply_tx),
+        );
+
+        // Stale conn_id response must not resolve newer conn_id waiter.
+        let (reply_tx2, mut reply_rx2) = oneshot::channel();
+        state.pending_file_proxy.lock().unwrap().insert(
+            "fp-new".to_string(),
+            ("dev-a".to_string(), 2, reply_tx2),
+        );
+        state.resolve_file_proxy_response_for_device(
+            "dev-a",
+            1,
+            "fp-new",
+            FileProxyReply {
+                ok: true,
+                error: None,
+                data: Some(RpcData::Unit),
+            },
+        );
+        assert!(reply_rx2.try_recv().is_err());
+
+        // Replacing conn_id 1 with conn_id 2 cancels fp-old but preserves fp-new.
+        let (tx2, _c2, _p2) = AgentSender::channel_pair();
+        state.register_agent("dev-a".to_string(), 2, tx2).await;
+        assert!(reply_rx.try_recv().is_err());
+        assert!(state.pending_file_proxy.lock().unwrap().get("fp-old").is_none());
+        assert!(state.pending_file_proxy.lock().unwrap().get("fp-new").is_some());
+
+        // Matching conn_id 2 resolves fp-new.
+        state.resolve_file_proxy_response_for_device(
+            "dev-a",
+            2,
+            "fp-new",
+            FileProxyReply {
+                ok: true,
+                error: None,
+                data: Some(RpcData::Unit),
+            },
+        );
+        assert!(reply_rx2.try_recv().expect("resolved").ok);
+    }
+
+    #[tokio::test]
+    async fn is_device_online_respects_clean_disconnect() {
+        let state = test_state();
+        let now = unix_now();
+        assert!(!state.is_device_online("dev-off", false, now).await);
+        assert!(state.is_device_online("dev-hb", true, now).await);
+        assert!(
+            !state
+                .is_device_online("dev-stale", true, now.saturating_sub(HEARTBEAT_ONLINE_SECS + 1))
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_links_for_device_replaces_only_own_entries() {
+        let state = test_state();
+        let make_link = |from: &str, to: &str| LinkStatus {
+            from_device_id: from.to_string(),
+            to_device_id: to.to_string(),
+            state: "connected".to_string(),
+            path_kind: LinkPathKind::DirectIpv4,
+            peer_endpoint: "127.0.0.1:1".to_string(),
+            rtt_ms: 1.0,
+            loss_pct: 0.0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            retransmits: 0,
+            udp_fec_sent: 0,
+            udp_fec_recovered: 0,
+            updated_at_unix: 0,
+        };
+        state
+            .replace_links_for_device("a", vec![make_link("a", "b"), make_link("a", "c")])
+            .await;
+        state
+            .replace_links_for_device("b", vec![make_link("b", "a")])
+            .await;
+        state
+            .replace_links_for_device("a", vec![make_link("a", "d")])
+            .await;
+        let links = state.list_links().await;
+        let pairs: Vec<(&str, &str)> = links
+            .iter()
+            .map(|l| (l.from_device_id.as_str(), l.to_device_id.as_str()))
+            .collect();
+        assert_eq!(pairs, vec![("a", "d"), ("b", "a")]);
+    }
 }

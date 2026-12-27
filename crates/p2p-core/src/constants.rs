@@ -58,6 +58,16 @@ pub const MULTI_STUN_SERVERS: &[&str] = &[
     "stun3.l.google.com:19302",
 ];
 
+/// Domestic China-reachable STUN servers prioritized for concurrent IPv4 discovery.
+/// `DEFAULT_STUN_SERVERS` and `MULTI_STUN_SERVERS` above remain unchanged for golden-vector parity.
+pub const DOMESTIC_STUN_SERVERS: &[&str] = &[
+    "stun.miwifi.com:3478",
+    "stun.qq.com:3478",
+    "stun.cloudflare.com:3478",
+    "stun.hot-chilli.net:3478",
+    "stun.l.google.com:19302",
+];
+
 // --- Timing constants (milliseconds) ---
 pub const START_DELAY_MS: u64 = 5_000;
 pub const ROUND_PERIOD_MS: u64 = 20_000;

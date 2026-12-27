@@ -178,6 +178,72 @@ object BindUriParser {
         }?.targetDeviceId
     }
 
+    /**
+     * Picks the first unused usable IPv4 address in `config.virtualCidr` not already
+     * assigned to any member in `config.members`. Returns `null` if the CIDR is invalid
+     * or exhausted.
+     */
+    fun pickUnusedVirtualIp(config: NetworkConfig): String? {
+        val parts = config.virtualCidr.trim().split('/')
+        if (parts.size != 2) return null
+        val octets = parts[0].split('.').mapNotNull { it.toIntOrNull() }
+        if (octets.size != 4 || octets.any { it !in 0..255 }) return null
+        val prefix = parts[1].toIntOrNull() ?: return null
+        if (prefix !in 8..30) return null
+
+        val ipInt = ((octets[0].toLong() and 0xFFL) shl 24) or
+            ((octets[1].toLong() and 0xFFL) shl 16) or
+            ((octets[2].toLong() and 0xFFL) shl 8) or
+            (octets[3].toLong() and 0xFFL)
+        val mask = (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+        val network = ipInt and mask
+        val broadcast = network or (mask.inv() and 0xFFFFFFFFL)
+        val used = config.members.mapNotNull { it.virtualIp?.trim()?.takeIf(String::isNotEmpty) }.toSet()
+
+        // Start at network + 2 when possible to leave .1 available as conventional gateway/anchor.
+        val preferredStart = if (network + 2L < broadcast) network + 2L else network + 1L
+        var candidate = preferredStart
+        while (candidate < broadcast) {
+            val formatted = "${(candidate shr 24) and 0xFFL}.${(candidate shr 16) and 0xFFL}.${(candidate shr 8) and 0xFFL}.${candidate and 0xFFL}"
+            if (formatted !in used) return formatted
+            candidate++
+        }
+        // Fallback check network + 1 if it was skipped and happens to be free.
+        if (preferredStart > network + 1L) {
+            val first = network + 1L
+            val formatted = "${(first shr 24) and 0xFFL}.${(first shr 16) and 0xFFL}.${(first shr 8) and 0xFFL}.${first and 0xFFL}"
+            if (formatted !in used) return formatted
+        }
+        return null
+    }
+
+    /**
+     * Ensures [deviceId] is present in `config.members` with an unused virtual IP from
+     * `config.virtualCidr` so controller `reconcile_peers()` punches automatically.
+     * Enforces `allowRelay = false`.
+     */
+    fun ensureMemberRegistered(
+        config: NetworkConfig,
+        deviceId: String,
+        deviceName: String,
+        roleHint: String = "client"
+    ): NetworkConfig {
+        val cleanId = deviceId.trim()
+        if (cleanId.isEmpty()) return config.copy(allowRelay = false)
+        if (config.members.any { it.deviceId == cleanId }) {
+            return config.copy(allowRelay = false)
+        }
+        val assignedIp = pickUnusedVirtualIp(config)
+        val updatedMembers = config.members + MemberConfigItem(
+            deviceId = cleanId,
+            name = deviceName.trim().ifBlank { cleanId },
+            virtualIp = assignedIp,
+            sharedRoutes = emptyList(),
+            roleHint = roleHint
+        )
+        return config.copy(allowRelay = false, members = updatedMembers)
+    }
+
     private fun isSunshineRule(rule: PortMappingRule): Boolean {
         return rule.preset.equals("sunshine", ignoreCase = true) ||
             rule.id.startsWith("sunshine-", ignoreCase = true)

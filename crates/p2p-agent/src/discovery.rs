@@ -11,17 +11,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use p2p_core::constants::{
-    nat_name, NAT_CONE, NAT_LINEAR_SYMMETRIC, NAT_NONE, NAT_RANDOM_SYMMETRIC, NAT_UNCLASSIFIED,
+    nat_name, DOMESTIC_STUN_SERVERS, NAT_CONE, NAT_LINEAR_SYMMETRIC, NAT_NONE,
+    NAT_RANDOM_SYMMETRIC, NAT_UNCLASSIFIED,
 };
-use p2p_core::stun::{discover_mapped, probe_nat_behavior};
+use p2p_core::stun::{discover_mapped_concurrent, probe_nat_behavior_concurrent};
 use tokio::net::UdpSocket;
 use tracing::{debug, trace};
 
 const IPV6_PROBE_TARGETS: &[&str] = &["[2606:4700:4700::1111]:53", "[2400:3200::1]:53"];
 const STUN_PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
-const STUN_SINGLE_QUERY_TIMEOUT: Duration = Duration::from_millis(900);
-const STUN_SOCKET_RESOLVE_TIMEOUT: Duration = Duration::from_millis(2_500);
-const STUN_SOCKET_QUERY_TIMEOUT: Duration = Duration::from_millis(1_200);
+const STUN_SOCKET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Cached discovery snapshot advertised in `Register` / `Heartbeat` and punch offers.
 #[derive(Debug, Clone)]
@@ -111,9 +110,11 @@ pub fn discover_global_ipv6() -> Option<Ipv6Addr> {
     None
 }
 
-/// Probe IPv4 NAT behavior via `p2p_core::stun::probe_nat_behavior` with a short timeout
-/// so offline or loopback environments never stall.
+/// Probe IPv4 NAT behavior concurrently via `p2p_core::stun::probe_nat_behavior_concurrent`
+/// within a 3-second budget so offline, filtered, or domestic networks never stall.
 ///
+/// Defaults to `DOMESTIC_STUN_SERVERS` when `stun_servers` is empty, and falls back to
+/// `"Cone"` when only a single STUN endpoint responds (port delta unmeasurable).
 /// Returns `(nat_type_name, port_step, ipv4_candidates)`.
 pub async fn discover_ipv4_nat(stun_servers: &[String]) -> (String, i32, Vec<String>) {
     let Ok(sock1) = UdpSocket::bind("0.0.0.0:0").await else {
@@ -124,10 +125,21 @@ pub async fn discover_ipv4_nat(stun_servers: &[String]) -> (String, i32, Vec<Str
         sockets.push(Arc::new(sock2));
     }
 
-    let probe_fut = probe_nat_behavior(
+    let servers_owned: Vec<String>;
+    let effective_servers: &[String] = if stun_servers.is_empty() {
+        servers_owned = DOMESTIC_STUN_SERVERS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        &servers_owned
+    } else {
+        stun_servers
+    };
+
+    let probe_fut = probe_nat_behavior_concurrent(
         &sockets,
-        stun_servers,
-        STUN_SINGLE_QUERY_TIMEOUT,
+        effective_servers,
+        STUN_PROBE_TOTAL_TIMEOUT,
         1,
         "multi-first",
     );
@@ -176,7 +188,7 @@ pub async fn discover_ipv4_nat(stun_servers: &[String]) -> (String, i32, Vec<Str
 /// - Loopback sockets return `local_addr()` immediately with no external STUN traffic.
 /// - Global unicast IPv6 sockets return `local_addr()`, and unspecified `[::]:port`
 ///   sockets combine `discover_global_ipv6()` with the bound port.
-/// - Non-loopback IPv4 sockets query STUN via `p2p_core::stun::discover_mapped`.
+/// - Non-loopback IPv4 sockets query STUN concurrently (defaulting to `DOMESTIC_STUN_SERVERS`).
 pub async fn resolve_socket_public_addr(
     socket: &UdpSocket,
     stun_servers: &[String],
@@ -195,7 +207,18 @@ pub async fn resolve_socket_public_addr(
         }
     }
 
-    let stun_fut = discover_mapped(socket, stun_servers, STUN_SOCKET_QUERY_TIMEOUT, 1);
+    let servers_owned: Vec<String>;
+    let effective_servers: &[String] = if stun_servers.is_empty() {
+        servers_owned = DOMESTIC_STUN_SERVERS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        &servers_owned
+    } else {
+        stun_servers
+    };
+
+    let stun_fut = discover_mapped_concurrent(socket, effective_servers, STUN_SOCKET_RESOLVE_TIMEOUT);
     match tokio::time::timeout(STUN_SOCKET_RESOLVE_TIMEOUT, stun_fut).await {
         Ok(res) => res.mapped,
         Err(_) => {

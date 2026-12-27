@@ -1,6 +1,7 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,10 +18,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON,
-    ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP,
-    WNDCLASSW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TrackPopupMenu,
+    TranslateMessage, HICON, ICONINFO, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, SW_SHOWNORMAL,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_LBUTTONUP,
+    WM_NULL, WM_RBUTTONUP, WNDCLASSW,
 };
 
 use crate::status::{
@@ -46,6 +47,7 @@ struct SharedTrayState {
     tooltip: String,
     agent_api: String,
     console_url: String,
+    master_token: Option<String>,
 }
 
 struct TrayContext {
@@ -67,6 +69,7 @@ impl TrayContext {
 }
 
 static TRAY_CTX: Mutex<Option<usize>> = Mutex::new(None);
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s)
@@ -171,29 +174,45 @@ unsafe fn open_url(url: &str) {
     );
 }
 
-unsafe fn update_tray_icon(ctx: &mut TrayContext) {
+unsafe fn update_tray_icon(ctx_ptr: *mut TrayContext) {
     let (health, tooltip) = {
-        let guard = ctx.state.lock().expect("tray state poisoned");
+        let guard = (*ctx_ptr).state.lock().expect("tray state poisoned");
         (guard.health, guard.tooltip.clone())
     };
-    ctx.nid.hIcon = ctx.icon_for(health);
-    copy_tip(&mut ctx.nid.szTip, &tooltip);
-    ctx.nid.uFlags = NIF_ICON | NIF_TIP;
-    Shell_NotifyIconW(NIM_MODIFY, &ctx.nid);
+    // Prepare a local NOTIFYICONDATAW copy and drop all references to TrayContext
+    // before invoking Shell_NotifyIconW (which can dispatch messages re-entrantly).
+    let nid_copy = {
+        let ctx = &mut *ctx_ptr;
+        ctx.nid.hIcon = ctx.icon_for(health);
+        copy_tip(&mut ctx.nid.szTip, &tooltip);
+        ctx.nid.uFlags = NIF_ICON | NIF_TIP;
+        ctx.nid
+    };
+    Shell_NotifyIconW(NIM_MODIFY, &nid_copy);
 }
 
-unsafe fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
-    let (tooltip, _console_url) = {
-        let guard = ctx.state.lock().expect("tray state poisoned");
-        (guard.tooltip.clone(), guard.console_url.clone())
+unsafe fn re_add_tray_icon(ctx_ptr: *mut TrayContext) {
+    let (health, tooltip) = {
+        let guard = (*ctx_ptr).state.lock().expect("tray state poisoned");
+        (guard.health, guard.tooltip.clone())
     };
+    let nid_copy = {
+        let ctx = &mut *ctx_ptr;
+        ctx.nid.hIcon = ctx.icon_for(health);
+        copy_tip(&mut ctx.nid.szTip, &tooltip);
+        ctx.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        ctx.nid
+    };
+    Shell_NotifyIconW(NIM_ADD, &nid_copy);
+}
 
+unsafe fn show_context_menu(hwnd: HWND, tooltip: &str) {
     let hmenu = CreatePopupMenu();
     if hmenu.is_null() {
         return;
     }
 
-    let header = to_wide(&tooltip);
+    let header = to_wide(tooltip);
     AppendMenuW(hmenu, MF_STRING | MF_GRAYED, IDM_STATUS, header.as_ptr());
     AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
 
@@ -241,15 +260,18 @@ unsafe fn show_context_menu(hwnd: HWND, ctx: &TrayContext) {
         hwnd,
         std::ptr::null(),
     );
+    // Required by Win32 so the popup menu dismisses cleanly on outside clicks.
+    PostMessageW(hwnd, WM_NULL, 0, 0);
     DestroyMenu(hmenu);
 }
 
-unsafe fn handle_menu_command(hwnd: HWND, cmd: usize, ctx: &TrayContext) {
-    let (agent_api, console_url) = {
-        let guard = ctx.state.lock().expect("tray state poisoned");
-        (guard.agent_api.clone(), guard.console_url.clone())
-    };
-
+unsafe fn handle_menu_command(
+    hwnd: HWND,
+    cmd: usize,
+    agent_api: String,
+    console_url: String,
+    master_token: Option<String>,
+) {
     match cmd {
         IDM_OPEN_CONSOLE => open_url(&console_url),
         IDM_OPEN_FILES => {
@@ -278,7 +300,9 @@ unsafe fn handle_menu_command(hwnd: HWND, cmd: usize, ctx: &TrayContext) {
                         return;
                     }
                 };
-                if let Err(e) = rt.block_on(trigger_reconnect(&client, &agent_api)) {
+                if let Err(e) =
+                    rt.block_on(trigger_reconnect(&client, &agent_api, master_token.as_deref()))
+                {
                     tracing::warn!("manual reconnect failed: {e}");
                 } else {
                     tracing::info!("manual reconnect triggered");
@@ -312,29 +336,50 @@ unsafe extern "system" fn wnd_proc(
         *guard
     };
 
+    let taskbar_created = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if taskbar_created != 0 && msg == taskbar_created {
+        if let Some(ptr) = ctx_ptr {
+            re_add_tray_icon(ptr as *mut TrayContext);
+        }
+        return 0;
+    }
+
     match msg {
         WM_TRAY_ICON => {
             let event = lparam as u32;
             if event == WM_RBUTTONUP || event == WM_LBUTTONUP {
-                if let Some(ptr) = ctx_ptr {
-                    let ctx = &*(ptr as *const TrayContext);
-                    show_context_menu(hwnd, ctx);
+                // Copy tooltip and drop all TrayContext borrows BEFORE TrackPopupMenu
+                // runs its nested message loop (prevents & / &mut aliasing UB).
+                let tooltip = ctx_ptr.map(|ptr| {
+                    let ctx = ptr as *const TrayContext;
+                    let guard = (*ctx).state.lock().expect("tray state poisoned");
+                    guard.tooltip.clone()
+                });
+                if let Some(tip) = tooltip {
+                    show_context_menu(hwnd, &tip);
                 }
             }
             0
         }
         WM_STATUS_UPDATE => {
             if let Some(ptr) = ctx_ptr {
-                let ctx = &mut *(ptr as *mut TrayContext);
-                update_tray_icon(ctx);
+                update_tray_icon(ptr as *mut TrayContext);
             }
             0
         }
         WM_COMMAND => {
             let cmd = wparam & 0xFFFF;
-            if let Some(ptr) = ctx_ptr {
-                let ctx = &*(ptr as *const TrayContext);
-                handle_menu_command(hwnd, cmd, ctx);
+            let params = ctx_ptr.map(|ptr| {
+                let ctx = ptr as *const TrayContext;
+                let guard = (*ctx).state.lock().expect("tray state poisoned");
+                (
+                    guard.agent_api.clone(),
+                    guard.console_url.clone(),
+                    guard.master_token.clone(),
+                )
+            });
+            if let Some((agent_api, console_url, master_token)) = params {
+                handle_menu_command(hwnd, cmd, agent_api, console_url, master_token);
             }
             0
         }
@@ -346,7 +391,12 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-fn spawn_poller(hwnd_val: usize, state: Arc<Mutex<SharedTrayState>>, agent_api: String) {
+fn spawn_poller(
+    hwnd_val: usize,
+    state: Arc<Mutex<SharedTrayState>>,
+    agent_api: String,
+    master_token: Option<String>,
+) {
     std::thread::spawn(move || {
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -371,7 +421,7 @@ fn spawn_poller(hwnd_val: usize, state: Arc<Mutex<SharedTrayState>>, agent_api: 
         };
 
         loop {
-            let result = rt.block_on(fetch_status(&client, &agent_api));
+            let result = rt.block_on(fetch_status(&client, &agent_api, master_token.as_deref()));
             let (health, tooltip) = match result {
                 Ok(snapshot) => (
                     classify_health(Some(&snapshot)),
@@ -406,8 +456,15 @@ fn spawn_poller(hwnd_val: usize, state: Arc<Mutex<SharedTrayState>>, agent_api: 
 }
 
 /// Runs the Windows system tray icon loop until the user chooses Exit.
-pub fn run_tray(agent_api: String, console_url: String) -> Result<(), String> {
+pub fn run_tray(
+    agent_api: String,
+    console_url: String,
+    master_token: Option<String>,
+) -> Result<(), String> {
     unsafe {
+        let taskbar_created = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
+        TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::Relaxed);
+
         let hinstance = GetModuleHandleW(std::ptr::null());
         let class_name = to_wide("P2PRemoteTrayWindow");
 
@@ -453,6 +510,7 @@ pub fn run_tray(agent_api: String, console_url: String) -> Result<(), String> {
             tooltip: initial_tooltip.clone(),
             agent_api: agent_api.clone(),
             console_url,
+            master_token: master_token.clone(),
         }));
 
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -482,7 +540,7 @@ pub fn run_tray(agent_api: String, console_url: String) -> Result<(), String> {
         let ctx_ptr = ctx.as_mut() as *mut TrayContext as usize;
         *TRAY_CTX.lock().expect("tray ctx mutex poisoned") = Some(ctx_ptr);
 
-        spawn_poller(hwnd as usize, state, agent_api);
+        spawn_poller(hwnd as usize, state, agent_api, master_token);
 
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {

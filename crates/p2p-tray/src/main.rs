@@ -3,19 +3,28 @@ mod status;
 #[cfg(windows)]
 mod tray_windows;
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use crate::status::collect_once_report;
+use crate::status::{collect_once_report, load_tray_config};
 
 #[derive(Debug, Parser)]
 #[command(name = "p2p-tray", about = "System tray companion for p2p-remote")]
 struct Args {
+    /// Optional path to agent.toml (reads master_token and local_api_listen).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
     /// Local p2p-agent HTTP API base URL.
-    #[arg(long, default_value = "http://127.0.0.1:18800")]
-    agent_api: String,
+    #[arg(long)]
+    agent_api: Option<String>,
+
+    /// Optional master token override (defaults to agent.toml or P2P_MASTER_TOKEN).
+    #[arg(long)]
+    token: Option<String>,
 
     /// Controller Web console base URL.
     #[arg(long, default_value = "http://127.0.0.1:18080")]
@@ -33,19 +42,24 @@ fn build_http_client() -> reqwest::Client {
         .expect("failed to construct HTTP client")
 }
 
-fn run_once(agent_api: &str, console_url: &str) {
+fn run_once(agent_api: &str, console_url: &str, master_token: Option<&str>) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .expect("failed to construct tokio runtime");
     let client = build_http_client();
-    let report = rt.block_on(collect_once_report(&client, agent_api, console_url));
+    let report = rt.block_on(collect_once_report(
+        &client,
+        agent_api,
+        console_url,
+        master_token,
+    ));
     let json = serde_json::to_string_pretty(&report).expect("failed to serialize status report");
     println!("{json}");
 }
 
 #[cfg(not(windows))]
-fn run_watcher_stub(agent_api: &str, console_url: &str) {
+fn run_watcher_stub(agent_api: &str, console_url: &str, master_token: Option<&str>) {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -61,7 +75,7 @@ fn run_watcher_stub(agent_api: &str, console_url: &str) {
     rt.block_on(async {
         let mut last_tooltip = String::new();
         loop {
-            let report = collect_once_report(&client, agent_api, console_url).await;
+            let report = collect_once_report(&client, agent_api, console_url, master_token).await;
             if report.tooltip != last_tooltip {
                 tracing::info!(health = ?report.health, tooltip = %report.tooltip, "status changed");
                 last_tooltip = report.tooltip;
@@ -84,15 +98,36 @@ fn main() {
         .init();
 
     let args = Args::parse();
+    let cfg = load_tray_config(args.config.as_deref());
+
+    let agent_api = args
+        .agent_api
+        .or_else(|| {
+            cfg.local_api_listen.map(|addr| {
+                if addr.starts_with("http://") || addr.starts_with("https://") {
+                    addr
+                } else {
+                    format!("http://{addr}")
+                }
+            })
+        })
+        .unwrap_or_else(|| "http://127.0.0.1:18800".to_string());
+
+    let master_token = args
+        .token
+        .or_else(|| std::env::var("P2P_MASTER_TOKEN").ok())
+        .or(cfg.master_token)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 
     if args.once {
-        run_once(&args.agent_api, &args.console_url);
+        run_once(&agent_api, &args.console_url, master_token.as_deref());
         return;
     }
 
     #[cfg(windows)]
     {
-        if let Err(err) = tray_windows::run_tray(args.agent_api, args.console_url) {
+        if let Err(err) = tray_windows::run_tray(agent_api, args.console_url, master_token) {
             tracing::error!("tray exited with error: {err}");
             std::process::exit(1);
         }
@@ -100,6 +135,6 @@ fn main() {
 
     #[cfg(not(windows))]
     {
-        run_watcher_stub(&args.agent_api, &args.console_url);
+        run_watcher_stub(&agent_api, &args.console_url, master_token.as_deref());
     }
 }

@@ -6,7 +6,7 @@
 //! external STUN queries so local/CI tests remain fast and deterministic.
 
 use std::collections::HashSet;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +19,7 @@ use tokio::net::UdpSocket;
 use tracing::{debug, trace};
 
 const IPV6_PROBE_TARGETS: &[&str] = &["[2606:4700:4700::1111]:53", "[2400:3200::1]:53"];
+const IPV4_PROBE_TARGETS: &[&str] = &["223.5.5.5:53", "1.1.1.1:53", "8.8.8.8:53"];
 const STUN_PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
 const STUN_SOCKET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -105,6 +106,27 @@ pub fn discover_global_ipv6() -> Option<Ipv6Addr> {
                 return Some(ip);
             }
             trace!(%ip, target, "Ignoring non-global IPv6 route address");
+        }
+    }
+    None
+}
+
+/// Probe the OS IPv4 routing table via a non-sending UDP `connect` and return the
+/// preferred local IPv4 interface address, if it is non-loopback and non-unspecified.
+pub fn discover_local_ipv4() -> Option<Ipv4Addr> {
+    for target in IPV4_PROBE_TARGETS {
+        let Ok(socket) = StdUdpSocket::bind("0.0.0.0:0") else {
+            continue;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(SocketAddr::V4(local)) = socket.local_addr() {
+            let ip = *local.ip();
+            if !ip.is_loopback() && !ip.is_unspecified() {
+                return Some(ip);
+            }
+            trace!(%ip, target, "Ignoring non-usable local IPv4 route address");
         }
     }
     None
@@ -218,7 +240,8 @@ pub async fn resolve_socket_public_addr(
         stun_servers
     };
 
-    let stun_fut = discover_mapped_concurrent(socket, effective_servers, STUN_SOCKET_RESOLVE_TIMEOUT);
+    let stun_fut =
+        discover_mapped_concurrent(socket, effective_servers, STUN_SOCKET_RESOLVE_TIMEOUT);
     match tokio::time::timeout(STUN_SOCKET_RESOLVE_TIMEOUT, stun_fut).await {
         Ok(res) => res.mapped,
         Err(_) => {
@@ -367,5 +390,16 @@ mod tests {
     async fn discover_candidates_disable_ipv6_clears_ipv6_list() {
         let cands = discover_candidates_with_options("https://controller.invalid", &[], true).await;
         assert!(cands.ipv6_candidates.is_empty());
+    }
+
+    #[test]
+    fn discover_local_ipv4_never_returns_loopback_or_unspecified() {
+        if let Some(ip) = discover_local_ipv4() {
+            assert!(!ip.is_loopback(), "local IPv4 must not be loopback: {ip}");
+            assert!(
+                !ip.is_unspecified(),
+                "local IPv4 must not be unspecified: {ip}"
+            );
+        }
     }
 }

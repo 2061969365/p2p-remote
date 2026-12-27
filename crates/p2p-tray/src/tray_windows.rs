@@ -300,9 +300,11 @@ unsafe fn handle_menu_command(
                         return;
                     }
                 };
-                if let Err(e) =
-                    rt.block_on(trigger_reconnect(&client, &agent_api, master_token.as_deref()))
-                {
+                if let Err(e) = rt.block_on(trigger_reconnect(
+                    &client,
+                    &agent_api,
+                    master_token.as_deref(),
+                )) {
                     tracing::warn!("manual reconnect failed: {e}");
                 } else {
                     tracing::info!("manual reconnect triggered");

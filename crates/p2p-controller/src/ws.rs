@@ -88,7 +88,10 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(_) => {
-                warn!(conn_id, "agent websocket idle timeout exceeded; dropping socket");
+                warn!(
+                    conn_id,
+                    "agent websocket idle timeout exceeded; dropping socket"
+                );
                 break;
             }
         };

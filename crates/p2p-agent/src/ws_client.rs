@@ -415,7 +415,9 @@ async fn handle_server_message(
                     let _ = proxy_tx.try_send(AgentToController::FileProxyResponse {
                         request_id,
                         ok: false,
-                        error: Some("file proxy busy (max concurrent requests reached)".to_string()),
+                        error: Some(
+                            "file proxy busy (max concurrent requests reached)".to_string(),
+                        ),
                         data: None,
                     });
                     return;
@@ -483,11 +485,8 @@ mod tests {
 
     #[test]
     fn build_ws_request_uses_bearer_header_without_query_token() {
-        let req = build_ws_request(
-            "ws://127.0.0.1:18080/ws/agent?token=my-secret",
-            "my-secret",
-        )
-        .expect("build request");
+        let req = build_ws_request("ws://127.0.0.1:18080/ws/agent?token=my-secret", "my-secret")
+            .expect("build request");
         assert_eq!(req.uri().to_string(), "ws://127.0.0.1:18080/ws/agent");
         assert_eq!(
             req.headers()

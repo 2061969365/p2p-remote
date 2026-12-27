@@ -359,7 +359,8 @@ pub async fn get_install_payload(
         "windows" => {
             let ps_ctrl = escape_ps_single_quoted(&controller_url);
             let ps_tok = escape_ps_single_quoted(token);
-            let ps_script_url = escape_ps_single_quoted(&format!("{controller_url}/install/windows.ps1"));
+            let ps_script_url =
+                escape_ps_single_quoted(&format!("{controller_url}/install/windows.ps1"));
             let command = format!(
                 "$env:P2P_CONTROLLER='{ps_ctrl}'; $env:P2P_TOKEN='{ps_tok}'; irm '{ps_script_url}' | iex"
             );
@@ -376,7 +377,8 @@ pub async fn get_install_payload(
         "linux" => {
             let sh_ctrl = escape_posix_single_quoted(&controller_url);
             let sh_tok = escape_posix_single_quoted(token);
-            let sh_script_url = escape_posix_single_quoted(&format!("{controller_url}/install/linux.sh"));
+            let sh_script_url =
+                escape_posix_single_quoted(&format!("{controller_url}/install/linux.sh"));
             let command = format!(
                 "curl -fsSL '{sh_script_url}' | bash -s -- --controller '{sh_ctrl}' --token '{sh_tok}'"
             );

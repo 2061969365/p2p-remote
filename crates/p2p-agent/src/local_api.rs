@@ -132,7 +132,10 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
         .route("/local-api/fs/delete", post(fs_delete))
         .route("/local-api/power", post(post_power))
         // Innermost: require master_token on non-health, non-OPTIONS requests.
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
         // Middle: respond to allowed OPTIONS preflights and attach CORS headers.
         .layer(cors)
         // Outermost: immediately reject disallowed Origin headers (incl. `mode: "no-cors"`)
@@ -270,11 +273,7 @@ async fn origin_guard_and_pna_middleware(
     resp
 }
 
-async fn auth_middleware(
-    State(state): State<LocalApiState>,
-    req: Request,
-    next: Next,
-) -> Response {
+async fn auth_middleware(State(state): State<LocalApiState>, req: Request, next: Next) -> Response {
     if req.method() == Method::OPTIONS {
         return next.run(req).await;
     }
@@ -298,7 +297,9 @@ async fn auth_middleware(
 fn normalize_authority(scheme_lower: &str, authority: &str) -> Option<String> {
     if authority.is_empty()
         || authority.contains('@')
-        || authority.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
     {
         return None;
     }
@@ -340,7 +341,10 @@ fn normalize_authority(scheme_lower: &str, authority: &str) -> Option<String> {
             Some(format!("{scheme_lower}://{host_lower}:{port}"))
         }
     } else {
-        Some(format!("{scheme_lower}://{}", authority.to_ascii_lowercase()))
+        Some(format!(
+            "{scheme_lower}://{}",
+            authority.to_ascii_lowercase()
+        ))
     }
 }
 
@@ -1213,8 +1217,7 @@ async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQu
                     .take(6)
                 {
                     let user_home = user_entry.path.trim_end_matches('/').to_string();
-                    if let Some(found) =
-                        list_dir_home_shortcuts(&mut rpc, &user_home, false).await
+                    if let Some(found) = list_dir_home_shortcuts(&mut rpc, &user_home, false).await
                     {
                         if !found.is_empty() {
                             chosen = Some((user_entry.name, user_home, found));
@@ -1684,7 +1687,9 @@ async fn fs_upload(
         if cl > limit {
             return api_err(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("upload Content-Length ({cl}) exceeds maximum allowed size ({limit} bytes)"),
+                format!(
+                    "upload Content-Length ({cl}) exceeds maximum allowed size ({limit} bytes)"
+                ),
             );
         }
     }

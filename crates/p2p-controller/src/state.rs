@@ -475,17 +475,19 @@ mod tests {
         state.register_agent("dev-a".to_string(), 1, tx1).await;
 
         let (reply_tx, mut reply_rx) = oneshot::channel();
-        state.pending_file_proxy.lock().unwrap().insert(
-            "fp-old".to_string(),
-            ("dev-a".to_string(), 1, reply_tx),
-        );
+        state
+            .pending_file_proxy
+            .lock()
+            .unwrap()
+            .insert("fp-old".to_string(), ("dev-a".to_string(), 1, reply_tx));
 
         // Stale conn_id response must not resolve newer conn_id waiter.
         let (reply_tx2, mut reply_rx2) = oneshot::channel();
-        state.pending_file_proxy.lock().unwrap().insert(
-            "fp-new".to_string(),
-            ("dev-a".to_string(), 2, reply_tx2),
-        );
+        state
+            .pending_file_proxy
+            .lock()
+            .unwrap()
+            .insert("fp-new".to_string(), ("dev-a".to_string(), 2, reply_tx2));
         state.resolve_file_proxy_response_for_device(
             "dev-a",
             1,
@@ -502,8 +504,18 @@ mod tests {
         let (tx2, _c2, _p2) = AgentSender::channel_pair();
         state.register_agent("dev-a".to_string(), 2, tx2).await;
         assert!(reply_rx.try_recv().is_err());
-        assert!(state.pending_file_proxy.lock().unwrap().get("fp-old").is_none());
-        assert!(state.pending_file_proxy.lock().unwrap().get("fp-new").is_some());
+        assert!(state
+            .pending_file_proxy
+            .lock()
+            .unwrap()
+            .get("fp-old")
+            .is_none());
+        assert!(state
+            .pending_file_proxy
+            .lock()
+            .unwrap()
+            .get("fp-new")
+            .is_some());
 
         // Matching conn_id 2 resolves fp-new.
         state.resolve_file_proxy_response_for_device(
@@ -527,7 +539,11 @@ mod tests {
         assert!(state.is_device_online("dev-hb", true, now).await);
         assert!(
             !state
-                .is_device_online("dev-stale", true, now.saturating_sub(HEARTBEAT_ONLINE_SECS + 1))
+                .is_device_online(
+                    "dev-stale",
+                    true,
+                    now.saturating_sub(HEARTBEAT_ONLINE_SECS + 1)
+                )
                 .await
         );
     }

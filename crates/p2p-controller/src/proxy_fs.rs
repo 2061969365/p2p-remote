@@ -880,7 +880,12 @@ pub async fn proxy_fs_download(
         {
             Ok(RpcData::ChunkData { data_b64, eof, .. }) => match BASE64.decode(&data_b64) {
                 Ok(bytes) => (bytes, eof),
-                Err(e) => return api_err(StatusCode::BAD_GATEWAY, format!("invalid base64 chunk: {e}")),
+                Err(e) => {
+                    return api_err(
+                        StatusCode::BAD_GATEWAY,
+                        format!("invalid base64 chunk: {e}"),
+                    )
+                }
             },
             Ok(_) => return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
             Err(err) => return proxy_err_response(err),
@@ -1124,7 +1129,9 @@ pub async fn proxy_fs_upload(
         if cl > limit {
             return api_err(
                 StatusCode::PAYLOAD_TOO_LARGE,
-                format!("upload Content-Length ({cl}) exceeds maximum allowed size ({limit} bytes)"),
+                format!(
+                    "upload Content-Length ({cl}) exceeds maximum allowed size ({limit} bytes)"
+                ),
             );
         }
     }
@@ -1445,18 +1452,12 @@ mod tests {
             parse_byte_range("bytes=-128", 1000),
             RangeParse::Satisfiable(872, 999)
         );
-        assert_eq!(
-            parse_byte_range("bytes=0-0", 0),
-            RangeParse::Unsatisfiable
-        );
+        assert_eq!(parse_byte_range("bytes=0-0", 0), RangeParse::Unsatisfiable);
         assert_eq!(
             parse_byte_range("bytes=100-", 100),
             RangeParse::Unsatisfiable
         );
-        assert_eq!(
-            parse_byte_range("bytes=-0", 100),
-            RangeParse::Unsatisfiable
-        );
+        assert_eq!(parse_byte_range("bytes=-0", 100), RangeParse::Unsatisfiable);
         assert_eq!(parse_byte_range("bytes=20-10", 100), RangeParse::Ignore);
         assert_eq!(parse_byte_range("bytes=0-1,2-3", 100), RangeParse::Ignore);
         assert_eq!(parse_byte_range("items=0-10", 100), RangeParse::Ignore);

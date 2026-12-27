@@ -695,13 +695,20 @@ impl PunchEngine {
         if self.port_step.unsigned_abs() < 3 && !remote_is_symmetric {
             return;
         }
-        let Some(max_remote) = self
+        let max_remote = self
             .config
             .remote_candidates
             .iter()
-            .filter(|a| a.port() != 0)
+            .filter(|a| a.port() != 0 && is_preferred_spray_candidate(a))
             .max_by_key(|a| a.port())
-        else {
+            .or_else(|| {
+                self.config
+                    .remote_candidates
+                    .iter()
+                    .filter(|a| a.port() != 0)
+                    .max_by_key(|a| a.port())
+            });
+        let Some(max_remote) = max_remote else {
             return;
         };
         let ip = max_remote.ip().to_string();
@@ -1607,5 +1614,109 @@ fn poll_finished_join_handle<T>(
     match Pin::new(&mut handle).poll(&mut cx) {
         Poll::Ready(res) => Some(res),
         Poll::Pending => None,
+    }
+}
+
+fn is_preferred_spray_candidate(addr: &SocketAddr) -> bool {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            !ip.is_private()
+                && !ip.is_link_local()
+                && !ip.is_loopback()
+                && !ip.is_unspecified()
+                && !ip.is_broadcast()
+                && !ip.is_multicast()
+        }
+        IpAddr::V6(ip) => !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_mode_plan() -> ModePlan {
+        ModePlan {
+            mode: 2,
+            handler: "test".to_string(),
+            socket_count: 0,
+            targets: Vec::new(),
+            random_ports: Vec::new(),
+            predicted_ports: Vec::new(),
+            repost_ms: RETRY_SHORT_MS,
+            retry_ms: RETRY_SHORT_MS,
+            sleep_before_ms: 0,
+            fallback: None,
+            fallback_mode: None,
+            fallback_after_ms: None,
+            remote_ips: Vec::new(),
+            local_ip: "0.0.0.0".to_string(),
+            local_nat: crate::constants::NAT_CONE,
+            remote_nat: NAT_LINEAR_SYMMETRIC,
+            port_step: 4,
+            epoch: 0,
+            note: String::new(),
+            variants: None,
+        }
+    }
+
+    #[test]
+    fn dense_large_step_targets_prioritizes_public_wan_over_higher_port_lan() {
+        let wan: SocketAddr = "203.0.113.5:30000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.50:60000".parse().unwrap();
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec!["0.0.0.0:40000".parse().unwrap()],
+            remote_candidates: vec![wan, lan],
+            local_nat: Some(crate::constants::NAT_CONE),
+            remote_nat: Some(NAT_LINEAR_SYMMETRIC),
+            port_step: 4,
+            dense_large_step_window: 32,
+            target_all_remote_candidates: true,
+            ..PunchConfig::default()
+        });
+        engine.local_nat = Some(crate::constants::NAT_CONE);
+        engine.remote_nat = Some(NAT_LINEAR_SYMMETRIC);
+        engine.port_step = 4;
+
+        let mut plan = empty_mode_plan();
+        engine.merge_target_all_remote(&mut plan);
+        engine.merge_dense_large_step_targets(&mut plan);
+
+        // Dense spray must target ports around the public WAN candidate (203.0.113.5:30000).
+        assert!(plan.targets.contains(&("203.0.113.5".to_string(), 30001)));
+        assert!(plan.targets.contains(&("203.0.113.5".to_string(), 30032)));
+        assert!(plan.targets.contains(&("203.0.113.5".to_string(), 29999)));
+
+        // Direct LAN candidate is preserved for same-LAN racing, but NOT sprayed around 60000.
+        assert!(plan.targets.contains(&("192.168.1.50".to_string(), 60000)));
+        assert!(!plan.targets.contains(&("192.168.1.50".to_string(), 60001)));
+        assert!(!plan.targets.contains(&("192.168.1.50".to_string(), 59999)));
+    }
+
+    #[test]
+    fn dense_large_step_targets_falls_back_to_private_when_all_private() {
+        let lan1: SocketAddr = "192.168.1.50:30000".parse().unwrap();
+        let lan2: SocketAddr = "10.0.0.5:40000".parse().unwrap();
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec!["0.0.0.0:40000".parse().unwrap()],
+            remote_candidates: vec![lan1, lan2],
+            local_nat: Some(crate::constants::NAT_CONE),
+            remote_nat: Some(NAT_LINEAR_SYMMETRIC),
+            port_step: 4,
+            dense_large_step_window: 16,
+            target_all_remote_candidates: true,
+            ..PunchConfig::default()
+        });
+        engine.local_nat = Some(crate::constants::NAT_CONE);
+        engine.remote_nat = Some(NAT_LINEAR_SYMMETRIC);
+        engine.port_step = 4;
+
+        let mut plan = empty_mode_plan();
+        engine.merge_dense_large_step_targets(&mut plan);
+
+        assert!(plan.targets.contains(&("10.0.0.5".to_string(), 40001)));
+        assert!(plan.targets.contains(&("10.0.0.5".to_string(), 40016)));
     }
 }

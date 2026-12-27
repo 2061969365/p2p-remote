@@ -68,6 +68,10 @@ struct Cli {
     #[arg(long, env = "P2P_TUN_ENABLED")]
     enable_tun: bool,
 
+    /// Disable IPv6 discovery and enforce pure IPv4-only punching.
+    #[arg(long, env = "P2P_DISABLE_IPV6")]
+    disable_ipv6: bool,
+
     /// Base64-encoded 32-byte shared mesh PSK (never logged).
     #[arg(long, env = "P2P_PSK_BASE64")]
     psk: Option<String>,
@@ -140,6 +144,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if cli.enable_tun {
         cfg.tun_enabled = true;
+    }
+    if cli.disable_ipv6 {
+        cfg.disable_ipv6_discovery = true;
     }
     if cli.psk.is_some() {
         cfg.psk_base64 = cli.psk;
@@ -222,4 +229,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     manager.shutdown().await;
     info!("p2p-agent exited cleanly");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_disable_ipv6_flag_parses() {
+        let default_cli = Cli::try_parse_from(["p2p-agent"]).expect("parse default");
+        assert!(!default_cli.disable_ipv6);
+
+        let v4_cli =
+            Cli::try_parse_from(["p2p-agent", "--disable-ipv6"]).expect("parse --disable-ipv6");
+        assert!(v4_cli.disable_ipv6);
+    }
 }

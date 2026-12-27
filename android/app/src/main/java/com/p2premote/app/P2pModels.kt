@@ -35,7 +35,8 @@ data class P2pConfig(
     val enableTun: Boolean = false,
     val tunMtu: Int = 1360,
     val tunCidr: String = "10.88.0.2/24",
-    val handshakeTimeoutMs: Long = 10_000L
+    val handshakeTimeoutMs: Long = 10_000L,
+    val disableIpv6: Boolean = false
 ) {
     fun toJson(): String {
         val obj = JSONObject()
@@ -55,6 +56,7 @@ data class P2pConfig(
         obj.put("tun_mtu", tunMtu)
         obj.put("tun_cidr", tunCidr)
         obj.put("handshake_timeout_ms", handshakeTimeoutMs)
+        obj.put("disable_ipv6", disableIpv6)
         return obj.toString()
     }
 }

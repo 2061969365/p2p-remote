@@ -100,6 +100,9 @@ pub struct FfiConfig {
     /// Whether relay fallback is allowed (always `false` in zero-relay mode).
     #[serde(default)]
     pub allow_relay: bool,
+    /// Disable IPv6 discovery and enforce pure IPv4-only punching.
+    #[serde(default)]
+    pub disable_ipv6: bool,
     /// Whether optional TUN/VPN mode is enabled.
     #[serde(default)]
     pub enable_tun: bool,
@@ -454,7 +457,7 @@ impl P2pHandle {
                 power_enabled: false,
                 tun_enabled: self.config.enable_tun,
                 psk_base64,
-                disable_ipv6_discovery: false,
+                disable_ipv6_discovery: self.config.disable_ipv6,
                 ..AgentConfig::default()
             };
 
@@ -763,11 +766,7 @@ impl P2pHandle {
                 let mut links = Vec::new();
                 let mut connected_peers = Vec::new();
                 if let Some(ref stats) = tunnel_stats {
-                    let peer_id = self
-                        .config
-                        .peer_device_id
-                        .clone()
-                        .unwrap_or_default();
+                    let peer_id = self.config.peer_device_id.clone().unwrap_or_default();
                     let link_state = if stats.established {
                         if !peer_id.is_empty() {
                             connected_peers.push(peer_id.clone());
@@ -792,7 +791,14 @@ impl P2pHandle {
                         local_addr: local_addr.clone(),
                     });
                 }
-                (state, false, connected_peers, links, rpc_connected, tunnel_stats)
+                (
+                    state,
+                    false,
+                    connected_peers,
+                    links,
+                    rpc_connected,
+                    tunnel_stats,
+                )
             };
 
         P2pStatusSnapshot {
@@ -2077,5 +2083,23 @@ mod tests {
         assert_eq!(infer_path_kind("[2001:db8::1]:41000"), "direct_ipv6");
         assert_eq!(infer_path_kind("[::1]:41000"), "direct_ipv6");
         assert_eq!(infer_path_kind("203.0.113.10:41000"), "direct_ipv4");
+    }
+
+    #[test]
+    fn ffi_config_disable_ipv6_deserializes_default_false_and_explicit_true() {
+        let cfg_default = serde_json::json!({
+            "controller_url": "https://ctrl.example.com",
+            "master_token": "tok-123"
+        });
+        let h_default = P2pHandle::from_config_json(&cfg_default.to_string()).unwrap();
+        assert!(!h_default.config.disable_ipv6);
+
+        let cfg_true = serde_json::json!({
+            "controller_url": "https://ctrl.example.com",
+            "master_token": "tok-123",
+            "disable_ipv6": true
+        });
+        let h_true = P2pHandle::from_config_json(&cfg_true.to_string()).unwrap();
+        assert!(h_true.config.disable_ipv6);
     }
 }

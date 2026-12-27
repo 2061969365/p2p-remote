@@ -1162,10 +1162,8 @@ pub async fn probe_socket_multi_stun_concurrent(
 
     for (idx, target_opt) in targets.iter().enumerate() {
         if target_opt.is_some() && !answered[idx] && mappings[idx].error.is_none() {
-            mappings[idx].error = Some(format!(
-                "timeout after {:.3}s",
-                total_timeout.as_secs_f64()
-            ));
+            mappings[idx].error =
+                Some(format!("timeout after {:.3}s", total_timeout.as_secs_f64()));
         }
     }
 

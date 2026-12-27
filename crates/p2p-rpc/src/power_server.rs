@@ -156,7 +156,13 @@ pub async fn handle_power_action_async(
     confirm_token: String,
 ) -> Result<PowerResult, String> {
     tokio::task::spawn_blocking(move || {
-        handle_power_action(&policy, executor.as_ref(), action, delay_secs, &confirm_token)
+        handle_power_action(
+            &policy,
+            executor.as_ref(),
+            action,
+            delay_secs,
+            &confirm_token,
+        )
     })
     .await
     .map_err(|e| format!("power task panicked: {e}"))?

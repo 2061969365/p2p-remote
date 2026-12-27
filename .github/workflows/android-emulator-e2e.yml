@@ -144,10 +144,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: |
-            gradle -p android :app:connectedDebugAndroidTest --no-daemon \
-              -Pandroid.testInstrumentationRunnerArguments.peer_addr=10.0.2.2:${HOST_DIRECT_PORT} \
-              -Pandroid.testInstrumentationRunnerArguments.psk_b64="${P2P_TEST_PSK}" \
-              -Pandroid.testInstrumentationRunnerArguments.remote_dir="${E2E_REMOTE_DIR}"
+            gradle -p android :app:connectedDebugAndroidTest --no-daemon -Pandroid.testInstrumentationRunnerArguments.peer_addr=10.0.2.2:${HOST_DIRECT_PORT} -Pandroid.testInstrumentationRunnerArguments.psk_b64="${P2P_TEST_PSK}" -Pandroid.testInstrumentationRunnerArguments.remote_dir="${E2E_REMOTE_DIR}"
 
       - name: Stop background services
         if: always()

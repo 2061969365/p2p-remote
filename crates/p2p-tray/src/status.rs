@@ -190,6 +190,7 @@ pub async fn fetch_status(
 }
 
 /// Triggers an immediate reconnect on the local `p2p-agent` HTTP API.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub async fn trigger_reconnect(client: &reqwest::Client, agent_api: &str) -> Result<(), String> {
     let url = format!("{}/local-api/reconnect", agent_api.trim_end_matches('/'));
     let resp = client

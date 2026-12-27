@@ -310,11 +310,13 @@ impl SessionManager {
             info!(mode = ?config.mode, cidr = %config.virtual_cidr, "TUN overlay enabled by policy");
         }
 
-        // Rebuild host-side rule lookup map (indices 0..0xFFFD).
+        // Rebuild host-side rule lookup map (indices 0..0xFFFD) for rules targeting this device.
         let mut new_host_map = HashMap::new();
         for (idx, rule) in config.port_mappings.iter().enumerate() {
-            let rule_idx = stable_rule_idx(idx, &rule.id);
-            new_host_map.insert(rule_idx, rule.clone());
+            if rule.enabled && rule.target_device_id == self.config.device_id {
+                let rule_idx = stable_rule_idx(idx, &rule.id);
+                new_host_map.insert(rule_idx, rule.clone());
+            }
         }
         *self.host_rule_map.write().await = new_host_map;
 

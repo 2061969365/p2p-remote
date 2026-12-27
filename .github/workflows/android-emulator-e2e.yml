@@ -152,6 +152,8 @@ jobs:
           if [ -n "${AGENT_PID:-}" ]; then kill "${AGENT_PID}" 2>/dev/null || true; fi
           if [ -n "${CONTROLLER_PID:-}" ]; then kill "${CONTROLLER_PID}" 2>/dev/null || true; fi
           sleep 1
+          echo "=== agent-host.log ==="
+          cat "${E2E_LOG_DIR}/agent-host.log" || true
 
       - name: Upload Android test reports and runner logs
         if: always()
@@ -162,5 +164,6 @@ jobs:
           path: |
             android/app/build/reports/androidTests/
             /tmp/p2p-e2e-logs/controller.log
+            /tmp/p2p-e2e-logs/agent-host.log
             /tmp/p2p-e2e-logs/agent-host.log
             /tmp/p2p-e2e-logs/health.json

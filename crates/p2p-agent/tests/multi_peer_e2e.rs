@@ -6,7 +6,8 @@ use std::time::Duration;
 use p2p_agent::{run_controller_client, AgentConfig, SessionManager};
 use p2p_controller::ControllerHandle;
 use p2p_proto::{
-    LinkStatus, MappingProto, NetworkConfig, NetworkMode, PortMappingRule, PowerActionKind,
+    DeviceInfo, LinkStatus, MappingProto, MemberConfig, NetworkConfig, NetworkMode,
+    PortMappingRule, PowerActionKind,
 };
 use p2p_rpc::format_power_command;
 use rand::RngCore;
@@ -370,4 +371,160 @@ async fn controller_disconnect_keeps_direct_tunnel_alive() {
     g_ctrl.shutdown();
     guest.shutdown().await;
     host.shutdown().await;
+}
+
+#[tokio::test]
+async fn controller_driven_auto_connect_and_rpc() {
+    let controller = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+    let ctrl_url = controller.url();
+    let token = controller.master_token.clone();
+
+    let agent_b_root = make_temp_dir("auto-b-root");
+    let agent_a = Arc::new(
+        SessionManager::new(make_config(&ctrl_url, &token, "agent-a", Vec::new(), true))
+            .expect("agent-a"),
+    );
+    let agent_b = Arc::new(
+        SessionManager::new(make_config(
+            &ctrl_url,
+            &token,
+            "agent-b",
+            vec![agent_b_root.clone()],
+            true,
+        ))
+        .expect("agent-b"),
+    );
+
+    // Connect both agents ONLY via controller WS signaling (no --direct-peer!).
+    let (a_ctrl, _a_ws) = run_controller_client(Arc::clone(&agent_a));
+    let (b_ctrl, _b_ws) = run_controller_client(Arc::clone(&agent_b));
+
+    let http = reqwest::Client::new();
+    let mut both_registered = false;
+    for _ in 0..50 {
+        if a_ctrl.is_connected() && b_ctrl.is_connected() {
+            if let Ok(resp) = http
+                .get(format!("{ctrl_url}/api/v1/devices"))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+            {
+                if let Ok(devices) = resp.json::<Vec<DeviceInfo>>().await {
+                    let online_a = devices.iter().any(|d| d.device_id == "agent-a" && d.online);
+                    let online_b = devices.iter().any(|d| d.device_id == "agent-b" && d.online);
+                    if online_a && online_b {
+                        both_registered = true;
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        both_registered,
+        "expected both agent-a and agent-b to register online on controller"
+    );
+
+    let (echo_addr, echo_task) = spawn_tcp_echo_server().await;
+    let a_listen = pick_free_tcp_addr().await;
+
+    let net_cfg = NetworkConfig {
+        mode: NetworkMode::PortForward,
+        members: vec![
+            MemberConfig {
+                device_id: "agent-a".to_string(),
+                name: "Agent A".to_string(),
+                virtual_ip: None,
+                shared_routes: Vec::new(),
+                role_hint: None,
+            },
+            MemberConfig {
+                device_id: "agent-b".to_string(),
+                name: "Agent B".to_string(),
+                virtual_ip: None,
+                shared_routes: Vec::new(),
+                role_hint: None,
+            },
+        ],
+        port_mappings: vec![PortMappingRule {
+            id: "auto-echo".to_string(),
+            name: "Auto Echo".to_string(),
+            preset: None,
+            source_device_id: "agent-a".to_string(),
+            target_device_id: "agent-b".to_string(),
+            proto: MappingProto::Tcp,
+            listen_addr: a_listen.clone(),
+            target_addr: echo_addr.to_string(),
+            enabled: true,
+        }],
+        ..NetworkConfig::default()
+    };
+
+    let put_resp = http
+        .put(format!("{ctrl_url}/api/v1/network"))
+        .header("Authorization", format!("Bearer {token}"))
+        .json(&net_cfg)
+        .send()
+        .await
+        .expect("PUT /api/v1/network");
+    assert!(
+        put_resp.status().is_success(),
+        "PUT /api/v1/network failed: {}",
+        put_resp.status()
+    );
+
+    // Wait up to 10s for automatic PunchOffer/PunchAnswer -> direct encrypted tunnel.
+    let mut connected = false;
+    for _ in 0..100 {
+        let a_peers = agent_a.connected_peers().await;
+        let b_peers = agent_b.connected_peers().await;
+        if a_peers.iter().any(|p| p == "agent-b") && b_peers.iter().any(|p| p == "agent-a") {
+            connected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        connected,
+        "expected agent-a and agent-b to auto-connect via controller signaling"
+    );
+
+    // Verify TCP echo through the hot-reloaded port mapping succeeds end-to-end.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut tcp = tokio::net::TcpStream::connect(&a_listen)
+        .await
+        .expect("connect auto-forwarded tcp");
+    let payload = b"zero-config-controller-auto-punch-echo";
+    tcp.write_all(payload).await.expect("write echo");
+    let mut reply = vec![0u8; payload.len()];
+    tcp.read_exact(&mut reply).await.expect("read echo");
+    assert_eq!(&reply, payload);
+    drop(tcp);
+    echo_task.abort();
+
+    // Verify encrypted RPC (list_roots + power dry-run) works over the auto-connected tunnel.
+    let mut rpc = agent_a
+        .open_rpc_client("agent-b")
+        .await
+        .expect("open rpc agent-a -> agent-b");
+    let roots = rpc.list_roots().await.expect("list_roots");
+    assert!(!roots.is_empty());
+
+    let res = rpc
+        .power_action(PowerActionKind::Reboot, 5, "ok")
+        .await
+        .expect("power_action dry-run");
+    assert!(res.accepted);
+    assert!(res.dry_run);
+    rpc.close().await;
+
+    a_ctrl.shutdown();
+    b_ctrl.shutdown();
+    agent_a.shutdown().await;
+    agent_b.shutdown().await;
+    controller.shutdown().await;
+    let _ = std::fs::remove_dir_all(&agent_b_root);
 }

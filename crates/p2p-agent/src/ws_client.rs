@@ -148,10 +148,8 @@ async fn connect_once(
     let (out_tx, mut out_rx) = mpsc::channel::<AgentToController>(64);
     manager.set_ws_sender(Some(out_tx.clone())).await;
 
-    // Immediately register device metadata + capabilities.
-    let device = manager
-        .config()
-        .build_device_info(Vec::new(), Vec::new(), None);
+    // Immediately register device metadata + capabilities (with discovered candidates/NAT).
+    let device = manager.cached_device_info(false).await;
     let reg = AgentToController::Register {
         device,
         token: manager.config().master_token.clone(),
@@ -166,8 +164,11 @@ async fn connect_once(
     let link_report_secs = manager.config().link_report_interval_secs.max(1);
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(heartbeat_secs));
     let mut link_tick = tokio::time::interval(Duration::from_secs(link_report_secs));
-    // Skip immediate first tick for heartbeat (we just sent Register).
+    let mut reconcile_tick = tokio::time::interval(Duration::from_secs(15));
+    // Skip immediate first tick for heartbeat (we just sent Register) and reconcile
+    // (Welcome triggers reconcile upon arrival).
     heartbeat_tick.tick().await;
+    reconcile_tick.tick().await;
 
     loop {
         tokio::select! {
@@ -186,10 +187,16 @@ async fn connect_once(
                 }
             }
             _ = heartbeat_tick.tick() => {
-                let dev = manager.config().build_device_info(Vec::new(), Vec::new(), None);
+                let dev = manager.cached_device_info(false).await;
                 if out_tx.send(AgentToController::Heartbeat { device: dev }).await.is_err() {
                     return SessionExit::Disconnected { was_connected: true };
                 }
+            }
+            _ = reconcile_tick.tick() => {
+                let mgr = Arc::clone(manager);
+                tokio::spawn(async move {
+                    mgr.reconcile_peers().await;
+                });
             }
             _ = link_tick.tick() => {
                 let links = manager.link_statuses().await;

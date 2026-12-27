@@ -1,0 +1,323 @@
+//! Automatic network candidate discovery (IPv6 global unicast + IPv4 STUN/NAT).
+//!
+//! Uses non-sending UDP routing probes for global IPv6 discovery and short-timeout
+//! RFC 5389 STUN probes from `p2p-core` for IPv4 NAT behavior classification.
+//! Loopback controller URLs (`127.0.0.1`, `localhost`, `[::1]`) cleanly bypass
+//! external STUN queries so local/CI tests remain fast and deterministic.
+
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use p2p_core::constants::{
+    nat_name, NAT_CONE, NAT_LINEAR_SYMMETRIC, NAT_NONE, NAT_RANDOM_SYMMETRIC, NAT_UNCLASSIFIED,
+};
+use p2p_core::stun::{discover_mapped, probe_nat_behavior};
+use tokio::net::UdpSocket;
+use tracing::{debug, trace};
+
+const IPV6_PROBE_TARGETS: &[&str] = &["[2606:4700:4700::1111]:53", "[2400:3200::1]:53"];
+const STUN_PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
+const STUN_SINGLE_QUERY_TIMEOUT: Duration = Duration::from_millis(900);
+const STUN_SOCKET_RESOLVE_TIMEOUT: Duration = Duration::from_millis(2_500);
+const STUN_SOCKET_QUERY_TIMEOUT: Duration = Duration::from_millis(1_200);
+
+/// Cached discovery snapshot advertised in `Register` / `Heartbeat` and punch offers.
+#[derive(Debug, Clone)]
+pub struct DiscoveredCandidates {
+    pub nat_type: String,
+    pub port_step: i32,
+    pub ipv4_candidates: Vec<String>,
+    pub ipv6_candidates: Vec<String>,
+    pub updated_at: Instant,
+}
+
+impl DiscoveredCandidates {
+    /// Returns `true` if the cached snapshot is older than `max_age`.
+    pub fn is_stale(&self, max_age: Duration) -> bool {
+        self.updated_at.elapsed() >= max_age
+    }
+}
+
+/// Returns `true` when `url` points to a loopback host (`127.0.0.0/8`, `localhost`, `::1`).
+pub fn is_loopback_controller(url: &str) -> bool {
+    let trimmed = url.trim();
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .or_else(|| trimmed.strip_prefix("wss://"))
+        .or_else(|| trimmed.strip_prefix("ws://"))
+        .unwrap_or(trimmed);
+
+    let authority = without_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, rest)| rest);
+
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((v6, _)) => v6,
+            None => return false,
+        }
+    } else if host_port.matches(':').count() == 1 {
+        host_port.rsplit_once(':').map_or(host_port, |(h, _)| h)
+    } else {
+        host_port
+    };
+
+    let host = host.trim().trim_end_matches('.');
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Returns `true` for globally routable unicast IPv6 addresses, filtering out
+/// unspecified (`::`), loopback (`::1`), link-local (`fe80::/10`), ULA (`fc00::/7`),
+/// multicast (`ff00::/8`), and IPv4-mapped IPv6 addresses (`::ffff:0:0/96`).
+pub fn is_global_unicast_ipv6(addr: Ipv6Addr) -> bool {
+    if addr.is_unspecified()
+        || addr.is_loopback()
+        || addr.is_multicast()
+        || addr.to_ipv4_mapped().is_some()
+    {
+        return false;
+    }
+    let first = addr.segments()[0];
+    let is_link_local = (first & 0xffc0) == 0xfe80;
+    let is_ula = (first & 0xfe00) == 0xfc00;
+    !(is_link_local || is_ula)
+}
+
+/// Probe the OS IPv6 routing table via a non-sending UDP `connect` and return the
+/// preferred global unicast IPv6 address, if one is available.
+pub fn discover_global_ipv6() -> Option<Ipv6Addr> {
+    for target in IPV6_PROBE_TARGETS {
+        let Ok(socket) = StdUdpSocket::bind("[::]:0") else {
+            continue;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(SocketAddr::V6(local)) = socket.local_addr() {
+            let ip = *local.ip();
+            if is_global_unicast_ipv6(ip) {
+                return Some(ip);
+            }
+            trace!(%ip, target, "Ignoring non-global IPv6 route address");
+        }
+    }
+    None
+}
+
+/// Probe IPv4 NAT behavior via `p2p_core::stun::probe_nat_behavior` with a short timeout
+/// so offline or loopback environments never stall.
+///
+/// Returns `(nat_type_name, port_step, ipv4_candidates)`.
+pub async fn discover_ipv4_nat(stun_servers: &[String]) -> (String, i32, Vec<String>) {
+    let Ok(sock1) = UdpSocket::bind("0.0.0.0:0").await else {
+        return ("unknown".to_string(), 1, Vec::new());
+    };
+    let mut sockets = vec![Arc::new(sock1)];
+    if let Ok(sock2) = UdpSocket::bind("0.0.0.0:0").await {
+        sockets.push(Arc::new(sock2));
+    }
+
+    let probe_fut = probe_nat_behavior(
+        &sockets,
+        stun_servers,
+        STUN_SINGLE_QUERY_TIMEOUT,
+        1,
+        "multi-first",
+    );
+
+    let summary = match tokio::time::timeout(STUN_PROBE_TOTAL_TIMEOUT, probe_fut).await {
+        Ok(Ok(summary)) => summary,
+        Ok(Err(e)) => {
+            debug!(error = %e, "IPv4 STUN NAT probe failed");
+            return ("unknown".to_string(), 1, Vec::new());
+        }
+        Err(_) => {
+            debug!("IPv4 STUN NAT probe timed out");
+            return ("unknown".to_string(), 1, Vec::new());
+        }
+    };
+
+    let mut seen = HashSet::new();
+    let mut candidates = Vec::new();
+    for probe in &summary.probes {
+        if let Some(mapped) = probe.primary_mapped {
+            if mapped.is_ipv4() {
+                let s = mapped.to_string();
+                if seen.insert(s.clone()) {
+                    candidates.push(s);
+                }
+            }
+        }
+    }
+
+    let nat_label = if candidates.is_empty() && summary.inferred_nat_type == NAT_NONE {
+        "unknown".to_string()
+    } else {
+        nat_name(summary.inferred_nat_type).to_string()
+    };
+    let port_step = if summary.inferred_port_step != 0 {
+        summary.inferred_port_step
+    } else {
+        1
+    };
+
+    (nat_label, port_step, candidates)
+}
+
+/// Resolve the externally reachable `SocketAddr` for an already-bound UDP socket.
+///
+/// - Loopback sockets return `local_addr()` immediately with no external STUN traffic.
+/// - Global unicast IPv6 sockets return `local_addr()`, and unspecified `[::]:port`
+///   sockets combine `discover_global_ipv6()` with the bound port.
+/// - Non-loopback IPv4 sockets query STUN via `p2p_core::stun::discover_mapped`.
+pub async fn resolve_socket_public_addr(
+    socket: &UdpSocket,
+    stun_servers: &[String],
+) -> Option<SocketAddr> {
+    let local = socket.local_addr().ok()?;
+    if local.ip().is_loopback() {
+        return Some(local);
+    }
+
+    if let IpAddr::V6(v6) = local.ip() {
+        if is_global_unicast_ipv6(v6) {
+            return Some(local);
+        }
+        if v6.is_unspecified() {
+            return discover_global_ipv6().map(|ip| SocketAddr::new(IpAddr::V6(ip), local.port()));
+        }
+    }
+
+    let stun_fut = discover_mapped(socket, stun_servers, STUN_SOCKET_QUERY_TIMEOUT, 1);
+    match tokio::time::timeout(STUN_SOCKET_RESOLVE_TIMEOUT, stun_fut).await {
+        Ok(res) => res.mapped,
+        Err(_) => {
+            debug!(%local, "STUN mapped address lookup timed out");
+            None
+        }
+    }
+}
+
+/// Perform full candidate discovery for registering/advertising this agent.
+///
+/// When `controller_url` is a loopback URL, external STUN probes are skipped so
+/// local and CI environments stay fast and deterministic.
+pub async fn discover_candidates(
+    controller_url: &str,
+    stun_servers: &[String],
+) -> DiscoveredCandidates {
+    if is_loopback_controller(controller_url) {
+        return DiscoveredCandidates {
+            nat_type: "cone".to_string(),
+            port_step: 1,
+            ipv4_candidates: Vec::new(),
+            ipv6_candidates: Vec::new(),
+            updated_at: Instant::now(),
+        };
+    }
+
+    let mut ipv6_candidates = Vec::new();
+    if let Some(v6) = discover_global_ipv6() {
+        ipv6_candidates.push(format!("[{v6}]:0"));
+    }
+
+    let (nat_type, port_step, ipv4_candidates) = discover_ipv4_nat(stun_servers).await;
+
+    DiscoveredCandidates {
+        nat_type,
+        port_step,
+        ipv4_candidates,
+        ipv6_candidates,
+        updated_at: Instant::now(),
+    }
+}
+
+/// Convert a signaling `nat_type` string into `p2p_core`'s numeric NAT enum.
+pub fn parse_nat_type(label: &str) -> i32 {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "none" | "open" => NAT_NONE,
+        "cone" | "full_cone" | "restricted_cone" | "port_restricted" => NAT_CONE,
+        "linearsymmeric" | "linearsymmetric" | "linear_symmetric" | "symmetric_linear" => {
+            NAT_LINEAR_SYMMETRIC
+        }
+        "randomsymmeric" | "randomsymmetric" | "random_symmetric" | "symmetric_random"
+        | "symmetric" => NAT_RANDOM_SYMMETRIC,
+        _ => NAT_UNCLASSIFIED,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_controller_detection() {
+        assert!(is_loopback_controller("http://127.0.0.1:18080"));
+        assert!(is_loopback_controller(
+            "ws://127.0.0.1:18080/ws/agent?token=abc"
+        ));
+        assert!(is_loopback_controller("http://localhost:8080/api"));
+        assert!(is_loopback_controller("https://LOCALHOST:8443"));
+        assert!(is_loopback_controller("http://[::1]:18080"));
+        assert!(is_loopback_controller("ws://[::1]:18080/ws/agent"));
+        assert!(is_loopback_controller("127.0.0.2:9000"));
+
+        assert!(!is_loopback_controller("https://controller.example.com"));
+        assert!(!is_loopback_controller("http://192.0.2.10:18080"));
+        assert!(!is_loopback_controller("http://[2001:db8::1]:18080"));
+    }
+
+    #[test]
+    fn global_unicast_ipv6_filtering() {
+        assert!(!is_global_unicast_ipv6("::".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fe80::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("febf::1234".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("fc00::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6(
+            "fd12:3456:789a::1".parse().unwrap()
+        ));
+        assert!(!is_global_unicast_ipv6("ff02::1".parse().unwrap()));
+        assert!(!is_global_unicast_ipv6("::ffff:192.0.2.1".parse().unwrap()));
+
+        assert!(is_global_unicast_ipv6("2001:db8::1".parse().unwrap()));
+        assert!(is_global_unicast_ipv6(
+            "2606:4700:4700::1111".parse().unwrap()
+        ));
+    }
+
+    #[test]
+    fn parse_nat_type_variants() {
+        assert_eq!(parse_nat_type("none"), NAT_NONE);
+        assert_eq!(parse_nat_type("Cone"), NAT_CONE);
+        assert_eq!(parse_nat_type("LinearSymmeric"), NAT_LINEAR_SYMMETRIC);
+        assert_eq!(parse_nat_type("linear_symmetric"), NAT_LINEAR_SYMMETRIC);
+        assert_eq!(parse_nat_type("RandomSymmeric"), NAT_RANDOM_SYMMETRIC);
+        assert_eq!(parse_nat_type("symmetric"), NAT_RANDOM_SYMMETRIC);
+        assert_eq!(parse_nat_type("unknown"), NAT_UNCLASSIFIED);
+    }
+
+    #[tokio::test]
+    async fn resolve_socket_public_addr_returns_loopback_immediately() {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+        let expected = sock.local_addr().expect("local_addr");
+        let resolved = resolve_socket_public_addr(&sock, &[]).await;
+        assert_eq!(resolved, Some(expected));
+    }
+
+    #[tokio::test]
+    async fn discover_candidates_loopback_skips_stun() {
+        let start = Instant::now();
+        let cands = discover_candidates("http://127.0.0.1:18080", &[]).await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(cands.nat_type, "cone");
+        assert_eq!(cands.port_step, 1);
+    }
+}

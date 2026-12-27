@@ -136,6 +136,24 @@ impl AgentConfig {
         ipv6_candidates: Vec<String>,
         virtual_ip: Option<String>,
     ) -> DeviceInfo {
+        self.build_device_info_with_nat(
+            ipv4_candidates,
+            ipv6_candidates,
+            "unknown".to_string(),
+            1,
+            virtual_ip,
+        )
+    }
+
+    /// Build the `DeviceInfo` snapshot with explicit NAT classification metadata.
+    pub fn build_device_info_with_nat(
+        &self,
+        ipv4_candidates: Vec<String>,
+        ipv6_candidates: Vec<String>,
+        nat_type: String,
+        port_step: i32,
+        virtual_ip: Option<String>,
+    ) -> DeviceInfo {
         DeviceInfo {
             device_id: self.device_id.clone(),
             name: self.device_name.clone(),
@@ -143,8 +161,8 @@ impl AgentConfig {
             arch: std::env::consts::ARCH.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             online: true,
-            nat_type: "unknown".to_string(),
-            port_step: 1,
+            nat_type,
+            port_step,
             ipv4_candidates,
             ipv6_candidates,
             virtual_ip,

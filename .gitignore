@@ -11,3 +11,8 @@ android/local.properties
 *.jks
 *.keystore
 .env
+__pycache__/
+*.pyc
+evidence/
+dist/
+VERIFY-LIVE-DEPLOY.md

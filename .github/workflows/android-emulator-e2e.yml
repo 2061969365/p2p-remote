@@ -77,7 +77,7 @@ jobs:
       - name: Run Android JVM unit tests
         run: gradle -p android :app:testDebugUnitTest --no-daemon
 
-      - name: Start p2p-controller and Linux p2p-agent host
+      - name: Start p2p-controller
         run: |
           set -euo pipefail
           mkdir -p "${E2E_LOG_DIR}" "${E2E_REMOTE_DIR}"
@@ -112,28 +112,6 @@ jobs:
             sleep 1
           done
 
-          nohup ./target/release/p2p-agent \
-            --controller "http://127.0.0.1:${CONTROLLER_PORT}" \
-            --token "${CONTROLLER_TOKEN}" \
-            --device-id "ci-linux-host" \
-            --name "ci-linux-host" \
-            --role host \
-            --local-api "127.0.0.1:${HOST_LOCAL_API_PORT}" \
-            --power-dry-run \
-            --fs-root "${E2E_REMOTE_DIR}" \
-            --direct-role host \
-            --direct-bind "0.0.0.0:${HOST_DIRECT_PORT}" \
-            --psk "${P2P_TEST_PSK}" \
-            >"${E2E_LOG_DIR}/agent-host.log" 2>&1 &
-          echo "AGENT_PID=$!" >> "$GITHUB_ENV"
-
-          sleep 2
-          if ! kill -0 "$(grep '^AGENT_PID=' "$GITHUB_ENV" | tail -n1 | cut -d= -f2)" 2>/dev/null; then
-            echo "p2p-agent host exited prematurely" >&2
-            cat "${E2E_LOG_DIR}/agent-host.log" >&2 || true
-            exit 1
-          fi
-
       - name: Run instrumented E2E tests on Android emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
@@ -144,7 +122,14 @@ jobs:
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: |
+            gradle -p android :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
+            nohup ./target/release/p2p-agent --controller "http://127.0.0.1:${CONTROLLER_PORT}" --token "${P2P_MASTER_TOKEN}" --device-id "ci-linux-host" --name "ci-linux-host" --role host --local-api "127.0.0.1:${HOST_LOCAL_API_PORT}" --power-dry-run --fs-root "${E2E_REMOTE_DIR}" --direct-role host --direct-bind "0.0.0.0:${HOST_DIRECT_PORT}" --psk "${P2P_TEST_PSK}" >"${E2E_LOG_DIR}/agent-host.log" 2>&1 &
+            AGENT_PID=$!
+            sleep 1
             gradle -p android :app:connectedDebugAndroidTest --no-daemon -Pandroid.testInstrumentationRunnerArguments.peer_addr=10.0.2.2:${HOST_DIRECT_PORT} -Pandroid.testInstrumentationRunnerArguments.psk_b64="${P2P_TEST_PSK}" -Pandroid.testInstrumentationRunnerArguments.remote_dir="${E2E_REMOTE_DIR}"
+            TEST_RC=$?
+            kill "$AGENT_PID" 2>/dev/null || true
+            exit $TEST_RC
 
       - name: Stop background services
         if: always()

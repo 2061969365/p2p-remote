@@ -6,10 +6,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.util.UUID
 
 /**
@@ -22,6 +26,10 @@ object ControllerClient {
 
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 8_000
+    private const val PROXY_READ_TIMEOUT_MS = 60_000
+    private const val SUNSHINE_PROBE_TIMEOUT_MS = 1_500
+    private const val STREAM_BUFFER_SIZE = 64 * 1024
+    private const val PROGRESS_INTERVAL_MS = 120L
 
     suspend fun verifyToken(controllerUrl: String, token: String): Result<Boolean> =
         withContext(Dispatchers.IO) {
@@ -103,6 +111,291 @@ object ControllerClient {
         }
     }
 
+    suspend fun probeLocalSunshine(): Result<Boolean> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val conn = (URL("http://127.0.0.1:47989/serverinfo").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = SUNSHINE_PROBE_TIMEOUT_MS
+                    readTimeout = SUNSHINE_PROBE_TIMEOUT_MS
+                    useCaches = false
+                }
+                try {
+                    conn.responseCode == HttpURLConnection.HTTP_OK
+                } finally {
+                    conn.disconnect()
+                }
+            }
+        }
+
+    suspend fun proxyFsRoots(
+        controllerUrl: String,
+        token: String,
+        deviceId: String
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val path = "/api/v1/proxy-fs/roots?device=${encodeQuery(deviceId)}"
+            val (code, body) = executeRequest(
+                method = "GET",
+                baseUrl = controllerUrl,
+                path = path,
+                token = token,
+                readTimeoutMs = PROXY_READ_TIMEOUT_MS
+            )
+            requireSuccess(code, body)
+            val arr = JSONObject(body).optJSONArray("roots")
+            val roots = ArrayList<String>(arr?.length() ?: 0)
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val s = arr.optString(i, "")
+                    if (s.isNotEmpty()) roots.add(s)
+                }
+            }
+            roots
+        }
+    }
+
+    suspend fun proxyFsShortcuts(
+        controllerUrl: String,
+        token: String,
+        deviceId: String
+    ): Result<ShortcutsResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val path = "/api/v1/proxy-fs/shortcuts?device=${encodeQuery(deviceId)}"
+            val (code, body) = executeRequest(
+                method = "GET",
+                baseUrl = controllerUrl,
+                path = path,
+                token = token,
+                readTimeoutMs = PROXY_READ_TIMEOUT_MS
+            )
+            requireSuccess(code, body)
+            val obj = JSONObject(body)
+            val rootsArr = obj.optJSONArray("roots")
+            val roots = ArrayList<String>(rootsArr?.length() ?: 0)
+            if (rootsArr != null) {
+                for (i in 0 until rootsArr.length()) {
+                    val s = rootsArr.optString(i, "")
+                    if (s.isNotEmpty()) roots.add(s)
+                }
+            }
+            val scArr = obj.optJSONArray("shortcuts")
+            val shortcuts = ArrayList<ShortcutEntry>(scArr?.length() ?: 0)
+            if (scArr != null) {
+                for (i in 0 until scArr.length()) {
+                    val sc = scArr.getJSONObject(i)
+                    shortcuts.add(
+                        ShortcutEntry(
+                            label = sc.optString("label", ""),
+                            path = sc.optString("path", ""),
+                            kind = sc.optString("kind", "folder")
+                        )
+                    )
+                }
+            }
+            ShortcutsResult(roots = roots, shortcuts = shortcuts)
+        }
+    }
+
+    suspend fun proxyFsList(
+        controllerUrl: String,
+        token: String,
+        deviceId: String,
+        path: String
+    ): Result<List<FileEntry>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val reqPath = "/api/v1/proxy-fs/list?device=${encodeQuery(deviceId)}&path=${encodeQuery(path)}"
+            val (code, body) = executeRequest(
+                method = "GET",
+                baseUrl = controllerUrl,
+                path = reqPath,
+                token = token,
+                readTimeoutMs = PROXY_READ_TIMEOUT_MS
+            )
+            requireSuccess(code, body)
+            val arr = JSONObject(body).optJSONArray("entries")
+            if (arr != null) P2pJsonParser.parseFileList(arr.toString()) else emptyList()
+        }
+    }
+
+    suspend fun proxyFsDownloadToFile(
+        controllerUrl: String,
+        token: String,
+        deviceId: String,
+        remotePath: String,
+        destFile: File,
+        onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> }
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanBase = controllerUrl.trim().trimEnd('/')
+            val reqPath = "/api/v1/proxy-fs/download?device=${encodeQuery(deviceId)}&path=${encodeQuery(remotePath)}"
+            val conn = (URL("$cleanBase$reqPath").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = PROXY_READ_TIMEOUT_MS
+                useCaches = false
+                setRequestProperty("Authorization", "Bearer ${token.trim()}")
+            }
+            try {
+                val statusCode = conn.responseCode
+                if (statusCode !in 200..299) {
+                    val errBody = conn.errorStream?.let { input ->
+                        BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
+                    }.orEmpty()
+                    requireSuccess(statusCode, errBody)
+                }
+                val totalBytes = conn.contentLengthLong.let { if (it > 0L) it else 0L }
+                destFile.parentFile?.mkdirs()
+                val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                var bytesDone = 0L
+                val startNs = System.nanoTime()
+                var lastReportNs = startNs
+
+                conn.inputStream.use { input ->
+                    FileOutputStream(destFile).use { output ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            output.write(buffer, 0, read)
+                            bytesDone += read
+                            val nowNs = System.nanoTime()
+                            if ((nowNs - lastReportNs) / 1_000_000L >= PROGRESS_INTERVAL_MS) {
+                                val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                                onProgress(bytesDone, totalBytes, bytesDone / elapsedSec)
+                                lastReportNs = nowNs
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                onProgress(bytesDone, totalBytes.coerceAtLeast(bytesDone), bytesDone / finalElapsedSec)
+                bytesDone
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    suspend fun proxyFsUploadFile(
+        controllerUrl: String,
+        token: String,
+        deviceId: String,
+        remotePath: String,
+        inputStream: InputStream,
+        totalBytes: Long,
+        onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> }
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanBase = controllerUrl.trim().trimEnd('/')
+            val reqPath = "/api/v1/proxy-fs/upload?device=${encodeQuery(deviceId)}&path=${encodeQuery(remotePath)}"
+            val conn = (URL("$cleanBase$reqPath").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = PROXY_READ_TIMEOUT_MS
+                useCaches = false
+                doOutput = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "application/octet-stream")
+                setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                if (totalBytes >= 0L) {
+                    setFixedLengthStreamingMode(totalBytes)
+                } else {
+                    setChunkedStreamingMode(STREAM_BUFFER_SIZE)
+                }
+            }
+            try {
+                val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                var bytesDone = 0L
+                val expectedTotal = totalBytes.coerceAtLeast(0L)
+                val startNs = System.nanoTime()
+                var lastReportNs = startNs
+
+                conn.outputStream.use { output ->
+                    while (true) {
+                        val read = inputStream.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        output.write(buffer, 0, read)
+                        bytesDone += read
+                        val nowNs = System.nanoTime()
+                        if ((nowNs - lastReportNs) / 1_000_000L >= PROGRESS_INTERVAL_MS) {
+                            val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                            onProgress(bytesDone, expectedTotal, bytesDone / elapsedSec)
+                            lastReportNs = nowNs
+                        }
+                    }
+                    output.flush()
+                }
+                val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                onProgress(bytesDone, expectedTotal.coerceAtLeast(bytesDone), bytesDone / finalElapsedSec)
+
+                val statusCode = conn.responseCode
+                val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.let { input ->
+                    BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
+                }.orEmpty()
+                requireSuccess(statusCode, body)
+                JSONObject(body).optString("sha256", "")
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    suspend fun proxyFsMkdir(
+        controllerUrl: String,
+        token: String,
+        deviceId: String,
+        path: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject()
+                .put("device", deviceId)
+                .put("path", path)
+                .toString()
+            val (code, body) = executeRequest(
+                method = "POST",
+                baseUrl = controllerUrl,
+                path = "/api/v1/proxy-fs/mkdir",
+                token = token,
+                jsonBody = payload,
+                readTimeoutMs = PROXY_READ_TIMEOUT_MS
+            )
+            requireSuccess(code, body)
+        }
+    }
+
+    suspend fun proxyFsDelete(
+        controllerUrl: String,
+        token: String,
+        deviceId: String,
+        path: String,
+        recursive: Boolean = false
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject()
+                .put("device", deviceId)
+                .put("path", path)
+                .put("recursive", recursive)
+                .toString()
+            val (code, body) = executeRequest(
+                method = "POST",
+                baseUrl = controllerUrl,
+                path = "/api/v1/proxy-fs/delete",
+                token = token,
+                jsonBody = payload,
+                readTimeoutMs = PROXY_READ_TIMEOUT_MS
+            )
+            requireSuccess(code, body)
+        }
+    }
+
+    private fun encodeQuery(value: String): String {
+        return URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+    }
+
     private fun requireSuccess(code: Int, body: String) {
         if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
             error("Token 无效或已过期 (HTTP 401)")
@@ -122,13 +415,14 @@ object ControllerClient {
         baseUrl: String,
         path: String,
         token: String,
-        jsonBody: String? = null
+        jsonBody: String? = null,
+        readTimeoutMs: Int = READ_TIMEOUT_MS
     ): Pair<Int, String> {
         val cleanBase = baseUrl.trim().trimEnd('/')
         val conn = (URL("$cleanBase$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = CONNECT_TIMEOUT_MS
-            readTimeout = READ_TIMEOUT_MS
+            readTimeout = readTimeoutMs
             useCaches = false
             setRequestProperty("Accept", "application/json")
             setRequestProperty("Authorization", "Bearer ${token.trim()}")

@@ -7,15 +7,19 @@
 //! status JSON.
 
 use std::ffi::{CStr, CString};
+use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::raw::c_char;
 use std::path::Path;
+use std::pin::Pin;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use p2p_proto::{FileEntry, PowerActionKind, CONTROL_RPC_RULE_IDX};
-use p2p_rpc::RpcClient;
+use p2p_agent::ws_client::{run_controller_client, ControllerHandle};
+use p2p_agent::{AgentConfig, SessionManager};
+use p2p_proto::{DeviceOs, FileEntry, PowerActionKind, CONTROL_RPC_RULE_IDX};
+use p2p_rpc::{RpcClient, RpcError};
 use p2p_tun::{TunConfig, DEFAULT_TUN_MTU, DEFAULT_TUN_NAME};
 use p2p_tunnel::{
     decode_psk_base64, parse_forward_spec, run_guest_forwarder, ForwardRule, TunnelConfig,
@@ -51,6 +55,8 @@ pub enum P2pErrorCode {
 #[derive(Debug, Clone, Deserialize)]
 pub struct FfiConfig {
     /// Base64-encoded 32-byte pre-shared key (redacted from status and logs).
+    /// May be omitted or empty in controller-managed mode (derived from `master_token`).
+    #[serde(default)]
     pub psk_b64: String,
     /// Optional direct remote peer socket address (IPv4 or IPv6, e.g. `127.0.0.1:40000` or `[::1]:40000`).
     #[serde(default)]
@@ -119,6 +125,8 @@ pub struct P2pStatusSnapshot {
     pub enable_tun: bool,
     pub tun_attached: bool,
     pub tun_mtu: Option<u16>,
+    pub controller_connected: bool,
+    pub connected_peers: Vec<String>,
     pub rpc_connected: bool,
     pub forwards_count: usize,
     pub udp_fec_k: u8,
@@ -140,6 +148,9 @@ struct HandleInner {
     session: Option<Arc<TunnelSession>>,
     rpc_client: Option<Arc<AsyncMutex<RpcClient>>>,
     forward_shutdown: Option<watch::Sender<bool>>,
+    agent_manager: Option<Arc<SessionManager>>,
+    agent_controller: Option<ControllerHandle>,
+    agent_ws_task: Option<tokio::task::JoinHandle<()>>,
     local_addr: Option<String>,
     tun_config: Option<TunConfig>,
     attached_tun: Option<(i32, u16)>,
@@ -150,7 +161,7 @@ struct HandleInner {
 pub struct P2pHandle {
     runtime: tokio::runtime::Runtime,
     config: FfiConfig,
-    psk: [u8; 32],
+    psk: Option<[u8; 32]>,
     parsed_forwards: Vec<ForwardRule>,
     is_initiator: bool,
     inner: Mutex<HandleInner>,
@@ -191,8 +202,34 @@ impl P2pHandle {
         let config: FfiConfig = serde_json::from_str(config_json)
             .map_err(|e| (P2pErrorCode::InvalidConfig, format!("invalid JSON: {e}")))?;
 
-        let psk = decode_psk_base64(&config.psk_b64)
-            .map_err(|e| (P2pErrorCode::InvalidConfig, format!("invalid psk_b64: {e}")))?;
+        let has_peer_addr = config
+            .peer_addr
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_controller = config
+            .signaling_url
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && config
+                .master_token
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+
+        let trimmed_psk = config.psk_b64.trim();
+        let psk = if !trimmed_psk.is_empty() {
+            Some(
+                decode_psk_base64(trimmed_psk)
+                    .map_err(|e| (P2pErrorCode::InvalidConfig, format!("invalid psk_b64: {e}")))?,
+            )
+        } else if has_peer_addr || !has_controller {
+            return Err((
+                P2pErrorCode::InvalidConfig,
+                "psk_b64 is required unless signaling_url and master_token are both set"
+                    .to_string(),
+            ));
+        } else {
+            None
+        };
 
         let is_initiator = match config.role.as_deref().unwrap_or("initiator") {
             "initiator" | "guest" | "client" => true,
@@ -272,6 +309,9 @@ impl P2pHandle {
                 session: None,
                 rpc_client: None,
                 forward_shutdown: None,
+                agent_manager: None,
+                agent_controller: None,
+                agent_ws_task: None,
                 local_addr: None,
                 tun_config,
                 attached_tun: None,
@@ -280,9 +320,9 @@ impl P2pHandle {
         })
     }
 
-    fn tunnel_config(&self) -> TunnelConfig {
+    fn tunnel_config(&self, psk: [u8; 32]) -> TunnelConfig {
         TunnelConfig {
-            psk: self.psk,
+            psk,
             handshake_timeout: Duration::from_millis(
                 self.config.handshake_timeout_ms.unwrap_or(10_000).max(500),
             ),
@@ -318,16 +358,104 @@ impl P2pHandle {
             .filter(|s| !s.is_empty());
 
         let Some(peer_str) = peer_addr_str else {
-            // Signaling-only or config-validated handle without an immediate direct peer.
+            let signaling_url = self
+                .config
+                .signaling_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let master_token = self
+                .config
+                .master_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            // Case 2: Controller-managed mode (zero-config WS signaling + dual-stack IPv6→IPv4).
+            if let (Some(url), Some(token)) = (signaling_url, master_token) {
+                let device_id = self
+                    .config
+                    .device_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("ffi-{}", p2p_agent::config::generate_device_id()));
+                let device_name = self
+                    .config
+                    .device_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "Android".to_string());
+                let psk_base64 = {
+                    let trimmed = self.config.psk_b64.trim();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    }
+                };
+                let os_override = if cfg!(target_os = "android") {
+                    Some(DeviceOs::Android)
+                } else {
+                    None
+                };
+
+                let agent_cfg = AgentConfig {
+                    controller_url: url.to_string(),
+                    master_token: token.to_string(),
+                    device_id,
+                    device_name,
+                    role: "guest".to_string(),
+                    os_override,
+                    fs_enabled: false,
+                    power_enabled: false,
+                    tun_enabled: self.config.enable_tun,
+                    psk_base64,
+                    disable_ipv6_discovery: false,
+                    ..AgentConfig::default()
+                };
+
+                let manager = match SessionManager::new(agent_cfg) {
+                    Ok(m) => Arc::new(m),
+                    Err(e) => {
+                        self.set_error(format!("agent init failed: {e}"));
+                        return P2pErrorCode::InvalidConfig;
+                    }
+                };
+
+                let (ctrl, ws_task) = self
+                    .runtime
+                    .block_on(async { run_controller_client(Arc::clone(&manager)) });
+
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.started = true;
+                    inner.state = "connecting".to_string();
+                    inner.agent_manager = Some(manager);
+                    inner.agent_controller = Some(ctrl);
+                    inner.agent_ws_task = Some(ws_task);
+                    inner.last_error = None;
+                }
+                return P2pErrorCode::Ok;
+            }
+
+            // Case 3: Signaling-only or config-validated handle without an immediate direct peer.
             if let Ok(mut inner) = self.inner.lock() {
                 inner.started = true;
-                inner.state = if self.config.signaling_url.is_some() {
+                inner.state = if signaling_url.is_some() {
                     "awaiting_signaling".to_string()
                 } else {
                     "ready".to_string()
                 };
             }
             return P2pErrorCode::Ok;
+        };
+
+        let Some(psk) = self.psk else {
+            self.set_error("psk_b64 is required for direct peer mode".to_string());
+            return P2pErrorCode::InvalidConfig;
         };
 
         let peer_addr: SocketAddr = match peer_str.parse() {
@@ -358,7 +486,7 @@ impl P2pHandle {
             },
         };
 
-        let tunnel_cfg = self.tunnel_config();
+        let tunnel_cfg = self.tunnel_config(psk);
         let is_initiator = self.is_initiator;
         let forwards = self.parsed_forwards.clone();
 
@@ -426,7 +554,7 @@ impl P2pHandle {
     }
 
     fn stop(&self) -> P2pErrorCode {
-        let (session, rpc_client, shutdown_tx) = {
+        let (session, rpc_client, shutdown_tx, agent_manager, agent_controller, agent_ws_task) = {
             let mut inner = match self.inner.lock() {
                 Ok(g) => g,
                 Err(_) => return P2pErrorCode::RuntimeError,
@@ -437,14 +565,32 @@ impl P2pHandle {
                 inner.session.take(),
                 inner.rpc_client.take(),
                 inner.forward_shutdown.take(),
+                inner.agent_manager.take(),
+                inner.agent_controller.take(),
+                inner.agent_ws_task.take(),
             )
         };
 
         if let Some(tx) = shutdown_tx {
             let _ = tx.send(true);
         }
+        if let Some(ctrl) = agent_controller {
+            ctrl.shutdown();
+        }
 
         self.runtime.block_on(async move {
+            if let Some(mut ws_task) = agent_ws_task {
+                if tokio::time::timeout(Duration::from_secs(2), &mut ws_task)
+                    .await
+                    .is_err()
+                {
+                    ws_task.abort();
+                    let _ = ws_task.await;
+                }
+            }
+            if let Some(manager) = agent_manager {
+                manager.shutdown().await;
+            }
             if let Some(rpc) = rpc_client {
                 let mut client = rpc.lock().await;
                 client.close().await;
@@ -458,32 +604,90 @@ impl P2pHandle {
     }
 
     fn status_snapshot(&self) -> P2pStatusSnapshot {
-        let (state, local_addr, tun_attached, tun_mtu, rpc_connected, last_error, session_opt) =
-            match self.inner.lock() {
-                Ok(inner) => (
-                    inner.state.clone(),
-                    inner.local_addr.clone(),
-                    inner.attached_tun.is_some(),
-                    inner
-                        .attached_tun
-                        .map(|(_, mtu)| mtu)
-                        .or_else(|| inner.tun_config.as_ref().map(|c| c.mtu)),
-                    inner.rpc_client.is_some(),
-                    inner.last_error.clone(),
-                    inner.session.clone(),
-                ),
-                Err(_) => (
-                    "error".to_string(),
-                    None,
-                    false,
-                    None,
-                    false,
-                    Some("handle mutex poisoned".to_string()),
-                    None,
-                ),
-            };
+        let (
+            state,
+            local_addr,
+            tun_attached,
+            tun_mtu,
+            rpc_connected,
+            last_error,
+            session_opt,
+            agent_opt,
+        ) = match self.inner.lock() {
+            Ok(inner) => (
+                inner.state.clone(),
+                inner.local_addr.clone(),
+                inner.attached_tun.is_some(),
+                inner
+                    .attached_tun
+                    .map(|(_, mtu)| mtu)
+                    .or_else(|| inner.tun_config.as_ref().map(|c| c.mtu)),
+                inner.rpc_client.is_some(),
+                inner.last_error.clone(),
+                inner.session.clone(),
+                inner
+                    .agent_manager
+                    .clone()
+                    .map(|mgr| (mgr, inner.agent_controller.clone())),
+            ),
+            Err(_) => (
+                "error".to_string(),
+                None,
+                false,
+                None,
+                false,
+                Some("handle mutex poisoned".to_string()),
+                None,
+                None,
+            ),
+        };
 
-        let tunnel_stats = session_opt.map(|sess| self.runtime.block_on(sess.stats()));
+        let (state, controller_connected, connected_peers, rpc_connected, tunnel_stats) =
+            if let Some((manager, controller_opt)) = agent_opt {
+                let controller_connected =
+                    controller_opt.as_ref().is_some_and(|c| c.is_connected());
+                let preferred_peer = self
+                    .config
+                    .peer_device_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let (connected_peers, stats) = self.runtime.block_on(async move {
+                    let connected_peers = manager.connected_peers().await;
+                    let _links = manager.link_statuses().await;
+                    let target_peer = preferred_peer
+                        .as_deref()
+                        .filter(|p| connected_peers.iter().any(|c| c == *p))
+                        .or_else(|| connected_peers.first().map(String::as_str));
+                    let stats = match target_peer {
+                        Some(peer) => match manager.get_peer(peer).await {
+                            Some(entry) => Some(entry.session.stats().await),
+                            None => None,
+                        },
+                        None => None,
+                    };
+                    (connected_peers, stats)
+                });
+                let state = if !connected_peers.is_empty() {
+                    "connected".to_string()
+                } else if controller_connected {
+                    "awaiting_peer".to_string()
+                } else {
+                    "connecting".to_string()
+                };
+                let rpc_connected = !connected_peers.is_empty();
+                (
+                    state,
+                    controller_connected,
+                    connected_peers,
+                    rpc_connected,
+                    stats,
+                )
+            } else {
+                let tunnel_stats = session_opt.map(|sess| self.runtime.block_on(sess.stats()));
+                (state, false, Vec::new(), rpc_connected, tunnel_stats)
+            };
 
         P2pStatusSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -502,7 +706,7 @@ impl P2pHandle {
                 .signaling_url
                 .as_deref()
                 .is_some_and(|s| !s.trim().is_empty()),
-            has_psk: true,
+            has_psk: self.psk.is_some(),
             has_master_token: self
                 .config
                 .master_token
@@ -512,6 +716,8 @@ impl P2pHandle {
             enable_tun: self.config.enable_tun,
             tun_attached,
             tun_mtu,
+            controller_connected,
+            connected_peers,
             rpc_connected,
             forwards_count: self.parsed_forwards.len(),
             udp_fec_k: self.config.udp_fec_k,
@@ -567,6 +773,64 @@ impl P2pHandle {
             inner.rpc_client = Some(Arc::clone(&client));
         }
         Ok(client)
+    }
+
+    fn with_rpc_client<T, F>(&self, op_name: &str, f: F) -> Result<T, P2pErrorCode>
+    where
+        F: for<'a> FnOnce(
+            &'a mut RpcClient,
+        ) -> Pin<Box<dyn Future<Output = Result<T, RpcError>> + 'a>>,
+    {
+        let agent_manager = {
+            let inner = self.inner.lock().map_err(|_| P2pErrorCode::RuntimeError)?;
+            if !inner.started {
+                return Err(P2pErrorCode::NotStarted);
+            }
+            inner.agent_manager.clone()
+        };
+
+        if let Some(manager) = agent_manager {
+            let preferred_peer = self
+                .config
+                .peer_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
+            let res = self.runtime.block_on(async move {
+                let connected = manager.connected_peers().await;
+                let target_peer = preferred_peer
+                    .as_deref()
+                    .filter(|p| connected.iter().any(|c| c == *p))
+                    .or_else(|| connected.first().map(String::as_str))
+                    .map(str::to_string)
+                    .ok_or_else(|| "no connected peer available".to_string())?;
+                let mut rpc = manager
+                    .open_rpc_client(&target_peer)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let out = f(&mut rpc).await.map_err(|e| e.to_string());
+                rpc.close().await;
+                out
+            });
+
+            return res.map_err(|msg| {
+                self.set_error(format!("{op_name} failed: {msg}"));
+                P2pErrorCode::RpcError
+            });
+        }
+
+        let client = self.ensure_rpc_client()?;
+        let res = self.runtime.block_on(async move {
+            let mut guard = client.lock().await;
+            f(&mut guard).await
+        });
+
+        res.map_err(|e| {
+            self.set_error(format!("{op_name} failed: {e}"));
+            P2pErrorCode::RpcError
+        })
     }
 
     fn set_error(&self, msg: String) {
@@ -734,31 +998,27 @@ pub unsafe extern "C" fn p2p_fs_list(
     };
 
     let h = &*handle;
-    let client = match h.ensure_rpc_client() {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-
-    let res = h.runtime.block_on(async move {
-        let mut guard = client.lock().await;
-        if path.trim().is_empty() {
-            let roots = guard.list_roots().await?;
-            Ok::<Vec<FileEntry>, p2p_rpc::RpcError>(
-                roots
-                    .into_iter()
-                    .map(|r| FileEntry {
-                        name: r.clone(),
-                        path: r,
-                        is_dir: true,
-                        size: 0,
-                        modified_unix: 0,
-                        readonly: true,
-                    })
-                    .collect(),
-            )
-        } else {
-            guard.list_dir(&path).await
-        }
+    let res = h.with_rpc_client("fs_list", move |guard| {
+        Box::pin(async move {
+            if path.trim().is_empty() {
+                let roots = guard.list_roots().await?;
+                Ok::<Vec<FileEntry>, RpcError>(
+                    roots
+                        .into_iter()
+                        .map(|r| FileEntry {
+                            name: r.clone(),
+                            path: r,
+                            is_dir: true,
+                            size: 0,
+                            modified_unix: 0,
+                            readonly: true,
+                        })
+                        .collect(),
+                )
+            } else {
+                guard.list_dir(&path).await
+            }
+        })
     });
 
     match res {
@@ -768,10 +1028,7 @@ pub unsafe extern "C" fn p2p_fs_list(
                 .unwrap_or(P2pErrorCode::Ok),
             Err(_) => P2pErrorCode::RuntimeError,
         },
-        Err(e) => {
-            h.set_error(format!("fs_list failed: {e}"));
-            P2pErrorCode::RpcError
-        }
+        Err(code) => code,
     }
 }
 
@@ -802,18 +1059,14 @@ pub unsafe extern "C" fn p2p_fs_upload(
     };
 
     let h = &*handle;
-    let client = match h.ensure_rpc_client() {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-
     let local_for_ack = local_path.clone();
     let remote_for_ack = remote_path.clone();
-    let res = h.runtime.block_on(async move {
-        let mut guard = client.lock().await;
-        guard
-            .upload_file(Path::new(&local_path), &remote_path, None)
-            .await
+    let res = h.with_rpc_client("fs_upload", move |guard| {
+        Box::pin(async move {
+            guard
+                .upload_file(Path::new(&local_path), &remote_path, None)
+                .await
+        })
     });
 
     match res {
@@ -831,10 +1084,7 @@ pub unsafe extern "C" fn p2p_fs_upload(
                 Err(_) => P2pErrorCode::RuntimeError,
             }
         }
-        Err(e) => {
-            h.set_error(format!("fs_upload failed: {e}"));
-            P2pErrorCode::RpcError
-        }
+        Err(code) => code,
     }
 }
 
@@ -865,18 +1115,14 @@ pub unsafe extern "C" fn p2p_fs_download(
     };
 
     let h = &*handle;
-    let client = match h.ensure_rpc_client() {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-
     let remote_for_ack = remote_path.clone();
     let local_for_ack = local_path.clone();
-    let res = h.runtime.block_on(async move {
-        let mut guard = client.lock().await;
-        guard
-            .download_file(&remote_path, Path::new(&local_path), None)
-            .await
+    let res = h.with_rpc_client("fs_download", move |guard| {
+        Box::pin(async move {
+            guard
+                .download_file(&remote_path, Path::new(&local_path), None)
+                .await
+        })
     });
 
     match res {
@@ -894,10 +1140,7 @@ pub unsafe extern "C" fn p2p_fs_download(
                 Err(_) => P2pErrorCode::RuntimeError,
             }
         }
-        Err(e) => {
-            h.set_error(format!("fs_download failed: {e}"));
-            P2pErrorCode::RpcError
-        }
+        Err(code) => code,
     }
 }
 
@@ -916,19 +1159,11 @@ pub unsafe extern "C" fn p2p_fs_mkdir(handle: *mut P2pHandle, path: *const c_cha
         Err(code) => return code,
     };
     let h = &*handle;
-    let client = match h.ensure_rpc_client() {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-    match h.runtime.block_on(async move {
-        let mut guard = client.lock().await;
-        guard.mkdir(&path).await
+    match h.with_rpc_client("fs_mkdir", move |guard| {
+        Box::pin(async move { guard.mkdir(&path).await })
     }) {
         Ok(()) => P2pErrorCode::Ok,
-        Err(e) => {
-            h.set_error(format!("fs_mkdir failed: {e}"));
-            P2pErrorCode::RpcError
-        }
+        Err(code) => code,
     }
 }
 
@@ -955,19 +1190,11 @@ pub unsafe extern "C" fn p2p_fs_rename(
         Err(code) => return code,
     };
     let h = &*handle;
-    let client = match h.ensure_rpc_client() {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-    match h.runtime.block_on(async move {
-        let mut guard = client.lock().await;
-        guard.rename(&from, &to).await
+    match h.with_rpc_client("fs_rename", move |guard| {
+        Box::pin(async move { guard.rename(&from, &to).await })
     }) {
         Ok(()) => P2pErrorCode::Ok,
-        Err(e) => {
-            h.set_error(format!("fs_rename failed: {e}"));
-            P2pErrorCode::RpcError
-        }
+        Err(code) => code,
     }
 }
 
@@ -990,19 +1217,11 @@ pub unsafe extern "C" fn p2p_fs_delete(
         Err(code) => return code,
     };
     let h = &*handle;
-    let client = match h.ensure_rpc_client() {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-    match h.runtime.block_on(async move {
-        let mut guard = client.lock().await;
-        guard.delete(&path, recursive).await
+    match h.with_rpc_client("fs_delete", move |guard| {
+        Box::pin(async move { guard.delete(&path, recursive).await })
     }) {
         Ok(()) => P2pErrorCode::Ok,
-        Err(e) => {
-            h.set_error(format!("fs_delete failed: {e}"));
-            P2pErrorCode::RpcError
-        }
+        Err(code) => code,
     }
 }
 
@@ -1041,14 +1260,8 @@ pub unsafe extern "C" fn p2p_power_action(
     };
 
     let h = &*handle;
-    let client = match h.ensure_rpc_client() {
-        Ok(c) => c,
-        Err(code) => return code,
-    };
-
-    let res = h.runtime.block_on(async move {
-        let mut guard = client.lock().await;
-        guard.power_action(kind, delay_secs, &confirm_token).await
+    let res = h.with_rpc_client("power_action", move |guard| {
+        Box::pin(async move { guard.power_action(kind, delay_secs, &confirm_token).await })
     });
 
     match res {
@@ -1058,10 +1271,7 @@ pub unsafe extern "C" fn p2p_power_action(
                 .unwrap_or(P2pErrorCode::Ok),
             Err(_) => P2pErrorCode::RuntimeError,
         },
-        Err(e) => {
-            h.set_error(format!("power_action failed: {e}"));
-            P2pErrorCode::RpcError
-        }
+        Err(code) => code,
     }
 }
 

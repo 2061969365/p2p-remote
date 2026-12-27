@@ -6,8 +6,8 @@ use std::time::Duration;
 use p2p_agent::{run_controller_client, AgentConfig, SessionManager};
 use p2p_controller::ControllerHandle;
 use p2p_proto::{
-    DeviceInfo, LinkStatus, MappingProto, MemberConfig, NetworkConfig, NetworkMode,
-    PortMappingRule, PowerActionKind,
+    AgentToController, DeviceInfo, LinkPathKind, LinkStatus, MappingProto, MemberConfig,
+    NetworkConfig, NetworkMode, PortMappingRule, PowerActionKind,
 };
 use p2p_rpc::format_power_command;
 use rand::RngCore;
@@ -47,6 +47,8 @@ fn make_config(
         power_enabled: true,
         tun_enabled: false,
         psk_base64: None,
+        disable_ipv6_discovery: false,
+        os_override: None,
         heartbeat_interval_secs: 5,
         link_report_interval_secs: 1,
     }
@@ -1489,4 +1491,124 @@ async fn controller_opt_in_file_proxy_range_upload_download_and_power_block() {
     agent.shutdown().await;
     controller.shutdown().await;
     let _ = std::fs::remove_dir_all(&agent_root);
+}
+
+#[tokio::test]
+async fn dual_stack_offer_falls_back_to_ipv4_for_ipv4_only_peer() {
+    let controller = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+    let ctrl_url = controller.url();
+    let token = controller.master_token.clone();
+
+    let agent_b_root = make_temp_dir("dual-stack-b-root");
+    let agent_a = Arc::new(
+        SessionManager::new(make_config(&ctrl_url, &token, "agent-a", Vec::new(), true))
+            .expect("agent-a"),
+    );
+
+    let mut cfg_b = make_config(
+        &ctrl_url,
+        &token,
+        "agent-b",
+        vec![agent_b_root.clone()],
+        true,
+    );
+    cfg_b.disable_ipv6_discovery = true;
+    let agent_b = Arc::new(SessionManager::new(cfg_b).expect("agent-b"));
+
+    let (a_ctrl, _a_ws) = run_controller_client(Arc::clone(&agent_a));
+    let (b_ctrl, _b_ws) = run_controller_client(Arc::clone(&agent_b));
+
+    let http = reqwest::Client::new();
+    let mut both_registered = false;
+    for _ in 0..50 {
+        if a_ctrl.is_connected() && b_ctrl.is_connected() {
+            if let Ok(resp) = http
+                .get(format!("{ctrl_url}/api/v1/devices"))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+            {
+                if let Ok(devices) = resp.json::<Vec<DeviceInfo>>().await {
+                    let online_a = devices.iter().any(|d| d.device_id == "agent-a" && d.online);
+                    let online_b = devices.iter().any(|d| d.device_id == "agent-b" && d.online);
+                    if online_a && online_b {
+                        both_registered = true;
+                        break;
+                    }
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        both_registered,
+        "expected both agent-a and agent-b to register online on controller"
+    );
+
+    // Prepare dual-stack initiator offer carrying a fake non-loopback IPv6 candidate
+    // alongside a real loopback IPv4 socket stored in PendingOffer { v6: None, v4: Some(...) }.
+    let v4_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("bind v4"));
+    let v4_addr = v4_sock.local_addr().expect("v4 local addr");
+    let session_id = "dual-stack-fallback-01".to_string();
+
+    agent_a
+        .insert_pending_offer_for_test(session_id.clone(), None, Some(Arc::clone(&v4_sock)))
+        .await;
+
+    let sent = agent_a
+        .send_signaling_for_test(AgentToController::PunchOffer {
+            to_device_id: "agent-b".to_string(),
+            session_id,
+            psk_hint: agent_a.config().psk_hint(),
+            candidates: vec![v4_addr.to_string()],
+            ipv6_candidates: vec!["[2001:db8::1]:40000".to_string()],
+            nat_type: "cone".to_string(),
+            port_step: 1,
+        })
+        .await;
+    assert!(sent, "expected agent-a PunchOffer to be sent");
+
+    // Wait for IPv4-only answer and encrypted DirectIpv4 tunnel establishment on both peers.
+    let mut established = None;
+    for _ in 0..100 {
+        if let (Some(a_entry), Some(b_entry)) = (
+            agent_a.get_peer("agent-b").await,
+            agent_b.get_peer("agent-a").await,
+        ) {
+            established = Some((a_entry, b_entry));
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (a_entry, b_entry) =
+        established.expect("expected dual-stack offer to establish IPv4 tunnel");
+
+    assert_eq!(a_entry.path_kind, LinkPathKind::DirectIpv4);
+    assert_eq!(b_entry.path_kind, LinkPathKind::DirectIpv4);
+    assert_eq!(
+        b_entry.peer_endpoint,
+        v4_addr.to_string(),
+        "expected agent-a to reuse its stored IPv4 PendingOffer socket port"
+    );
+    assert!(
+        Arc::strong_count(&v4_sock) >= 2,
+        "expected agent-a transport to retain the exact stored IPv4 PendingOffer Arc<UdpSocket>"
+    );
+
+    let mut rpc = agent_a
+        .open_rpc_client("agent-b")
+        .await
+        .expect("open rpc over fallback DirectIpv4 tunnel");
+    let roots = rpc.list_roots().await.expect("list_roots over DirectIpv4");
+    assert!(!roots.is_empty());
+    rpc.close().await;
+
+    a_ctrl.shutdown();
+    b_ctrl.shutdown();
+    agent_a.shutdown().await;
+    agent_b.shutdown().await;
+    controller.shutdown().await;
+    let _ = std::fs::remove_dir_all(&agent_b_root);
 }

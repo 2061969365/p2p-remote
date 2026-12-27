@@ -33,6 +33,14 @@ pub struct AgentConfig {
     /// same-owner self-hosted nodes form a zero-config encrypted mesh.
     /// Never log this value.
     pub psk_base64: Option<String>,
+    /// Disable global IPv6 candidate discovery and IPv6 offer/answer selection.
+    /// Useful for deterministic IPv4-fallback testing and IPv4-only environments.
+    #[serde(default)]
+    pub disable_ipv6_discovery: bool,
+    /// Optional OS label override reported in `DeviceInfo::os` (e.g. `DeviceOs::Android`
+    /// when embedded via `p2p-ffi` where compile-time `cfg!(target_os)` may differ).
+    #[serde(default)]
+    pub os_override: Option<DeviceOs>,
     pub heartbeat_interval_secs: u64,
     pub link_report_interval_secs: u64,
 }
@@ -53,6 +61,8 @@ impl Default for AgentConfig {
             power_enabled: true,
             tun_enabled: false,
             psk_base64: None,
+            disable_ipv6_discovery: false,
+            os_override: None,
             heartbeat_interval_secs: 15,
             link_report_interval_secs: 2,
         }
@@ -157,7 +167,7 @@ impl AgentConfig {
         DeviceInfo {
             device_id: self.device_id.clone(),
             name: self.device_name.clone(),
-            os: current_device_os(),
+            os: self.os_override.unwrap_or_else(current_device_os),
             arch: std::env::consts::ARCH.to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             online: true,
@@ -226,4 +236,32 @@ pub fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn os_override_and_disable_ipv6_defaults() {
+        let cfg: AgentConfig = toml::from_str("").expect("default from empty toml");
+        assert!(!cfg.disable_ipv6_discovery);
+        assert_eq!(cfg.os_override, None);
+
+        let default_info =
+            cfg.build_device_info_with_nat(Vec::new(), Vec::new(), "cone".to_string(), 1, None);
+        assert_eq!(default_info.os, current_device_os());
+
+        let mut overridden = cfg;
+        overridden.os_override = Some(DeviceOs::Android);
+        overridden.disable_ipv6_discovery = true;
+        let info = overridden.build_device_info_with_nat(
+            Vec::new(),
+            Vec::new(),
+            "cone".to_string(),
+            1,
+            None,
+        );
+        assert_eq!(info.os, DeviceOs::Android);
+    }
 }

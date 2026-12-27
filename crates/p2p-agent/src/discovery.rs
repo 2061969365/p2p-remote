@@ -213,6 +213,18 @@ pub async fn discover_candidates(
     controller_url: &str,
     stun_servers: &[String],
 ) -> DiscoveredCandidates {
+    discover_candidates_with_options(controller_url, stun_servers, false).await
+}
+
+/// Perform candidate discovery with optional IPv6 suppression.
+///
+/// When `disable_ipv6` is `true`, `ipv6_candidates` is left empty while IPv4
+/// STUN/NAT discovery still executes (unless `controller_url` is loopback).
+pub async fn discover_candidates_with_options(
+    controller_url: &str,
+    stun_servers: &[String],
+    disable_ipv6: bool,
+) -> DiscoveredCandidates {
     if is_loopback_controller(controller_url) {
         return DiscoveredCandidates {
             nat_type: "cone".to_string(),
@@ -224,8 +236,10 @@ pub async fn discover_candidates(
     }
 
     let mut ipv6_candidates = Vec::new();
-    if let Some(v6) = discover_global_ipv6() {
-        ipv6_candidates.push(format!("[{v6}]:0"));
+    if !disable_ipv6 {
+        if let Some(v6) = discover_global_ipv6() {
+            ipv6_candidates.push(format!("[{v6}]:0"));
+        }
     }
 
     let (nat_type, port_step, ipv4_candidates) = discover_ipv4_nat(stun_servers).await;
@@ -319,5 +333,16 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(cands.nat_type, "cone");
         assert_eq!(cands.port_step, 1);
+        assert!(cands.ipv6_candidates.is_empty());
+
+        let no_v6 = discover_candidates_with_options("http://127.0.0.1:18080", &[], true).await;
+        assert!(no_v6.ipv6_candidates.is_empty());
+        assert_eq!(no_v6.nat_type, "cone");
+    }
+
+    #[tokio::test]
+    async fn discover_candidates_disable_ipv6_clears_ipv6_list() {
+        let cands = discover_candidates_with_options("https://controller.invalid", &[], true).await;
+        assert!(cands.ipv6_candidates.is_empty());
     }
 }

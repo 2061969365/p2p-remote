@@ -125,8 +125,9 @@ object BindUriParser {
 
     /**
      * Switches the 7 Sunshine preset rules for [sourceDeviceId] to point at [targetHostId],
-     * preserving non-Sunshine rules (and other sources' rules) while strictly enforcing
-     * `allowRelay = false`.
+     * ensures both devices are registered in `members` so controller `reconcile_peers()`
+     * initiates P2P punching immediately, preserves non-Sunshine rules (and other sources'
+     * rules), and strictly enforces `allowRelay = false`.
      */
     fun switchSunshineTarget(
         config: NetworkConfig,
@@ -137,8 +138,28 @@ object BindUriParser {
             isSunshineRule(rule) && rule.sourceDeviceId == sourceDeviceId
         }
         val updatedSunshine = sunshinePresetRules(sourceDeviceId, targetHostId)
+        val updatedMembers = config.members.toMutableList()
+        if (sourceDeviceId.isNotBlank() && updatedMembers.none { it.deviceId == sourceDeviceId }) {
+            updatedMembers.add(
+                MemberConfigItem(
+                    deviceId = sourceDeviceId,
+                    name = sourceDeviceId,
+                    roleHint = "client"
+                )
+            )
+        }
+        if (targetHostId.isNotBlank() && updatedMembers.none { it.deviceId == targetHostId }) {
+            updatedMembers.add(
+                MemberConfigItem(
+                    deviceId = targetHostId,
+                    name = targetHostId,
+                    roleHint = "host"
+                )
+            )
+        }
         return config.copy(
             allowRelay = false,
+            members = updatedMembers,
             portMappings = preserved + updatedSunshine
         )
     }

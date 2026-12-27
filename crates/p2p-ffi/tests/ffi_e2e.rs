@@ -1,16 +1,24 @@
 use std::ffi::{CStr, CString};
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::os::raw::c_char;
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use p2p_agent::ws_client::run_controller_client;
+use p2p_agent::{AgentConfig, SessionManager};
+use p2p_controller::ControllerHandle;
 use p2p_ffi::{
     p2p_attach_tun_fd, p2p_create, p2p_destroy, p2p_fs_delete, p2p_fs_download, p2p_fs_list,
     p2p_fs_mkdir, p2p_fs_rename, p2p_fs_upload, p2p_power_action, p2p_start, p2p_status_json,
     p2p_stop, p2p_string_free, p2p_version, P2pErrorCode, P2pHandle,
 };
-use p2p_proto::{FileEntry, PowerActionKind, PowerResult, CONTROL_RPC_RULE_IDX};
+use p2p_proto::{
+    DeviceInfo, FileEntry, MappingProto, MemberConfig, NetworkConfig, PortMappingRule,
+    PowerActionKind, PowerResult, CONTROL_RPC_RULE_IDX,
+};
 use p2p_rpc::{format_power_command, handle_rpc_stream, FsPolicy, OsPowerExecutor, PowerPolicy};
 use p2p_tunnel::{
     decode_psk_base64, generate_psk_base64, IncomingStreamEvent, TunnelConfig, TunnelSession,
@@ -18,7 +26,8 @@ use p2p_tunnel::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::net::UdpSocket;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, UdpSocket};
 
 fn read_and_free(ptr: *mut c_char) -> String {
     assert!(!ptr.is_null(), "expected non-null C string output");
@@ -320,4 +329,299 @@ fn ffi_loopback_encrypted_tunnel_fs_and_power_rpc() {
 
     let _ = std::fs::remove_dir_all(&remote_root);
     let _ = std::fs::remove_dir_all(&local_root);
+}
+
+#[test]
+fn ffi_controller_managed_mode_auto_connects_and_runs_rpc() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("test runtime");
+
+    let host_root = make_temp_dir("ctrl_host");
+    std::fs::write(host_root.join("hello.txt"), b"controller-backed ffi ok")
+        .expect("write sample file");
+
+    let (
+        controller,
+        ctrl_url,
+        token,
+        echo_addr,
+        echo_task,
+        fwd_listen_addr,
+        host_mgr,
+        host_ctrl,
+        host_ws,
+    ) = rt.block_on(async {
+        let controller = ControllerHandle::spawn_ephemeral(None)
+            .await
+            .expect("spawn controller");
+        let ctrl_url = controller.url();
+        let token = controller.master_token.clone();
+
+        let echo_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind echo server");
+        let echo_addr: SocketAddr = echo_listener.local_addr().expect("echo addr");
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = echo_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stream.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if stream.write_all(&buf[..n]).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let probe = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("pick free forward port");
+        let fwd_listen_addr = probe.local_addr().expect("forward addr").to_string();
+        drop(probe);
+
+        let host_cfg = AgentConfig {
+            controller_url: ctrl_url.clone(),
+            master_token: token.clone(),
+            device_id: "host-pc".to_string(),
+            device_name: "Host PC".to_string(),
+            role: "host".to_string(),
+            local_api_listen: "127.0.0.1:0".to_string(),
+            power_dry_run: true,
+            fs_enabled: true,
+            fs_read_only: false,
+            fs_allowed_roots: vec![host_root.clone()],
+            power_enabled: true,
+            tun_enabled: false,
+            psk_base64: None,
+            disable_ipv6_discovery: false,
+            os_override: None,
+            heartbeat_interval_secs: 5,
+            link_report_interval_secs: 1,
+        };
+        let host_mgr = Arc::new(SessionManager::new(host_cfg).expect("host manager"));
+        let (host_ctrl, host_ws) = run_controller_client(Arc::clone(&host_mgr));
+
+        (
+            controller,
+            ctrl_url,
+            token,
+            echo_addr,
+            echo_task,
+            fwd_listen_addr,
+            host_mgr,
+            host_ctrl,
+            host_ws,
+        )
+    });
+
+    // Controller-managed config: empty psk_b64, NO peer_addr.
+    let cfg = serde_json::json!({
+        "psk_b64": "",
+        "signaling_url": ctrl_url,
+        "master_token": token,
+        "device_id": "ffi-phone",
+        "peer_device_id": "host-pc",
+        "allow_relay": false,
+        "enable_tun": false,
+    });
+    let c_cfg = CString::new(cfg.to_string()).unwrap();
+
+    let mut handle: *mut P2pHandle = ptr::null_mut();
+    assert_eq!(
+        unsafe { p2p_create(c_cfg.as_ptr(), &mut handle) },
+        P2pErrorCode::Ok
+    );
+    assert!(!handle.is_null());
+    assert_eq!(unsafe { p2p_start(handle) }, P2pErrorCode::Ok);
+
+    // Wait until both host-pc and ffi-phone register online, then push network config.
+    let http = reqwest::Client::new();
+    let both_online = rt.block_on(async {
+        for _ in 0..60 {
+            if let Ok(resp) = http
+                .get(format!("{ctrl_url}/api/v1/devices"))
+                .header("Authorization", format!("Bearer {token}"))
+                .send()
+                .await
+            {
+                if let Ok(devices) = resp.json::<Vec<DeviceInfo>>().await {
+                    let has_host = devices.iter().any(|d| d.device_id == "host-pc" && d.online);
+                    let has_phone = devices
+                        .iter()
+                        .any(|d| d.device_id == "ffi-phone" && d.online);
+                    if has_host && has_phone {
+                        return true;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    });
+    assert!(
+        both_online,
+        "both host-pc and ffi-phone must register online"
+    );
+
+    let net_cfg = NetworkConfig {
+        members: vec![
+            MemberConfig {
+                device_id: "ffi-phone".to_string(),
+                name: "FFI Phone".to_string(),
+                virtual_ip: None,
+                shared_routes: Vec::new(),
+                role_hint: Some("guest".to_string()),
+            },
+            MemberConfig {
+                device_id: "host-pc".to_string(),
+                name: "Host PC".to_string(),
+                virtual_ip: None,
+                shared_routes: Vec::new(),
+                role_hint: Some("host".to_string()),
+            },
+        ],
+        port_mappings: vec![PortMappingRule {
+            id: "rule-echo-1".to_string(),
+            name: "TCP Echo".to_string(),
+            preset: None,
+            source_device_id: "ffi-phone".to_string(),
+            target_device_id: "host-pc".to_string(),
+            proto: MappingProto::Tcp,
+            listen_addr: fwd_listen_addr.clone(),
+            target_addr: echo_addr.to_string(),
+            enabled: true,
+        }],
+        ..NetworkConfig::default()
+    };
+
+    rt.block_on(async {
+        let resp = http
+            .put(format!("{ctrl_url}/api/v1/network"))
+            .header("Authorization", format!("Bearer {token}"))
+            .json(&net_cfg)
+            .send()
+            .await
+            .expect("PUT /api/v1/network");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    });
+
+    // Poll p2p_status_json (up to 12s) until state == "connected" and host-pc is present.
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut connected_status: Option<Value> = None;
+    let mut last_status_text = String::new();
+    while Instant::now() < deadline {
+        let mut status_ptr: *mut c_char = ptr::null_mut();
+        assert_eq!(
+            unsafe { p2p_status_json(handle, &mut status_ptr) },
+            P2pErrorCode::Ok
+        );
+        let status_text = read_and_free(status_ptr);
+        assert!(
+            !status_text.contains(&token),
+            "status JSON must never leak master_token"
+        );
+        let status: Value = serde_json::from_str(&status_text).expect("valid status JSON");
+        let peers_has_host = status["connected_peers"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|v| v == "host-pc"));
+        if status["state"] == "connected" && peers_has_host {
+            connected_status = Some(status);
+            break;
+        }
+        last_status_text = status_text;
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let status = connected_status.unwrap_or_else(|| {
+        panic!("timed out waiting for auto-connected peer; last status: {last_status_text}")
+    });
+    assert_eq!(status["controller_connected"], true);
+    assert_eq!(status["rpc_connected"], true);
+    assert_eq!(status["has_master_token"], true);
+    assert_eq!(status["has_psk"], false);
+    assert!(status["tunnel_stats"].is_object());
+
+    // 1. p2p_fs_list over the auto-established encrypted tunnel.
+    let c_host_root = CString::new(host_root.to_string_lossy().as_ref()).unwrap();
+    let mut list_out: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe { p2p_fs_list(handle, c_host_root.as_ptr(), &mut list_out) },
+        P2pErrorCode::Ok
+    );
+    let entries: Vec<FileEntry> = serde_json::from_str(&read_and_free(list_out)).unwrap();
+    assert!(
+        entries.iter().any(|e| e.name == "hello.txt"),
+        "expected hello.txt in directory listing: {entries:?}"
+    );
+
+    // 2. p2p_power_action dry-run over the auto-established encrypted tunnel.
+    let c_action = CString::new("reboot").unwrap();
+    let c_token = CString::new("ok").unwrap();
+    let mut power_out: *mut c_char = ptr::null_mut();
+    assert_eq!(
+        unsafe {
+            p2p_power_action(
+                handle,
+                c_action.as_ptr(),
+                5,
+                c_token.as_ptr(),
+                &mut power_out,
+            )
+        },
+        P2pErrorCode::Ok
+    );
+    let power_res: PowerResult = serde_json::from_str(&read_and_free(power_out)).unwrap();
+    assert!(power_res.accepted);
+    assert!(power_res.dry_run);
+    let expected_cmd = format_power_command(cfg!(windows), PowerActionKind::Reboot, 5).join(" ");
+    assert_eq!(power_res.executed_command, expected_cmd);
+
+    // 3. TCP port forwarding through the pushed rule works end-to-end.
+    let fwd_addr: SocketAddr = fwd_listen_addr.parse().expect("parse forward addr");
+    let payload = b"hello-over-controller-managed-ffi-tunnel";
+    let mut echoed = None;
+    for _ in 0..30 {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&fwd_addr, Duration::from_secs(2)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+            if stream.write_all(payload).is_ok() {
+                let mut buf = vec![0u8; payload.len()];
+                if stream.read_exact(&mut buf).is_ok() {
+                    echoed = Some(buf);
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        echoed.as_deref(),
+        Some(payload.as_slice()),
+        "expected TCP echo payload through forwarded port {fwd_listen_addr}"
+    );
+
+    // 4. Clean shutdown.
+    assert_eq!(unsafe { p2p_stop(handle) }, P2pErrorCode::Ok);
+    unsafe { p2p_destroy(handle) };
+
+    rt.block_on(async {
+        host_ctrl.shutdown();
+        let _ = host_ws.await;
+        host_mgr.shutdown().await;
+        echo_task.abort();
+        controller.shutdown().await;
+    });
+    let _ = std::fs::remove_dir_all(&host_root);
 }

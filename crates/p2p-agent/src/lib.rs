@@ -8,8 +8,8 @@ pub mod ws_client;
 
 pub use config::AgentConfig;
 pub use discovery::{
-    discover_candidates, discover_global_ipv6, discover_ipv4_nat, is_loopback_controller,
-    resolve_socket_public_addr, DiscoveredCandidates,
+    discover_candidates, discover_candidates_with_options, discover_global_ipv6, discover_ipv4_nat,
+    is_loopback_controller, resolve_socket_public_addr, DiscoveredCandidates,
 };
 pub use local_api::{build_local_api_router, LocalApiState};
 pub use session_manager::{AgentError, PeerSessionEntry, SessionManager};

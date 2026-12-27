@@ -83,10 +83,23 @@ data class P2pStatus(
     val tunAttached: Boolean = false,
     val tunMtu: Int? = null,
     val rpcConnected: Boolean = false,
+    val controllerConnected: Boolean = false,
+    val connectedPeers: List<String> = emptyList(),
     val forwardsCount: Int = 0,
     val udpFecK: Int = 0,
     val stats: LinkStats? = null,
     val lastError: String? = null
+)
+
+data class ShortcutEntry(
+    val label: String,
+    val path: String,
+    val kind: String
+)
+
+data class ShortcutsResult(
+    val roots: List<String>,
+    val shortcuts: List<ShortcutEntry>
 )
 
 data class FileEntry(
@@ -230,6 +243,7 @@ data class NetworkConfig(
     val udpFecK: Int = 4,
     val denseLargeStepWindow: Int = 256,
     val allowRelay: Boolean = false,
+    val allowFileProxy: Boolean = false,
     val members: List<MemberConfigItem> = emptyList(),
     val portMappings: List<PortMappingRule> = emptyList(),
     val updatedAtUnix: Long = 0L
@@ -242,6 +256,7 @@ data class NetworkConfig(
         obj.put("udp_fec_k", udpFecK)
         obj.put("dense_large_step_window", denseLargeStepWindow)
         obj.put("allow_relay", allowRelay)
+        obj.put("allow_file_proxy", allowFileProxy)
         val memberArr = JSONArray()
         members.forEach { memberArr.put(it.toJsonObject()) }
         obj.put("members", memberArr)
@@ -309,6 +324,8 @@ object P2pJsonParser {
             tunAttached = obj.optBoolean("tun_attached", false),
             tunMtu = if (obj.isNull("tun_mtu")) null else obj.optInt("tun_mtu"),
             rpcConnected = obj.optBoolean("rpc_connected", false),
+            controllerConnected = obj.optBoolean("controller_connected", false),
+            connectedPeers = parseStringArray(obj.optJSONArray("connected_peers")),
             forwardsCount = obj.optInt("forwards_count", 0),
             udpFecK = obj.optInt("udp_fec_k", 0),
             stats = stats,
@@ -459,6 +476,7 @@ object P2pJsonParser {
             udpFecK = obj.optInt("udp_fec_k", 4),
             denseLargeStepWindow = obj.optInt("dense_large_step_window", 256),
             allowRelay = obj.optBoolean("allow_relay", false),
+            allowFileProxy = obj.optBoolean("allow_file_proxy", false),
             members = members,
             portMappings = mappings,
             updatedAtUnix = obj.optLong("updated_at_unix", 0L)

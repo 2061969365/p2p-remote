@@ -236,7 +236,80 @@ class P2pModelsTest {
         val net = P2pJsonParser.parseNetwork(networkJson)
         assertEquals("port_forward", net.mode)
         assertFalse(net.allowRelay)
+        assertFalse(net.allowFileProxy)
         assertEquals(4, net.udpFecK)
         assertEquals(1, net.members.size)
+    }
+
+    @Test
+    fun allowFileProxyDefaultsFalseAndRoundTripsWhileRelayStaysFalse() {
+        val omittedJson = """
+            {
+              "mode": "port_forward",
+              "allow_relay": false,
+              "members": [],
+              "port_mappings": []
+            }
+        """.trimIndent()
+        val parsedDefault = P2pJsonParser.parseNetwork(omittedJson)
+        assertFalse(parsedDefault.allowFileProxy)
+        assertFalse(parsedDefault.allowRelay)
+
+        val enabledJson = """
+            {
+              "mode": "port_forward",
+              "allow_relay": false,
+              "allow_file_proxy": true,
+              "members": [],
+              "port_mappings": []
+            }
+        """.trimIndent()
+        val parsedEnabled = P2pJsonParser.parseNetwork(enabledJson)
+        assertTrue(parsedEnabled.allowFileProxy)
+        assertFalse(parsedEnabled.allowRelay)
+
+        val serialized = JSONObject(parsedEnabled.toJson())
+        assertTrue(serialized.getBoolean("allow_file_proxy"))
+        assertFalse(serialized.getBoolean("allow_relay"))
+    }
+
+    @Test
+    fun parseStatusExtractsControllerConnectedAndConnectedPeers() {
+        val json = """
+            {
+              "version": "0.1.0",
+              "state": "connected",
+              "controller_connected": true,
+              "connected_peers": ["win-desk-01", "linux-box-02"]
+            }
+        """.trimIndent()
+        val status = P2pJsonParser.parseStatus(json)
+        assertTrue(status.controllerConnected)
+        assertEquals(listOf("win-desk-01", "linux-box-02"), status.connectedPeers)
+
+        val minimal = P2pJsonParser.parseStatus("""{"state":"disconnected"}""")
+        assertFalse(minimal.controllerConnected)
+        assertTrue(minimal.connectedPeers.isEmpty())
+    }
+
+    @Test
+    fun switchSunshineTargetEnsuresSourceAndTargetMembersWithoutDuplicates() {
+        val initial = NetworkConfig(
+            mode = "port_forward",
+            allowRelay = true,
+            allowFileProxy = true,
+            members = listOf(
+                MemberConfigItem(deviceId = "android-1", name = "My Phone", roleHint = "client")
+            ),
+            portMappings = emptyList()
+        )
+        val switched = BindUriParser.switchSunshineTarget(initial, "android-1", "win-host-b")
+        assertFalse(switched.allowRelay)
+        assertTrue(switched.allowFileProxy)
+        assertEquals(2, switched.members.size)
+        assertEquals(1, switched.members.count { it.deviceId == "android-1" })
+        assertEquals("My Phone", switched.members.first { it.deviceId == "android-1" }.name)
+        assertEquals(1, switched.members.count { it.deviceId == "win-host-b" })
+        assertEquals("win-host-b", BindUriParser.activeSunshineTarget(switched, "android-1"))
     }
 }

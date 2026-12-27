@@ -69,9 +69,15 @@ struct ActiveForwarder {
     task: JoinHandle<()>,
 }
 
+struct PendingOffer {
+    created_at: Instant,
+    v6: Option<Arc<UdpSocket>>,
+    v4: Option<Arc<UdpSocket>>,
+}
+
 type GuestUdpClientState = Arc<RwLock<HashMap<u16, (Arc<UdpSocket>, Option<SocketAddr>)>>>;
 type HostUdpSockets = Arc<RwLock<HashMap<u16, (String, Arc<UdpSocket>, JoinHandle<()>)>>>;
-type PendingOffers = Arc<RwLock<HashMap<String, (Instant, Arc<UdpSocket>)>>>;
+type PendingOffers = Arc<RwLock<HashMap<String, PendingOffer>>>;
 type InFlightPeers = Arc<RwLock<HashMap<String, (String, Instant)>>>;
 
 /// Coordinates N concurrent encrypted `TunnelSession`s (Many-to-One and Mesh),
@@ -146,6 +152,31 @@ impl SessionManager {
     /// Attach or detach the controller WebSocket outbound channel.
     pub async fn set_ws_sender(&self, tx: Option<mpsc::Sender<AgentToController>>) {
         *self.ws_out_tx.write().await = tx;
+    }
+
+    #[doc(hidden)]
+    pub async fn insert_pending_offer_for_test(
+        &self,
+        session_id: String,
+        v6: Option<Arc<UdpSocket>>,
+        v4: Option<Arc<UdpSocket>>,
+    ) {
+        self.pending_offers.write().await.insert(
+            session_id,
+            PendingOffer {
+                created_at: Instant::now(),
+                v6,
+                v4,
+            },
+        );
+    }
+
+    #[doc(hidden)]
+    pub async fn send_signaling_for_test(&self, msg: AgentToController) -> bool {
+        let Some(tx) = self.ws_out_tx.read().await.clone() else {
+            return false;
+        };
+        tx.send(msg).await.is_ok()
     }
 
     /// Build a `DeviceInfo` populated with cached (or freshly discovered) IPv6/IPv4/NAT metadata.
@@ -477,56 +508,39 @@ impl SessionManager {
             .filter(|a| a.is_ipv4());
 
         let (socket_arc, target_addr, path_kind, is_loopback) = if is_answer {
-            let stored = self
-                .pending_offers
-                .write()
-                .await
-                .remove(&session_id)
-                .map(|(_, sock)| sock);
-            if let Some(sock) = stored {
-                let sock_is_v6 = sock.local_addr().is_ok_and(|a| a.is_ipv6());
-                let target = if sock_is_v6 { offered_v6 } else { offered_v4 };
-                if let Some(addr) = target {
-                    let kind = if addr.is_ipv6() {
-                        LinkPathKind::DirectIpv6
-                    } else {
-                        LinkPathKind::DirectIpv4
-                    };
+            let pending = self.pending_offers.write().await.remove(&session_id);
+            let matched = pending.and_then(|offer| {
+                if let (Some(addr), Some(sock)) = (offered_v6, offer.v6) {
                     let loopback = addr.ip().is_loopback()
                         || sock.local_addr().is_ok_and(|a| a.ip().is_loopback());
-                    (sock, addr, kind, loopback)
+                    Some((sock, addr, LinkPathKind::DirectIpv6, loopback))
+                } else if let (Some(addr), Some(sock)) = (offered_v4, offer.v4) {
+                    let loopback = addr.ip().is_loopback()
+                        || sock.local_addr().is_ok_and(|a| a.ip().is_loopback());
+                    Some((sock, addr, LinkPathKind::DirectIpv4, loopback))
                 } else {
                     warn!(
                         peer = %from_device_id,
                         session_id = %session_id,
-                        sock_is_v6,
-                        "PunchAnswer did not match offered socket address family; falling back"
+                        has_offered_v6 = offered_v6.is_some(),
+                        has_offered_v4 = offered_v4.is_some(),
+                        "PunchAnswer did not match stored pending offer sockets; falling back"
                     );
-                    let Some((addr, bind, kind)) =
-                        select_target_and_bind(prefer_ipv6, offered_v6, offered_v4)
-                    else {
-                        warn!(
-                            peer = %from_device_id,
-                            session_id = %session_id,
-                            "PeerCandidates contained no parseable endpoints"
-                        );
-                        return;
-                    };
-                    let Ok(fresh) = UdpSocket::bind(bind).await else {
-                        warn!(%bind, "Failed to bind fallback initiator UDP socket");
-                        return;
-                    };
-                    let loopback = addr.ip().is_loopback();
-                    (Arc::new(fresh), addr, kind, loopback)
+                    None
                 }
+            });
+
+            if let Some(selected) = matched {
+                selected
             } else {
+                let can_use_v6 = can_use_ipv6(self.config.disable_ipv6_discovery, offered_v6);
                 let Some((addr, bind, kind)) =
-                    select_target_and_bind(prefer_ipv6, offered_v6, offered_v4)
+                    select_target_and_bind(prefer_ipv6, can_use_v6, offered_v6, offered_v4)
                 else {
                     warn!(
                         peer = %from_device_id,
                         session_id = %session_id,
-                        "PeerCandidates contained no parseable endpoints"
+                        "PeerCandidates contained no usable endpoints"
                     );
                     return;
                 };
@@ -538,13 +552,16 @@ impl SessionManager {
                 (Arc::new(fresh), addr, kind, loopback)
             }
         } else {
+            let responder_can_use_ipv6 =
+                can_use_ipv6(self.config.disable_ipv6_discovery, offered_v6);
             let Some((addr, bind, kind)) =
-                select_target_and_bind(prefer_ipv6, offered_v6, offered_v4)
+                select_target_and_bind(prefer_ipv6, responder_can_use_ipv6, offered_v6, offered_v4)
             else {
                 warn!(
                     peer = %from_device_id,
                     session_id = %session_id,
-                    "PeerCandidates contained no parseable endpoints"
+                    responder_can_use_ipv6,
+                    "PeerCandidates contained no usable endpoints"
                 );
                 return;
             };
@@ -993,12 +1010,12 @@ impl ReconcileCtx {
         }
         {
             let mut pending = self.pending_offers.write().await;
-            pending.retain(|_, (started, _)| started.elapsed() < PENDING_OFFER_TTL);
+            pending.retain(|_, entry| entry.created_at.elapsed() < PENDING_OFFER_TTL);
         }
 
         let loopback = is_loopback_controller(&self.config.controller_url);
         let prefer_ipv6 = net.transport_pref == TransportPreference::Ipv6First;
-        let global_v6 = if !loopback && prefer_ipv6 {
+        let global_v6 = if !loopback && prefer_ipv6 && !self.config.disable_ipv6_discovery {
             discovery::discover_global_ipv6()
         } else {
             None
@@ -1029,7 +1046,8 @@ impl ReconcileCtx {
             }
 
             let offer_res = self.prepare_offer(&peer_id, loopback, global_v6).await;
-            let Some((socket, candidates, ipv6_candidates, nat_type, port_step)) = offer_res else {
+            let Some((pending_offer, candidates, ipv6_candidates, nat_type, port_step)) = offer_res
+            else {
                 release_in_flight_if_matches(&self.in_flight_peers, &peer_id, &session_id).await;
                 continue;
             };
@@ -1037,7 +1055,7 @@ impl ReconcileCtx {
             self.pending_offers
                 .write()
                 .await
-                .insert(session_id.clone(), (Instant::now(), socket));
+                .insert(session_id.clone(), pending_offer);
 
             info!(
                 peer = %peer_id,
@@ -1071,7 +1089,7 @@ impl ReconcileCtx {
         peer_id: &str,
         loopback: bool,
         global_v6: Option<std::net::Ipv6Addr>,
-    ) -> Option<(Arc<UdpSocket>, Vec<String>, Vec<String>, String, i32)> {
+    ) -> Option<(PendingOffer, Vec<String>, Vec<String>, String, i32)> {
         if loopback {
             let sock = match UdpSocket::bind("127.0.0.1:0").await {
                 Ok(s) => Arc::new(s),
@@ -1082,7 +1100,11 @@ impl ReconcileCtx {
             };
             let local = sock.local_addr().ok()?;
             return Some((
-                sock,
+                PendingOffer {
+                    created_at: Instant::now(),
+                    v6: None,
+                    v4: Some(sock),
+                },
                 vec![local.to_string()],
                 Vec::new(),
                 "cone".to_string(),
@@ -1090,36 +1112,65 @@ impl ReconcileCtx {
             ));
         }
 
+        let mut v6_sock = None;
+        let mut ipv6_candidates = Vec::new();
         if let Some(v6) = global_v6 {
             match UdpSocket::bind("[::]:0").await {
                 Ok(s) => {
                     if let Ok(local) = s.local_addr() {
-                        let cand = format!("[{v6}]:{}", local.port());
-                        return Some((Arc::new(s), Vec::new(), vec![cand], "none".to_string(), 0));
+                        ipv6_candidates.push(format!("[{v6}]:{}", local.port()));
+                        v6_sock = Some(Arc::new(s));
                     }
                 }
                 Err(e) => {
-                    debug!(peer = %peer_id, error = %e, "IPv6 offer bind failed; falling back to IPv4");
+                    debug!(peer = %peer_id, error = %e, "IPv6 offer bind failed; continuing with IPv4");
                 }
             }
         }
 
-        let sock = match UdpSocket::bind("0.0.0.0:0").await {
-            Ok(s) => Arc::new(s),
+        let mut v4_sock = None;
+        let mut candidates = Vec::new();
+        let mut nat_type = if v6_sock.is_some() {
+            "none".to_string()
+        } else {
+            "unknown".to_string()
+        };
+        let mut port_step = if v6_sock.is_some() { 0 } else { 1 };
+
+        match UdpSocket::bind("0.0.0.0:0").await {
+            Ok(s) => {
+                let s = Arc::new(s);
+                if let Some(mapped) = discovery::resolve_socket_public_addr(&s, &[]).await {
+                    let cached =
+                        refresh_discovered_candidates(&self.config, &self.discovered_cache, false)
+                            .await;
+                    candidates.push(mapped.to_string());
+                    nat_type = cached.nat_type;
+                    port_step = cached.port_step;
+                    v4_sock = Some(s);
+                } else {
+                    debug!(peer = %peer_id, "STUN IPv4 mapped address unavailable for offer socket");
+                }
+            }
             Err(e) => {
                 warn!(peer = %peer_id, error = %e, "Failed to bind IPv4 offer socket");
-                return None;
             }
-        };
-        let mapped = discovery::resolve_socket_public_addr(&sock, &[]).await?;
-        let cached =
-            refresh_discovered_candidates(&self.config, &self.discovered_cache, false).await;
+        }
+
+        if candidates.is_empty() && ipv6_candidates.is_empty() {
+            return None;
+        }
+
         Some((
-            sock,
-            vec![mapped.to_string()],
-            Vec::new(),
-            cached.nat_type,
-            cached.port_step,
+            PendingOffer {
+                created_at: Instant::now(),
+                v6: v6_sock,
+                v4: v4_sock,
+            },
+            candidates,
+            ipv6_candidates,
+            nat_type,
+            port_step,
         ))
     }
 }
@@ -1136,28 +1187,41 @@ async fn refresh_discovered_candidates(
             }
         }
     }
-    let fresh = discovery::discover_candidates(&config.controller_url, &[]).await;
+    let fresh = discovery::discover_candidates_with_options(
+        &config.controller_url,
+        &[],
+        config.disable_ipv6_discovery,
+    )
+    .await;
     *cache.write().await = Some(fresh.clone());
     fresh
 }
 
+fn can_use_ipv6(disable_ipv6_discovery: bool, offered_v6: Option<SocketAddr>) -> bool {
+    if disable_ipv6_discovery {
+        false
+    } else if offered_v6.is_some_and(|a| a.ip().is_loopback()) {
+        true
+    } else {
+        discovery::discover_global_ipv6().is_some()
+    }
+}
+
 fn select_target_and_bind(
     prefer_ipv6: bool,
+    can_use_v6: bool,
     offered_v6: Option<SocketAddr>,
     offered_v4: Option<SocketAddr>,
 ) -> Option<(SocketAddr, SocketAddr, LinkPathKind)> {
-    let can_use_v6 = prefer_ipv6
-        && offered_v6
-            .is_some_and(|v6| v6.ip().is_loopback() || discovery::discover_global_ipv6().is_some());
-
-    if can_use_v6 {
-        let v6 = offered_v6?;
-        let bind = if v6.ip().is_loopback() {
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0)
-        } else {
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
-        };
-        return Some((v6, bind, LinkPathKind::DirectIpv6));
+    if prefer_ipv6 && can_use_v6 {
+        if let Some(v6) = offered_v6 {
+            let bind = if v6.ip().is_loopback() {
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0)
+            } else {
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+            };
+            return Some((v6, bind, LinkPathKind::DirectIpv6));
+        }
     }
 
     if let Some(v4) = offered_v4 {
@@ -1169,13 +1233,15 @@ fn select_target_and_bind(
         return Some((v4, bind, LinkPathKind::DirectIpv4));
     }
 
-    if let Some(v6) = offered_v6 {
-        let bind = if v6.ip().is_loopback() {
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0)
-        } else {
-            SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
-        };
-        return Some((v6, bind, LinkPathKind::DirectIpv6));
+    if can_use_v6 {
+        if let Some(v6) = offered_v6 {
+            let bind = if v6.ip().is_loopback() {
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::LOCALHOST), 0)
+            } else {
+                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
+            };
+            return Some((v6, bind, LinkPathKind::DirectIpv6));
+        }
     }
 
     None

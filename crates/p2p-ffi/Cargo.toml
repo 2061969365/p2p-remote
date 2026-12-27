@@ -14,6 +14,7 @@ p2p-tunnel.workspace = true
 p2p-proto.workspace = true
 p2p-rpc.workspace = true
 p2p-tun.workspace = true
+p2p-agent = { path = "../p2p-agent" }
 tokio = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -24,3 +25,7 @@ base64.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+
+[dev-dependencies]
+p2p-controller = { path = "../p2p-controller" }
+reqwest.workspace = true

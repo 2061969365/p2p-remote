@@ -18,7 +18,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Callable
 
@@ -77,23 +76,78 @@ def screencap(out_path: Path) -> bool:
     return False
 
 
-def dump_ui_xml(save_path: Path | None = None) -> ET.Element | None:
+def get_screen_size() -> tuple[int, int]:
     try:
-        run_adb(["shell", "uiautomator", "dump", "/sdcard/ui.xml"], timeout=20)
-        proc = run_adb(["shell", "cat", "/sdcard/ui.xml"], timeout=15)
-        raw = proc.stdout.strip()
-        if not raw or "<hierarchy" not in raw:
-            return None
-        xml_start = raw.find("<?xml")
-        if xml_start < 0:
-            xml_start = raw.find("<hierarchy")
-        if xml_start > 0:
-            raw = raw[xml_start:]
-        if save_path is not None:
-            save_path.write_text(raw, encoding="utf-8")
-        return ET.fromstring(raw)
+        proc = run_adb(["shell", "wm", "size"], timeout=10)
+        m = re.search(r"(\d+)x(\d+)", proc.stdout or "")
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return 1080, 1920
+
+
+def normalize_ui_nodes(raw_nodes: list[Any]) -> list[dict[str, Any]]:
+    normalized: list[dict[str, Any]] = []
+    for item in raw_nodes:
+        if not isinstance(item, dict):
+            continue
+        try:
+            left = int(item.get("left", 0))
+            top = int(item.get("top", 0))
+            right = int(item.get("right", 0))
+            bottom = int(item.get("bottom", 0))
+        except Exception:
+            continue
+        normalized.append(
+            {
+                "text": str(item.get("text") or ""),
+                "desc": str(item.get("desc") or ""),
+                "id": str(item.get("id") or ""),
+                "class": str(item.get("cls") or item.get("class") or ""),
+                "clickable": bool(item.get("clickable", False)),
+                "enabled": bool(item.get("enabled", True)),
+                "bounds": f"[{left},{top}][{right},{bottom}]",
+                "left": left,
+                "top": top,
+                "right": right,
+                "bottom": bottom,
+            }
+        )
+    return normalized
+
+
+def dump_ui_nodes(save_path: Path | None = None, timeout_secs: float = 5.0) -> list[dict[str, Any]] | None:
+    req_path = "/sdcard/Download/ui-dump.req"
+    json_paths = (
+        "/sdcard/Download/ui-dump.json",
+        "/sdcard/Android/data/com.p2premote.app/files/ui-dump.json",
+    )
+    try:
+        run_adb(["shell", "rm", "-f", *json_paths], timeout=10)
+        run_adb(["shell", "touch", req_path], timeout=10)
+        deadline = time.time() + timeout_secs
+        while time.time() < deadline:
+            for candidate in json_paths:
+                proc = run_adb(["shell", "cat", candidate], timeout=10)
+                if proc.returncode != 0:
+                    continue
+                raw = (proc.stdout or "").strip()
+                if not raw.startswith("["):
+                    continue
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    continue
+                if isinstance(parsed, list):
+                    nodes = normalize_ui_nodes(parsed)
+                    if save_path is not None:
+                        save_path.write_text(json.dumps(nodes, indent=2), encoding="utf-8")
+                    return nodes
+            time.sleep(0.15)
     except Exception:
         return None
+    return None
 
 
 def parse_bounds_center(bounds_str: str) -> tuple[int, int] | None:
@@ -110,11 +164,10 @@ def tap(x: int, y: int) -> None:
     run_adb(["shell", "input", "tap", str(x), str(y)], timeout=10)
 
 
-def find_node(root: ET.Element, predicate: Callable[[dict[str, str]], bool]) -> dict[str, str] | None:
-    for elem in root.iter("node"):
-        attrs = elem.attrib
-        if predicate(attrs):
-            return attrs
+def find_node(nodes: list[dict[str, Any]], predicate: Callable[[dict[str, Any]], bool]) -> dict[str, Any] | None:
+    for node in nodes:
+        if predicate(node):
+            return node
     return None
 
 
@@ -222,32 +275,30 @@ def main() -> int:
         summary["steps"]["launch_moonlight"] = {"ok": True}
 
         # 4. Click + / "Add PC manually" and enter 127.0.0.1:47989.
+        screen_w, screen_h = get_screen_size()
         add_ok = False
-        root = dump_ui_xml(out_dir / "ui-02-launched.xml")
-        if root is not None:
+        nodes = dump_ui_nodes(out_dir / "ui-02-launched.json")
+        if nodes is not None:
             add_node = find_node(
-                root,
+                nodes,
                 lambda a: (
-                    "manuallyaddpc" in a.get("resource-id", "").lower()
-                    or "add_pc" in a.get("resource-id", "").lower()
-                    or "add pc" in a.get("content-desc", "").lower()
+                    "add" in a.get("id", "").lower()
+                    or "add" in a.get("desc", "").lower()
                     or "add pc" in a.get("text", "").lower()
-                    or a.get("content-desc", "").strip().lower() == "add"
                     or a.get("text", "").strip() == "+"
                 ),
             )
             if add_node is None:
-                # Fallback: top-right clickable icon inside toolbar area (y < 280, x > 700).
+                # Fallback: top-right clickable node (x > width*0.75 and y < height*0.18).
                 best: tuple[int, int, int] | None = None
-                for elem in root.iter("node"):
-                    a = elem.attrib
-                    if a.get("clickable") != "true":
+                for a in nodes:
+                    if not a.get("clickable"):
                         continue
                     c = parse_bounds_center(a.get("bounds", ""))
                     if c is None:
                         continue
                     cx, cy = c
-                    if cy < 320 and cx > 650:
+                    if cx > screen_w * 0.75 and cy < screen_h * 0.18:
                         score = cx - cy
                         if best is None or score > best[0]:
                             best = (score, cx, cy)
@@ -262,16 +313,27 @@ def main() -> int:
 
         time.sleep(1.5)
         if add_ok:
+            dlg_nodes = dump_ui_nodes(out_dir / "ui-02b-add-dialog.json")
+            if dlg_nodes is not None:
+                edit_node = find_node(
+                    dlg_nodes,
+                    lambda a: "edittext" in a.get("class", "").lower(),
+                )
+                if edit_node is not None:
+                    edit_center = parse_bounds_center(edit_node.get("bounds", ""))
+                    if edit_center is not None:
+                        tap(edit_center[0], edit_center[1])
+                        time.sleep(0.4)
             run_adb(["shell", "input", "text", "127.0.0.1:47989"], timeout=15)
             time.sleep(0.6)
-            dlg_root = dump_ui_xml(out_dir / "ui-02b-add-dialog.xml")
+            dlg_nodes_after = dump_ui_nodes(out_dir / "ui-02c-add-dialog-filled.json") or dlg_nodes
             tapped_ok = False
-            if dlg_root is not None:
+            if dlg_nodes_after is not None:
                 ok_node = find_node(
-                    dlg_root,
+                    dlg_nodes_after,
                     lambda a: (
-                        a.get("text", "").strip().upper() in {"OK", "ADD", "CONFIRM"}
-                        or a.get("resource-id", "").endswith("button1")
+                        "button1" in a.get("id", "").lower()
+                        or a.get("text", "").strip().lower() in {"ok", "add", "confirm"}
                     ),
                 )
                 if ok_node is not None:
@@ -288,19 +350,19 @@ def main() -> int:
         pc_deadline = time.time() + 25
         while time.time() < pc_deadline:
             time.sleep(2)
-            root = dump_ui_xml(out_dir / "ui-03-pc-list.xml")
-            if root is None:
+            nodes = dump_ui_nodes(out_dir / "ui-03-pc-list.json")
+            if nodes is None:
                 continue
             node = find_node(
-                root,
+                nodes,
                 lambda a: (
                     (
                         "127.0.0.1" in a.get("text", "")
-                        or "pc_name" in a.get("resource-id", "").lower()
-                        or "grid_text" in a.get("resource-id", "").lower()
-                        or "grid_image" in a.get("resource-id", "").lower()
+                        or "pc_name" in a.get("id", "").lower()
+                        or "grid_text" in a.get("id", "").lower()
+                        or "grid_image" in a.get("id", "").lower()
                     )
-                    and "alert" not in a.get("resource-id", "").lower()
+                    and "alert" not in a.get("id", "").lower()
                 ),
             )
             if node is not None:
@@ -313,16 +375,16 @@ def main() -> int:
 
         if pc_center is not None:
             tap(pc_center[0], pc_center[1])
-            # 6. Poll UI XML up to 20s for a 4-digit pairing PIN.
+            # 6. Poll UI tree up to 20s for a 4-digit pairing PIN.
             pin_found: str | None = None
             pin_deadline = time.time() + 20
             while time.time() < pin_deadline:
                 time.sleep(1.5)
-                root = dump_ui_xml(out_dir / "ui-04-pin.xml")
-                if root is None:
+                nodes = dump_ui_nodes(out_dir / "ui-04-pin.json")
+                if nodes is None:
                     continue
-                for elem in root.iter("node"):
-                    txt = elem.attrib.get("text", "")
+                for node in nodes:
+                    txt = node.get("text", "")
                     if not txt:
                         continue
                     if "pin" in txt.lower() or "pair" in txt.lower() or "enter" in txt.lower() or PIN_RE.fullmatch(txt.strip()):
@@ -352,12 +414,12 @@ def main() -> int:
             apps_deadline = time.time() + 30
             while time.time() < apps_deadline:
                 time.sleep(2)
-                root = dump_ui_xml(out_dir / "ui-05-apps.xml")
-                if root is None:
+                nodes = dump_ui_nodes(out_dir / "ui-05-apps.json")
+                if nodes is None:
                     continue
                 # First try exact known app names.
                 app_node = find_node(
-                    root,
+                    nodes,
                     lambda a: any(
                         name in a.get("text", "").lower()
                         for name in ("desktop", "low latency desktop", "steam")
@@ -366,15 +428,15 @@ def main() -> int:
                 if app_node is None:
                     # Fallback: if pairing dialog is gone, pick first grid tile in AppView.
                     has_pin_dialog = find_node(
-                        root,
+                        nodes,
                         lambda a: "pin" in a.get("text", "").lower() and "pairing" in a.get("text", "").lower(),
                     ) is not None
                     if not has_pin_dialog:
                         app_node = find_node(
-                            root,
+                            nodes,
                             lambda a: (
-                                "appview" in a.get("resource-id", "").lower()
-                                or "grid_text" in a.get("resource-id", "").lower()
+                                "appview" in a.get("id", "").lower()
+                                or "grid_text" in a.get("id", "").lower()
                             )
                             and a.get("text", "").strip() != ""
                             and "127.0.0.1" not in a.get("text", ""),

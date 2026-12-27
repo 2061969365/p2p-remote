@@ -1,7 +1,9 @@
 package com.p2premote.app
 
+import android.graphics.Rect
 import android.os.Bundle
 import android.util.Log
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
@@ -558,51 +560,61 @@ class P2pE2eInstrumentedTest {
             val holdStartMs = System.currentTimeMillis()
             val holdEndMs = holdStartMs + holdSecs * 1000L
             var pollCount = 0
+            var lastStatsMs = 0L
             while (System.currentTimeMillis() < holdEndMs) {
                 if (isDoneFlagPresent(instrumentation, MOONLIGHT_DONE_FLAG)) {
                     doneFlagSeen = true
                     break
                 }
-                val rawStatus = runCatching { P2pNative.nativeStatusJson(handle) }.getOrNull()
-                if (!rawStatus.isNullOrBlank()) {
-                    val statusObj = runCatching { JSONObject(rawStatus) }.getOrNull()
-                    if (statusObj != null) {
-                        val statsObj = statusObj.optJSONObject("tunnel_stats")
-                        val parsed = runCatching { P2pJsonParser.parseStatus(rawStatus) }.getOrNull()
-                        val targetLink = parsed?.links?.firstOrNull { it.peerDeviceId == targetPeer }
-                        if (targetLink != null) {
-                            finalState = targetLink.state
-                            if (targetLink.pathKind.isNotBlank()) pathKind = targetLink.pathKind
-                            if (targetLink.rttMs != null) finalRttMs = targetLink.rttMs
-                        }
-                        if (statsObj != null) {
-                            finalTxBytes = statsObj.optLong("tx_bytes", finalTxBytes)
-                            finalRxBytes = statsObj.optLong("rx_bytes", finalRxBytes)
-                            if (!statsObj.isNull("rtt_ms")) {
-                                finalRttMs = statsObj.optDouble("rtt_ms").takeIf { it.isFinite() }
+                if (isDoneFlagPresent(instrumentation, UI_DUMP_REQ_FILE)) {
+                    val treeJson = dumpAccessibilityTreeJson(instrumentation)
+                    writeNamedDownloadFile(context, instrumentation, UI_DUMP_JSON_FILE, treeJson)
+                    removeDownloadFile(instrumentation, UI_DUMP_REQ_FILE)
+                }
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastStatsMs >= 2_000L) {
+                    lastStatsMs = nowMs
+                    val rawStatus = runCatching { P2pNative.nativeStatusJson(handle) }.getOrNull()
+                    if (!rawStatus.isNullOrBlank()) {
+                        val statusObj = runCatching { JSONObject(rawStatus) }.getOrNull()
+                        if (statusObj != null) {
+                            val statsObj = statusObj.optJSONObject("tunnel_stats")
+                            val parsed = runCatching { P2pJsonParser.parseStatus(rawStatus) }.getOrNull()
+                            val targetLink = parsed?.links?.firstOrNull { it.peerDeviceId == targetPeer }
+                            if (targetLink != null) {
+                                finalState = targetLink.state
+                                if (targetLink.pathKind.isNotBlank()) pathKind = targetLink.pathKind
+                                if (targetLink.rttMs != null) finalRttMs = targetLink.rttMs
                             }
-                            if (!statsObj.isNull("loss_pct")) {
-                                finalLossPct = statsObj.optDouble("loss_pct").takeIf { it.isFinite() }
+                            if (statsObj != null) {
+                                finalTxBytes = statsObj.optLong("tx_bytes", finalTxBytes)
+                                finalRxBytes = statsObj.optLong("rx_bytes", finalRxBytes)
+                                if (!statsObj.isNull("rtt_ms")) {
+                                    finalRttMs = statsObj.optDouble("rtt_ms").takeIf { it.isFinite() }
+                                }
+                                if (!statsObj.isNull("loss_pct")) {
+                                    finalLossPct = statsObj.optDouble("loss_pct").takeIf { it.isFinite() }
+                                }
+                                finalUdpFecRecovered = statsObj.optLong("udp_fec_recovered", finalUdpFecRecovered)
                             }
-                            finalUdpFecRecovered = statsObj.optLong("udp_fec_recovered", finalUdpFecRecovered)
-                        }
-                        if (pollCount % 5 == 0) {
-                            statsSamples.put(
-                                JSONObject()
-                                    .put("t_s", (System.currentTimeMillis() - holdStartMs) / 1000L)
-                                    .put("state", finalState)
-                                    .put("path_kind", pathKind)
-                                    .put("tx_bytes", finalTxBytes)
-                                    .put("rx_bytes", finalRxBytes)
-                                    .put("rtt_ms", finalRttMs ?: JSONObject.NULL)
-                                    .put("loss_pct", finalLossPct ?: JSONObject.NULL)
-                                    .put("udp_fec_recovered", finalUdpFecRecovered)
-                            )
+                            if (pollCount % 5 == 0) {
+                                statsSamples.put(
+                                    JSONObject()
+                                        .put("t_s", (nowMs - holdStartMs) / 1000L)
+                                        .put("state", finalState)
+                                        .put("path_kind", pathKind)
+                                        .put("tx_bytes", finalTxBytes)
+                                        .put("rx_bytes", finalRxBytes)
+                                        .put("rtt_ms", finalRttMs ?: JSONObject.NULL)
+                                        .put("loss_pct", finalLossPct ?: JSONObject.NULL)
+                                        .put("udp_fec_recovered", finalUdpFecRecovered)
+                                )
+                            }
                         }
                     }
+                    pollCount++
                 }
-                pollCount++
-                Thread.sleep(2_000L)
+                Thread.sleep(250L)
             }
         } finally {
             val finalObj = JSONObject()
@@ -686,6 +698,78 @@ class P2pE2eInstrumentedTest {
             Thread.sleep(300L + Random.nextLong(500L))
         }
         false to lastError
+    }
+
+    private fun dumpAccessibilityTreeJson(instrumentation: android.app.Instrumentation): String {
+        val arr = JSONArray()
+        val root = runCatching { instrumentation.uiAutomation.rootInActiveWindow }.getOrNull() ?: return "[]"
+        try {
+            val rect = Rect()
+            collectAccessibilityNodes(root, arr, rect, depth = 0, maxDepth = 40, maxNodes = 1500)
+        } catch (_: Exception) {
+            // Return whatever nodes were collected before the error.
+        } finally {
+            @Suppress("DEPRECATION")
+            runCatching { root.recycle() }
+        }
+        return arr.toString()
+    }
+
+    private fun collectAccessibilityNodes(
+        node: AccessibilityNodeInfo,
+        out: JSONArray,
+        rect: Rect,
+        depth: Int,
+        maxDepth: Int,
+        maxNodes: Int
+    ) {
+        if (depth > maxDepth || out.length() >= maxNodes) return
+        val visible = runCatching { node.isVisibleToUser }.getOrDefault(false)
+        if (visible) {
+            runCatching {
+                node.getBoundsInScreen(rect)
+                if (rect.right > rect.left && rect.bottom > rect.top && rect.right > 0 && rect.bottom > 0) {
+                    out.put(
+                        JSONObject()
+                            .put("text", node.text?.toString().orEmpty())
+                            .put("desc", node.contentDescription?.toString().orEmpty())
+                            .put("id", node.viewIdResourceName.orEmpty())
+                            .put("cls", node.className?.toString().orEmpty())
+                            .put("clickable", node.isClickable)
+                            .put("enabled", node.isEnabled)
+                            .put("left", rect.left)
+                            .put("top", rect.top)
+                            .put("right", rect.right)
+                            .put("bottom", rect.bottom)
+                    )
+                }
+            }
+        }
+        val count = runCatching { node.childCount }.getOrDefault(0)
+        for (i in 0 until count) {
+            if (out.length() >= maxNodes) break
+            val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+            try {
+                collectAccessibilityNodes(child, out, rect, depth + 1, maxDepth, maxNodes)
+            } finally {
+                @Suppress("DEPRECATION")
+                runCatching { child.recycle() }
+            }
+        }
+    }
+
+    private fun removeDownloadFile(instrumentation: android.app.Instrumentation, fileName: String) {
+        val deletedDirect = runCatching { File("/sdcard/Download/$fileName").delete() }.getOrDefault(false)
+        if (!deletedDirect) {
+            runCatching {
+                val pfd = instrumentation.uiAutomation.executeShellCommand(
+                    "rm -f '/sdcard/Download/$fileName'"
+                )
+                android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                    input.readBytes()
+                }
+            }
+        }
     }
 
     private fun isDoneFlagPresent(instrumentation: android.app.Instrumentation, fileName: String): Boolean {
@@ -1271,5 +1355,7 @@ class P2pE2eInstrumentedTest {
         private const val MOONLIGHT_READY_FILE = "p2p-tunnel-ready.json"
         private const val MOONLIGHT_FINAL_FILE = "p2p-tunnel-final.json"
         private const val MOONLIGHT_DONE_FLAG = "moonlight-done.flag"
+        private const val UI_DUMP_REQ_FILE = "ui-dump.req"
+        private const val UI_DUMP_JSON_FILE = "ui-dump.json"
     }
 }

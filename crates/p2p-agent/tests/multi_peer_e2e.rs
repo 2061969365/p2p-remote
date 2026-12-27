@@ -528,3 +528,201 @@ async fn controller_driven_auto_connect_and_rpc() {
     controller.shutdown().await;
     let _ = std::fs::remove_dir_all(&agent_b_root);
 }
+
+#[tokio::test]
+async fn local_api_self_device_streaming_upload_disposition_status_and_cors() {
+    use p2p_agent::{build_local_api_router, LocalApiState};
+
+    let root = make_temp_dir("local-api-self");
+    let ctrl_origin = "https://panel.example.test:8443";
+    let mgr = Arc::new(
+        SessionManager::new(make_config(
+            ctrl_origin,
+            "tok-local-test",
+            "self-node-01",
+            vec![root.clone()],
+            true,
+        ))
+        .expect("session manager"),
+    );
+
+    let router = build_local_api_router(LocalApiState {
+        manager: Arc::clone(&mgr),
+        controller: None,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind api");
+    let addr = listener.local_addr().expect("api addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    // 1. Self-device GET /local-api/fs/roots?peer=<self> returns 200 with roots.
+    let roots_resp = client
+        .get(format!("{base}/local-api/fs/roots?peer=self-node-01"))
+        .send()
+        .await
+        .expect("roots request");
+    assert_eq!(roots_resp.status(), reqwest::StatusCode::OK);
+    let roots_json: serde_json::Value = roots_resp.json().await.expect("roots json");
+    assert_eq!(roots_json["ok"], true);
+    let roots_arr = roots_json["roots"].as_array().expect("roots array");
+    assert_eq!(roots_arr.len(), 1);
+
+    // 2. Raw binary 3 MiB upload (> old 2 MiB Axum limit) succeeds & downloads back with SHA-256 + RFC 5987 Content-Disposition.
+    let payload: Vec<u8> = (0..(3 * 1024 * 1024))
+        .map(|i| ((i * 31) % 251) as u8)
+        .collect();
+    let expected_sha = hex::encode(Sha256::digest(&payload));
+    let remote_file = root.join("测试 file.bin");
+
+    let up_resp = client
+        .post(format!("{base}/local-api/fs/upload"))
+        .query(&[
+            ("peer", "self-node-01"),
+            ("path", remote_file.to_str().unwrap()),
+        ])
+        .header("content-type", "application/octet-stream")
+        .body(payload.clone())
+        .send()
+        .await
+        .expect("3 MiB upload");
+    assert_eq!(up_resp.status(), reqwest::StatusCode::OK);
+    let up_json: serde_json::Value = up_resp.json().await.expect("upload json");
+    assert_eq!(up_json["ok"], true);
+    assert_eq!(up_json["bytes_written"], 3 * 1024 * 1024);
+    assert_eq!(up_json["sha256"], expected_sha);
+
+    let dl_resp = client
+        .get(format!("{base}/local-api/fs/download"))
+        .query(&[
+            ("peer", "self-node-01"),
+            ("path", remote_file.to_str().unwrap()),
+        ])
+        .send()
+        .await
+        .expect("download");
+    assert_eq!(dl_resp.status(), reqwest::StatusCode::OK);
+    let got_sha = dl_resp
+        .headers()
+        .get("x-content-sha256")
+        .and_then(|v| v.to_str().ok())
+        .expect("x-content-sha256 header")
+        .to_string();
+    assert_eq!(got_sha, expected_sha);
+    let disposition = dl_resp
+        .headers()
+        .get("content-disposition")
+        .and_then(|v| v.to_str().ok())
+        .expect("content-disposition header")
+        .to_string();
+    assert!(
+        disposition.starts_with("attachment; filename=")
+            && disposition.contains("filename*=UTF-8''%E6%B5%8B%E8%AF%95%20file.bin"),
+        "unexpected Content-Disposition: {disposition}"
+    );
+    let dl_bytes = dl_resp.bytes().await.expect("download bytes");
+    assert_eq!(dl_bytes.as_ref(), payload.as_slice());
+
+    // 3. POST /local-api/power with empty confirm_token returns 400.
+    let pwr_resp = client
+        .post(format!("{base}/local-api/power"))
+        .json(&serde_json::json!({
+            "peer": "self-node-01",
+            "action": "reboot",
+            "delay_secs": 10,
+            "confirm_token": "   "
+        }))
+        .send()
+        .await
+        .expect("power request");
+    assert_eq!(pwr_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. POST /local-api/reconnect without active controller returns 503.
+    let rec_resp = client
+        .post(format!("{base}/local-api/reconnect"))
+        .send()
+        .await
+        .expect("reconnect request");
+    assert_eq!(rec_resp.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+
+    // 5. CORS preflight allows configured controller origin and loopback, rejects evil.example.
+    let allowed_ctrl = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/local-api/status"))
+        .header("Origin", ctrl_origin)
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .expect("cors allowed controller");
+    assert_eq!(
+        allowed_ctrl
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some(ctrl_origin)
+    );
+
+    let allowed_loopback = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/local-api/status"))
+        .header("Origin", "http://127.0.0.1:5173")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .expect("cors allowed loopback");
+    assert_eq!(
+        allowed_loopback
+            .headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("http://127.0.0.1:5173")
+    );
+
+    let denied_evil = client
+        .request(reqwest::Method::OPTIONS, format!("{base}/local-api/status"))
+        .header("Origin", "https://evil.example")
+        .header("Access-Control-Request-Method", "GET")
+        .send()
+        .await
+        .expect("cors denied evil");
+    assert!(
+        denied_evil
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
+        "evil.example must not receive access-control-allow-origin"
+    );
+
+    // 6. Rule index stability across reordering.
+    let rule_a = PortMappingRule {
+        id: "rule-alpha".to_string(),
+        name: "A".to_string(),
+        preset: None,
+        source_device_id: "g".to_string(),
+        target_device_id: "h".to_string(),
+        proto: MappingProto::Tcp,
+        listen_addr: "127.0.0.1:1001".to_string(),
+        target_addr: "127.0.0.1:2001".to_string(),
+        enabled: true,
+    };
+    let rule_b = PortMappingRule {
+        id: "rule-beta".to_string(),
+        name: "B".to_string(),
+        preset: None,
+        source_device_id: "g".to_string(),
+        target_device_id: "h".to_string(),
+        proto: MappingProto::Tcp,
+        listen_addr: "127.0.0.1:1002".to_string(),
+        target_addr: "127.0.0.1:2002".to_string(),
+        enabled: true,
+    };
+    let map1 = p2p_agent::session_manager::assign_rule_indices(&[rule_a.clone(), rule_b.clone()]);
+    let map2 = p2p_agent::session_manager::assign_rule_indices(&[rule_b, rule_a]);
+    assert_eq!(map1, map2);
+    assert_ne!(map1["rule-alpha"], map1["rule-beta"]);
+
+    server.abort();
+    mgr.shutdown().await;
+    let _ = std::fs::remove_dir_all(&root);
+}

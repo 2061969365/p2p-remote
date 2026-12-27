@@ -64,18 +64,27 @@ impl AppState {
         agents.insert(device_id, ConnectedAgent { conn_id, tx });
     }
 
-    /// Removes the live WS entry only if it still belongs to `conn_id`.
+    /// Removes the live WS entry (and its outgoing link entries) only if it still belongs to `conn_id`.
     /// Returns `true` if the device is now offline.
     pub async fn unregister_agent(&self, device_id: &str, conn_id: u64) -> bool {
-        let mut agents = self.online_agents.write().await;
-        if let Some(existing) = agents.get(device_id) {
-            if existing.conn_id == conn_id {
-                agents.remove(device_id);
-                return true;
+        let removed = {
+            let mut agents = self.online_agents.write().await;
+            if let Some(existing) = agents.get(device_id) {
+                if existing.conn_id == conn_id {
+                    agents.remove(device_id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
-            return false;
+        };
+        if removed {
+            let mut links = self.links.write().await;
+            links.retain(|(from, _), _| from != device_id);
         }
-        true
+        removed
     }
 
     pub async fn has_live_ws(&self, device_id: &str) -> bool {

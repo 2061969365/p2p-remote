@@ -52,7 +52,51 @@ fn unauthorized() -> Response {
 fn internal_error(message: impl Into<String>) -> Response {
     (
         StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": "internal_error", "message": message.into() })),
+        Json(json!({ "ok": false, "error": "internal_error", "message": message.into() })),
+    )
+        .into_response()
+}
+
+fn percent_encode_query(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+const EMBEDDED_WINDOWS_INSTALL_PS1: &str = include_str!("../../../scripts/windows/install.ps1");
+const EMBEDDED_LINUX_INSTALL_SH: &str = include_str!("../../../scripts/linux/install.sh");
+
+/// `GET /install/windows.ps1` (public)
+pub async fn install_windows_script() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        EMBEDDED_WINDOWS_INSTALL_PS1,
+    )
+        .into_response()
+}
+
+/// `GET /install/linux.sh` (public)
+pub async fn install_linux_script() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        EMBEDDED_LINUX_INSTALL_SH,
     )
         .into_response()
 }
@@ -122,7 +166,7 @@ pub async fn get_overview(
             LinkPathKind::DirectIpv6 => ipv6_links += 1,
             LinkPathKind::DirectIpv4 => ipv4_links += 1,
         }
-        if link.rtt_ms.is_finite() && link.rtt_ms >= 0.0 {
+        if link.rtt_ms.is_finite() && link.rtt_ms > 0.0 {
             rtt_sum += link.rtt_ms;
             rtt_count += 1;
         }
@@ -228,11 +272,18 @@ pub async fn put_network(
     }
 
     if let Err(err) = config.validate() {
+        let msg = err.to_string();
+        let code = if msg.to_ascii_lowercase().contains("relay") {
+            "relay_forbidden"
+        } else {
+            "invalid_network_config"
+        };
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
-                "error": "relay_forbidden",
-                "message": err.to_string(),
+                "ok": false,
+                "error": code,
+                "message": msg,
             })),
         )
             .into_response();
@@ -274,6 +325,11 @@ pub async fn get_install_payload(
 
     let controller_url = state.public_url.clone();
     let token = state.master_token.as_str();
+    let bind_uri = format!(
+        "p2p-remote://bind?controller={}&token={}",
+        percent_encode_query(&controller_url),
+        percent_encode_query(token),
+    );
 
     match platform.to_ascii_lowercase().as_str() {
         "windows" => {
@@ -283,7 +339,10 @@ pub async fn get_install_payload(
             Json(json!({
                 "platform": "windows",
                 "controller_url": controller_url,
+                "token": token,
                 "command": command,
+                "bind_uri": bind_uri,
+                "qr_payload": bind_uri,
             }))
             .into_response()
         }
@@ -294,7 +353,10 @@ pub async fn get_install_payload(
             Json(json!({
                 "platform": "linux",
                 "controller_url": controller_url,
+                "token": token,
                 "command": command,
+                "bind_uri": bind_uri,
+                "qr_payload": bind_uri,
             }))
             .into_response()
         }
@@ -302,11 +364,15 @@ pub async fn get_install_payload(
             "platform": "android",
             "controller_url": controller_url,
             "token": token,
+            "command": bind_uri,
+            "bind_uri": bind_uri,
+            "qr_payload": bind_uri,
         }))
         .into_response(),
         _ => (
             StatusCode::BAD_REQUEST,
             Json(json!({
+                "ok": false,
                 "error": "unsupported_platform",
                 "message": "supported platforms: windows, linux, android",
             })),
@@ -335,10 +401,10 @@ pub async fn list_releases(
 /// or a clean built-in HTML status page if `web/dist` has not been built yet.
 pub async fn static_fallback(State(state): State<AppState>, uri: Uri) -> Response {
     let raw_path = uri.path();
-    if raw_path.starts_with("/api/") {
+    if raw_path.starts_with("/api/") || raw_path.starts_with("/install/") {
         return (
             StatusCode::NOT_FOUND,
-            Json(json!({ "error": "not_found", "path": raw_path })),
+            Json(json!({ "ok": false, "error": "not_found", "path": raw_path })),
         )
             .into_response();
     }
@@ -355,7 +421,7 @@ pub async fn static_fallback(State(state): State<AppState>, uri: Uri) -> Respons
         return serve_file(&index_path).await;
     }
 
-    Html(FALLBACK_HTML).into_response()
+    ([(header::CACHE_CONTROL, "no-cache")], Html(FALLBACK_HTML)).into_response()
 }
 
 fn sanitize_relative_path(uri_path: &str) -> Option<PathBuf> {
@@ -386,7 +452,10 @@ async fn serve_file(path: &Path) -> Response {
             let content_type = mime_for_path(path);
             (
                 StatusCode::OK,
-                [(header::CONTENT_TYPE, content_type)],
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, "no-cache"),
+                ],
                 bytes,
             )
                 .into_response()

@@ -9,6 +9,12 @@ use p2p_proto::{FileEntry, RpcData, RpcOp};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
 
+/// Maximum bytes allowed for a single `ReadChunk` RPC call (1 MiB) so huge
+/// requests cannot exhaust memory on constrained ARMv7 targets.
+pub const MAX_READ_CHUNK_LEN: u32 = 1024 * 1024;
+
+const MAX_SYMLINK_DEPTH: usize = 16;
+
 /// Security policy governing remote file manager operations.
 #[derive(Debug, Clone)]
 pub struct FsPolicy {
@@ -48,7 +54,28 @@ pub fn discover_os_roots() -> Vec<String> {
     }
 }
 
+fn is_filesystem_root(path: &Path) -> bool {
+    let mut comps = path.components();
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (Some(Component::RootDir), None, None)
+            | (Some(Component::Prefix(_)), Some(Component::RootDir), None)
+            | (Some(Component::Prefix(_)), None, None)
+    )
+}
+
 fn canonicalize_allowing_missing(path: &Path) -> Result<PathBuf, String> {
+    canonicalize_allowing_missing_depth(path, 0)
+}
+
+fn canonicalize_allowing_missing_depth(path: &Path, depth: usize) -> Result<PathBuf, String> {
+    if depth > MAX_SYMLINK_DEPTH {
+        return Err(format!(
+            "too many levels of symbolic links resolving '{}'",
+            path.display()
+        ));
+    }
+
     if path.exists() {
         return std::fs::canonicalize(path)
             .map_err(|e| format!("failed to canonicalize path '{}': {e}", path.display()));
@@ -57,6 +84,32 @@ fn canonicalize_allowing_missing(path: &Path) -> Result<PathBuf, String> {
     let mut suffix = Vec::new();
     let mut cursor = path;
     while !cursor.exists() {
+        if let Ok(sym_meta) = std::fs::symlink_metadata(cursor) {
+            if sym_meta.file_type().is_symlink() {
+                let target = std::fs::read_link(cursor)
+                    .map_err(|e| format!("failed to read symlink '{}': {e}", cursor.display()))?;
+                let mut resolved_target = if target.is_absolute() {
+                    target
+                } else {
+                    match cursor.parent() {
+                        Some(parent) => parent.join(target),
+                        None => target,
+                    }
+                };
+                for part in suffix.into_iter().rev() {
+                    resolved_target.push(part);
+                }
+                if has_parent_dir(&resolved_target) {
+                    // Normalize `..` components only when checking containment via recursion:
+                    // first check if parent resolves; if target itself doesn't exist, still
+                    // resolve the normalized path so outside-root dangling symlinks are rejected.
+                    let normalized = normalize_lexical(&resolved_target);
+                    return canonicalize_allowing_missing_depth(&normalized, depth + 1);
+                }
+                return canonicalize_allowing_missing_depth(&resolved_target, depth + 1);
+            }
+        }
+
         let Some(name) = cursor.file_name() else {
             return Err(format!(
                 "path '{}' has no existing parent directory",
@@ -83,11 +136,34 @@ fn canonicalize_allowing_missing(path: &Path) -> Result<PathBuf, String> {
     Ok(base)
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn has_parent_dir(path: &Path) -> bool {
     path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
 fn validate_path(policy: &FsPolicy, raw: &str, is_write: bool) -> Result<PathBuf, String> {
+    validate_path_inner(policy, raw, is_write, true)
+}
+
+fn validate_path_inner(
+    policy: &FsPolicy,
+    raw: &str,
+    is_write: bool,
+    follow_leaf_symlink: bool,
+) -> Result<PathBuf, String> {
     if !policy.enabled {
         return Err("file manager is disabled by policy".to_string());
     }
@@ -107,14 +183,41 @@ fn validate_path(policy: &FsPolicy, raw: &str, is_write: bool) -> Result<PathBuf
         return Ok(candidate.to_path_buf());
     }
 
-    let resolved = canonicalize_allowing_missing(candidate)?;
+    let resolved = if follow_leaf_symlink {
+        canonicalize_allowing_missing(candidate)?
+    } else if let (Some(parent), Some(name)) = (candidate.parent(), candidate.file_name()) {
+        if parent.as_os_str().is_empty() {
+            canonicalize_allowing_missing(candidate)?
+        } else {
+            canonicalize_allowing_missing(parent)?.join(name)
+        }
+    } else {
+        canonicalize_allowing_missing(candidate)?
+    };
+
+    let mut root_err: Option<String> = None;
     for root in &policy.allowed_roots {
-        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
-        if resolved.starts_with(&canon_root) {
-            return Ok(resolved);
+        match std::fs::canonicalize(root) {
+            Ok(canon_root) => {
+                if resolved.starts_with(&canon_root) {
+                    return Ok(resolved);
+                }
+            }
+            Err(e) => {
+                root_err = Some(format!(
+                    "failed to canonicalize allowed root '{}': {e}",
+                    root.display()
+                ));
+            }
         }
     }
 
+    if let Some(err) = root_err {
+        return Err(format!(
+            "access denied: '{}' is outside allowed roots ({err})",
+            raw
+        ));
+    }
     Err(format!("access denied: '{}' is outside allowed roots", raw))
 }
 
@@ -219,13 +322,40 @@ async fn handle_list_dir(policy: &FsPolicy, raw_path: &str) -> Result<RpcData, S
         .map_err(|e| format!("read_dir entry '{}' failed: {e}", raw_path))?
     {
         let entry_path = item.path();
-        let meta = item
-            .metadata()
-            .await
-            .map_err(|e| format!("metadata '{}' failed: {e}", entry_path.display()))?;
-        entries.push(metadata_to_entry(&entry_path, &meta));
+        // Follow symlinks first so Debian/Armbian `/bin`, `/lib`, `/sbin` report `is_dir: true`.
+        let meta = match tokio::fs::metadata(&entry_path).await {
+            Ok(m) => Some(m),
+            Err(_) => item.metadata().await.ok(),
+        };
+        let entry = match meta {
+            Some(m) => metadata_to_entry(&entry_path, &m),
+            None => {
+                let name = entry_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| entry_path.to_string_lossy().into_owned());
+                FileEntry {
+                    name,
+                    path: entry_path.to_string_lossy().into_owned(),
+                    is_dir: false,
+                    size: 0,
+                    modified_unix: 0,
+                    readonly: true,
+                }
+            }
+        };
+        entries.push(entry);
     }
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.name.cmp(&b.name))
+    });
     Ok(RpcData::DirEntries { entries })
 }
 
@@ -246,15 +376,19 @@ async fn handle_read_chunk(
     len: u32,
 ) -> Result<RpcData, String> {
     let path = validate_path(policy, raw_path, false)?;
-    let mut file = tokio::fs::File::open(&path)
+    let meta = tokio::fs::metadata(&path)
         .await
-        .map_err(|e| format!("open '{}' failed: {e}", raw_path))?;
-    let total_size = file
-        .metadata()
-        .await
-        .map_err(|e| format!("metadata '{}' failed: {e}", raw_path))?
-        .len();
-    if offset > total_size {
+        .map_err(|e| format!("stat '{}' failed: {e}", raw_path))?;
+    if meta.is_dir() {
+        return Err(format!("'{}' is a directory", raw_path));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!("'{}' is not a regular file", raw_path));
+    }
+
+    let capped_len = len.min(MAX_READ_CHUNK_LEN);
+    let total_size = meta.len();
+    if total_size > 0 && offset > total_size {
         return Ok(RpcData::ChunkData {
             offset,
             data_b64: String::new(),
@@ -262,16 +396,26 @@ async fn handle_read_chunk(
             total_size,
         });
     }
+
+    let mut file = tokio::fs::File::open(&path)
+        .await
+        .map_err(|e| format!("open '{}' failed: {e}", raw_path))?;
     file.seek(SeekFrom::Start(offset))
         .await
         .map_err(|e| format!("seek '{}' failed: {e}", raw_path))?;
-    let mut buf = vec![0u8; len as usize];
+    let mut buf = vec![0u8; capped_len as usize];
     let n = file
         .read(&mut buf)
         .await
         .map_err(|e| format!("read '{}' failed: {e}", raw_path))?;
     buf.truncate(n);
-    let eof = n == 0 || offset.saturating_add(n as u64) >= total_size;
+    // For virtual files whose reported size is 0 (e.g. Linux `/proc/*`, `/sys/*`),
+    // EOF is reached only when `read()` returns 0 bytes.
+    let eof = if total_size == 0 {
+        n == 0
+    } else {
+        n == 0 || offset.saturating_add(n as u64) >= total_size
+    };
     Ok(RpcData::ChunkData {
         offset,
         data_b64: BASE64.encode(&buf),
@@ -288,6 +432,9 @@ async fn handle_write_chunk(
     truncate: bool,
     sha256_final: Option<&str>,
 ) -> Result<RpcData, String> {
+    if truncate && offset > 0 {
+        return Err("invalid request: cannot combine truncate=true with offset > 0".to_string());
+    }
     let path = validate_path(policy, raw_path, true)?;
     let bytes = BASE64
         .decode(data_b64)
@@ -357,11 +504,38 @@ async fn handle_delete(
     raw_path: &str,
     recursive: bool,
 ) -> Result<RpcData, String> {
-    let path = validate_path(policy, raw_path, true)?;
-    let meta = tokio::fs::metadata(&path)
+    if is_filesystem_root(Path::new(raw_path.trim())) {
+        return Err("refusing to delete filesystem root".to_string());
+    }
+    let path = validate_path_inner(policy, raw_path, true, false)?;
+    if is_filesystem_root(&path) {
+        return Err("refusing to delete filesystem root".to_string());
+    }
+
+    let meta = tokio::fs::symlink_metadata(&path)
         .await
         .map_err(|e| format!("stat '{}' before delete failed: {e}", raw_path))?;
-    if meta.is_dir() {
+    if meta.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileTypeExt;
+            if meta.file_type().is_symlink_dir() {
+                tokio::fs::remove_dir(&path)
+                    .await
+                    .map_err(|e| format!("remove_dir symlink '{}' failed: {e}", raw_path))?;
+            } else {
+                tokio::fs::remove_file(&path)
+                    .await
+                    .map_err(|e| format!("remove_file symlink '{}' failed: {e}", raw_path))?;
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            tokio::fs::remove_file(&path)
+                .await
+                .map_err(|e| format!("remove_file symlink '{}' failed: {e}", raw_path))?;
+        }
+    } else if meta.is_dir() {
         if recursive {
             tokio::fs::remove_dir_all(&path)
                 .await

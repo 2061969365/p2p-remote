@@ -86,6 +86,119 @@ export function buildRdpPreset(
 }
 
 /**
+ * Unwraps control-plane network config responses that may return { config, pushed_to }
+ * instead of a bare NetworkConfig object.
+ */
+export function unwrapNetworkResponse(res) {
+  if (!res || typeof res !== "object") return null;
+  if (res.config && typeof res.config === "object") return res.config;
+  return res;
+}
+
+/**
+ * Builds an Android/deep-link binding URI containing controller URL and optional token.
+ */
+export function buildBindUri(controllerUrl, token = "") {
+  const base = String(controllerUrl || "").trim().replace(/\/+$/, "");
+  let uri = `p2p-remote://bind?controller=${encodeURIComponent(base)}`;
+  const cleanToken = String(token || "").trim();
+  if (cleanToken) {
+    uri += `&token=${encodeURIComponent(cleanToken)}`;
+  }
+  return uri;
+}
+
+/**
+ * Returns the single longest matching root path respecting separator boundaries.
+ */
+export function findActiveRoot(roots, currentPath) {
+  const path = String(currentPath || "").trim();
+  if (!path || !Array.isArray(roots) || !roots.length) return "";
+  let best = "";
+  for (const rawRoot of roots) {
+    const root = String(rawRoot || "").trim();
+    if (!root) continue;
+    const isWin = /^[A-Za-z]:/.test(root) || /^[A-Za-z]:/.test(path);
+    if (isWin) {
+      const normRoot = root.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+      const normPath = path.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+      const matched = normPath === normRoot || normPath.startsWith(`${normRoot}\\`);
+      if (matched && root.length > best.length) {
+        best = root;
+      }
+    } else {
+      const normRoot = root === "/" ? "/" : root.replace(/\/+$/, "");
+      const normPath = path === "/" ? "/" : path.replace(/\/+$/, "");
+      const matched =
+        normRoot === "/"
+          ? normPath.startsWith("/")
+          : normPath === normRoot || normPath.startsWith(`${normRoot}/`);
+      if (matched && root.length > best.length) {
+        best = root;
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Checks whether `root` is the active (longest separator-boundary matching) root for `currentPath`.
+ */
+export function isRootActive(root, currentPath, roots = null) {
+  const cleanRoot = String(root || "").trim();
+  if (!cleanRoot) return false;
+  if (Array.isArray(roots) && roots.length > 0) {
+    return findActiveRoot(roots, currentPath) === cleanRoot;
+  }
+  const path = String(currentPath || "").trim();
+  if (!path) return false;
+  if (/^[A-Za-z]:/.test(cleanRoot) || /^[A-Za-z]:/.test(path)) {
+    const normRoot = cleanRoot.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    const normPath = path.replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+    return normPath === normRoot || normPath.startsWith(`${normRoot}\\`);
+  }
+  const normRoot = cleanRoot === "/" ? "/" : cleanRoot.replace(/\/+$/, "");
+  const normPath = path === "/" ? "/" : path.replace(/\/+$/, "");
+  if (normRoot === "/") {
+    return normPath === "/";
+  }
+  return normPath === normRoot || normPath.startsWith(`${normRoot}/`);
+}
+
+/**
+ * Validates a single file or directory segment name (rejects empty, ".", "..", "/", "\\", "\0").
+ */
+export function validateSingleSegmentName(name) {
+  const raw = String(name ?? "");
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: false, error: "名称不能为空" };
+  if (trimmed === "." || trimmed === "..") return { ok: false, error: "名称不能为 . 或 .." };
+  if (/[\/\\\0]/.test(raw)) return { ok: false, error: "名称不能包含 /、\\ 或空字符" };
+  return { ok: true, value: trimmed };
+}
+
+/**
+ * Validates host:port (including [ipv6]:port) mapping addresses with port in 1..65535.
+ */
+export function validateMappingAddr(addr) {
+  const raw = String(addr || "").trim();
+  if (!raw) return false;
+  const match = raw.match(/^(?:\[([^\]]+)\]|([^:\s]+)):(\d+)$/);
+  if (!match) return false;
+  const host = (match[1] || match[2] || "").trim();
+  const port = Number(match[3]);
+  return host.length > 0 && Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+/**
+ * Ensures a URL uses http:// or https:// before placing it in an <a href>.
+ */
+export function isSafeHttpUrl(url) {
+  const raw = String(url || "").trim();
+  return /^https?:\/\//i.test(raw);
+}
+
+/**
  * Builds a validated NetworkConfig payload matching p2p-proto::types::NetworkConfig.
  * Always enforces allow_relay: false (zero-relay architecture).
  */
@@ -365,6 +478,33 @@ export class ConsoleApi {
   }
 
   // Control-plane endpoints
+  async verifyToken(token) {
+    const clean = String(token || "").trim();
+    if (!clean) {
+      throw new ApiError("请输入 Master Token", 400);
+    }
+    const res = await fetch(`${this.baseUrl}/api/v1/auth/verify`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${clean}`,
+      },
+    });
+    if (res.status === 401) {
+      throw new ApiError("Master Token 无效或未授权", 401);
+    }
+    const contentType = res.headers.get("content-type") || "";
+    const isJson = contentType.includes("application/json");
+    const payload = isJson ? await res.json().catch(() => null) : await res.text().catch(() => "");
+    if (!res.ok) {
+      const msg =
+        (payload && typeof payload === "object" && (payload.error || payload.message)) ||
+        (typeof payload === "string" && payload.trim()) ||
+        `验证失败 (HTTP ${res.status})`;
+      throw new ApiError(msg, res.status, payload);
+    }
+    return payload ?? { ok: true };
+  }
+
   getDevices() {
     return this.request("/api/v1/devices");
   }
@@ -375,11 +515,12 @@ export class ConsoleApi {
     });
   }
 
-  sendPowerAction(deviceId, action, delaySecs = 5, confirmToken = "") {
+  sendPowerAction(deviceId, action, delaySecs = 5, confirmToken = "", options = {}) {
     return this.request(
       "/local-api/power",
       {
         method: "POST",
+        signal: options?.signal,
         body: JSON.stringify({
           peer: deviceId,
           action,
@@ -459,15 +600,28 @@ export class ConsoleApi {
     );
   }
 
-  fsUpload(deviceId, path, base64Data) {
+  fsUpload(deviceId, path, bodyData) {
     const q = new URLSearchParams({ peer: deviceId, path });
+    if (typeof bodyData === "string") {
+      return this.request(
+        `/local-api/fs/upload?${q}`,
+        {
+          method: "POST",
+          body: JSON.stringify({
+            data_b64: bodyData,
+          }),
+        },
+        { base: this.localAgentOrigin, includeAuth: false },
+      );
+    }
     return this.request(
       `/local-api/fs/upload?${q}`,
       {
         method: "POST",
-        body: JSON.stringify({
-          data_b64: base64Data,
-        }),
+        headers: {
+          "Content-Type": "application/octet-stream",
+        },
+        body: bodyData,
       },
       { base: this.localAgentOrigin, includeAuth: false },
     );

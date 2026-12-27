@@ -28,7 +28,8 @@ use crate::config::{now_unix, AgentConfig};
 use crate::discovery::{self, DiscoveredCandidates};
 
 const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(60);
-const IN_FLIGHT_TTL: Duration = Duration::from_secs(14);
+const IN_FLIGHT_TTL: Duration = Duration::from_secs(30);
+const PENDING_OFFER_TTL: Duration = Duration::from_secs(30);
 const PUNCH_ENGINE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Errors produced by `SessionManager` operations.
@@ -69,7 +70,9 @@ struct ActiveForwarder {
 }
 
 type GuestUdpClientState = Arc<RwLock<HashMap<u16, (Arc<UdpSocket>, Option<SocketAddr>)>>>;
-type HostUdpSockets = Arc<RwLock<HashMap<u16, (String, Arc<UdpSocket>)>>>;
+type HostUdpSockets = Arc<RwLock<HashMap<u16, (String, Arc<UdpSocket>, JoinHandle<()>)>>>;
+type PendingOffers = Arc<RwLock<HashMap<String, (Instant, Arc<UdpSocket>)>>>;
+type InFlightPeers = Arc<RwLock<HashMap<String, (String, Instant)>>>;
 
 /// Coordinates N concurrent encrypted `TunnelSession`s (Many-to-One and Mesh),
 /// hot-reloadable port mappings, RPC stream serving, and optional TUN state.
@@ -81,6 +84,8 @@ pub struct SessionManager {
     network_config: Arc<RwLock<NetworkConfig>>,
     /// Map from `rule_idx` -> `PortMappingRule` for incoming host-side TCP/UDP streams.
     host_rule_map: Arc<RwLock<HashMap<u16, PortMappingRule>>>,
+    /// Active host-side UDP forwarding sockets & receiver tasks keyed by `channel_id`.
+    host_udp_sockets: HostUdpSockets,
     /// Active guest-side listener tasks keyed by `rule.id`.
     guest_forwarders: Arc<RwLock<HashMap<String, ActiveForwarder>>>,
     /// Active guest-side UDP sockets & last local client address keyed by `channel_id`.
@@ -89,9 +94,9 @@ pub struct SessionManager {
     /// Optional outbound WS sender for signaling responses (`PunchAnswer` / `LinkReport`).
     ws_out_tx: Arc<RwLock<Option<mpsc::Sender<AgentToController>>>>,
     /// Initiator UDP sockets held open across `PunchOffer` -> `PunchAnswer`, keyed by `session_id`.
-    pending_offers: Arc<RwLock<HashMap<String, Arc<UdpSocket>>>>,
-    /// Peers currently undergoing a punch handshake (with start timestamp for TTL cleanup).
-    in_flight_peers: Arc<RwLock<HashMap<String, Instant>>>,
+    pending_offers: PendingOffers,
+    /// Peers currently undergoing a punch handshake (`(session_token, started_at)`).
+    in_flight_peers: InFlightPeers,
     /// Cached IPv6 / IPv4-STUN candidate discovery metadata.
     discovered_cache: Arc<RwLock<Option<DiscoveredCandidates>>>,
 }
@@ -115,6 +120,7 @@ impl SessionManager {
             sessions: Arc::new(RwLock::new(HashMap::new())),
             network_config: Arc::new(RwLock::new(NetworkConfig::default())),
             host_rule_map: Arc::new(RwLock::new(HashMap::new())),
+            host_udp_sockets: Arc::new(RwLock::new(HashMap::new())),
             guest_forwarders: Arc::new(RwLock::new(HashMap::new())),
             guest_udp_clients: Arc::new(RwLock::new(HashMap::new())),
             tun_active: Arc::new(RwLock::new(false)),
@@ -127,6 +133,10 @@ impl SessionManager {
 
     pub fn config(&self) -> &AgentConfig {
         &self.config
+    }
+
+    pub fn power_executor(&self) -> Arc<dyn PowerExecutor> {
+        Arc::clone(&self.power_executor)
     }
 
     pub fn device_id(&self) -> &str {
@@ -359,11 +369,34 @@ impl SessionManager {
         }
 
         // Rebuild host-side rule lookup map (indices 0..0xFFFD) for rules targeting this device.
+        let rule_indices = assign_rule_indices(&config.port_mappings);
         let mut new_host_map = HashMap::new();
-        for (idx, rule) in config.port_mappings.iter().enumerate() {
+        for rule in &config.port_mappings {
             if rule.enabled && rule.target_device_id == self.config.device_id {
-                let rule_idx = stable_rule_idx(idx, &rule.id);
-                new_host_map.insert(rule_idx, rule.clone());
+                if let Some(&rule_idx) = rule_indices.get(&rule.id) {
+                    new_host_map.insert(rule_idx, rule.clone());
+                }
+            }
+        }
+        // Prune and abort stale host UDP forward sockets for removed or changed rules.
+        {
+            let mut udp_sockets = self.host_udp_sockets.write().await;
+            let stale: Vec<u16> = udp_sockets
+                .iter()
+                .filter(
+                    |(channel_id, (stored_target, _, _))| match new_host_map.get(channel_id) {
+                        Some(rule) => {
+                            rule.proto != MappingProto::Udp || &rule.target_addr != stored_target
+                        }
+                        None => true,
+                    },
+                )
+                .map(|(channel_id, _)| *channel_id)
+                .collect();
+            for ch in stale {
+                if let Some((_, _, task)) = udp_sockets.remove(&ch) {
+                    task.abort();
+                }
             }
         }
         *self.host_rule_map.write().await = new_host_map;
@@ -401,12 +434,12 @@ impl SessionManager {
             self.in_flight_peers
                 .write()
                 .await
-                .insert(from_device_id.clone(), Instant::now());
+                .insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
         }
 
         self.handle_peer_candidates_inner(
             &from_device_id,
-            session_id,
+            session_id.clone(),
             is_answer,
             candidates,
             ipv6_candidates,
@@ -415,7 +448,7 @@ impl SessionManager {
         )
         .await;
 
-        self.in_flight_peers.write().await.remove(&from_device_id);
+        release_in_flight_if_matches(&self.in_flight_peers, &from_device_id, &session_id).await;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -444,7 +477,12 @@ impl SessionManager {
             .filter(|a| a.is_ipv4());
 
         let (socket_arc, target_addr, path_kind, is_loopback) = if is_answer {
-            let stored = self.pending_offers.write().await.remove(&session_id);
+            let stored = self
+                .pending_offers
+                .write()
+                .await
+                .remove(&session_id)
+                .map(|(_, sock)| sock);
             if let Some(sock) = stored {
                 let sock_is_v6 = sock.local_addr().is_ok_and(|a| a.is_ipv6());
                 let target = if sock_is_v6 { offered_v6 } else { offered_v4 };
@@ -681,6 +719,13 @@ impl SessionManager {
         self.pending_offers.write().await.clear();
         self.in_flight_peers.write().await.clear();
 
+        {
+            let mut host_udp = self.host_udp_sockets.write().await;
+            for (_, (_, _, task)) in host_udp.drain() {
+                task.abort();
+            }
+        }
+
         let mut forwarders = self.guest_forwarders.write().await;
         for (_, fwd) in forwarders.drain() {
             fwd.task.abort();
@@ -704,11 +749,11 @@ impl SessionManager {
         let power_policy = self.config.power_policy();
         let power_executor = Arc::clone(&self.power_executor);
         let host_rule_map = Arc::clone(&self.host_rule_map);
+        let host_udp_sockets = Arc::clone(&self.host_udp_sockets);
         let guest_udp_clients = Arc::clone(&self.guest_udp_clients);
         let tun_active = Arc::clone(&self.tun_active);
 
         tokio::spawn(async move {
-            let host_udp_sockets: HostUdpSockets = Arc::new(RwLock::new(HashMap::new()));
             while let Some(ev) = events_rx.recv().await {
                 match ev {
                     IncomingStreamEvent::TcpOpen {
@@ -754,8 +799,8 @@ impl SessionManager {
                                     let guard = host_udp_sockets.read().await;
                                     guard
                                         .get(&channel_id)
-                                        .filter(|(t, _)| t == &target)
-                                        .map(|(_, s)| Arc::clone(s))
+                                        .filter(|(t, _, _)| t == &target)
+                                        .map(|(_, s, _)| Arc::clone(s))
                                 };
                                 let sock = match sock_opt {
                                     Some(s) => Some(s),
@@ -768,13 +813,9 @@ impl SessionManager {
                                         match UdpSocket::bind(bind).await {
                                             Ok(s) => {
                                                 let s = Arc::new(s);
-                                                host_udp_sockets.write().await.insert(
-                                                    channel_id,
-                                                    (target.clone(), Arc::clone(&s)),
-                                                );
                                                 let rx_sock = Arc::clone(&s);
                                                 let sess = Arc::clone(&session);
-                                                tokio::spawn(async move {
+                                                let rx_task = tokio::spawn(async move {
                                                     let mut buf = vec![0u8; 65_535];
                                                     while let Ok((n, _)) =
                                                         rx_sock.recv_from(&mut buf).await
@@ -788,6 +829,14 @@ impl SessionManager {
                                                         }
                                                     }
                                                 });
+                                                if let Some((_, _, old_task)) =
+                                                    host_udp_sockets.write().await.insert(
+                                                        channel_id,
+                                                        (target.clone(), Arc::clone(&s), rx_task),
+                                                    )
+                                                {
+                                                    old_task.abort();
+                                                }
                                                 Some(s)
                                             }
                                             Err(e) => {
@@ -820,11 +869,13 @@ impl SessionManager {
     }
 
     async fn reconcile_guest_forwarders(&self, config: &NetworkConfig) {
+        let rule_indices = assign_rule_indices(&config.port_mappings);
         let mut desired: HashMap<String, (u16, PortMappingRule)> = HashMap::new();
-        for (idx, rule) in config.port_mappings.iter().enumerate() {
+        for rule in &config.port_mappings {
             if rule.enabled && rule.source_device_id == self.config.device_id {
-                let rule_idx = stable_rule_idx(idx, &rule.id);
-                desired.insert(rule.id.clone(), (rule_idx, rule.clone()));
+                if let Some(&rule_idx) = rule_indices.get(&rule.id) {
+                    desired.insert(rule.id.clone(), (rule_idx, rule.clone()));
+                }
             }
         }
 
@@ -904,8 +955,8 @@ struct ReconcileCtx {
     sessions: Arc<RwLock<HashMap<String, Arc<PeerSessionEntry>>>>,
     network_config: Arc<RwLock<NetworkConfig>>,
     ws_out_tx: Arc<RwLock<Option<mpsc::Sender<AgentToController>>>>,
-    pending_offers: Arc<RwLock<HashMap<String, Arc<UdpSocket>>>>,
-    in_flight_peers: Arc<RwLock<HashMap<String, Instant>>>,
+    pending_offers: PendingOffers,
+    in_flight_peers: InFlightPeers,
     discovered_cache: Arc<RwLock<Option<DiscoveredCandidates>>>,
 }
 
@@ -935,10 +986,14 @@ impl ReconcileCtx {
             }
         }
 
-        // Prune stale in-flight entries so failed/unanswered offers retry cleanly.
+        // Prune stale in-flight entries and expired pending offers so unanswered offers retry cleanly.
         {
             let mut in_flight = self.in_flight_peers.write().await;
-            in_flight.retain(|_, started| started.elapsed() < IN_FLIGHT_TTL);
+            in_flight.retain(|_, (_, started)| started.elapsed() < IN_FLIGHT_TTL);
+        }
+        {
+            let mut pending = self.pending_offers.write().await;
+            pending.retain(|_, (started, _)| started.elapsed() < PENDING_OFFER_TTL);
         }
 
         let loopback = is_loopback_controller(&self.config.controller_url);
@@ -957,20 +1012,6 @@ impl ReconcileCtx {
             if self.sessions.read().await.contains_key(&peer_id) {
                 continue;
             }
-            {
-                let mut in_flight = self.in_flight_peers.write().await;
-                if in_flight.contains_key(&peer_id) {
-                    continue;
-                }
-                in_flight.insert(peer_id.clone(), Instant::now());
-            }
-
-            let offer_res = self.prepare_offer(&peer_id, loopback, global_v6).await;
-            let Some((socket, candidates, ipv6_candidates, nat_type, port_step)) = offer_res else {
-                self.in_flight_peers.write().await.remove(&peer_id);
-                continue;
-            };
-
             let mut rand_bytes = [0u8; 4];
             rand::thread_rng().fill_bytes(&mut rand_bytes);
             let session_id = format!(
@@ -979,10 +1020,24 @@ impl ReconcileCtx {
                 peer_id,
                 hex::encode(rand_bytes)
             );
+            {
+                let mut in_flight = self.in_flight_peers.write().await;
+                if in_flight.contains_key(&peer_id) {
+                    continue;
+                }
+                in_flight.insert(peer_id.clone(), (session_id.clone(), Instant::now()));
+            }
+
+            let offer_res = self.prepare_offer(&peer_id, loopback, global_v6).await;
+            let Some((socket, candidates, ipv6_candidates, nat_type, port_step)) = offer_res else {
+                release_in_flight_if_matches(&self.in_flight_peers, &peer_id, &session_id).await;
+                continue;
+            };
+
             self.pending_offers
                 .write()
                 .await
-                .insert(session_id.clone(), socket);
+                .insert(session_id.clone(), (Instant::now(), socket));
 
             info!(
                 peer = %peer_id,
@@ -1005,7 +1060,7 @@ impl ReconcileCtx {
             };
             if tx.send(msg).await.is_err() {
                 self.pending_offers.write().await.remove(&session_id);
-                self.in_flight_peers.write().await.remove(&peer_id);
+                release_in_flight_if_matches(&self.in_flight_peers, &peer_id, &session_id).await;
                 break;
             }
         }
@@ -1182,9 +1237,52 @@ async fn run_ipv4_punch(
     }
 }
 
-/// Deterministic rule index in `0..0xFFFD` avoiding reserved `CONTROL_RPC_RULE_IDX` / `TUN_CHANNEL_ID`.
-pub fn stable_rule_idx(pos: usize, _rule_id: &str) -> u16 {
-    (pos % (TUN_CHANNEL_ID as usize)) as u16
+async fn release_in_flight_if_matches(
+    in_flight_peers: &InFlightPeers,
+    peer_id: &str,
+    session_id: &str,
+) {
+    let mut guard = in_flight_peers.write().await;
+    if guard
+        .get(peer_id)
+        .is_some_and(|(active_id, _)| active_id == session_id)
+    {
+        guard.remove(peer_id);
+    }
+}
+
+/// Deterministic rule index in `0..0xFFFD` derived from `rule_id` (FNV-1a hash),
+/// avoiding reserved `CONTROL_RPC_RULE_IDX` / `TUN_CHANNEL_ID` and stable across reordering.
+pub fn stable_rule_idx(_pos: usize, rule_id: &str) -> u16 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in rule_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    (hash % u64::from(TUN_CHANNEL_ID)) as u16
+}
+
+/// Assign collision-free deterministic rule indices in `0..TUN_CHANNEL_ID` keyed by `rule.id`.
+/// Sorting by `rule.id` before linear probing ensures rule reordering never shifts indices.
+pub fn assign_rule_indices(rules: &[PortMappingRule]) -> HashMap<String, u16> {
+    let mut ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+
+    let modulus = u32::from(TUN_CHANNEL_ID);
+    let mut used = std::collections::HashSet::with_capacity(ids.len());
+    let mut out = HashMap::with_capacity(ids.len());
+    for id in ids {
+        let start = u32::from(stable_rule_idx(0, id));
+        for offset in 0..modulus {
+            let candidate = ((start + offset) % modulus) as u16;
+            if used.insert(candidate) {
+                out.insert(id.to_string(), candidate);
+                break;
+            }
+        }
+    }
+    out
 }
 
 async fn proxy_tunnel_to_tcp(mut tstream: TunnelTcpStream, target: &str) -> std::io::Result<()> {

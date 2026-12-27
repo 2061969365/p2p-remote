@@ -136,7 +136,7 @@
                     <th>RTT</th>
                     <th>丢包</th>
                     <th>重传</th>
-                    <th>FEC 恢复</th>
+                    <th>FEC 发送 / 恢复</th>
                   </tr>
                 </thead>
                 <tbody id="homeLinksBody">
@@ -309,7 +309,7 @@
                     <th>RTT</th>
                     <th>丢包</th>
                     <th>重传</th>
-                    <th>FEC 恢复</th>
+                    <th>FEC 发送 / 恢复</th>
                   </tr>
                 </thead>
                 <tbody id="networkLinksBody">
@@ -397,7 +397,7 @@
                   <button type="button" class="btn" id="btnReloadInstall">重新获取</button>
                 </div>
                 <p class="muted" id="installNote" style="margin-top:10px;">
-                  命令中不包含硬编码凭据，请确保在受信任的设备上运行。
+                  注意：一键安装命令与绑定二维码会携带你的 Master Token，请妥善保管，仅在受信任的设备上运行或扫码。
                 </p>
               </div>
 
@@ -553,6 +553,7 @@
             <label for="ruleTargetAddr">目标地址</label>
             <input class="input mono" id="ruleTargetAddr" type="text" required placeholder="127.0.0.1:8080" />
           </div>
+          <p class="error-text" id="ruleErrorText" hidden></p>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn" data-close-modal="ruleModal">取消</button>
@@ -574,6 +575,7 @@
             <label for="promptInput" id="promptLabel">名称</label>
             <input class="input" id="promptInput" type="text" required />
           </div>
+          <p class="error-text" id="promptErrorText" hidden></p>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn" data-close-modal="promptModal">取消</button>

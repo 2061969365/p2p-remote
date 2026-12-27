@@ -4,17 +4,23 @@ import {
   ConsoleApi,
   DEFAULT_VIRTUAL_CIDR,
   DEFAULT_UDP_FEC_K,
+  buildBindUri,
   buildNetworkPayload,
   buildRdpPreset,
   buildSshPreset,
   buildSunshinePreset,
+  findActiveRoot,
   formatBytes,
   formatDateTime,
   formatRelativeTime,
   formatRtt,
+  isSafeHttpUrl,
   joinRemotePath,
   parentRemotePath,
   splitBreadcrumbs,
+  unwrapNetworkResponse,
+  validateMappingAddr,
+  validateSingleSegmentName,
 } from "./api.js";
 import { renderQrSvg } from "./qr.js";
 
@@ -43,19 +49,48 @@ const state = {
   fileRoots: [],
   filePath: "",
   fileEntries: [],
+  fileRequestSeq: 0,
   installPlatform: "windows",
   installCommand: "",
   installBindPayload: "",
+  installAndroidBindPayload: "",
   releases: [],
   powerCtx: null,
   powerTimer: null,
   promptCallback: null,
+  promptValidator: null,
+  unauthorizedHandled: false,
 };
+
+function emptyNetworkState() {
+  return buildNetworkPayload({
+    mode: "port_forward",
+    virtual_cidr: DEFAULT_VIRTUAL_CIDR,
+    transport_pref: "ipv6_first",
+    udp_fec_k: DEFAULT_UDP_FEC_K,
+    members: [],
+    port_mappings: [],
+  });
+}
+
+function handleUnauthorized(message = "Master Token 未授权或已过期，请重新输入。") {
+  if (state.unauthorizedHandled) return;
+  state.unauthorizedHandled = true;
+  state.devices = [];
+  state.links = [];
+  state.network = emptyNetworkState();
+  state.networkDirty = false;
+  setConnStatus("未授权", "pill-danger");
+  renderHome();
+  renderDevices();
+  renderNetwork();
+  syncFileDeviceSelect();
+  openTokenModal({ allowCancel: false, error: message });
+}
 
 const api = new ConsoleApi({
   onUnauthorized: () => {
-    setConnStatus("未授权", "pill-danger");
-    openTokenModal({ allowCancel: false, error: "Master Token 未授权或已过期，请重新输入。" });
+    handleUnauthorized();
   },
 });
 
@@ -102,9 +137,49 @@ function deviceLabel(deviceId) {
 function defaultPeerPair() {
   const online = state.devices.filter((d) => d.online);
   const pool = online.length >= 2 ? online : state.devices;
-  const source = pool[0]?.device_id || "";
-  const target = pool[1]?.device_id || pool[0]?.device_id || "";
-  return [source, target];
+  if (pool.length < 2) {
+    return ["", ""];
+  }
+  const roleOf = (d) => String(d.role_hint || d.role || "").toLowerCase();
+  const guest = pool.find((d) => roleOf(d) === "guest");
+  const host = pool.find((d) => roleOf(d) === "host" && d.device_id !== guest?.device_id);
+  if (guest && host) {
+    return [guest.device_id, host.device_id];
+  }
+  const selfDev = pool.find((d) => Boolean(d.is_self));
+  const nonSelf = pool.find((d) => !d.is_self && d.device_id !== selfDev?.device_id);
+  if (nonSelf && selfDev) {
+    return [nonSelf.device_id, selfDev.device_id];
+  }
+  return [pool[0].device_id, pool[1].device_id];
+}
+
+function addPresetPair(builder) {
+  const [src, dst] = defaultPeerPair();
+  if (!src || !dst) {
+    toast("至少需要 2 台设备才能创建预设映射规则，请先接入节点", "warn");
+    return false;
+  }
+  const rules = builder(src, dst);
+  addMappingRules(Array.isArray(rules) ? rules : [rules]);
+  return true;
+}
+
+function linkStateBadge(rawState) {
+  const key = String(rawState || "").trim().toLowerCase();
+  if (key === "connected") {
+    return `<span class="pill pill-online">已连接</span>`;
+  }
+  if (key === "connecting" || key === "handshaking" || key === "probing") {
+    return `<span class="pill pill-warn">${key === "probing" ? "探测中" : "连接中"}</span>`;
+  }
+  if (key === "disconnected" || key === "closed" || key === "offline") {
+    return `<span class="pill pill-offline">已断开</span>`;
+  }
+  if (key === "failed" || key === "error") {
+    return `<span class="pill pill-danger">连接异常</span>`;
+  }
+  return `<span class="pill pill-offline">${escapeHtml(rawState || "未知")}</span>`;
 }
 
 function openModal(id) {
@@ -159,17 +234,31 @@ function navigate(route) {
 }
 
 // ---- Data Loading ----
-async function refreshAll() {
+async function refreshAll({ confirmDiscard = false } = {}) {
   if (!api.token) {
     openTokenModal({ allowCancel: false });
     return;
   }
+  if (confirmDiscard && state.networkDirty) {
+    const ok = window.confirm("组网与映射存在未保存的更改，刷新将丢弃这些更改。是否继续？");
+    if (!ok) return;
+  }
+
+  state.unauthorizedHandled = false;
   try {
     const [devRes, netRes, linkRes] = await Promise.allSettled([
       api.getDevices(),
       api.getNetwork(),
       api.getLinks(),
     ]);
+
+    const got401 = [devRes, netRes, linkRes].some(
+      (r) => r.status === "rejected" && r.reason?.status === 401,
+    );
+    if (got401) {
+      handleUnauthorized();
+      return;
+    }
 
     if (devRes.status === "fulfilled") {
       state.devices = Array.isArray(devRes.value)
@@ -178,9 +267,12 @@ async function refreshAll() {
           ? devRes.value.devices
           : [];
     }
-    if (netRes.status === "fulfilled" && netRes.value && typeof netRes.value === "object") {
-      state.network = buildNetworkPayload(netRes.value);
-      state.networkDirty = false;
+    if (netRes.status === "fulfilled") {
+      const cfg = unwrapNetworkResponse(netRes.value);
+      if (cfg) {
+        state.network = buildNetworkPayload(cfg);
+        state.networkDirty = false;
+      }
     }
     if (linkRes.status === "fulfilled") {
       state.links = Array.isArray(linkRes.value)
@@ -193,7 +285,7 @@ async function refreshAll() {
     const anyOk = devRes.status === "fulfilled" || netRes.status === "fulfilled" || linkRes.status === "fulfilled";
     if (anyOk) {
       setConnStatus("已连接", "pill-online");
-    } else {
+    } else if (!state.unauthorizedHandled) {
       setConnStatus("控制中心不可达", "pill-warn");
     }
 
@@ -202,7 +294,9 @@ async function refreshAll() {
     renderNetwork();
     syncFileDeviceSelect();
   } catch (err) {
-    if (err.status !== 401) {
+    if (err.status === 401) {
+      handleUnauthorized();
+    } else {
       setConnStatus("连接异常", "pill-danger");
       toast(err.message || "加载状态失败", "error");
     }
@@ -236,7 +330,7 @@ async function refreshLinks() {
 function renderHome() {
   const online = state.devices.filter((d) => d.online).length;
   const ipv6Count = state.links.filter((l) => l.path_kind === "direct_ipv6").length;
-  const validRtts = state.links.map((l) => Number(l.rtt_ms)).filter((v) => Number.isFinite(v) && v >= 0);
+  const validRtts = state.links.map((l) => Number(l.rtt_ms)).filter((v) => Number.isFinite(v) && v > 0);
   const avgRtt = validRtts.length ? validRtts.reduce((a, b) => a + b, 0) / validRtts.length : null;
 
   $("kpiOnlineDevices").textContent = String(online);
@@ -261,9 +355,8 @@ function renderLinksTable(tbody, includeState) {
           ? `<span class="pill pill-online">IPv6 直连</span>`
           : `<span class="pill pill-info">IPv4 直连</span>`;
       const loss = Number.isFinite(Number(link.loss_pct)) ? `${Number(link.loss_pct).toFixed(2)}%` : "0.00%";
-      const stateCell = includeState
-        ? `<td><span class="pill pill-online">${escapeHtml(link.state || "直连中")}</span></td>`
-        : "";
+      const stateCell = includeState ? `<td>${linkStateBadge(link.state)}</td>` : "";
+      const fecText = `${link.udp_fec_sent ?? 0} / ${link.udp_fec_recovered ?? 0}`;
       return `
         <tr>
           <td><strong>${escapeHtml(deviceLabel(link.from_device_id))}</strong> ↔ <strong>${escapeHtml(deviceLabel(link.to_device_id))}</strong></td>
@@ -272,7 +365,7 @@ function renderLinksTable(tbody, includeState) {
           <td class="mono">${escapeHtml(formatRtt(link.rtt_ms))}</td>
           <td class="mono">${escapeHtml(loss)}</td>
           <td class="mono">${escapeHtml(String(link.retransmits ?? 0))}</td>
-          <td class="mono">${escapeHtml(String(link.udp_fec_recovered ?? 0))}</td>
+          <td class="mono">${escapeHtml(fecText)}</td>
         </tr>
       `;
     })
@@ -287,7 +380,13 @@ function renderDevices() {
     return;
   }
 
-  tbody.innerHTML = state.devices
+  const sortedDevices = [...state.devices].sort((a, b) => {
+    const onlineDiff = Number(Boolean(b.online)) - Number(Boolean(a.online));
+    if (onlineDiff !== 0) return onlineDiff;
+    return String(a.name || a.device_id).localeCompare(String(b.name || b.device_id));
+  });
+
+  tbody.innerHTML = sortedDevices
     .map((dev) => {
       const status = dev.online
         ? `<span class="pill pill-online">在线</span>`
@@ -297,11 +396,19 @@ function renderDevices() {
       const candHtml = [v4 && `<div>v4: ${escapeHtml(v4)}</div>`, v6 && `<div>v6: ${escapeHtml(v6)}</div>`]
         .filter(Boolean)
         .join("") || `<span class="muted">—</span>`;
-      const powerSupported = dev.capabilities?.power_control !== false && String(dev.os).toLowerCase() === "windows";
+      const hasExplicitPowerCap = typeof dev.capabilities?.power_control === "boolean";
+      const powerSupported = hasExplicitPowerCap
+        ? dev.capabilities.power_control
+        : String(dev.os).toLowerCase() === "windows";
+      const powerDisabledAttr = powerSupported
+        ? ""
+        : `disabled title="设备未声明电源控制能力 (capabilities.power_control=false)"`;
+      const fileSelectable = Boolean(dev.online || dev.is_self);
+      const fileDisabledAttr = fileSelectable ? "" : `disabled title="设备当前离线"`;
       return `
         <tr>
           <td>
-            <div><strong>${escapeHtml(dev.name || dev.device_id)}</strong></div>
+            <div><strong>${escapeHtml(dev.name || dev.device_id)}</strong>${dev.is_self ? ` <span class="pill pill-info">本机</span>` : ""}</div>
             <div class="muted mono">${escapeHtml(dev.device_id)}</div>
           </td>
           <td>${osBadge(dev.os)}</td>
@@ -312,9 +419,9 @@ function renderDevices() {
           <td>${escapeHtml(formatRelativeTime(dev.last_seen_unix))}</td>
           <td>
             <div class="btn-group">
-              <button type="button" class="btn btn-sm" data-dev-action="files" data-id="${escapeHtml(dev.device_id)}">文件管理</button>
-              <button type="button" class="btn btn-sm" data-dev-action="reboot" data-id="${escapeHtml(dev.device_id)}" ${powerSupported ? "" : "title=\"非 Windows 设备或未声明电源控制权限\""}>重启</button>
-              <button type="button" class="btn btn-sm btn-danger" data-dev-action="shutdown" data-id="${escapeHtml(dev.device_id)}">关机</button>
+              <button type="button" class="btn btn-sm" data-dev-action="files" data-id="${escapeHtml(dev.device_id)}" ${fileDisabledAttr}>文件管理</button>
+              <button type="button" class="btn btn-sm" data-dev-action="reboot" data-id="${escapeHtml(dev.device_id)}" ${powerDisabledAttr}>重启</button>
+              <button type="button" class="btn btn-sm btn-danger" data-dev-action="shutdown" data-id="${escapeHtml(dev.device_id)}" ${powerDisabledAttr}>关机</button>
               <button type="button" class="btn btn-sm btn-danger" data-dev-action="remove" data-id="${escapeHtml(dev.device_id)}">移除</button>
             </div>
           </td>
@@ -331,7 +438,14 @@ function openPowerModal(deviceId, action) {
   const keyword = action === "reboot" ? "REBOOT" : "SHUTDOWN";
   const name = deviceLabel(deviceId);
 
-  state.powerCtx = { deviceId, action, keyword, countdown: 0 };
+  state.powerCtx = {
+    deviceId,
+    action,
+    keyword,
+    cancelled: false,
+    inFlight: false,
+    abortController: null,
+  };
   $("powerModalTitle").textContent = `确认${label}：${name}`;
   $("powerModalDesc").textContent = `即将向设备「${name}」下发远程${label}指令。为防误触，请完成二次确认并等待 5 秒可取消倒计时。`;
   $("powerConfirmLabel").textContent = `请输入 ${keyword} 以确认`;
@@ -353,9 +467,24 @@ function clearPowerCountdown() {
   }
 }
 
+function cancelPowerModal() {
+  const ctx = state.powerCtx;
+  const wasActive = Boolean(state.powerTimer || ctx?.inFlight);
+  if (ctx) {
+    ctx.cancelled = true;
+    ctx.abortController?.abort();
+  }
+  clearPowerCountdown();
+  state.powerCtx = null;
+  $("btnPowerCancel").textContent = "取消";
+  $("btnPowerProceed").disabled = false;
+  closeModal("powerModal");
+  if (wasActive) toast("已取消电源操作", "warn");
+}
+
 async function handlePowerProceed() {
   const ctx = state.powerCtx;
-  if (!ctx || state.powerTimer) return;
+  if (!ctx || state.powerTimer || ctx.inFlight) return;
   const entered = $("powerConfirmInput").value.trim().toUpperCase();
   if (entered !== ctx.keyword) {
     $("powerErrorText").textContent = `请输入准确的确认词：${ctx.keyword}`;
@@ -369,27 +498,66 @@ async function handlePowerProceed() {
   $("btnPowerCancel").textContent = "立即取消";
 
   let remaining = 5;
+  const actionLabel = ctx.action === "reboot" ? "重启" : "关机";
   const box = $("powerCountdownBox");
   box.hidden = false;
-  box.textContent = `${remaining} 秒后发送${ctx.action === "reboot" ? "重启" : "关机"}指令，可随时点击「立即取消」中止...`;
+  box.textContent = `${remaining} 秒后发送${actionLabel}指令，可随时点击「立即取消」中止...`;
 
   state.powerTimer = setInterval(async () => {
+    if (ctx.cancelled || state.powerCtx !== ctx) {
+      clearPowerCountdown();
+      return;
+    }
     remaining -= 1;
     if (remaining > 0) {
-      box.textContent = `${remaining} 秒后发送${ctx.action === "reboot" ? "重启" : "关机"}指令，可随时点击「立即取消」中止...`;
+      box.textContent = `${remaining} 秒后发送${actionLabel}指令，可随时点击「立即取消」中止...`;
       return;
     }
     clearPowerCountdown();
+    if (ctx.cancelled || state.powerCtx !== ctx) return;
+
+    ctx.inFlight = true;
+    ctx.abortController = new AbortController();
     box.textContent = "正在下发指令...";
     try {
-      await api.sendPowerAction(ctx.deviceId, ctx.action, 5, ctx.keyword);
-      toast(`已向 ${deviceLabel(ctx.deviceId)} 发送${ctx.action === "reboot" ? "重启" : "关机"}指令`);
+      const res = await api.sendPowerAction(ctx.deviceId, ctx.action, 5, ctx.keyword, {
+        signal: ctx.abortController.signal,
+      });
+      if (ctx.cancelled || state.powerCtx !== ctx) return;
+
+      const result = res?.result && typeof res.result === "object" ? res.result : res;
+      if (result?.dry_run) {
+        const parts = [`dry-run：未实际执行 ${deviceLabel(ctx.deviceId)} 的${actionLabel}`];
+        if (result.executed_command) parts.push(`命令：${result.executed_command}`);
+        if (result.message) parts.push(result.message);
+        toast(parts.join(" · "), "warn");
+      } else if (result?.accepted === false) {
+        const msg = result.message || result.error || "设备拒绝了电源指令";
+        box.hidden = true;
+        $("powerConfirmField").hidden = false;
+        $("btnPowerProceed").disabled = false;
+        $("btnPowerCancel").textContent = "取消";
+        $("powerErrorText").textContent = msg;
+        $("powerErrorText").hidden = false;
+        ctx.inFlight = false;
+        toast(`${actionLabel}指令被拒绝：${msg}`, "error");
+        return;
+      } else {
+        toast(`已向 ${deviceLabel(ctx.deviceId)} 发送${actionLabel}指令`);
+      }
+
       closeModal("powerModal");
       state.powerCtx = null;
+      $("btnPowerCancel").textContent = "取消";
     } catch (err) {
+      if (ctx.cancelled || state.powerCtx !== ctx || err?.name === "AbortError") {
+        return;
+      }
+      ctx.inFlight = false;
       box.hidden = true;
       $("powerConfirmField").hidden = false;
       $("btnPowerProceed").disabled = false;
+      $("btnPowerCancel").textContent = "取消";
       $("powerErrorText").textContent = err.message || "电源指令下发失败";
       $("powerErrorText").hidden = false;
     }
@@ -404,14 +572,45 @@ function markNetworkDirty(dirty = true) {
     : "配置已同步 · allow_relay = false";
 }
 
+function syncNetworkFormToState() {
+  state.network.mode = $("netMode").value;
+  state.network.virtual_cidr = $("netCidr").value;
+  state.network.transport_pref = $("netTransport").value;
+  const fecVal = Number($("netFec").value);
+  state.network.udp_fec_k = Number.isFinite(fecVal) && fecVal >= 0 ? Math.trunc(fecVal) : DEFAULT_UDP_FEC_K;
+  markNetworkDirty(true);
+}
+
 function renderNetwork() {
   $("netMode").value = state.network.mode;
   $("netCidr").value = state.network.virtual_cidr;
   $("netTransport").value = state.network.transport_pref;
-  $("netFec").value = String(state.network.udp_fec_k > 0 ? 4 : 0);
+
+  const fecSelect = $("netFec");
+  const fecNum = Number.isFinite(Number(state.network.udp_fec_k)) && Number(state.network.udp_fec_k) >= 0
+    ? Math.trunc(Number(state.network.udp_fec_k))
+    : DEFAULT_UDP_FEC_K;
+  const fecStr = String(fecNum);
+  Array.from(fecSelect.options).forEach((opt) => {
+    if (opt.dataset.dynamic === "1" && opt.value !== fecStr) {
+      opt.remove();
+    }
+  });
+  if (!Array.from(fecSelect.options).some((opt) => opt.value === fecStr)) {
+    const opt = document.createElement("option");
+    opt.value = fecStr;
+    opt.textContent = fecNum > 0 ? `k=${fecNum} (自定义)` : "关闭";
+    opt.dataset.dynamic = "1";
+    fecSelect.appendChild(opt);
+  }
+  fecSelect.value = fecStr;
+
   $("networkUpdatedAt").textContent = state.network.updated_at_unix
     ? `上次更新：${formatDateTime(state.network.updated_at_unix)}`
     : "";
+  $("networkDirtyHint").textContent = state.networkDirty
+    ? "存在未保存的更改 · 点击「保存并下发」生效 · allow_relay = false"
+    : "配置已同步 · allow_relay = false";
 
   // Members table
   const membersBody = $("membersTableBody");
@@ -488,16 +687,22 @@ async function saveNetworkConfig() {
   state.network.mode = $("netMode").value;
   state.network.virtual_cidr = $("netCidr").value.trim() || DEFAULT_VIRTUAL_CIDR;
   state.network.transport_pref = $("netTransport").value;
-  state.network.udp_fec_k = Number($("netFec").value);
+  const fecNum = Number($("netFec").value);
+  state.network.udp_fec_k = Number.isFinite(fecNum) && fecNum >= 0 ? Math.trunc(fecNum) : DEFAULT_UDP_FEC_K;
 
   try {
     const btn = $("btnSaveNetwork");
     btn.disabled = true;
     const saved = await api.saveNetwork(state.network);
-    state.network = buildNetworkPayload(saved && typeof saved === "object" ? saved : state.network);
+    const cfg = unwrapNetworkResponse(saved) || state.network;
+    state.network = buildNetworkPayload(cfg);
     markNetworkDirty(false);
     renderNetwork();
-    toast("组网与映射配置已保存并下发");
+    if (typeof saved?.pushed_to === "number") {
+      toast(`已保存并下发至 ${saved.pushed_to} 台在线设备`);
+    } else {
+      toast("组网与映射配置已保存并下发");
+    }
   } catch (err) {
     if (err.status !== 401) toast(`保存失败：${err.message}`, "error");
   } finally {
@@ -512,47 +717,70 @@ function syncFileDeviceSelect() {
   select.innerHTML =
     `<option value="">选择目标设备...</option>` +
     state.devices
-      .map(
-        (d) =>
-          `<option value="${escapeHtml(d.device_id)}">${escapeHtml(d.name || d.device_id)} (${escapeHtml(d.online ? "在线" : "离线")})</option>`,
-      )
+      .map((d) => {
+        const selectable = Boolean(d.online || d.is_self);
+        const selfTag = d.is_self ? " [本机]" : "";
+        const statusTag = d.online ? "在线" : d.is_self ? "本机" : "离线";
+        return `<option value="${escapeHtml(d.device_id)}" ${selectable ? "" : "disabled"}>${escapeHtml(d.name || d.device_id)}${selfTag} (${statusTag})</option>`;
+      })
       .join("");
-  if (prev && state.devices.some((d) => d.device_id === prev)) {
+  const prevDev = state.devices.find((d) => d.device_id === prev);
+  if (prevDev && (prevDev.online || prevDev.is_self)) {
     select.value = prev;
+  } else {
+    select.value = "";
+    if (prev && prevDev && !prevDev.online && !prevDev.is_self) {
+      state.fileDeviceId = "";
+      state.fileRoots = [];
+      state.filePath = "";
+      state.fileEntries = [];
+      renderFiles("目标设备已离线，请切换至其他在线设备");
+    }
   }
   $("localAgentOriginInput").value = api.localAgentOrigin;
 }
 
 async function loadFileRoots(deviceId) {
+  const reqSeq = ++state.fileRequestSeq;
   state.fileDeviceId = deviceId;
+  state.fileRoots = [];
+  state.fileEntries = [];
+  state.filePath = "";
   if (!deviceId) {
-    state.fileRoots = [];
-    state.fileEntries = [];
-    state.filePath = "";
     renderFiles();
     return;
   }
+  renderFiles();
   try {
     const res = await api.fsRoots(deviceId);
-    const roots = Array.isArray(res?.roots) ? res.roots : Array.isArray(res) ? res : ["/"];
+    if (reqSeq !== state.fileRequestSeq) return;
+    const roots = Array.isArray(res?.roots) ? res.roots : Array.isArray(res) ? res : [];
     state.fileRoots = roots;
-    const first = roots[0] || "/";
-    await loadFileList(deviceId, first);
+    if (!roots.length) {
+      state.filePath = "";
+      state.fileEntries = [];
+      renderFiles("该设备未返回任何可访问的根目录");
+      return;
+    }
+    await loadFileList(deviceId, roots[0], reqSeq);
   } catch (err) {
+    if (reqSeq !== state.fileRequestSeq) return;
     state.fileRoots = [];
+    state.filePath = "";
     state.fileEntries = [];
     renderFiles(`无法连接本地 Agent (${api.localAgentOrigin})：${err.message}`);
   }
 }
 
-async function loadFileList(deviceId, path) {
+async function loadFileList(deviceId, path, reqSeq = ++state.fileRequestSeq) {
   try {
     const res = await api.fsList(deviceId, path);
+    if (reqSeq !== state.fileRequestSeq) return;
     state.filePath = path;
     state.fileEntries = Array.isArray(res?.entries) ? res.entries : Array.isArray(res) ? res : [];
     renderFiles();
   } catch (err) {
-    state.filePath = path;
+    if (reqSeq !== state.fileRequestSeq) return;
     state.fileEntries = [];
     renderFiles(`读取目录失败：${err.message}`);
   }
@@ -560,18 +788,21 @@ async function loadFileList(deviceId, path) {
 
 function renderFiles(errorMsg = "") {
   const rootsBar = $("fileRootsBar");
+  const activeRoot = findActiveRoot(state.fileRoots, state.filePath);
   rootsBar.innerHTML = state.fileRoots
     .map(
       (r) =>
-        `<button type="button" class="root-pill ${state.filePath.startsWith(r) ? "active" : ""}" data-root="${escapeHtml(r)}">${escapeHtml(r)}</button>`,
+        `<button type="button" class="root-pill ${r === activeRoot ? "active" : ""}" data-root="${escapeHtml(r)}">${escapeHtml(r)}</button>`,
     )
     .join("");
 
   const crumbsEl = $("fileBreadcrumbs");
   if (!state.fileDeviceId) {
     crumbsEl.innerHTML = `<span class="muted">请先选择目标设备</span>`;
+  } else if (!state.filePath) {
+    crumbsEl.innerHTML = `<span class="muted">暂无可用路径</span>`;
   } else {
-    const crumbs = splitBreadcrumbs(state.filePath || "/");
+    const crumbs = splitBreadcrumbs(state.filePath);
     crumbsEl.innerHTML =
       `<button type="button" class="crumb-btn" data-nav-up="1" title="返回上级">↑ 上级</button>` +
       crumbs
@@ -626,17 +857,20 @@ function renderFiles(errorMsg = "") {
     .join("");
 }
 
-function openPromptModal(title, label, initialValue, onConfirm) {
+function openPromptModal(title, label, initialValue, onConfirm, validator = null) {
   $("promptModalTitle").textContent = title;
   $("promptLabel").textContent = label;
   $("promptInput").value = initialValue || "";
+  $("promptErrorText").hidden = true;
+  $("promptErrorText").textContent = "";
   state.promptCallback = onConfirm;
+  state.promptValidator = validator;
   openModal("promptModal");
   setTimeout(() => $("promptInput").focus(), 40);
 }
 
 // ---- Render: Install & Releases ----
-async function loadInstallInfo(platform) {
+async function loadInstallInfo(platform, { forceRefreshAndroid = false } = {}) {
   state.installPlatform = platform;
   document.querySelectorAll(".tab-btn[data-platform]").forEach((el) => {
     el.classList.toggle("active", el.dataset.platform === platform);
@@ -648,34 +882,76 @@ async function loadInstallInfo(platform) {
   };
   $("installCmdLabel").textContent = titles[platform] || "安装命令";
 
+  let info = null;
   let cmd = "";
   let bindPayload = "";
+  let fetchError = "";
   try {
-    const info = await api.getInstallInfo(platform);
+    info = await api.getInstallInfo(platform);
     cmd = info?.command || info?.script_command || "";
     bindPayload = info?.bind_uri || info?.qr_payload || "";
-  } catch {
-    // Graceful offline preview when controller install endpoint is not yet running.
+  } catch (err) {
+    if (err.status === 401) return;
+    fetchError = err.message || "无法获取安装信息";
+    toast(`获取 ${platform} 安装信息失败：${fetchError}`, "error");
   }
 
-  const origin = window.location.origin || "http://127.0.0.1:18080";
-  if (!cmd) {
-    if (platform === "windows") {
-      cmd = `irm "${origin}/install/windows.ps1" | iex`;
-    } else if (platform === "linux") {
-      cmd = `curl -fsSL "${origin}/install/linux.sh" | sh`;
-    } else {
-      cmd = `p2p-remote://bind?controller=${encodeURIComponent(origin)}`;
+  const base = info?.controller_url || window.location.origin || "http://127.0.0.1:18080";
+  if (!bindPayload && info?.token) {
+    bindPayload = buildBindUri(base, info.token);
+  }
+  if (bindPayload) {
+    state.installAndroidBindPayload = bindPayload;
+  } else if (platform !== "android" && (forceRefreshAndroid || !state.installAndroidBindPayload)) {
+    try {
+      const androidInfo = await api.getInstallInfo("android");
+      const aBase = androidInfo?.controller_url || base;
+      const aBind =
+        androidInfo?.bind_uri ||
+        androidInfo?.qr_payload ||
+        (androidInfo?.token ? buildBindUri(aBase, androidInfo.token) : "");
+      if (aBind) {
+        state.installAndroidBindPayload = aBind;
+      }
+    } catch {
+      // Keep existing payload or fall back below.
     }
   }
+
   if (!bindPayload) {
-    bindPayload = `p2p-remote://bind?controller=${encodeURIComponent(origin)}`;
+    bindPayload =
+      state.installAndroidBindPayload ||
+      buildBindUri(base, api.token || "");
+  }
+
+  if (!cmd) {
+    if (platform === "windows") {
+      cmd = `irm "${base}/install/windows.ps1" | iex`;
+    } else if (platform === "linux") {
+      cmd = `curl -fsSL "${base}/install/linux.sh" | sh`;
+    } else {
+      cmd = bindPayload;
+    }
   }
 
   state.installCommand = cmd;
   state.installBindPayload = bindPayload;
   $("installCmdBox").textContent = cmd;
-  $("androidQrContainer").innerHTML = renderQrSvg(bindPayload, { size: 176 });
+  const noteEl = $("installNote");
+  if (fetchError) {
+    noteEl.textContent = `获取后端安装信息失败（${fetchError}），当前显示本地回退示例。注意：真实命令与二维码包含你的 Master Token，请妥善保管。`;
+    noteEl.style.color = "var(--danger)";
+  } else {
+    noteEl.textContent = "注意：一键安装命令与绑定二维码会携带你的 Master Token，请妥善保管，仅在受信任的设备上运行或扫码。";
+    noteEl.style.color = "";
+  }
+
+  const qrBox = $("androidQrContainer");
+  try {
+    qrBox.innerHTML = renderQrSvg(bindPayload, { size: 176 });
+  } catch (err) {
+    qrBox.innerHTML = `<div class="muted" style="padding:12px;max-width:190px;text-align:left;line-height:1.5;">二维码无法生成（${escapeHtml(err.message || "内容过长")}），请直接复制绑定地址。</div>`;
+  }
 }
 
 async function loadReleases() {
@@ -683,25 +959,32 @@ async function loadReleases() {
   try {
     const res = await api.getReleases();
     state.releases = Array.isArray(res) ? res : Array.isArray(res?.releases) ? res.releases : [];
-  } catch {
+  } catch (err) {
     state.releases = [];
+    if (err.status === 401) return;
+    toast(`加载发布版本失败：${err.message}`, "error");
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:var(--danger);">加载发布版本失败：${escapeHtml(err.message)}</td></tr>`;
+    return;
   }
   if (!state.releases.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="empty-state">暂无发布制品记录</td></tr>`;
     return;
   }
   tbody.innerHTML = state.releases
-    .map(
-      (r) => `
+    .map((r) => {
+      const dlHtml = isSafeHttpUrl(r.download_url)
+        ? `<a class="btn btn-sm" href="${escapeHtml(r.download_url)}" target="_blank" rel="noopener noreferrer">下载</a>`
+        : `<span class="muted">不可用</span>`;
+      return `
       <tr>
         <td>${osBadge(r.platform)} <span class="muted mono">${escapeHtml(r.arch || "")}</span></td>
         <td class="mono">${escapeHtml(r.version)}</td>
         <td class="mono">${escapeHtml(r.filename)}</td>
         <td class="mono">${escapeHtml(formatBytes(r.size_bytes))}</td>
-        <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;" title="${escapeHtml(r.sha256)}">${escapeHtml(r.sha256)}</td>
-        <td><a class="btn btn-sm" href="${escapeHtml(r.download_url)}" target="_blank" rel="noopener">下载</a></td>
-      </tr>`,
-    )
+        <td class="mono" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(r.sha256)}">${escapeHtml(r.sha256)}</td>
+        <td>${dlHtml}</td>
+      </tr>`;
+    })
     .join("");
 }
 
@@ -734,21 +1017,37 @@ function bindEvents() {
   });
 
   // Topbar
-  $("btnRefreshAll").addEventListener("click", refreshAll);
+  $("btnRefreshAll").addEventListener("click", () => refreshAll({ confirmDiscard: true }));
   $("btnOpenToken").addEventListener("click", () => openTokenModal({ allowCancel: Boolean(api.token) }));
 
   // Token Modal
   $("tokenForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const token = $("masterTokenInput").value.trim();
+    const errEl = $("tokenErrorText");
+    const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
     if (!token) {
-      $("tokenErrorText").textContent = "请输入 Master Token";
-      $("tokenErrorText").hidden = false;
+      errEl.textContent = "请输入 Master Token";
+      errEl.hidden = false;
       return;
     }
-    api.setToken(token);
-    closeModal("tokenModal");
-    await refreshAll();
+    errEl.hidden = true;
+    const origText = submitBtn.textContent;
+    submitBtn.disabled = true;
+    submitBtn.textContent = "验证中...";
+    try {
+      await api.verifyToken(token);
+      api.setToken(token);
+      state.unauthorizedHandled = false;
+      closeModal("tokenModal");
+      await refreshAll();
+    } catch (err) {
+      errEl.textContent = err.message || "Master Token 验证失败";
+      errEl.hidden = false;
+    } finally {
+      submitBtn.disabled = false;
+      submitBtn.textContent = origText;
+    }
   });
   $("btnCancelToken").addEventListener("click", () => closeModal("tokenModal"));
 
@@ -757,18 +1056,44 @@ function bindEvents() {
     btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
   });
 
+  // Backdrop click & Escape key to close modals
+  document.querySelectorAll(".modal-overlay").forEach((overlay) => {
+    overlay.addEventListener("click", (e) => {
+      if (e.target !== overlay) return;
+      if (overlay.id === "tokenModal" && $("btnCancelToken").hidden) return;
+      if (overlay.id === "powerModal") {
+        cancelPowerModal();
+        return;
+      }
+      closeModal(overlay.id);
+    });
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    const openOverlays = Array.from(document.querySelectorAll(".modal-overlay.open"));
+    if (!openOverlays.length) return;
+    const top = openOverlays[openOverlays.length - 1];
+    if (top.id === "tokenModal" && $("btnCancelToken").hidden) return;
+    if (top.id === "powerModal") {
+      cancelPowerModal();
+      return;
+    }
+    closeModal(top.id);
+  });
+
   // Home quick action
   $("quickAddSunshine").addEventListener("click", () => {
-    const [src, dst] = defaultPeerPair();
-    addMappingRules(buildSunshinePreset(src, dst));
-    navigate("network");
+    if (addPresetPair((src, dst) => buildSunshinePreset(src, dst))) {
+      navigate("network");
+    }
   });
 
   // Devices
   $("btnRefreshDevices").addEventListener("click", refreshDevices);
   $("devicesTableBody").addEventListener("click", async (e) => {
     const btn = e.target.closest("[data-dev-action]");
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     const action = btn.dataset.devAction;
     const id = btn.dataset.id;
     if (action === "files") {
@@ -782,7 +1107,7 @@ function bindEvents() {
       try {
         await api.deleteDevice(id);
         toast("设备已移除");
-        await refreshDevices();
+        await Promise.all([refreshDevices(), refreshLinks()]);
       } catch (err) {
         if (err.status !== 401) toast(err.message, "error");
       }
@@ -791,34 +1116,25 @@ function bindEvents() {
 
   // Power Modal
   $("btnPowerProceed").addEventListener("click", handlePowerProceed);
-  $("btnPowerCancel").addEventListener("click", () => {
-    const wasRunning = Boolean(state.powerTimer);
-    clearPowerCountdown();
-    closeModal("powerModal");
-    state.powerCtx = null;
-    if (wasRunning) toast("已取消电源操作", "warn");
-  });
+  $("btnPowerCancel").addEventListener("click", cancelPowerModal);
 
   // Network Controls
   ["netMode", "netCidr", "netTransport", "netFec"].forEach((id) => {
-    $(id).addEventListener("change", () => markNetworkDirty(true));
-    $(id).addEventListener("input", () => markNetworkDirty(true));
+    $(id).addEventListener("change", syncNetworkFormToState);
+    $(id).addEventListener("input", syncNetworkFormToState);
   });
   $("btnSaveNetwork").addEventListener("click", saveNetworkConfig);
   $("btnRefreshLinks").addEventListener("click", refreshLinks);
 
   // Network Presets
   $("btnAddSunshine").addEventListener("click", () => {
-    const [src, dst] = defaultPeerPair();
-    addMappingRules(buildSunshinePreset(src, dst));
+    addPresetPair((src, dst) => buildSunshinePreset(src, dst));
   });
   $("btnAddSsh").addEventListener("click", () => {
-    const [src, dst] = defaultPeerPair();
-    addMappingRules([buildSshPreset(src, dst)]);
+    addPresetPair((src, dst) => [buildSshPreset(src, dst)]);
   });
   $("btnAddRdp").addEventListener("click", () => {
-    const [src, dst] = defaultPeerPair();
-    addMappingRules([buildRdpPreset(src, dst)]);
+    addPresetPair((src, dst) => [buildRdpPreset(src, dst)]);
   });
 
   // Members
@@ -873,14 +1189,33 @@ function bindEvents() {
       : `<option value="">未绑定设备</option>`;
     $("ruleSource").innerHTML = opts;
     $("ruleTarget").innerHTML = opts;
+    const [src, dst] = defaultPeerPair();
+    if (src) $("ruleSource").value = src;
+    if (dst) $("ruleTarget").value = dst;
     $("ruleName").value = "";
     $("ruleProto").value = "tcp";
     $("ruleListen").value = "127.0.0.1:";
     $("ruleTargetAddr").value = "127.0.0.1:";
+    $("ruleErrorText").hidden = true;
+    $("ruleErrorText").textContent = "";
     openModal("ruleModal");
   });
   $("ruleForm").addEventListener("submit", (e) => {
     e.preventDefault();
+    const listenAddr = $("ruleListen").value.trim();
+    const targetAddr = $("ruleTargetAddr").value.trim();
+    const errEl = $("ruleErrorText");
+    if (!validateMappingAddr(listenAddr)) {
+      errEl.textContent = "本地监听地址格式无效，请包含有效端口（例如 127.0.0.1:8080）";
+      errEl.hidden = false;
+      return;
+    }
+    if (!validateMappingAddr(targetAddr)) {
+      errEl.textContent = "目标地址格式无效，请包含有效端口（例如 127.0.0.1:8080）";
+      errEl.hidden = false;
+      return;
+    }
+    errEl.hidden = true;
     addMappingRules([
       {
         id: `custom-${Date.now()}`,
@@ -889,8 +1224,8 @@ function bindEvents() {
         source_device_id: $("ruleSource").value,
         target_device_id: $("ruleTarget").value,
         proto: $("ruleProto").value,
-        listen_addr: $("ruleListen").value.trim(),
-        target_addr: $("ruleTargetAddr").value.trim(),
+        listen_addr: listenAddr,
+        target_addr: targetAddr,
         enabled: true,
       },
     ]);
@@ -922,7 +1257,12 @@ function bindEvents() {
   });
   $("fileDeviceSelect").addEventListener("change", (e) => loadFileRoots(e.target.value));
   $("btnFileRefresh").addEventListener("click", () => {
-    if (state.fileDeviceId) loadFileList(state.fileDeviceId, state.filePath || "/");
+    if (!state.fileDeviceId) return;
+    if (state.filePath) {
+      loadFileList(state.fileDeviceId, state.filePath);
+    } else {
+      loadFileRoots(state.fileDeviceId);
+    }
   });
   $("fileRootsBar").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-root]");
@@ -930,7 +1270,7 @@ function bindEvents() {
   });
   $("fileBreadcrumbs").addEventListener("click", (e) => {
     const up = e.target.closest("[data-nav-up]");
-    if (up && state.fileDeviceId) {
+    if (up && state.fileDeviceId && state.filePath) {
       loadFileList(state.fileDeviceId, parentRemotePath(state.filePath));
       return;
     }
@@ -939,35 +1279,55 @@ function bindEvents() {
   });
   $("btnFileMkdir").addEventListener("click", () => {
     if (!state.fileDeviceId) return toast("请先选择目标设备", "warn");
-    openPromptModal("新建目录", "目录名称", "", async (name) => {
-      const target = joinRemotePath(state.filePath || "/", name);
-      await api.fsMkdir(state.fileDeviceId, target);
-      toast("目录已创建");
-      await loadFileList(state.fileDeviceId, state.filePath || "/");
-    });
+    if (!state.filePath) return toast("当前无有效目录，请先加载设备根目录", "warn");
+    openPromptModal(
+      "新建目录",
+      "目录名称",
+      "",
+      async (name) => {
+        const target = joinRemotePath(state.filePath, name);
+        await api.fsMkdir(state.fileDeviceId, target);
+        toast("目录已创建");
+        await loadFileList(state.fileDeviceId, state.filePath);
+      },
+      validateSingleSegmentName,
+    );
   });
   $("btnFileUpload").addEventListener("click", () => {
     if (!state.fileDeviceId) return toast("请先选择目标设备", "warn");
+    if (!state.filePath) return toast("当前无有效目录，请先加载设备根目录", "warn");
     $("fileUploadInput").click();
   });
   $("fileUploadInput").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file || !state.fileDeviceId) return;
+    if (!file || !state.fileDeviceId || !state.filePath) return;
+    const uploadBtn = $("btnFileUpload");
+    const origText = uploadBtn.textContent;
+    uploadBtn.disabled = true;
+    uploadBtn.textContent = "上传中...";
     try {
-      const buf = await file.arrayBuffer();
-      let binary = "";
-      const bytes = new Uint8Array(buf);
-      for (let i = 0; i < bytes.length; i += 0x8000) {
-        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      const targetPath = joinRemotePath(state.filePath, file.name);
+      const res = await api.fsUpload(state.fileDeviceId, targetPath, file);
+      const sizeText = formatBytes(res?.size ?? res?.bytes_written ?? file.size);
+      let shaText = "";
+      if (res?.sha256_verified === true) {
+        shaText = "，SHA-256 已校验";
+      } else if (res?.sha256_verified === false) {
+        shaText = "，SHA-256 校验未通过";
+      } else if (res?.sha256) {
+        shaText = `，SHA-256: ${String(res.sha256).slice(0, 12)}…`;
       }
-      const b64 = btoa(binary);
-      const targetPath = joinRemotePath(state.filePath || "/", file.name);
-      await api.fsUpload(state.fileDeviceId, targetPath, b64);
-      toast(`已上传：${file.name}`);
-      await loadFileList(state.fileDeviceId, state.filePath || "/");
+      toast(
+        `已上传：${file.name}（${sizeText}${shaText}）`,
+        res?.sha256_verified === false ? "warn" : "success",
+      );
+      await loadFileList(state.fileDeviceId, state.filePath);
     } catch (err) {
       toast(`上传失败：${err.message}`, "error");
+    } finally {
+      uploadBtn.disabled = false;
+      uploadBtn.textContent = origText;
     }
   });
   $("filesTableBody").addEventListener("click", async (e) => {
@@ -1015,23 +1375,32 @@ function bindEvents() {
     if (renameBtn) {
       const oldPath = renameBtn.dataset.fsRename;
       const oldName = renameBtn.dataset.name;
-      openPromptModal("重命名", "新名称", oldName, async (newName) => {
-        const newPath = joinRemotePath(parentRemotePath(oldPath), newName);
-        await api.fsRename(state.fileDeviceId, oldPath, newPath);
-        toast("重命名成功");
-        await loadFileList(state.fileDeviceId, state.filePath || "/");
-      });
+      openPromptModal(
+        "重命名",
+        "新名称",
+        oldName,
+        async (newName) => {
+          const newPath = joinRemotePath(parentRemotePath(oldPath), newName);
+          await api.fsRename(state.fileDeviceId, oldPath, newPath);
+          toast("重命名成功");
+          await loadFileList(state.fileDeviceId, state.filePath);
+        },
+        validateSingleSegmentName,
+      );
       return;
     }
     const delBtn = e.target.closest("[data-fs-delete]");
     if (delBtn) {
       const path = delBtn.dataset.fsDelete;
       const isDir = delBtn.dataset.dir === "1";
-      if (!window.confirm(`确定删除 ${path} 吗？`)) return;
+      const confirmMsg = isDir
+        ? `确定删除目录 ${path} 吗？\n警告：将递归删除目录及其全部内容，且无法恢复。`
+        : `确定删除文件 ${path} 吗？`;
+      if (!window.confirm(confirmMsg)) return;
       try {
         await api.fsDelete(state.fileDeviceId, path, isDir);
         toast("已删除");
-        await loadFileList(state.fileDeviceId, state.filePath || "/");
+        await loadFileList(state.fileDeviceId, state.filePath);
       } catch (err) {
         toast(`删除失败：${err.message}`, "error");
       }
@@ -1041,13 +1410,30 @@ function bindEvents() {
   // Generic prompt modal
   $("promptForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const val = $("promptInput").value.trim();
-    if (!val || !state.promptCallback) return;
+    if (!state.promptCallback) return;
+    const rawVal = $("promptInput").value;
+    const errEl = $("promptErrorText");
+    let finalVal = rawVal.trim();
+    if (typeof state.promptValidator === "function") {
+      const check = state.promptValidator(rawVal);
+      if (!check.ok) {
+        errEl.textContent = check.error || "输入不合法";
+        errEl.hidden = false;
+        return;
+      }
+      finalVal = check.value;
+    } else if (!finalVal) {
+      errEl.textContent = "名称不能为空";
+      errEl.hidden = false;
+      return;
+    }
+    errEl.hidden = true;
     const cb = state.promptCallback;
     state.promptCallback = null;
+    state.promptValidator = null;
     closeModal("promptModal");
     try {
-      await cb(val);
+      await cb(finalVal);
     } catch (err) {
       toast(err.message || "操作失败", "error");
     }
@@ -1057,7 +1443,9 @@ function bindEvents() {
   document.querySelectorAll(".tab-btn[data-platform]").forEach((btn) => {
     btn.addEventListener("click", () => loadInstallInfo(btn.dataset.platform));
   });
-  $("btnReloadInstall").addEventListener("click", () => loadInstallInfo(state.installPlatform));
+  $("btnReloadInstall").addEventListener("click", () =>
+    loadInstallInfo(state.installPlatform, { forceRefreshAndroid: true }),
+  );
   $("btnCopyInstallCmd").addEventListener("click", async () => {
     try {
       await navigator.clipboard.writeText(state.installCommand);

@@ -39,6 +39,8 @@ pub async fn build_router(state: AppState) -> Router {
         .route("/api/v1/links", get(api::list_links))
         .route("/api/v1/install/:platform", get(api::get_install_payload))
         .route("/api/v1/releases", get(api::list_releases))
+        .route("/install/windows.ps1", get(api::install_windows_script))
+        .route("/install/linux.sh", get(api::install_linux_script))
         .route("/ws/agent", get(ws::ws_agent_handler))
         .fallback(api::static_fallback)
         .layer(cors)

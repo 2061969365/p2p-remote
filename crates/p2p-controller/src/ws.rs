@@ -143,20 +143,30 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
             }
 
             AgentToController::Heartbeat { mut device } => {
+                let Some(registered_id) = device_id.as_deref() else {
+                    let _ = tx.send(ControllerToAgent::Error {
+                        code: "not_registered".to_string(),
+                        message: "send register before heartbeat".to_string(),
+                    });
+                    continue;
+                };
                 let id = device.device_id.clone();
                 if id.trim().is_empty() {
+                    continue;
+                }
+                if id != registered_id {
+                    let _ = tx.send(ControllerToAgent::Error {
+                        code: "device_id_mismatch".to_string(),
+                        message: format!(
+                            "heartbeat device_id '{id}' does not match registered '{registered_id}'"
+                        ),
+                    });
                     continue;
                 }
                 device.online = true;
                 device.last_seen_unix = unix_now();
                 if let Err(err) = state.store.upsert_device(&device) {
                     warn!(device_id = %id, error = %err, "failed to update device heartbeat");
-                }
-                if device_id.as_deref() != Some(id.as_str()) {
-                    if let Some(prev) = device_id.replace(id.clone()) {
-                        state.unregister_agent(&prev, conn_id).await;
-                    }
-                    state.register_agent(id, conn_id, tx.clone()).await;
                 }
             }
 

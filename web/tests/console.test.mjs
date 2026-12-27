@@ -8,15 +8,22 @@ import {
   ConsoleApi,
   DEFAULT_VIRTUAL_CIDR,
   DEFAULT_UDP_FEC_K,
+  buildBindUri,
   buildSunshinePreset,
   buildSshPreset,
   buildRdpPreset,
   buildNetworkPayload,
+  findActiveRoot,
   formatBytes,
   formatRtt,
+  isRootActive,
+  isSafeHttpUrl,
   joinRemotePath,
   parentRemotePath,
   splitBreadcrumbs,
+  unwrapNetworkResponse,
+  validateMappingAddr,
+  validateSingleSegmentName,
 } from "../dist/api.js";
 import { encodeQrMatrix, renderQrSvg } from "../dist/qr.js";
 
@@ -123,6 +130,8 @@ test("index.html contains all 5 navigation views and zero hardcoded secrets or p
   assert.ok(html.includes("禁止（仅直连）"));
   assert.ok(html.includes("零中继直连加密传输（字节不经过控制中心）"));
   assert.ok(html.includes("Master Token"));
+  assert.equal(html.includes("命令中不包含硬编码凭据"), false);
+  assert.ok(html.includes("FEC 发送 / 恢复"));
 
   const forbidden = [
     /BEGIN[A-Z0-9 ]*PRIVATE KEY/,
@@ -215,6 +224,178 @@ test("ConsoleApi local-api file and power calls target localAgentOrigin with pee
       delay_secs: 10,
       confirm_token: "SHUTDOWN",
     });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("unwrapNetworkResponse unwraps { config, pushed_to } and preserves members & port_mappings", () => {
+  const inner = {
+    mode: "hybrid",
+    virtual_cidr: "10.3.2.0/24",
+    transport_pref: "ipv6_first",
+    udp_fec_k: 6,
+    allow_relay: true,
+    members: [{ device_id: "dev-a", name: "Host A", virtual_ip: "10.3.2.1", shared_routes: ["192.168.10.0/24"] }],
+    port_mappings: buildSunshinePreset("dev-b", "dev-a"),
+  };
+  const wrapped = { config: inner, pushed_to: 2 };
+  const unwrapped = unwrapNetworkResponse(wrapped);
+  const payload = buildNetworkPayload(unwrapped);
+
+  assert.equal(payload.allow_relay, false);
+  assert.equal(payload.udp_fec_k, 6);
+  assert.equal(payload.members.length, 1);
+  assert.equal(payload.members[0].device_id, "dev-a");
+  assert.equal(payload.port_mappings.length, 7);
+  assert.deepEqual(unwrapNetworkResponse(inner), inner);
+  assert.equal(unwrapNetworkResponse(null), null);
+});
+
+test("fsUpload sends raw binary octet-stream for Uint8Array/Blob and JSON for base64 string", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    return new Response(JSON.stringify({ ok: true, bytes_written: 4 }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    const api = new ConsoleApi({ baseUrl: "http://controller.example" });
+    api.localAgentOrigin = "http://127.0.0.1:18800";
+    api.setToken("secret-token");
+
+    const rawBytes = new Uint8Array([1, 2, 3, 4]);
+    await api.fsUpload("peer-bin", "/tmp/a.bin", rawBytes);
+
+    const blob = new Blob([rawBytes], { type: "application/octet-stream" });
+    await api.fsUpload("peer-bin", "/tmp/b.bin", blob);
+
+    await api.fsUpload("peer-bin", "/tmp/c.bin", "AQIDBA==");
+
+    assert.equal(calls.length, 3);
+
+    const h0 = new Headers(calls[0].init.headers);
+    assert.equal(h0.get("content-type"), "application/octet-stream");
+    assert.equal(h0.has("Authorization"), false);
+    assert.equal(calls[0].init.body, rawBytes);
+
+    const h1 = new Headers(calls[1].init.headers);
+    assert.equal(h1.get("content-type"), "application/octet-stream");
+    assert.equal(h1.has("Authorization"), false);
+    assert.equal(calls[1].init.body, blob);
+
+    const h2 = new Headers(calls[2].init.headers);
+    assert.equal(h2.get("content-type"), "application/json");
+    assert.deepEqual(JSON.parse(calls[2].init.body), { data_b64: "AQIDBA==" });
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("buildBindUri includes both controller and token", () => {
+  const withToken = buildBindUri("https://ctrl.example.com/", "tok+abc=123");
+  assert.equal(
+    withToken,
+    "p2p-remote://bind?controller=https%3A%2F%2Fctrl.example.com&token=tok%2Babc%3D123",
+  );
+
+  const withoutToken = buildBindUri("http://127.0.0.1:18080", "");
+  assert.equal(withoutToken, "p2p-remote://bind?controller=http%3A%2F%2F127.0.0.1%3A18080");
+});
+
+test("findActiveRoot and isRootActive pick the single longest separator-boundary match", () => {
+  const posixRoots = ["/", "/home", "/etc"];
+  assert.equal(findActiveRoot(posixRoots, "/"), "/");
+  assert.equal(findActiveRoot(posixRoots, "/home"), "/home");
+  assert.equal(findActiveRoot(posixRoots, "/home/alice/docs"), "/home");
+  assert.equal(findActiveRoot(posixRoots, "/etc/hosts"), "/etc");
+  assert.equal(findActiveRoot(posixRoots, "/home2"), "/");
+
+  assert.equal(isRootActive("/", "/home", posixRoots), false);
+  assert.equal(isRootActive("/home", "/home/alice", posixRoots), true);
+  assert.equal(isRootActive("/", "/home"), false);
+  assert.equal(isRootActive("/", "/"), true);
+  assert.equal(isRootActive("/home", "/home2"), false);
+
+  const winRoots = ["C:\\", "C:\\Users", "D:\\"];
+  assert.equal(findActiveRoot(winRoots, "C:\\Users\\Alice"), "C:\\Users");
+  assert.equal(isRootActive("C:\\", "C:\\Users\\Alice", winRoots), false);
+  assert.equal(isRootActive("C:\\Users", "C:\\Users2", winRoots), false);
+  assert.equal(findActiveRoot(winRoots, "D:\\Games"), "D:\\");
+});
+
+test("validateSingleSegmentName rejects traversal and separators", () => {
+  assert.equal(validateSingleSegmentName("report.pdf").ok, true);
+  assert.equal(validateSingleSegmentName("  notes  ").value, "notes");
+  assert.equal(validateSingleSegmentName("").ok, false);
+  assert.equal(validateSingleSegmentName("   ").ok, false);
+  assert.equal(validateSingleSegmentName(".").ok, false);
+  assert.equal(validateSingleSegmentName("..").ok, false);
+  assert.equal(validateSingleSegmentName("a/b").ok, false);
+  assert.equal(validateSingleSegmentName("a\\b").ok, false);
+  assert.equal(validateSingleSegmentName("bad\0name").ok, false);
+});
+
+test("validateMappingAddr and isSafeHttpUrl validate user inputs", () => {
+  assert.equal(validateMappingAddr("127.0.0.1:8080"), true);
+  assert.equal(validateMappingAddr("[::1]:47984"), true);
+  assert.equal(validateMappingAddr("127.0.0.1:"), false);
+  assert.equal(validateMappingAddr(":8080"), false);
+  assert.equal(validateMappingAddr("127.0.0.1:0"), false);
+  assert.equal(validateMappingAddr("127.0.0.1:70000"), false);
+  assert.equal(validateMappingAddr("localhost"), false);
+
+  assert.equal(isSafeHttpUrl("https://example.com/file.zip"), true);
+  assert.equal(isSafeHttpUrl("http://127.0.0.1:18080/dl"), true);
+  assert.equal(isSafeHttpUrl("javascript:alert(1)"), false);
+  assert.equal(isSafeHttpUrl("data:text/html,<script>"), false);
+});
+
+test("verifyToken calls POST /api/v1/auth/verify with candidate Bearer token", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    const auth = new Headers(init.headers).get("Authorization");
+    if (auth === "Bearer valid-tok") {
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ error: "unauthorized" }), {
+      status: 401,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    let onUnauthCalled = false;
+    const api = new ConsoleApi({
+      baseUrl: "http://controller.example",
+      onUnauthorized: () => {
+        onUnauthCalled = true;
+      },
+    });
+    api.setToken("old-token");
+
+    const okRes = await api.verifyToken("valid-tok");
+    assert.deepEqual(okRes, { ok: true });
+    assert.equal(calls[0].url, "http://controller.example/api/v1/auth/verify");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(new Headers(calls[0].init.headers).get("Authorization"), "Bearer valid-tok");
+    assert.equal(api.token, "old-token");
+
+    await assert.rejects(
+      () => api.verifyToken("bad-tok"),
+      (err) => err.status === 401,
+    );
+    assert.equal(onUnauthCalled, false);
+    assert.equal(api.token, "old-token");
   } finally {
     globalThis.fetch = origFetch;
   }

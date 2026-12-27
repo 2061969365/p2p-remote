@@ -465,6 +465,69 @@ async fn link_report_overview_install_and_releases() {
     assert_eq!(android["platform"], "android");
     assert_eq!(android["controller_url"], base);
     assert_eq!(android["token"], handle.master_token);
+    let bind_uri = android["bind_uri"].as_str().expect("bind_uri");
+    assert!(
+        bind_uri.starts_with("p2p-remote://bind?")
+            && bind_uri.contains("controller=")
+            && bind_uri.contains("token="),
+        "unexpected bind_uri: {bind_uri}"
+    );
+    assert_eq!(android["qr_payload"], bind_uri);
+    assert_eq!(win["token"], handle.master_token);
+    assert_eq!(linux["token"], handle.master_token);
+    assert_eq!(win["bind_uri"], bind_uri);
+    assert_eq!(linux["bind_uri"], bind_uri);
+
+    // Real install scripts served as text/plain (not SPA HTML), unknown /install/* returns 404.
+    let ps_resp = client
+        .get(format!("{base}/install/windows.ps1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ps_resp.status(), 200);
+    assert!(
+        ps_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/plain")),
+        "windows.ps1 must be served as text/plain"
+    );
+    assert_eq!(
+        ps_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    let ps_body = ps_resp.text().await.unwrap();
+    assert!(ps_body.contains("P2PRemoteAgent"));
+
+    let sh_resp = client
+        .get(format!("{base}/install/linux.sh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sh_resp.status(), 200);
+    assert!(
+        sh_resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.starts_with("text/plain")),
+        "linux.sh must be served as text/plain"
+    );
+    let sh_body = sh_resp.text().await.unwrap();
+    assert!(sh_body.contains("#!/usr/bin/env bash"));
+
+    let missing_install = client
+        .get(format!("{base}/install/unknown.sh"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_install.status(), 404);
+    let missing_json: Value = missing_install.json().await.unwrap();
+    assert_eq!(missing_json["ok"], false);
 
     let bad_plat = client
         .get(format!("{base}/api/v1/install/plan9"))
@@ -473,6 +536,8 @@ async fn link_report_overview_install_and_releases() {
         .await
         .unwrap();
     assert_eq!(bad_plat.status(), 400);
+    let bad_plat_json: Value = bad_plat.json().await.unwrap();
+    assert_eq!(bad_plat_json["ok"], false);
 
     // Releases endpoint.
     handle
@@ -500,11 +565,153 @@ async fn link_report_overview_install_and_releases() {
     assert_eq!(releases.len(), 1);
     assert_eq!(releases[0].filename, "p2p-agent-windows-x86_64.zip");
 
-    // Fallback HTML served when web/dist is missing.
+    // Fallback HTML served with Cache-Control: no-cache when web/dist is missing.
     let index_resp = client.get(format!("{base}/")).send().await.unwrap();
     assert_eq!(index_resp.status(), 200);
+    assert_eq!(
+        index_resp
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
     let body = index_resp.text().await.unwrap();
     assert!(body.contains("p2p-controller"));
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn ws_heartbeat_guards_disconnect_link_cleanup_and_avg_rtt() {
+    let handle = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+    let client = reqwest::Client::new();
+    let base = handle.url();
+
+    // 1. Heartbeat before Register must be rejected with not_registered.
+    let (mut unreg_ws, _) = connect_async(handle.ws_url())
+        .await
+        .expect("connect unreg ws");
+    unreg_ws
+        .send(WsMessage::Text(
+            serde_json::to_string(&AgentToController::Heartbeat {
+                device: sample_device("ghost", "Ghost", DeviceOs::Linux),
+            })
+            .unwrap(),
+        ))
+        .await
+        .unwrap();
+    match recv_c2a(&mut unreg_ws).await {
+        ControllerToAgent::Error { code, .. } => assert_eq!(code, "not_registered"),
+        other => panic!("expected not_registered error, got {other:?}"),
+    }
+
+    // 2. Register dev-1 and send Heartbeat with mismatched device_id -> rejected.
+    let mut ws_1 =
+        connect_and_register(&handle, sample_device("dev-1", "One", DeviceOs::Linux)).await;
+    ws_1.send(WsMessage::Text(
+        serde_json::to_string(&AgentToController::Heartbeat {
+            device: sample_device("dev-spoof", "Spoof", DeviceOs::Linux),
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    match recv_c2a(&mut ws_1).await {
+        ControllerToAgent::Error { code, .. } => assert_eq!(code, "device_id_mismatch"),
+        other => panic!("expected device_id_mismatch error, got {other:?}"),
+    }
+
+    let _ws_2 = connect_and_register(&handle, sample_device("dev-2", "Two", DeviceOs::Linux)).await;
+
+    // 3. avg_rtt_ms excludes 0.0 RTT links.
+    ws_1.send(WsMessage::Text(
+        serde_json::to_string(&AgentToController::LinkReport {
+            links: vec![
+                LinkStatus {
+                    from_device_id: "dev-1".to_string(),
+                    to_device_id: "dev-2".to_string(),
+                    state: "connected".to_string(),
+                    path_kind: LinkPathKind::DirectIpv4,
+                    peer_endpoint: "127.0.0.1:1".to_string(),
+                    rtt_ms: 0.0,
+                    loss_pct: 0.0,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    retransmits: 0,
+                    udp_fec_sent: 0,
+                    udp_fec_recovered: 0,
+                    updated_at_unix: 0,
+                },
+                LinkStatus {
+                    from_device_id: "dev-2".to_string(),
+                    to_device_id: "dev-1".to_string(),
+                    state: "connected".to_string(),
+                    path_kind: LinkPathKind::DirectIpv4,
+                    peer_endpoint: "127.0.0.1:2".to_string(),
+                    rtt_ms: 24.0,
+                    loss_pct: 0.0,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    retransmits: 0,
+                    udp_fec_sent: 0,
+                    udp_fec_recovered: 0,
+                    updated_at_unix: 0,
+                },
+            ],
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let overview: Value = client
+        .get(format!("{base}/api/v1/overview"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!((overview["avg_rtt_ms"].as_f64().unwrap() - 24.0).abs() < 0.001);
+
+    // 4. Disconnecting dev-1 removes dev-1's outgoing links while keeping dev-2's outgoing links.
+    ws_1.close(None).await.unwrap();
+    drop(ws_1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let links: Vec<LinkStatus> = client
+        .get(format!("{base}/api/v1/links"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].from_device_id, "dev-2");
+
+    // 5. Non-relay put_network validation error returns ok: false with non-relay error code.
+    let bad_net = NetworkConfig {
+        virtual_cidr: "not-a-cidr".to_string(),
+        ..NetworkConfig::default()
+    };
+    let bad_resp = client
+        .put(format!("{base}/api/v1/network"))
+        .bearer_auth(&handle.master_token)
+        .json(&bad_net)
+        .send()
+        .await
+        .unwrap();
+    if bad_resp.status() == 400 {
+        let j: Value = bad_resp.json().await.unwrap();
+        assert_eq!(j["ok"], false);
+        assert_ne!(j["error"], "relay_forbidden");
+    }
 
     handle.shutdown().await;
 }

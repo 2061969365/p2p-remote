@@ -373,3 +373,215 @@ async fn rpc_tunnel_read_only_and_power_policies() {
     resp2.close().await;
     let _ = tokio::time::timeout(Duration::from_secs(2), server_task2).await;
 }
+
+#[tokio::test]
+async fn fs_server_sorting_safety_and_symlink_regressions() {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+    use p2p_proto::RpcData;
+    use p2p_rpc::MAX_READ_CHUNK_LEN;
+
+    let root = make_temp_dir("fs-regressions");
+    let _guard = TempDirGuard(root.clone());
+
+    // Create directories and files with mixed casing to verify dirs-first case-insensitive sort.
+    std::fs::create_dir(root.join("zeta_dir")).expect("mkdir zeta");
+    std::fs::create_dir(root.join("Alpha_dir")).expect("mkdir alpha");
+    std::fs::write(root.join("beta.txt"), b"hello").expect("write beta");
+    std::fs::write(root.join("apple.txt"), b"world").expect("write apple");
+
+    // Large file > MAX_READ_CHUNK_LEN to confirm ReadChunk caps `len` to 1 MiB.
+    let big_file = root.join("big.bin");
+    std::fs::write(
+        &big_file,
+        vec![0x42u8; (MAX_READ_CHUNK_LEN as usize) + 64 * 1024],
+    )
+    .expect("write big.bin");
+
+    // Symlink-to-dir (Unix test always runs; Windows attempts symlink_dir when privilege allows).
+    #[cfg(unix)]
+    let dir_link_path = {
+        let target_dir = root.join("real_target_dir");
+        std::fs::create_dir(&target_dir).expect("mkdir target");
+        std::fs::write(target_dir.join("keep.txt"), b"precious").expect("write keep.txt");
+        let link = root.join("DirLink");
+        std::os::unix::fs::symlink(&target_dir, &link).expect("symlink dir");
+        Some((link, target_dir))
+    };
+
+    #[cfg(not(unix))]
+    let dir_link_path: Option<(PathBuf, PathBuf)> = None;
+
+    let fs_policy = FsPolicy {
+        enabled: true,
+        allowed_roots: vec![root.clone()],
+        read_only: false,
+    };
+    let (init, resp, mut client, server_task) =
+        setup_tunnel_pair(fs_policy, PowerPolicy::default(), Arc::new(OsPowerExecutor)).await;
+
+    // 1. Dirs-first case-insensitive sorting (and symlink-to-dir reports is_dir: true on Unix).
+    let entries = client
+        .list_dir(&root.to_string_lossy())
+        .await
+        .expect("list_dir");
+    let names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+    #[cfg(unix)]
+    {
+        assert_eq!(
+            names,
+            vec![
+                "Alpha_dir",
+                "DirLink",
+                "real_target_dir",
+                "zeta_dir",
+                "apple.txt",
+                "beta.txt",
+                "big.bin",
+            ]
+        );
+        let sym_entry = entries.iter().find(|e| e.name == "DirLink").unwrap();
+        assert!(sym_entry.is_dir, "symlink-to-dir must report is_dir: true");
+    }
+    #[cfg(not(unix))]
+    {
+        assert_eq!(
+            names,
+            vec!["Alpha_dir", "zeta_dir", "apple.txt", "beta.txt", "big.bin"]
+        );
+    }
+
+    // 2. ReadChunk on directory rejected cleanly.
+    let err = client
+        .call(RpcOp::ReadChunk {
+            path: root.join("Alpha_dir").to_string_lossy().into_owned(),
+            offset: 0,
+            len: 64,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RpcError::Remote(msg) if msg.contains("is a directory")),
+        "expected directory rejection"
+    );
+
+    // 3. ReadChunk caps `len` to MAX_READ_CHUNK_LEN (1 MiB) even when huge len is requested.
+    let chunk = client
+        .call(RpcOp::ReadChunk {
+            path: big_file.to_string_lossy().into_owned(),
+            offset: 0,
+            len: u32::MAX,
+        })
+        .await
+        .expect("capped ReadChunk");
+    match chunk {
+        RpcData::ChunkData { data_b64, eof, .. } => {
+            let decoded = BASE64.decode(&data_b64).expect("decode chunk");
+            assert_eq!(decoded.len(), MAX_READ_CHUNK_LEN as usize);
+            assert!(!eof);
+        }
+        other => panic!("expected ChunkData, got {other:?}"),
+    }
+
+    // 4. WriteChunk rejects truncate && offset > 0.
+    let err = client
+        .call(RpcOp::WriteChunk {
+            path: root.join("bad_write.bin").to_string_lossy().into_owned(),
+            offset: 10,
+            data_b64: BASE64.encode(b"abc"),
+            truncate: true,
+            sha256_final: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, RpcError::Remote(msg) if msg.contains("truncate") && msg.contains("offset")),
+        "expected truncate+offset rejection"
+    );
+
+    // 5. Deleting a symlink-to-dir removes only the symlink and preserves target directory.
+    if let Some((link, target_dir)) = dir_link_path {
+        client
+            .delete(&link.to_string_lossy(), true)
+            .await
+            .expect("delete symlink-to-dir");
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "symlink itself should be removed"
+        );
+        assert!(
+            target_dir.join("keep.txt").exists(),
+            "target directory contents must be preserved"
+        );
+    }
+
+    // 6. Deleting filesystem root (`/`, and `C:\` on Windows) is rejected.
+    let fs_root = if cfg!(windows) { "C:\\" } else { "/" };
+    let err = client.delete(fs_root, true).await.unwrap_err();
+    assert!(
+        matches!(err, RpcError::Remote(msg) if msg.contains("filesystem root")),
+        "expected filesystem root deletion rejection"
+    );
+    let err = client.delete("/", true).await.unwrap_err();
+    assert!(
+        matches!(err, RpcError::Remote(msg) if msg.contains("filesystem root")),
+        "expected '/' deletion rejection"
+    );
+
+    client.close().await;
+    init.close().await;
+    resp.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn fs_server_rejects_dangling_symlink_outside_root() {
+    let root = make_temp_dir("dangle-root");
+    let _guard = TempDirGuard(root.clone());
+
+    #[cfg(unix)]
+    {
+        let outside = make_temp_dir("dangle-outside");
+        let _outside_guard = TempDirGuard(outside.clone());
+        let link = root.join("escape_dangle");
+        std::os::unix::fs::symlink(outside.join("nonexistent.txt"), &link).expect("create symlink");
+        let policy = FsPolicy {
+            enabled: true,
+            allowed_roots: vec![root.clone()],
+            read_only: false,
+        };
+        let res = p2p_rpc::fs_server::handle_fs_op(
+            &policy,
+            RpcOp::WriteChunk {
+                path: link.to_string_lossy().into_owned(),
+                offset: 0,
+                data_b64: String::new(),
+                truncate: true,
+                sha256_final: None,
+            },
+        )
+        .await
+        .expect("fs op");
+        assert!(res.is_err(), "dangling symlink outside root must be denied");
+    }
+
+    // Also verify invalid/nonexistent allowed_root does NOT silently fall back.
+    let bad_root = root.join("does-not-exist-root");
+    let policy = FsPolicy {
+        enabled: true,
+        allowed_roots: vec![bad_root.clone()],
+        read_only: false,
+    };
+    let res = p2p_rpc::fs_server::handle_fs_op(
+        &policy,
+        RpcOp::Stat {
+            path: bad_root.join("file.txt").to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .expect("fs op");
+    assert!(
+        res.is_err(),
+        "uncanonicalizable allowed root must fail explicitly"
+    );
+}

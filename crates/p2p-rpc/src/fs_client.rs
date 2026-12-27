@@ -1,6 +1,7 @@
 //! High-level RPC client helpers over a multiplexed encrypted tunnel stream.
 
 use std::path::Path;
+use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -14,6 +15,9 @@ use crate::wire::TunnelFrameStream;
 
 /// Default streaming chunk size (64 KiB) for file uploads and downloads.
 pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Default timeout for a single RPC request/response round trip.
+pub const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Callback invoked during chunked transfers as `(bytes_transferred, total_bytes)`.
 pub type ProgressCallback<'a> = &'a mut (dyn FnMut(u64, u64) + Send);
@@ -43,12 +47,20 @@ impl RpcClient {
         let id = self.next_id;
         self.next_id = self.next_id.wrapping_add(1);
         let req = RpcRequest { id, op };
-        self.stream.send_request(&req).await?;
-        let resp = self
-            .stream
-            .recv_response()
-            .await?
-            .ok_or(RpcError::UnexpectedEof)?;
+        let resp = tokio::time::timeout(RPC_CALL_TIMEOUT, async {
+            self.stream.send_request(&req).await?;
+            self.stream
+                .recv_response()
+                .await?
+                .ok_or(RpcError::UnexpectedEof)
+        })
+        .await
+        .map_err(|_| {
+            RpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "rpc call timed out",
+            ))
+        })??;
         if resp.id != req.id {
             return Err(RpcError::ResponseIdMismatch {
                 expected: req.id,

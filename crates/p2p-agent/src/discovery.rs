@@ -166,6 +166,16 @@ pub async fn discover_ipv4_nat(stun_servers: &[String]) -> (String, i32, Vec<Str
     discover_ipv4_nat_with_controller_stun(stun_servers, None).await
 }
 
+/// Normalize display spelling of NAT type labels returned by `p2p-core` without
+/// changing golden-parity constants in `p2p-core`.
+pub fn normalize_nat_display(label: &str) -> &str {
+    match label {
+        "LinearSymmeric" => "LinearSymmetric",
+        "RandomSymmeric" => "RandomSymmetric",
+        other => other,
+    }
+}
+
 /// Same as `discover_ipv4_nat`, prepending `controller_stun_addr` (when provided) as the #1
 /// STUN server and guaranteeing the inner STUN probe finishes before the outer safety timeout.
 pub async fn discover_ipv4_nat_with_controller_stun(
@@ -223,7 +233,7 @@ pub async fn discover_ipv4_nat_with_controller_stun(
     let nat_label = if candidates.is_empty() && summary.inferred_nat_type == NAT_NONE {
         "unknown".to_string()
     } else {
-        nat_name(summary.inferred_nat_type).to_string()
+        normalize_nat_display(nat_name(summary.inferred_nat_type)).to_string()
     };
     let port_step = if summary.inferred_port_step != 0 {
         summary.inferred_port_step
@@ -407,10 +417,22 @@ mod tests {
         assert_eq!(parse_nat_type("none"), NAT_NONE);
         assert_eq!(parse_nat_type("Cone"), NAT_CONE);
         assert_eq!(parse_nat_type("LinearSymmeric"), NAT_LINEAR_SYMMETRIC);
+        assert_eq!(parse_nat_type("LinearSymmetric"), NAT_LINEAR_SYMMETRIC);
         assert_eq!(parse_nat_type("linear_symmetric"), NAT_LINEAR_SYMMETRIC);
         assert_eq!(parse_nat_type("RandomSymmeric"), NAT_RANDOM_SYMMETRIC);
+        assert_eq!(parse_nat_type("RandomSymmetric"), NAT_RANDOM_SYMMETRIC);
         assert_eq!(parse_nat_type("symmetric"), NAT_RANDOM_SYMMETRIC);
         assert_eq!(parse_nat_type("unknown"), NAT_UNCLASSIFIED);
+    }
+
+    #[test]
+    fn normalize_nat_display_fixes_symmetric_spelling() {
+        assert_eq!(normalize_nat_display("LinearSymmeric"), "LinearSymmetric");
+        assert_eq!(normalize_nat_display("RandomSymmeric"), "RandomSymmetric");
+        assert_eq!(normalize_nat_display("LinearSymmetric"), "LinearSymmetric");
+        assert_eq!(normalize_nat_display("RandomSymmetric"), "RandomSymmetric");
+        assert_eq!(normalize_nat_display("Cone"), "Cone");
+        assert_eq!(normalize_nat_display("None"), "None");
     }
 
     #[tokio::test]

@@ -49,6 +49,11 @@ pub async fn ws_agent_handler(
 }
 
 async fn handle_agent_socket(socket: WebSocket, state: AppState) {
+    let mut shutdown_rx = state.subscribe_shutdown();
+    if *shutdown_rx.borrow() {
+        return;
+    }
+
     let conn_id = state.alloc_conn_id();
     let (mut ws_tx, mut ws_rx) = socket.split();
     let (tx, mut control_rx, mut proxy_rx) = AgentSender::channel_pair();
@@ -96,15 +101,27 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
     let mut last_device_snapshot: Option<DeviceInfo> = None;
 
     loop {
-        let frame = match tokio::time::timeout(WS_IDLE_TIMEOUT, ws_rx.next()).await {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(_) => {
-                warn!(
-                    conn_id,
-                    "agent websocket idle timeout exceeded; dropping socket"
-                );
-                break;
+        let frame = tokio::select! {
+            biased;
+            res = shutdown_rx.changed() => {
+                if res.is_err() || *shutdown_rx.borrow() {
+                    debug!(conn_id, "controller shutting down; closing agent websocket");
+                    break;
+                }
+                continue;
+            }
+            res = tokio::time::timeout(WS_IDLE_TIMEOUT, ws_rx.next()) => {
+                match res {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(_) => {
+                        warn!(
+                            conn_id,
+                            "agent websocket idle timeout exceeded; dropping socket"
+                        );
+                        break;
+                    }
+                }
             }
         };
 

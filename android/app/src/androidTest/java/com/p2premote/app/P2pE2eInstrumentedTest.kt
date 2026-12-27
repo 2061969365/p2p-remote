@@ -425,6 +425,319 @@ class P2pE2eInstrumentedTest {
         }
     }
 
+    @Test
+    fun moonlightLiveStreamingBridge() {
+        val args = InstrumentationRegistry.getArguments()
+        Assume.assumeTrue(
+            "Skipping moonlightLiveStreamingBridge: moonlight_live != true",
+            args.getString("moonlight_live") == "true"
+        )
+
+        val controllerUrl = args.getString("controller_url")?.trim().orEmpty()
+        val masterToken = args.getString("master_token")?.trim().orEmpty()
+        assertTrue("controller_url must be provided", controllerUrl.isNotBlank())
+        assertTrue("master_token must be provided", masterToken.isNotBlank())
+
+        val deviceId = args.getString("device_id")?.trim().orEmpty().ifBlank { "01-gh-android" }
+        val targetPeer = args.getString("target_peer")?.trim().orEmpty().ifBlank { "02-win-home" }
+        val disableIpv6 = parseBoolArg(args.getString("disable_ipv6"), defaultValue = false)
+        val holdSecs = (args.getString("hold_secs")?.trim()?.toIntOrNull() ?: 150).coerceIn(10, 900)
+
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val startedMs = System.currentTimeMillis()
+
+        // 1. Verify Moonlight Android (com.limelight) is detectable via <queries>.
+        val moonlightDetected = context.packageManager.getLaunchIntentForPackage("com.limelight") != null
+        Log.i(TAG_MOONLIGHT, "moonlight_detected=$moonlightDetected device=$deviceId target=$targetPeer disable_ipv6=$disableIpv6")
+        assertTrue("Moonlight Android (com.limelight) must be installed and visible via <queries>", moonlightDetected)
+
+        // 2. Verify controller token & register + provision all 9 Sunshine mappings with retry.
+        val authVerified = runBlocking {
+            ControllerClient.verifyToken(controllerUrl, masterToken).getOrDefault(false)
+        }
+        assertTrue("Controller token verification failed", authVerified)
+
+        val provisionResult = provisionSunshineWithRetry(
+            controllerUrl = controllerUrl,
+            masterToken = masterToken,
+            deviceId = deviceId,
+            targetPeer = targetPeer
+        )
+        assertTrue(
+            "Failed to register $deviceId and provision 9 Sunshine mappings -> $targetPeer: ${sanitizeError(provisionResult.second, controllerUrl, masterToken)}",
+            provisionResult.first
+        )
+
+        // 3. Start controller-managed P2pNative engine (allowRelay strictly false).
+        val cfg = P2pConfig(
+            pskB64 = "",
+            peerAddr = "",
+            signalingUrl = controllerUrl,
+            deviceId = deviceId,
+            masterToken = masterToken,
+            allowRelay = false,
+            enableTun = false,
+            disableIpv6 = disableIpv6
+        )
+        val handle = P2pNative.nativeCreate(cfg.toJson())
+        assertNotEquals("nativeCreate must return valid handle", 0L, handle)
+
+        val statsSamples = JSONArray()
+        var pathKind = "none"
+        var initialRttMs: Double? = null
+        var serverinfoHttpCode = 0
+        var finalState = "unknown"
+        var finalTxBytes = 0L
+        var finalRxBytes = 0L
+        var finalRttMs: Double? = null
+        var finalLossPct: Double? = null
+        var finalUdpFecRecovered = 0L
+        var doneFlagSeen = false
+        var tunnelConnected = false
+        var lastError: String? = null
+
+        try {
+            val startCode = P2pNative.nativeStart(handle)
+            assertEquals("nativeStart must return ERR_OK", P2pNative.ERR_OK, startCode)
+
+            // 4. Wait up to 90s for direct P2P tunnel to target_peer.
+            val punchDeadlineMs = System.currentTimeMillis() + 90_000L
+            var lastStatus = P2pStatus()
+            while (System.currentTimeMillis() < punchDeadlineMs) {
+                lastStatus = runCatching {
+                    P2pJsonParser.parseStatus(P2pNative.nativeStatusJson(handle))
+                }.getOrDefault(lastStatus)
+                val targetLink = lastStatus.links.firstOrNull { it.peerDeviceId == targetPeer && it.isConnected }
+                if (targetLink != null) {
+                    tunnelConnected = true
+                    pathKind = targetLink.pathKind
+                    initialRttMs = targetLink.rttMs
+                    finalState = targetLink.state
+                    break
+                }
+                Thread.sleep(1_000L)
+            }
+
+            if (!tunnelConnected) {
+                lastError = "tunnel_timeout_90s"
+                finalState = "timeout"
+            }
+
+            // 5. Probe http://127.0.0.1:47989/serverinfo (NEVER log XML body!).
+            if (tunnelConnected) {
+                val probe = probeSunshineServerInfo(47989)
+                serverinfoHttpCode = probe.httpStatus
+                if (!probe.ok) {
+                    lastError = probe.error?.let { sanitizeError(it, controllerUrl, masterToken) }
+                        ?: "serverinfo_http_${probe.httpStatus}"
+                }
+            }
+
+            // 6. Write /sdcard/Download/p2p-tunnel-ready.json.
+            val readyObj = JSONObject()
+                .put("ready", tunnelConnected)
+                .put("moonlight_detected", moonlightDetected)
+                .put("device_id", deviceId)
+                .put("target_peer", targetPeer)
+                .put("path_kind", pathKind)
+                .put("rtt_ms", initialRttMs ?: JSONObject.NULL)
+                .put("serverinfo_http_code", serverinfoHttpCode)
+                .put("mapped_ports", 9)
+                .put("allow_relay", false)
+            if (lastError != null) {
+                readyObj.put("error", lastError)
+            }
+            writeNamedDownloadFile(context, instrumentation, MOONLIGHT_READY_FILE, readyObj.toString(2))
+            Log.i(
+                TAG_MOONLIGHT,
+                "ready=$tunnelConnected path=$pathKind rtt_ms=$initialRttMs serverinfo_http=$serverinfoHttpCode mapped_ports=9"
+            )
+
+            // 7. Hold tunnel and all 9 Sunshine port forwarders alive for hold_secs or until done flag.
+            val holdStartMs = System.currentTimeMillis()
+            val holdEndMs = holdStartMs + holdSecs * 1000L
+            var pollCount = 0
+            while (System.currentTimeMillis() < holdEndMs) {
+                if (isDoneFlagPresent(instrumentation, MOONLIGHT_DONE_FLAG)) {
+                    doneFlagSeen = true
+                    break
+                }
+                val rawStatus = runCatching { P2pNative.nativeStatusJson(handle) }.getOrNull()
+                if (!rawStatus.isNullOrBlank()) {
+                    val statusObj = runCatching { JSONObject(rawStatus) }.getOrNull()
+                    if (statusObj != null) {
+                        val statsObj = statusObj.optJSONObject("tunnel_stats")
+                        val parsed = runCatching { P2pJsonParser.parseStatus(rawStatus) }.getOrNull()
+                        val targetLink = parsed?.links?.firstOrNull { it.peerDeviceId == targetPeer }
+                        if (targetLink != null) {
+                            finalState = targetLink.state
+                            if (targetLink.pathKind.isNotBlank()) pathKind = targetLink.pathKind
+                            if (targetLink.rttMs != null) finalRttMs = targetLink.rttMs
+                        }
+                        if (statsObj != null) {
+                            finalTxBytes = statsObj.optLong("tx_bytes", finalTxBytes)
+                            finalRxBytes = statsObj.optLong("rx_bytes", finalRxBytes)
+                            if (!statsObj.isNull("rtt_ms")) {
+                                finalRttMs = statsObj.optDouble("rtt_ms").takeIf { it.isFinite() }
+                            }
+                            if (!statsObj.isNull("loss_pct")) {
+                                finalLossPct = statsObj.optDouble("loss_pct").takeIf { it.isFinite() }
+                            }
+                            finalUdpFecRecovered = statsObj.optLong("udp_fec_recovered", finalUdpFecRecovered)
+                        }
+                        if (pollCount % 5 == 0) {
+                            statsSamples.put(
+                                JSONObject()
+                                    .put("t_s", (System.currentTimeMillis() - holdStartMs) / 1000L)
+                                    .put("state", finalState)
+                                    .put("path_kind", pathKind)
+                                    .put("tx_bytes", finalTxBytes)
+                                    .put("rx_bytes", finalRxBytes)
+                                    .put("rtt_ms", finalRttMs ?: JSONObject.NULL)
+                                    .put("loss_pct", finalLossPct ?: JSONObject.NULL)
+                                    .put("udp_fec_recovered", finalUdpFecRecovered)
+                            )
+                        }
+                    }
+                }
+                pollCount++
+                Thread.sleep(2_000L)
+            }
+        } finally {
+            val finalObj = JSONObject()
+                .put("device_id", deviceId)
+                .put("target_peer", targetPeer)
+                .put("moonlight_detected", moonlightDetected)
+                .put("tunnel_connected", tunnelConnected)
+                .put("final_state", finalState)
+                .put("path_kind", pathKind)
+                .put("serverinfo_http_code", serverinfoHttpCode)
+                .put("mapped_ports", 9)
+                .put("allow_relay", false)
+                .put("done_flag_seen", doneFlagSeen)
+                .put("elapsed_ms", System.currentTimeMillis() - startedMs)
+                .put(
+                    "tunnel_stats",
+                    JSONObject()
+                        .put("tx_bytes", finalTxBytes)
+                        .put("rx_bytes", finalRxBytes)
+                        .put("rtt_ms", finalRttMs ?: JSONObject.NULL)
+                        .put("loss_pct", finalLossPct ?: JSONObject.NULL)
+                        .put("udp_fec_recovered", finalUdpFecRecovered)
+                )
+                .put("samples", statsSamples)
+            if (lastError != null) {
+                finalObj.put("error", lastError)
+            }
+            writeNamedDownloadFile(context, instrumentation, MOONLIGHT_FINAL_FILE, finalObj.toString(2))
+            Log.i(
+                TAG_MOONLIGHT,
+                "final state=$finalState path=$pathKind tx=$finalTxBytes rx=$finalRxBytes rtt_ms=$finalRttMs fec_rec=$finalUdpFecRecovered done_flag=$doneFlagSeen"
+            )
+            runCatching { P2pNative.nativeStop(handle) }
+            P2pNative.nativeDestroy(handle)
+        }
+
+        assertTrue("Direct P2P tunnel to $targetPeer did not connect within 90s", tunnelConnected)
+    }
+
+    private fun provisionSunshineWithRetry(
+        controllerUrl: String,
+        masterToken: String,
+        deviceId: String,
+        targetPeer: String
+    ): Pair<Boolean, String?> = runBlocking {
+        var lastError: String? = null
+        for (attempt in 1..8) {
+            val netRes = ControllerClient.fetchNetwork(controllerUrl, masterToken)
+            if (netRes.isFailure) {
+                lastError = netRes.exceptionOrNull()?.message
+                Thread.sleep(400L + Random.nextLong(400L))
+                continue
+            }
+            val net = netRes.getOrThrow()
+            val registered = BindUriParser.ensureMemberRegistered(
+                config = net.config,
+                deviceId = deviceId,
+                deviceName = deviceId,
+                roleHint = "client"
+            )
+            val updated = BindUriParser.switchSunshineTarget(registered, deviceId, targetPeer)
+            val putRes = ControllerClient.saveNetwork(controllerUrl, masterToken, updated.toJson())
+            if (putRes.isFailure) {
+                lastError = putRes.exceptionOrNull()?.message
+                Thread.sleep(400L + Random.nextLong(500L))
+                continue
+            }
+            Thread.sleep(250L)
+            val verifyNet = ControllerClient.fetchNetwork(controllerUrl, masterToken).getOrNull()
+            val memberPresent = verifyNet?.config?.members?.any { it.deviceId == deviceId } == true
+            val sunshineCount = verifyNet?.config?.portMappings?.count { rule ->
+                rule.enabled &&
+                    rule.sourceDeviceId == deviceId &&
+                    rule.targetDeviceId == targetPeer &&
+                    (rule.preset.equals("sunshine", ignoreCase = true) || rule.id.startsWith("sunshine-", ignoreCase = true))
+            } ?: 0
+            if (memberPresent && sunshineCount >= 9) {
+                return@runBlocking true to null
+            }
+            lastError = "verify_failed_attempt_${attempt}_member_${memberPresent}_sunshine_$sunshineCount"
+            Thread.sleep(300L + Random.nextLong(500L))
+        }
+        false to lastError
+    }
+
+    private fun isDoneFlagPresent(instrumentation: android.app.Instrumentation, fileName: String): Boolean {
+        val flagFile = File("/sdcard/Download/$fileName")
+        if (runCatching { flagFile.exists() }.getOrDefault(false)) {
+            return true
+        }
+        val out = runCatching {
+            val pfd = instrumentation.uiAutomation.executeShellCommand(
+                "test -f '/sdcard/Download/$fileName' && echo YES || echo NO"
+            )
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                input.readBytes().toString(Charsets.UTF_8).trim()
+            }
+        }.getOrDefault("NO")
+        return out == "YES"
+    }
+
+    private fun writeNamedDownloadFile(
+        context: android.content.Context,
+        instrumentation: android.app.Instrumentation,
+        fileName: String,
+        content: String
+    ) {
+        val appExtDir = context.getExternalFilesDir(null)
+        val appExtFile = if (appExtDir != null) File(appExtDir, fileName) else null
+        if (appExtFile != null) {
+            runCatching {
+                appExtFile.parentFile?.mkdirs()
+                appExtFile.writeText(content, Charsets.UTF_8)
+            }
+        }
+
+        val downloadFile = File("/sdcard/Download/$fileName")
+        val directWrote = runCatching {
+            downloadFile.parentFile?.mkdirs()
+            downloadFile.writeText(content, Charsets.UTF_8)
+            true
+        }.getOrDefault(false)
+
+        if (!directWrote && appExtFile != null && appExtFile.isFile) {
+            runCatching {
+                val pfd = instrumentation.uiAutomation.executeShellCommand(
+                    "cp '${appExtFile.absolutePath}' '/sdcard/Download/$fileName'"
+                )
+                android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                    input.readBytes()
+                }
+            }
+        }
+    }
+
     private fun registerMemberWithRetry(
         controllerUrl: String,
         masterToken: String,
@@ -953,6 +1266,10 @@ class P2pE2eInstrumentedTest {
 
     companion object {
         private const val TAG_MATRIX = "P2pLiveMatrix"
+        private const val TAG_MOONLIGHT = "P2pMoonlightLive"
         private const val REPORT_FILE_NAME = "android-matrix-result.json"
+        private const val MOONLIGHT_READY_FILE = "p2p-tunnel-ready.json"
+        private const val MOONLIGHT_FINAL_FILE = "p2p-tunnel-final.json"
+        private const val MOONLIGHT_DONE_FLAG = "moonlight-done.flag"
     }
 }

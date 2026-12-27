@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use p2p_proto::{DeviceInfo, NetworkConfig, ProtoError, ReleaseArtifact};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use thiserror::Error;
 
 use crate::auth::MasterToken;
@@ -30,12 +30,29 @@ pub struct Store {
 impl Store {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref();
+        if path.as_os_str() == ":memory:" {
+            return Self::open_in_memory();
+        }
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent)?;
+                std::fs::create_dir_all(parent).map_err(|err| {
+                    std::io::Error::new(
+                        err.kind(),
+                        format!(
+                            "failed to create database directory '{}': {err}",
+                            parent.display()
+                        ),
+                    )
+                })?;
             }
         }
-        let conn = Connection::open(path)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+        let conn = Connection::open_with_flags(path, flags).map_err(|err| {
+            std::io::Error::other(format!(
+                "failed to open sqlite database '{}': {err}",
+                path.display()
+            ))
+        })?;
         let store = Self {
             conn: Arc::new(Mutex::new(conn)),
         };
@@ -251,5 +268,57 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn open_in_memory_and_colon_memory_work() {
+        let s1 = Store::open_in_memory().expect("open_in_memory");
+        let (tok1, generated1) = s1.load_or_create_master_token(None).expect("token");
+        assert!(generated1);
+        assert!(!tok1.is_empty());
+
+        let s2 = Store::open(":memory:").expect("open(:memory:)");
+        let (tok2, generated2) = s2
+            .load_or_create_master_token(Some("fixed-tok"))
+            .expect("token");
+        assert!(!generated2);
+        assert_eq!(tok2, "fixed-tok");
+    }
+
+    #[test]
+    fn open_file_creates_parent_and_persists_data() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("p2p_store_test_{}_{nanos}", std::process::id()));
+        let db_path = dir.join("nested").join("controller.db");
+
+        {
+            let store = Store::open(&db_path).expect("open file store");
+            let (tok, generated) = store
+                .load_or_create_master_token(None)
+                .expect("create token");
+            assert!(generated);
+            assert!(!tok.is_empty());
+        }
+
+        {
+            let reopened = Store::open(&db_path).expect("reopen file store");
+            let (tok, generated) = reopened
+                .load_or_create_master_token(None)
+                .expect("reload token");
+            assert!(!generated);
+            assert!(!tok.is_empty());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

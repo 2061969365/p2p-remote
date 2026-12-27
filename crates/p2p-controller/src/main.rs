@@ -124,7 +124,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cli = Cli::parse();
-    let store = Store::open(&cli.db)?;
+    let store = if cli.db.as_os_str() == ":memory:" {
+        Store::open_in_memory()?
+    } else {
+        Store::open(&cli.db)?
+    };
     let (token, was_generated) = store.load_or_create_master_token(cli.master_token.as_deref())?;
 
     if was_generated {

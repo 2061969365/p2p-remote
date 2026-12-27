@@ -10,6 +10,7 @@ pub mod ws;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use axum::extract::DefaultBodyLimit;
 use axum::http::header;
@@ -166,9 +167,21 @@ impl ControllerHandle {
         if let Some(tx) = self.stun_shutdown_tx.take() {
             let _ = tx.send(());
         }
-        let _ = self.task.await;
-        if let Some(stun_task) = self.stun_task.take() {
-            let _ = stun_task.await;
+        if tokio::time::timeout(Duration::from_secs(2), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            let _ = self.task.await;
+        }
+        if let Some(mut stun_task) = self.stun_task.take() {
+            if tokio::time::timeout(Duration::from_secs(2), &mut stun_task)
+                .await
+                .is_err()
+            {
+                stun_task.abort();
+                let _ = stun_task.await;
+            }
         }
     }
 }

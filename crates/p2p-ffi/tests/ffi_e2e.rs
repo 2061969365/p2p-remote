@@ -613,15 +613,30 @@ fn ffi_controller_managed_mode_auto_connects_and_runs_rpc() {
     );
 
     // 4. Clean shutdown.
-    assert_eq!(unsafe { p2p_stop(handle) }, P2pErrorCode::Ok);
+    eprintln!("[ffi_e2e] step 4: stopping FFI handle");
+    assert_eq!(
+        unsafe { p2p_stop(handle) },
+        P2pErrorCode::Ok,
+        "p2p_stop must succeed"
+    );
     unsafe { p2p_destroy(handle) };
 
+    eprintln!("[ffi_e2e] step 5: dropping HTTP client and shutting down host & controller");
+    drop(http);
+    let mut host_ws = host_ws;
     rt.block_on(async {
         host_ctrl.shutdown();
-        let _ = host_ws.await;
+        if tokio::time::timeout(Duration::from_secs(3), &mut host_ws)
+            .await
+            .is_err()
+        {
+            host_ws.abort();
+            let _ = host_ws.await;
+        }
         host_mgr.shutdown().await;
         echo_task.abort();
         controller.shutdown().await;
     });
+    eprintln!("[ffi_e2e] step 6: cleanup complete");
     let _ = std::fs::remove_dir_all(&host_root);
 }

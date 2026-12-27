@@ -434,11 +434,12 @@ class P2pE2eInstrumentedTest {
         var lastError: String? = null
         for (attempt in 1..8) {
             val netRes = ControllerClient.fetchNetwork(controllerUrl, masterToken)
-            val net = netRes.getOrElse { exc ->
-                lastError = exc.message
+            if (netRes.isFailure) {
+                lastError = netRes.exceptionOrNull()?.message
                 Thread.sleep(400L + Random.nextLong(400L))
                 continue
             }
+            val net = netRes.getOrThrow()
             var updated = BindUriParser.ensureMemberRegistered(
                 config = net.config,
                 deviceId = deviceId,

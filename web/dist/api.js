@@ -376,14 +376,19 @@ export class ConsoleApi {
   }
 
   sendPowerAction(deviceId, action, delaySecs = 5, confirmToken = "") {
-    return this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}/power`, {
-      method: "POST",
-      body: JSON.stringify({
-        action,
-        delay_secs: delaySecs,
-        confirm_token: confirmToken,
-      }),
-    });
+    return this.request(
+      "/local-api/power",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          peer: deviceId,
+          action,
+          delay_secs: delaySecs,
+          confirm_token: confirmToken || "web-console-confirm",
+        }),
+      },
+      { base: this.localAgentOrigin, includeAuth: false },
+    );
   }
 
   getNetwork() {
@@ -412,13 +417,13 @@ export class ConsoleApi {
 
   // Local Agent zero-relay file proxy endpoints (data never transits controller)
   fsRoots(deviceId) {
-    const q = new URLSearchParams({ device_id: deviceId });
-    return this.request(`/local-api/fs/roots?${q}`, {}, { base: this.localAgentOrigin });
+    const q = new URLSearchParams({ peer: deviceId });
+    return this.request(`/local-api/fs/roots?${q}`, {}, { base: this.localAgentOrigin, includeAuth: false });
   }
 
   fsList(deviceId, path) {
-    const q = new URLSearchParams({ device_id: deviceId, path });
-    return this.request(`/local-api/fs/list?${q}`, {}, { base: this.localAgentOrigin });
+    const q = new URLSearchParams({ peer: deviceId, path });
+    return this.request(`/local-api/fs/list?${q}`, {}, { base: this.localAgentOrigin, includeAuth: false });
   }
 
   fsMkdir(deviceId, path) {
@@ -426,9 +431,9 @@ export class ConsoleApi {
       "/local-api/fs/mkdir",
       {
         method: "POST",
-        body: JSON.stringify({ device_id: deviceId, path }),
+        body: JSON.stringify({ peer: deviceId, path }),
       },
-      { base: this.localAgentOrigin },
+      { base: this.localAgentOrigin, includeAuth: false },
     );
   }
 
@@ -437,9 +442,9 @@ export class ConsoleApi {
       "/local-api/fs/rename",
       {
         method: "POST",
-        body: JSON.stringify({ device_id: deviceId, from, to }),
+        body: JSON.stringify({ peer: deviceId, from, to }),
       },
-      { base: this.localAgentOrigin },
+      { base: this.localAgentOrigin, includeAuth: false },
     );
   }
 
@@ -448,31 +453,28 @@ export class ConsoleApi {
       "/local-api/fs/delete",
       {
         method: "POST",
-        body: JSON.stringify({ device_id: deviceId, path, recursive }),
+        body: JSON.stringify({ peer: deviceId, path, recursive }),
       },
-      { base: this.localAgentOrigin },
+      { base: this.localAgentOrigin, includeAuth: false },
     );
   }
 
-  fsUpload(deviceId, path, base64Data, truncate = true) {
+  fsUpload(deviceId, path, base64Data) {
+    const q = new URLSearchParams({ peer: deviceId, path });
     return this.request(
-      "/local-api/fs/upload",
+      `/local-api/fs/upload?${q}`,
       {
         method: "POST",
         body: JSON.stringify({
-          device_id: deviceId,
-          path,
-          offset: 0,
           data_b64: base64Data,
-          truncate,
         }),
       },
-      { base: this.localAgentOrigin },
+      { base: this.localAgentOrigin, includeAuth: false },
     );
   }
 
   fsDownloadUrl(deviceId, path) {
-    const q = new URLSearchParams({ device_id: deviceId, path });
+    const q = new URLSearchParams({ peer: deviceId, path });
     return `${this.localAgentOrigin}/local-api/fs/download?${q}`;
   }
 }

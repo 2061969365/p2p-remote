@@ -600,7 +600,7 @@ function renderFiles(errorMsg = "") {
       const sizeLabel = entry.is_dir ? "—" : formatBytes(entry.size);
       const downloadBtn = entry.is_dir
         ? `<button type="button" class="btn btn-sm" data-fs-open="${escapeHtml(entry.path)}">打开</button>`
-        : `<a class="btn btn-sm" href="${escapeHtml(api.fsDownloadUrl(state.fileDeviceId, entry.path))}" target="_blank" rel="noopener">下载</a>`;
+        : `<button type="button" class="btn btn-sm" data-fs-download="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">下载</button>`;
       return `
         <tr>
           <td>
@@ -963,7 +963,7 @@ function bindEvents() {
       }
       const b64 = btoa(binary);
       const targetPath = joinRemotePath(state.filePath || "/", file.name);
-      await api.fsUpload(state.fileDeviceId, targetPath, b64, true);
+      await api.fsUpload(state.fileDeviceId, targetPath, b64);
       toast(`已上传：${file.name}`);
       await loadFileList(state.fileDeviceId, state.filePath || "/");
     } catch (err) {
@@ -974,6 +974,41 @@ function bindEvents() {
     const openBtn = e.target.closest("[data-fs-open]");
     if (openBtn) {
       await loadFileList(state.fileDeviceId, openBtn.dataset.fsOpen);
+      return;
+    }
+    const dlBtn = e.target.closest("[data-fs-download]");
+    if (dlBtn) {
+      const path = dlBtn.dataset.fsDownload;
+      const name = dlBtn.dataset.name || "download";
+      try {
+        const res = await fetch(api.fsDownloadUrl(state.fileDeviceId, path));
+        if (!res.ok) {
+          const contentType = res.headers.get("content-type") || "";
+          let msg = `HTTP ${res.status}`;
+          if (contentType.includes("application/json")) {
+            const payload = await res.json().catch(() => null);
+            msg = (payload && (payload.error || payload.message)) || msg;
+          } else {
+            const text = await res.text().catch(() => "");
+            if (text.trim()) msg = text.trim();
+          }
+          throw new Error(msg);
+        }
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = name;
+        document.body.appendChild(a);
+        try {
+          a.click();
+        } finally {
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        }
+      } catch (err) {
+        toast(`下载失败：${err.message}`, "error");
+      }
       return;
     }
     const renameBtn = e.target.closest("[data-fs-rename]");

@@ -5,6 +5,7 @@ import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  ConsoleApi,
   DEFAULT_VIRTUAL_CIDR,
   DEFAULT_UDP_FEC_K,
   buildSunshinePreset,
@@ -136,5 +137,85 @@ test("index.html contains all 5 navigation views and zero hardcoded secrets or p
     for (const pat of forbidden) {
       assert.equal(pat.test(content), false, `Forbidden pattern ${pat} found in ${file}`);
     }
+  }
+});
+
+test("ConsoleApi fsDownloadUrl uses peer query param instead of device_id", () => {
+  const api = new ConsoleApi();
+  api.localAgentOrigin = "http://127.0.0.1:18800";
+  const url = api.fsDownloadUrl("onecloud-armv7", "/tmp/hello world.txt");
+  assert.ok(url.startsWith("http://127.0.0.1:18800/local-api/fs/download?"));
+  assert.ok(url.includes("peer=onecloud-armv7"));
+  assert.equal(url.includes("device_id="), false);
+});
+
+test("ConsoleApi local-api file and power calls target localAgentOrigin with peer and omit Authorization", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    const api = new ConsoleApi({ baseUrl: "http://controller.example" });
+    api.localAgentOrigin = "http://127.0.0.1:18800";
+    api.setToken("test-master-token");
+
+    await api.fsRoots("peer-a");
+    await api.fsList("peer-a", "/var/log");
+    await api.fsUpload("peer-a", "/tmp/test.bin", "YWJj");
+    await api.fsMkdir("peer-a", "/tmp/newdir");
+    await api.fsRename("peer-a", "/tmp/a", "/tmp/b");
+    await api.fsDelete("peer-a", "/tmp/b", true);
+    await api.sendPowerAction("peer-a", "reboot", 5, "");
+    await api.sendPowerAction("peer-a", "shutdown", 10, "SHUTDOWN");
+
+    assert.equal(calls.length, 8);
+    for (const c of calls) {
+      assert.ok(c.url.startsWith("http://127.0.0.1:18800/local-api/"), `Unexpected URL: ${c.url}`);
+      const headers = new Headers(c.init.headers);
+      assert.equal(headers.has("Authorization"), false, `Unexpected Authorization header on ${c.url}`);
+      assert.equal(c.url.includes("device_id="), false, `Unexpected device_id query param on ${c.url}`);
+      if (c.init.body) {
+        assert.equal(c.init.body.includes("device_id"), false, `Unexpected device_id in body of ${c.url}`);
+      }
+    }
+
+    assert.equal(calls[0].url, "http://127.0.0.1:18800/local-api/fs/roots?peer=peer-a");
+    assert.equal(calls[1].url, "http://127.0.0.1:18800/local-api/fs/list?peer=peer-a&path=%2Fvar%2Flog");
+    assert.equal(calls[2].url, "http://127.0.0.1:18800/local-api/fs/upload?peer=peer-a&path=%2Ftmp%2Ftest.bin");
+    assert.equal(calls[2].init.method, "POST");
+    assert.deepEqual(JSON.parse(calls[2].init.body), { data_b64: "YWJj" });
+
+    assert.equal(calls[3].url, "http://127.0.0.1:18800/local-api/fs/mkdir");
+    assert.deepEqual(JSON.parse(calls[3].init.body), { peer: "peer-a", path: "/tmp/newdir" });
+
+    assert.equal(calls[4].url, "http://127.0.0.1:18800/local-api/fs/rename");
+    assert.deepEqual(JSON.parse(calls[4].init.body), { peer: "peer-a", from: "/tmp/a", to: "/tmp/b" });
+
+    assert.equal(calls[5].url, "http://127.0.0.1:18800/local-api/fs/delete");
+    assert.deepEqual(JSON.parse(calls[5].init.body), { peer: "peer-a", path: "/tmp/b", recursive: true });
+
+    assert.equal(calls[6].url, "http://127.0.0.1:18800/local-api/power");
+    assert.deepEqual(JSON.parse(calls[6].init.body), {
+      peer: "peer-a",
+      action: "reboot",
+      delay_secs: 5,
+      confirm_token: "web-console-confirm",
+    });
+
+    assert.equal(calls[7].url, "http://127.0.0.1:18800/local-api/power");
+    assert.deepEqual(JSON.parse(calls[7].init.body), {
+      peer: "peer-a",
+      action: "shutdown",
+      delay_secs: 10,
+      confirm_token: "SHUTDOWN",
+    });
+  } finally {
+    globalThis.fetch = origFetch;
   }
 });

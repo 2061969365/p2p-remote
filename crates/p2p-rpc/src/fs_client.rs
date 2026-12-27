@@ -1,0 +1,304 @@
+//! High-level RPC client helpers over a multiplexed encrypted tunnel stream.
+
+use std::path::Path;
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use p2p_proto::{FileEntry, PowerActionKind, PowerResult, RpcData, RpcOp, RpcRequest};
+use p2p_tunnel::TunnelTcpStream;
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+use crate::error::RpcError;
+use crate::wire::TunnelFrameStream;
+
+/// Default streaming chunk size (64 KiB) for file uploads and downloads.
+pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Callback invoked during chunked transfers as `(bytes_transferred, total_bytes)`.
+pub type ProgressCallback<'a> = &'a mut (dyn FnMut(u64, u64) + Send);
+
+/// Stateful client bound to a single `CONTROL_RPC_RULE_IDX` tunnel stream.
+pub struct RpcClient {
+    stream: TunnelFrameStream,
+    next_id: u64,
+}
+
+impl RpcClient {
+    /// Wrap a `TunnelTcpStream` opened on `CONTROL_RPC_RULE_IDX`.
+    pub fn new(stream: TunnelTcpStream) -> Self {
+        Self {
+            stream: TunnelFrameStream::new(stream),
+            next_id: 1,
+        }
+    }
+
+    /// Gracefully close the underlying tunnel stream.
+    pub async fn close(&mut self) {
+        self.stream.close().await;
+    }
+
+    /// Send a raw `RpcOp` and await its `RpcData` payload.
+    pub async fn call(&mut self, op: RpcOp) -> Result<RpcData, RpcError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let req = RpcRequest { id, op };
+        self.stream.send_request(&req).await?;
+        let resp = self
+            .stream
+            .recv_response()
+            .await?
+            .ok_or(RpcError::UnexpectedEof)?;
+        if !resp.ok {
+            return Err(RpcError::Remote(
+                resp.error.unwrap_or_else(|| "unknown error".to_string()),
+            ));
+        }
+        resp.data.ok_or(RpcError::UnexpectedResponse)
+    }
+
+    /// List available filesystem roots on the remote peer.
+    pub async fn list_roots(&mut self) -> Result<Vec<String>, RpcError> {
+        match self.call(RpcOp::ListRoots).await? {
+            RpcData::Roots { roots } => Ok(roots),
+            _ => Err(RpcError::UnexpectedResponse),
+        }
+    }
+
+    /// List entries inside `path` on the remote peer.
+    pub async fn list_dir(&mut self, path: &str) -> Result<Vec<FileEntry>, RpcError> {
+        match self
+            .call(RpcOp::ListDir {
+                path: path.to_string(),
+            })
+            .await?
+        {
+            RpcData::DirEntries { entries } => Ok(entries),
+            _ => Err(RpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Query metadata for `path` on the remote peer.
+    pub async fn stat(&mut self, path: &str) -> Result<FileEntry, RpcError> {
+        match self
+            .call(RpcOp::Stat {
+                path: path.to_string(),
+            })
+            .await?
+        {
+            RpcData::FileStat { entry } => Ok(entry),
+            _ => Err(RpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Create a directory (including missing parent directories) on the remote peer.
+    pub async fn mkdir(&mut self, path: &str) -> Result<(), RpcError> {
+        match self
+            .call(RpcOp::Mkdir {
+                path: path.to_string(),
+            })
+            .await?
+        {
+            RpcData::Unit => Ok(()),
+            _ => Err(RpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Rename or move a file/directory on the remote peer.
+    pub async fn rename(&mut self, from: &str, to: &str) -> Result<(), RpcError> {
+        match self
+            .call(RpcOp::Rename {
+                from: from.to_string(),
+                to: to.to_string(),
+            })
+            .await?
+        {
+            RpcData::Unit => Ok(()),
+            _ => Err(RpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Delete a file or directory on the remote peer.
+    pub async fn delete(&mut self, path: &str, recursive: bool) -> Result<(), RpcError> {
+        match self
+            .call(RpcOp::Delete {
+                path: path.to_string(),
+                recursive,
+            })
+            .await?
+        {
+            RpcData::Unit => Ok(()),
+            _ => Err(RpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Request a remote power action.
+    pub async fn power_action(
+        &mut self,
+        action: PowerActionKind,
+        delay_secs: u32,
+        confirm_token: &str,
+    ) -> Result<PowerResult, RpcError> {
+        match self
+            .call(RpcOp::PowerAction {
+                action,
+                delay_secs,
+                confirm_token: confirm_token.to_string(),
+            })
+            .await?
+        {
+            RpcData::Power { result } => Ok(result),
+            _ => Err(RpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Stream a local file to `remote_path` in 64 KiB chunks with final SHA-256 verification.
+    /// Returns the hex-encoded SHA-256 digest of the uploaded file.
+    pub async fn upload_file(
+        &mut self,
+        local_path: &Path,
+        remote_path: &str,
+        mut on_progress: Option<ProgressCallback<'_>>,
+    ) -> Result<String, RpcError> {
+        let mut file = tokio::fs::File::open(local_path).await?;
+        let total_size = file.metadata().await?.len();
+
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
+        let mut offset = 0u64;
+
+        if total_size == 0 {
+            let expected_sha = hex::encode(hasher.finalize());
+            let resp = self
+                .call(RpcOp::WriteChunk {
+                    path: remote_path.to_string(),
+                    offset: 0,
+                    data_b64: String::new(),
+                    truncate: true,
+                    sha256_final: Some(expected_sha.clone()),
+                })
+                .await?;
+            match resp {
+                RpcData::WriteAck {
+                    sha256_verified: Some(true),
+                    ..
+                } => {
+                    if let Some(cb) = on_progress.as_mut() {
+                        cb(0, 0);
+                    }
+                    return Ok(expected_sha);
+                }
+                RpcData::WriteAck { .. } => {
+                    return Err(RpcError::ChecksumMismatch {
+                        path: remote_path.to_string(),
+                    });
+                }
+                _ => return Err(RpcError::UnexpectedResponse),
+            }
+        }
+
+        loop {
+            let n = file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            let chunk = &buf[..n];
+            hasher.update(chunk);
+            let is_first = offset == 0;
+            let next_offset = offset.saturating_add(n as u64);
+            let is_last = next_offset >= total_size;
+            let sha256_final = if is_last {
+                Some(hex::encode(hasher.clone().finalize()))
+            } else {
+                None
+            };
+
+            let resp = self
+                .call(RpcOp::WriteChunk {
+                    path: remote_path.to_string(),
+                    offset,
+                    data_b64: BASE64.encode(chunk),
+                    truncate: is_first,
+                    sha256_final: sha256_final.clone(),
+                })
+                .await?;
+
+            match resp {
+                RpcData::WriteAck {
+                    sha256_verified, ..
+                } => {
+                    if is_last && sha256_verified != Some(true) {
+                        return Err(RpcError::ChecksumMismatch {
+                            path: remote_path.to_string(),
+                        });
+                    }
+                }
+                _ => return Err(RpcError::UnexpectedResponse),
+            }
+
+            offset = next_offset;
+            if let Some(cb) = on_progress.as_mut() {
+                cb(offset, total_size);
+            }
+        }
+
+        Ok(hex::encode(hasher.finalize()))
+    }
+
+    /// Stream `remote_path` to a local file in 64 KiB chunks.
+    /// Returns the hex-encoded SHA-256 digest of the downloaded file.
+    pub async fn download_file(
+        &mut self,
+        remote_path: &str,
+        local_path: &Path,
+        mut on_progress: Option<ProgressCallback<'_>>,
+    ) -> Result<String, RpcError> {
+        if let Some(parent) = local_path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                tokio::fs::create_dir_all(parent).await?;
+            }
+        }
+
+        let mut file = tokio::fs::File::create(local_path).await?;
+        let mut hasher = Sha256::new();
+        let mut offset = 0u64;
+
+        loop {
+            let resp = self
+                .call(RpcOp::ReadChunk {
+                    path: remote_path.to_string(),
+                    offset,
+                    len: DEFAULT_CHUNK_SIZE as u32,
+                })
+                .await?;
+
+            let (data_b64, eof, total_size) = match resp {
+                RpcData::ChunkData {
+                    data_b64,
+                    eof,
+                    total_size,
+                    ..
+                } => (data_b64, eof, total_size),
+                _ => return Err(RpcError::UnexpectedResponse),
+            };
+
+            let bytes = BASE64.decode(&data_b64)?;
+            if !bytes.is_empty() {
+                file.write_all(&bytes).await?;
+                hasher.update(&bytes);
+                offset = offset.saturating_add(bytes.len() as u64);
+            }
+
+            if let Some(cb) = on_progress.as_mut() {
+                cb(offset, total_size);
+            }
+
+            if eof {
+                break;
+            }
+        }
+
+        file.flush().await?;
+        Ok(hex::encode(hasher.finalize()))
+    }
+}

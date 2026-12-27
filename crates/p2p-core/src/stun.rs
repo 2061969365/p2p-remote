@@ -1,0 +1,908 @@
+//! RFC 5389 STUN Binding client and same-socket multi-STUN NAT behavior probing.
+//!
+//! Pure packet encoding/decoding functions (`normalize_server`, `format_server`,
+//! `build_binding_request`, `parse_mapped_address`) have no network I/O and are
+//! verified against the golden vectors in `tests/golden/vectors.json`.
+//!
+//! Async probing functions (`discover_mapped`, `probe_socket_multi_stun`,
+//! `probe_nat_behavior`) operate on caller-owned `tokio::net::UdpSocket`s and
+//! never close them.
+
+use std::collections::HashSet;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use rand::RngCore;
+use serde::{Deserialize, Serialize};
+use tokio::net::{lookup_host, UdpSocket};
+use tokio::time::timeout_at;
+
+use crate::constants::{DEFAULT_STUN_SERVERS, MULTI_STUN_SERVERS, NAT_NONE};
+use crate::nat::classify_nat_with_multi_stun;
+
+pub const MAGIC_COOKIE: u32 = 0x2112_A442;
+pub const BINDING_REQUEST: u16 = 0x0001;
+pub const BINDING_SUCCESS_RESPONSE: u16 = 0x0101;
+pub const BINDING_ERROR_RESPONSE: u16 = 0x0111;
+
+pub const ATTR_MAPPED_ADDRESS: u16 = 0x0001;
+pub const ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
+
+const FAMILY_IPV4: u8 = 0x01;
+const FAMILY_IPV6: u8 = 0x02;
+const HEADER_LEN: usize = 20;
+const TXID_LEN: usize = 12;
+const MAX_LINEAR_STEP: i32 = 1024;
+const DEFAULT_STUN_PORT: u16 = 3478;
+
+/// Errors produced by STUN server normalization, packet parsing, or probe configuration.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StunError {
+    #[error("invalid STUN server: {0}")]
+    InvalidServer(String),
+    #[error("invalid STUN packet: {0}")]
+    InvalidPacket(String),
+    #[error("invalid parameter: {0}")]
+    InvalidParam(String),
+    #[error("STUN Binding Error Response (0x0111)")]
+    BindingErrorResponse,
+    #[error("unexpected STUN message type: 0x{0:04x}")]
+    UnexpectedMessageType(u16),
+    #[error("magic cookie mismatch: 0x{0:08x}")]
+    MagicCookieMismatch(u32),
+    #[error("STUN message length mismatch: length={header}, actual={actual}")]
+    LengthMismatch { header: usize, actual: usize },
+    #[error("STUN transaction id mismatch")]
+    TxidMismatch,
+    #[error("STUN response missing XOR-MAPPED-ADDRESS / MAPPED-ADDRESS")]
+    MissingAddress,
+    #[error("unknown address family: 0x{0:02x}")]
+    UnknownFamily(u8),
+}
+
+/// Record of a single STUN Binding attempt against one server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StunAttempt {
+    pub server: String,
+    pub attempt: usize,
+    pub ok: bool,
+    pub mapped: Option<SocketAddr>,
+    pub elapsed_s: f64,
+    pub error: Option<String>,
+}
+
+/// Result of `discover_mapped`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StunResult {
+    pub mapped: Option<SocketAddr>,
+    pub server: Option<String>,
+    pub elapsed_s: f64,
+    pub errors: Vec<String>,
+    pub attempts: Vec<StunAttempt>,
+}
+
+impl StunResult {
+    /// Returns `true` if a mapped address was discovered.
+    pub fn ok(&self) -> bool {
+        self.mapped.is_some()
+    }
+}
+
+/// Mapping observation from one STUN server during a multi-STUN probe.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StunServerMapping {
+    pub server: String,
+    pub resolved_ip: Option<IpAddr>,
+    pub mapped: Option<SocketAddr>,
+    pub elapsed_s: f64,
+    pub error: Option<String>,
+    pub attempts: Vec<StunAttempt>,
+}
+
+/// Aggregated same-socket multi-STUN probe result.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultiStunProbe {
+    pub bind: Option<SocketAddr>,
+    pub mappings: Vec<StunServerMapping>,
+    pub distinct_ips: Vec<IpAddr>,
+    pub distinct_ports: Vec<u16>,
+    pub same_socket_deltas: Vec<i32>,
+    pub primary_mapped: Option<SocketAddr>,
+    pub primary_server: Option<String>,
+    /// `"eim" | "edm_linear" | "edm_random" | "insufficient"`
+    pub mapping_behavior: String,
+    pub elapsed_s: f64,
+}
+
+/// Aggregated multi-socket / multi-STUN NAT behavior summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NatProbeSummary {
+    pub probe_mode: String,
+    pub probes: Vec<MultiStunProbe>,
+    pub inferred_nat_type: i32,
+    pub inferred_port_step: i32,
+    pub same_socket_consistent: Option<bool>,
+    pub same_socket_delta: Option<i32>,
+    pub cross_socket_deltas: Vec<i32>,
+    pub cross_socket_step: Option<i32>,
+    pub external_ips: Vec<IpAddr>,
+    pub highest_mapped_port: Option<u16>,
+    pub classification_reason: String,
+}
+
+/// Normalize `host`, `host:port`, `[v6]:port`, or `stun[s]://host[:port]` into `(host, port)`.
+pub fn normalize_server(server: &str, default_port: u16) -> Result<(String, u16), StunError> {
+    let mut text = server.trim();
+    if text.is_empty() {
+        return Err(StunError::InvalidServer("server must not be empty".into()));
+    }
+
+    let lowered = text.to_ascii_lowercase();
+    for prefix in ["stun://", "stuns://", "stun:", "stuns:"] {
+        if lowered.starts_with(prefix) {
+            text = &text[prefix.len()..];
+            break;
+        }
+    }
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(StunError::InvalidServer(format!(
+            "missing hostname in {server:?}"
+        )));
+    }
+
+    let (host, port_text): (&str, Option<&str>) = if let Some(rest) = text.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err(StunError::InvalidServer(format!(
+                "unmatched '[' in IPv6 server {server:?}"
+            )));
+        };
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            (host, None)
+        } else if let Some(port_part) = after.strip_prefix(':') {
+            (host, Some(port_part))
+        } else {
+            return Err(StunError::InvalidServer(format!(
+                "invalid syntax after ']' in {server:?}"
+            )));
+        }
+    } else if text.matches(':').count() == 1 {
+        let (h, p) = text.rsplit_once(':').unwrap();
+        (h, Some(p))
+    } else {
+        // Bare hostname or bare IPv6 literal (no port).
+        (text, None)
+    };
+
+    let host = host.trim();
+    if host.is_empty() {
+        return Err(StunError::InvalidServer(format!(
+            "missing hostname in {server:?}"
+        )));
+    }
+
+    let port = match port_text {
+        None => default_port,
+        Some(raw_port) => {
+            let trimmed = raw_port.trim();
+            if trimmed.is_empty() {
+                return Err(StunError::InvalidServer(format!(
+                    "empty port in {server:?}"
+                )));
+            }
+            trimmed
+                .parse::<u16>()
+                .map_err(|_| StunError::InvalidServer(format!("invalid port in {server:?}")))?
+        }
+    };
+
+    if port == 0 {
+        return Err(StunError::InvalidServer(format!(
+            "port must be in 1..=65535, got {port}"
+        )));
+    }
+
+    Ok((host.to_string(), port))
+}
+
+/// Format `(host, port)` as `host:port` (or `[host]:port` for IPv6 literals).
+pub fn format_server(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Build a 20-byte RFC 5389 Binding Request, returning `(packet, txid)`.
+pub fn build_binding_request(txid: Option<[u8; TXID_LEN]>) -> ([u8; HEADER_LEN], [u8; TXID_LEN]) {
+    let id = match txid {
+        Some(provided) => provided,
+        None => {
+            let mut generated = [0u8; TXID_LEN];
+            rand::thread_rng().fill_bytes(&mut generated);
+            generated
+        }
+    };
+    let mut packet = [0u8; HEADER_LEN];
+    packet[0..2].copy_from_slice(&BINDING_REQUEST.to_be_bytes());
+    packet[2..4].copy_from_slice(&0u16.to_be_bytes());
+    packet[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
+    packet[8..20].copy_from_slice(&id);
+    (packet, id)
+}
+
+fn decode_address_value(
+    value: &[u8],
+    xor: bool,
+    txid: &[u8; TXID_LEN],
+) -> Result<SocketAddr, StunError> {
+    if value.len() < 4 {
+        return Err(StunError::InvalidPacket(format!(
+            "address attribute too short: {} bytes",
+            value.len()
+        )));
+    }
+    let family = value[1];
+    match family {
+        FAMILY_IPV4 => {
+            if value.len() < 8 {
+                return Err(StunError::InvalidPacket(format!(
+                    "IPv4 address attribute too short: {} bytes",
+                    value.len()
+                )));
+            }
+            let mut port = u16::from_be_bytes([value[2], value[3]]);
+            let mut octets = [value[4], value[5], value[6], value[7]];
+            if xor {
+                let cookie_bytes = MAGIC_COOKIE.to_be_bytes();
+                for (b, k) in octets.iter_mut().zip(cookie_bytes.iter()) {
+                    *b ^= *k;
+                }
+                port ^= (MAGIC_COOKIE >> 16) as u16;
+            }
+            Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(octets)), port))
+        }
+        FAMILY_IPV6 => {
+            if value.len() < 20 {
+                return Err(StunError::InvalidPacket(format!(
+                    "IPv6 address attribute too short: {} bytes",
+                    value.len()
+                )));
+            }
+            let mut port = u16::from_be_bytes([value[2], value[3]]);
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&value[4..20]);
+            if xor {
+                let cookie_bytes = MAGIC_COOKIE.to_be_bytes();
+                let mut key = [0u8; 16];
+                key[0..4].copy_from_slice(&cookie_bytes);
+                key[4..16].copy_from_slice(txid);
+                for (b, k) in octets.iter_mut().zip(key.iter()) {
+                    *b ^= *k;
+                }
+                port ^= (MAGIC_COOKIE >> 16) as u16;
+            }
+            Ok(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(octets)), port))
+        }
+        other => Err(StunError::UnknownFamily(other)),
+    }
+}
+
+fn parse_attributes(data: &[u8]) -> Result<Vec<(u16, &[u8])>, StunError> {
+    let mut attrs = Vec::new();
+    let mut offset = HEADER_LEN;
+    let end = data.len();
+    while offset < end {
+        if offset + 4 > end {
+            return Err(StunError::InvalidPacket(
+                "truncated STUN attribute header".into(),
+            ));
+        }
+        let attr_type = u16::from_be_bytes([data[offset], data[offset + 1]]);
+        let attr_len = u16::from_be_bytes([data[offset + 2], data[offset + 3]]) as usize;
+        let value_start = offset + 4;
+        let value_end = value_start
+            .checked_add(attr_len)
+            .ok_or_else(|| StunError::InvalidPacket("STUN attribute length overflow".into()))?;
+        if value_end > end {
+            return Err(StunError::InvalidPacket(format!(
+                "STUN attribute 0x{attr_type:04x} length out of bounds"
+            )));
+        }
+        attrs.push((attr_type, &data[value_start..value_end]));
+        let pad = (4 - (attr_len % 4)) % 4;
+        let next = value_end
+            .checked_add(pad)
+            .ok_or_else(|| StunError::InvalidPacket("STUN attribute padding overflow".into()))?;
+        if next > end {
+            return Err(StunError::InvalidPacket(
+                "STUN attribute padding out of bounds".into(),
+            ));
+        }
+        offset = next;
+    }
+    Ok(attrs)
+}
+
+/// Parse an RFC 5389 STUN Binding Success Response and extract the mapped `SocketAddr`.
+///
+/// Prefers `XOR-MAPPED-ADDRESS (0x0020)` over `MAPPED-ADDRESS (0x0001)` and supports
+/// both IPv4 and IPv6.
+pub fn parse_mapped_address(
+    data: &[u8],
+    expected_txid: Option<&[u8; TXID_LEN]>,
+) -> Result<SocketAddr, StunError> {
+    if data.len() < HEADER_LEN {
+        return Err(StunError::InvalidPacket(format!(
+            "STUN response too short: {} bytes (minimum {HEADER_LEN})",
+            data.len()
+        )));
+    }
+    let msg_type = u16::from_be_bytes([data[0], data[1]]);
+    let msg_len = u16::from_be_bytes([data[2], data[3]]) as usize;
+    let cookie = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    let mut txid = [0u8; TXID_LEN];
+    txid.copy_from_slice(&data[8..20]);
+
+    if msg_type == BINDING_ERROR_RESPONSE {
+        return Err(StunError::BindingErrorResponse);
+    }
+    if msg_type != BINDING_SUCCESS_RESPONSE {
+        return Err(StunError::UnexpectedMessageType(msg_type));
+    }
+    if cookie != MAGIC_COOKIE {
+        return Err(StunError::MagicCookieMismatch(cookie));
+    }
+    let actual_len = data.len() - HEADER_LEN;
+    if msg_len != actual_len {
+        return Err(StunError::LengthMismatch {
+            header: msg_len,
+            actual: actual_len,
+        });
+    }
+    if let Some(expected) = expected_txid {
+        if txid != *expected {
+            return Err(StunError::TxidMismatch);
+        }
+    }
+
+    let attrs = parse_attributes(data)?;
+    let mut xor_value: Option<&[u8]> = None;
+    let mut mapped_value: Option<&[u8]> = None;
+    for (attr_type, value) in attrs {
+        if attr_type == ATTR_XOR_MAPPED_ADDRESS && xor_value.is_none() {
+            xor_value = Some(value);
+        } else if attr_type == ATTR_MAPPED_ADDRESS && mapped_value.is_none() {
+            mapped_value = Some(value);
+        }
+    }
+
+    if let Some(val) = xor_value {
+        return decode_address_value(val, true, &txid);
+    }
+    if let Some(val) = mapped_value {
+        return decode_address_value(val, false, &txid);
+    }
+    Err(StunError::MissingAddress)
+}
+
+fn round_elapsed_s(duration: Duration) -> f64 {
+    (duration.as_secs_f64() * 1_000_000.0).round() / 1_000_000.0
+}
+
+fn effective_servers(servers: &[String], defaults: &[&str]) -> Vec<String> {
+    if servers.is_empty() {
+        defaults.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        servers.to_vec()
+    }
+}
+
+async fn resolve_for_socket(sock: &UdpSocket, host: &str, port: u16) -> Result<SocketAddr, String> {
+    let want_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
+    let lookup_target = format_server(host, port);
+    let addrs = lookup_host(&lookup_target)
+        .await
+        .map_err(|e| format!("resolve: {e}"))?;
+    let mut fallback: Option<SocketAddr> = None;
+    for addr in addrs {
+        if addr.is_ipv6() == want_v6 {
+            return Ok(addr);
+        }
+        if fallback.is_none() {
+            fallback = Some(addr);
+        }
+    }
+    fallback.ok_or_else(|| format!("resolve: no addresses for {lookup_target}"))
+}
+
+async fn send_and_wait_mapped(
+    sock: &UdpSocket,
+    target: SocketAddr,
+    timeout: Duration,
+) -> (Option<SocketAddr>, Option<String>, Duration) {
+    let (request, txid) = build_binding_request(None);
+    let started = Instant::now();
+    if let Err(err) = sock.send_to(&request, target).await {
+        return (None, Some(format!("send: {err}")), started.elapsed());
+    }
+
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0u8; 2048];
+    loop {
+        match timeout_at(deadline, sock.recv_from(&mut buf)).await {
+            Err(_) => {
+                return (
+                    None,
+                    Some(format!("timeout after {:.3}s", timeout.as_secs_f64())),
+                    started.elapsed(),
+                );
+            }
+            Ok(Err(err)) => {
+                return (None, Some(format!("recv: {err}")), started.elapsed());
+            }
+            Ok(Ok((n, _from))) => {
+                if let Ok(mapped) = parse_mapped_address(&buf[..n], Some(&txid)) {
+                    return (Some(mapped), None, started.elapsed());
+                }
+                // Ignore stale or unrelated datagrams until deadline.
+            }
+        }
+    }
+}
+
+/// Discover the NAT-mapped address of an already-bound `UdpSocket`.
+///
+/// Tries `servers` in order (falling back to `DEFAULT_STUN_SERVERS` when empty),
+/// up to `retries.max(1)` attempts per server, returning immediately on first success.
+pub async fn discover_mapped(
+    sock: &UdpSocket,
+    servers: &[String],
+    timeout: Duration,
+    retries: usize,
+) -> StunResult {
+    let started = Instant::now();
+    let retries = retries.max(1);
+    let server_list = effective_servers(servers, DEFAULT_STUN_SERVERS);
+    let mut errors = Vec::new();
+    let mut attempts = Vec::new();
+
+    for raw in &server_list {
+        let (host, port) = match normalize_server(raw, DEFAULT_STUN_PORT) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let message = format!("normalize: {err}");
+                for attempt_no in 1..=retries {
+                    attempts.push(StunAttempt {
+                        server: raw.clone(),
+                        attempt: attempt_no,
+                        ok: false,
+                        mapped: None,
+                        elapsed_s: 0.0,
+                        error: Some(message.clone()),
+                    });
+                }
+                errors.push(format!("{raw}: {message}"));
+                continue;
+            }
+        };
+        let label = format_server(&host, port);
+        let target = match resolve_for_socket(sock, &host, port).await {
+            Ok(addr) => addr,
+            Err(message) => {
+                for attempt_no in 1..=retries {
+                    attempts.push(StunAttempt {
+                        server: label.clone(),
+                        attempt: attempt_no,
+                        ok: false,
+                        mapped: None,
+                        elapsed_s: 0.0,
+                        error: Some(message.clone()),
+                    });
+                }
+                errors.push(format!("{label}: {message}"));
+                continue;
+            }
+        };
+
+        for attempt_no in 1..=retries {
+            let (mapped, error, elapsed) = send_and_wait_mapped(sock, target, timeout).await;
+            attempts.push(StunAttempt {
+                server: label.clone(),
+                attempt: attempt_no,
+                ok: mapped.is_some(),
+                mapped,
+                elapsed_s: round_elapsed_s(elapsed),
+                error: error.clone(),
+            });
+            if mapped.is_some() {
+                return StunResult {
+                    mapped,
+                    server: Some(label),
+                    elapsed_s: round_elapsed_s(started.elapsed()),
+                    errors,
+                    attempts,
+                };
+            }
+            if let Some(err) = error {
+                errors.push(format!("{label} attempt {attempt_no}: {err}"));
+            }
+        }
+    }
+
+    StunResult {
+        mapped: None,
+        server: None,
+        elapsed_s: round_elapsed_s(started.elapsed()),
+        errors,
+        attempts,
+    }
+}
+
+fn push_unique<T: Eq + std::hash::Hash + Copy>(out: &mut Vec<T>, seen: &mut HashSet<T>, value: T) {
+    if seen.insert(value) {
+        out.push(value);
+    }
+}
+
+fn unique_responsive_mappings(mappings: &[StunServerMapping]) -> Vec<&StunServerMapping> {
+    let mut seen_endpoints: HashSet<(IpAddr, u16)> = HashSet::new();
+    let mut unique = Vec::new();
+    for mapping in mappings {
+        if mapping.mapped.is_none() {
+            continue;
+        }
+        let Some(resolved_ip) = mapping.resolved_ip else {
+            continue;
+        };
+        let Ok((_host, port)) = normalize_server(&mapping.server, DEFAULT_STUN_PORT) else {
+            continue;
+        };
+        if seen_endpoints.insert((resolved_ip, port)) {
+            unique.push(mapping);
+        }
+    }
+    unique
+}
+
+/// Probe all STUN servers sequentially on the same bound `UdpSocket`.
+///
+/// Deduplicates responsive endpoints by `(resolved_ip, server_port)` so DNS aliases
+/// pointing at the same IP:port cannot fabricate an EIM conclusion.
+pub async fn probe_socket_multi_stun(
+    sock: &UdpSocket,
+    servers: &[String],
+    timeout: Duration,
+    retries: usize,
+) -> MultiStunProbe {
+    let started = Instant::now();
+    let retries = retries.max(1);
+    let bind = sock.local_addr().ok();
+    let server_list = effective_servers(servers, MULTI_STUN_SERVERS);
+    let mut mappings = Vec::with_capacity(server_list.len());
+
+    for raw in &server_list {
+        let server_started = Instant::now();
+        let mut attempts = Vec::new();
+
+        let (host, port) = match normalize_server(raw, DEFAULT_STUN_PORT) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let message = format!("normalize: {err}");
+                for attempt_no in 1..=retries {
+                    attempts.push(StunAttempt {
+                        server: raw.clone(),
+                        attempt: attempt_no,
+                        ok: false,
+                        mapped: None,
+                        elapsed_s: 0.0,
+                        error: Some(message.clone()),
+                    });
+                }
+                mappings.push(StunServerMapping {
+                    server: raw.clone(),
+                    resolved_ip: None,
+                    mapped: None,
+                    elapsed_s: round_elapsed_s(server_started.elapsed()),
+                    error: Some(message),
+                    attempts,
+                });
+                continue;
+            }
+        };
+
+        let label = format_server(&host, port);
+        let target = match resolve_for_socket(sock, &host, port).await {
+            Ok(addr) => addr,
+            Err(message) => {
+                for attempt_no in 1..=retries {
+                    attempts.push(StunAttempt {
+                        server: label.clone(),
+                        attempt: attempt_no,
+                        ok: false,
+                        mapped: None,
+                        elapsed_s: 0.0,
+                        error: Some(message.clone()),
+                    });
+                }
+                mappings.push(StunServerMapping {
+                    server: label,
+                    resolved_ip: None,
+                    mapped: None,
+                    elapsed_s: round_elapsed_s(server_started.elapsed()),
+                    error: Some(message),
+                    attempts,
+                });
+                continue;
+            }
+        };
+
+        let resolved_ip = target.ip();
+        let mut mapped = None;
+        let mut last_error = None;
+        for attempt_no in 1..=retries {
+            let (obs, err, elapsed) = send_and_wait_mapped(sock, target, timeout).await;
+            attempts.push(StunAttempt {
+                server: label.clone(),
+                attempt: attempt_no,
+                ok: obs.is_some(),
+                mapped: obs,
+                elapsed_s: round_elapsed_s(elapsed),
+                error: err.clone(),
+            });
+            if obs.is_some() {
+                mapped = obs;
+                last_error = None;
+                break;
+            }
+            last_error = err;
+        }
+
+        mappings.push(StunServerMapping {
+            server: label,
+            resolved_ip: Some(resolved_ip),
+            mapped,
+            elapsed_s: round_elapsed_s(server_started.elapsed()),
+            error: last_error,
+            attempts,
+        });
+    }
+
+    let unique = unique_responsive_mappings(&mappings);
+    let mut distinct_ips = Vec::new();
+    let mut seen_ips = HashSet::new();
+    let mut distinct_ports = Vec::new();
+    let mut seen_ports = HashSet::new();
+    let mut resp_ports = Vec::new();
+
+    for mapping in &unique {
+        if let Some(addr) = mapping.mapped {
+            push_unique(&mut distinct_ips, &mut seen_ips, addr.ip());
+            push_unique(&mut distinct_ports, &mut seen_ports, addr.port());
+            resp_ports.push(addr.port());
+        }
+    }
+
+    let same_socket_deltas: Vec<i32> = resp_ports
+        .windows(2)
+        .map(|w| i32::from(w[1]) - i32::from(w[0]))
+        .collect();
+
+    let (primary_mapped, primary_server) = mappings
+        .iter()
+        .find_map(|m| m.mapped.map(|addr| (Some(addr), Some(m.server.clone()))))
+        .unwrap_or((None, None));
+
+    let mapping_behavior = if unique.len() < 2 {
+        "insufficient"
+    } else if distinct_ips.len() > 1 {
+        "edm_random"
+    } else if distinct_ports.len() == 1 {
+        "eim"
+    } else if !same_socket_deltas.is_empty()
+        && same_socket_deltas
+            .iter()
+            .all(|&d| d == same_socket_deltas[0])
+        && (1..=MAX_LINEAR_STEP).contains(&same_socket_deltas[0])
+    {
+        "edm_linear"
+    } else {
+        "edm_random"
+    };
+
+    MultiStunProbe {
+        bind,
+        mappings,
+        distinct_ips,
+        distinct_ports,
+        same_socket_deltas,
+        primary_mapped,
+        primary_server,
+        mapping_behavior: mapping_behavior.to_string(),
+        elapsed_s: round_elapsed_s(started.elapsed()),
+    }
+}
+
+/// Probe NAT behavior across one or more bound `UdpSocket`s.
+///
+/// `probe_mode` must be `"multi-first"` (full multi-STUN on the first socket, single
+/// mapped discovery on the rest) or `"multi-all"` (full multi-STUN on every socket).
+pub async fn probe_nat_behavior(
+    sockets: &[Arc<UdpSocket>],
+    servers: &[String],
+    timeout: Duration,
+    retries: usize,
+    probe_mode: &str,
+) -> Result<NatProbeSummary, StunError> {
+    if probe_mode != "multi-first" && probe_mode != "multi-all" {
+        return Err(StunError::InvalidParam(format!(
+            "unsupported probe_mode {probe_mode:?} (expected 'multi-first' or 'multi-all')"
+        )));
+    }
+
+    if sockets.is_empty() {
+        return Ok(NatProbeSummary {
+            probe_mode: probe_mode.to_string(),
+            probes: Vec::new(),
+            inferred_nat_type: NAT_NONE,
+            inferred_port_step: 0,
+            same_socket_consistent: None,
+            same_socket_delta: None,
+            cross_socket_deltas: Vec::new(),
+            cross_socket_step: None,
+            external_ips: Vec::new(),
+            highest_mapped_port: None,
+            classification_reason: "no_sockets".to_string(),
+        });
+    }
+
+    let server_list = effective_servers(servers, MULTI_STUN_SERVERS);
+    let mut probes = Vec::with_capacity(sockets.len());
+
+    if probe_mode == "multi-all" {
+        for sock in sockets {
+            probes.push(probe_socket_multi_stun(sock, &server_list, timeout, retries).await);
+        }
+    } else {
+        probes.push(probe_socket_multi_stun(&sockets[0], &server_list, timeout, retries).await);
+        for sock in &sockets[1..] {
+            let res = discover_mapped(sock, &server_list, timeout, retries).await;
+            let bind = sock.local_addr().ok();
+            let (mapping, distinct_ips, distinct_ports) = match (res.mapped, res.server.clone()) {
+                (Some(addr), Some(server)) => {
+                    let resolved_ip = match normalize_server(&server, DEFAULT_STUN_PORT) {
+                        Ok((host, port)) => resolve_for_socket(sock, &host, port)
+                            .await
+                            .ok()
+                            .map(|a| a.ip()),
+                        Err(_) => None,
+                    };
+                    (
+                        StunServerMapping {
+                            server,
+                            resolved_ip,
+                            mapped: Some(addr),
+                            elapsed_s: res.elapsed_s,
+                            error: None,
+                            attempts: res.attempts,
+                        },
+                        vec![addr.ip()],
+                        vec![addr.port()],
+                    )
+                }
+                _ => {
+                    let fallback_label = server_list.first().cloned().unwrap_or_default();
+                    let err_msg = res
+                        .errors
+                        .last()
+                        .cloned()
+                        .unwrap_or_else(|| "failed".to_string());
+                    (
+                        StunServerMapping {
+                            server: res.server.clone().unwrap_or(fallback_label),
+                            resolved_ip: None,
+                            mapped: None,
+                            elapsed_s: res.elapsed_s,
+                            error: Some(err_msg),
+                            attempts: res.attempts,
+                        },
+                        Vec::new(),
+                        Vec::new(),
+                    )
+                }
+            };
+
+            probes.push(MultiStunProbe {
+                bind,
+                mappings: vec![mapping],
+                distinct_ips,
+                distinct_ports,
+                same_socket_deltas: Vec::new(),
+                primary_mapped: res.mapped,
+                primary_server: res.server,
+                mapping_behavior: "insufficient".to_string(),
+                elapsed_s: res.elapsed_s,
+            });
+        }
+    }
+
+    let primary_ports: Vec<u16> = probes
+        .iter()
+        .filter_map(|p| p.primary_mapped.map(|m| m.port()))
+        .collect();
+
+    let mut external_ips = Vec::new();
+    let mut seen_ips = HashSet::new();
+    let mut highest_mapped_port: Option<u16> = None;
+    for probe in &probes {
+        for &ip in &probe.distinct_ips {
+            push_unique(&mut external_ips, &mut seen_ips, ip);
+        }
+        for &port in &probe.distinct_ports {
+            highest_mapped_port = Some(highest_mapped_port.map_or(port, |cur| cur.max(port)));
+        }
+    }
+
+    let mut sorted_primary_ports = primary_ports.clone();
+    sorted_primary_ports.sort_unstable();
+    let cross_socket_deltas: Vec<i32> = sorted_primary_ports
+        .windows(2)
+        .map(|w| i32::from(w[1]) - i32::from(w[0]))
+        .collect();
+    let cross_socket_step = if !cross_socket_deltas.is_empty()
+        && cross_socket_deltas
+            .iter()
+            .all(|&d| d == cross_socket_deltas[0])
+    {
+        Some(cross_socket_deltas[0])
+    } else {
+        None
+    };
+
+    let best_probe = probes.iter().find(|p| p.mapping_behavior != "insufficient");
+
+    let (same_socket_mappings, same_socket_consistent, same_socket_delta) = match best_probe {
+        Some(probe) => {
+            let unique = unique_responsive_mappings(&probe.mappings);
+            let pairs: Vec<(String, u16)> = unique
+                .into_iter()
+                .filter_map(|m| m.mapped.map(|addr| (addr.ip().to_string(), addr.port())))
+                .collect();
+            let (consistent, delta) = match probe.mapping_behavior.as_str() {
+                "eim" => (Some(true), Some(0)),
+                "edm_linear" => (Some(false), probe.same_socket_deltas.first().copied()),
+                _ => (Some(false), None),
+            };
+            (Some(pairs), consistent, delta)
+        }
+        None => (None, None, None),
+    };
+
+    let primary_ports_i32: Vec<i32> = primary_ports.iter().map(|&p| i32::from(p)).collect();
+    let same_socket_i32: Option<Vec<(String, i32)>> = same_socket_mappings.as_ref().map(|pairs| {
+        pairs
+            .iter()
+            .map(|(ip, port)| (ip.clone(), i32::from(*port)))
+            .collect()
+    });
+    let (inferred_nat_type, inferred_port_step, classification_reason) =
+        classify_nat_with_multi_stun(&primary_ports_i32, same_socket_i32.as_deref(), false);
+
+    Ok(NatProbeSummary {
+        probe_mode: probe_mode.to_string(),
+        probes,
+        inferred_nat_type,
+        inferred_port_step,
+        same_socket_consistent,
+        same_socket_delta,
+        cross_socket_deltas,
+        cross_socket_step,
+        external_ips,
+        highest_mapped_port,
+        classification_reason: classification_reason.to_string(),
+    })
+}

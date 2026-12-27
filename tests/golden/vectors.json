@@ -1,0 +1,3010 @@
+{
+  "schema_version": 1,
+  "oracle": "p2p-repro",
+  "constants": {
+    "request_magic_hex": "05849504",
+    "response_magic_hex": "fe73a4c6",
+    "magic_len": 4,
+    "nat_types": {
+      "0": "none",
+      "1": "Cone",
+      "2": "LinearSymmeric",
+      "3": "RandomSymmeric",
+      "4": "unclassified"
+    },
+    "role_to_ice_role": {
+      "controller": 1,
+      "controlled": 0
+    },
+    "timeouts_ms": {
+      "round_period": 20000,
+      "firewall_delay": 10000,
+      "firewall_timeout": 5000,
+      "retry_short": 5000,
+      "retry_long": 120000,
+      "retry_initial": 5000,
+      "resend": 10,
+      "start_delay": 5000,
+      "pre_sleep": 2000,
+      "mode2_fallback": 5000,
+      "mode2_fallback_count": 500,
+      "mode2_fallback_retry": 180000,
+      "mode3_fallback": 5000,
+      "mode3_fallback_count": 150,
+      "mode3_fallback_retry": 15000,
+      "mode4_retry": 60000,
+      "mode5_retry": 6000,
+      "mode6_fallback": 5000,
+      "mode7_retry": 60000,
+      "default_cone_to_random_retry": 10000,
+      "default_random_to_cone_retry": 20000,
+      "mode_2_linear_count": 50,
+      "mode_01_cone_count": 250,
+      "mode_1_local_sockets": 300,
+      "mode_4_random_count": 500,
+      "mode_5_local_sockets": 150,
+      "mode_6_local_sockets": 30,
+      "mode_7_random_count": 100
+    },
+    "firewall_targets": [
+      [
+        "119.29.29.29",
+        53
+      ],
+      [
+        "223.5.5.5",
+        53
+      ]
+    ],
+    "firewall_errnos_win32": [
+      10054,
+      10060,
+      10061
+    ],
+    "firewall_errnos_posix": [
+      104,
+      110,
+      111
+    ],
+    "default_stun_servers": [
+      "stun.cloudflare.com:3478",
+      "stun1.cloudflare.com:3478",
+      "stun.l.google.com:19302",
+      "stun1.l.google.com:19302"
+    ],
+    "multi_stun_servers": [
+      "stun.cloudflare.com:3478",
+      "stun.l.google.com:19302",
+      "stun1.l.google.com:19302",
+      "stun2.l.google.com:19302",
+      "stun3.l.google.com:19302"
+    ]
+  },
+  "magic": [
+    {
+      "name": "valid_request",
+      "packet_hex": "05849504",
+      "is_request": true,
+      "is_response": false,
+      "response_for_hex": "fe73a4c6"
+    },
+    {
+      "name": "valid_response",
+      "packet_hex": "fe73a4c6",
+      "is_request": false,
+      "is_response": true,
+      "response_for_hex": null
+    },
+    {
+      "name": "empty",
+      "packet_hex": "",
+      "is_request": false,
+      "is_response": false,
+      "response_for_hex": null
+    },
+    {
+      "name": "short_3b",
+      "packet_hex": "058495",
+      "is_request": false,
+      "is_response": false,
+      "response_for_hex": null
+    },
+    {
+      "name": "long_5b_request_prefix",
+      "packet_hex": "0584950400",
+      "is_request": false,
+      "is_response": false,
+      "response_for_hex": null
+    },
+    {
+      "name": "long_5b_response_prefix",
+      "packet_hex": "fe73a4c600",
+      "is_request": false,
+      "is_response": false,
+      "response_for_hex": null
+    },
+    {
+      "name": "request_with_1bit_flip",
+      "packet_hex": "04849504",
+      "is_request": false,
+      "is_response": false,
+      "response_for_hex": null
+    },
+    {
+      "name": "response_with_1bit_flip",
+      "packet_hex": "fe73a4c7",
+      "is_request": false,
+      "is_response": false,
+      "response_for_hex": null
+    },
+    {
+      "name": "reversed_request",
+      "packet_hex": "04958405",
+      "is_request": false,
+      "is_response": false,
+      "response_for_hex": null
+    },
+    {
+      "name": "zeros_4b",
+      "packet_hex": "00000000",
+      "is_request": false,
+      "is_response": false,
+      "response_for_hex": null
+    },
+    {
+      "name": "ff_4b",
+      "packet_hex": "ffffffff",
+      "is_request": false,
+      "is_response": false,
+      "response_for_hex": null
+    },
+    {
+      "name": "ascii_ping",
+      "packet_hex": "50494e47",
+      "is_request": false,
+      "is_response": false,
+      "response_for_hex": null
+    }
+  ],
+  "classify_candidates": [
+    {
+      "name": "constants_json_0",
+      "ports": [],
+      "single_nat_gate": false,
+      "nat_type": 0,
+      "port_step": 0
+    },
+    {
+      "name": "constants_json_1",
+      "ports": [
+        40000
+      ],
+      "single_nat_gate": true,
+      "nat_type": 1,
+      "port_step": 0
+    },
+    {
+      "name": "constants_json_2",
+      "ports": [
+        40000
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0
+    },
+    {
+      "name": "constants_json_3",
+      "ports": [
+        40000,
+        40002
+      ],
+      "single_nat_gate": true,
+      "nat_type": 3,
+      "port_step": 0
+    },
+    {
+      "name": "constants_json_4",
+      "ports": [
+        40000,
+        40002,
+        40004
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 2
+    },
+    {
+      "name": "constants_json_5",
+      "ports": [
+        40004,
+        40000,
+        40002
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 2
+    },
+    {
+      "name": "constants_json_6",
+      "ports": [
+        40000,
+        40002,
+        40005
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0
+    },
+    {
+      "name": "duplicate_ports",
+      "ports": [
+        40000,
+        40000,
+        40000
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 0
+    },
+    {
+      "name": "empty_gate_true",
+      "ports": [],
+      "single_nat_gate": true,
+      "nat_type": 0,
+      "port_step": 0
+    },
+    {
+      "name": "single_port_zero_gate_true",
+      "ports": [
+        0
+      ],
+      "single_nat_gate": true,
+      "nat_type": 1,
+      "port_step": 0
+    },
+    {
+      "name": "single_port_uint16_mask",
+      "ports": [
+        105536
+      ],
+      "single_nat_gate": true,
+      "nat_type": 1,
+      "port_step": 0
+    },
+    {
+      "name": "two_ports_equal_gate_false",
+      "ports": [
+        40000,
+        40000
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0
+    },
+    {
+      "name": "two_ports_linear_step",
+      "ports": [
+        40000,
+        40001
+      ],
+      "single_nat_gate": true,
+      "nat_type": 3,
+      "port_step": 0
+    },
+    {
+      "name": "three_ports_uint16_mask_linear",
+      "ports": [
+        40000,
+        105538,
+        171076
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 2
+    },
+    {
+      "name": "three_ports_wraparound_no_circular_mod",
+      "ports": [
+        65534,
+        65535,
+        0
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0
+    },
+    {
+      "name": "three_ports_wraparound_sorted_gap",
+      "ports": [
+        65535,
+        0,
+        1
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0
+    },
+    {
+      "name": "three_ports_step_1",
+      "ports": [
+        10000,
+        10001,
+        10002
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 1
+    },
+    {
+      "name": "three_ports_all_equal_four",
+      "ports": [
+        12345,
+        12345,
+        12345,
+        12345
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 0
+    },
+    {
+      "name": "four_ports_dup_breaks_step",
+      "ports": [
+        40000,
+        40000,
+        40002,
+        40004
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0
+    },
+    {
+      "name": "four_ports_linear_step_5",
+      "ports": [
+        50015,
+        50000,
+        50010,
+        50005
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 5
+    },
+    {
+      "name": "four_ports_unsorted_random",
+      "ports": [
+        40000,
+        40003,
+        40001,
+        40008
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0
+    },
+    {
+      "name": "three_ports_uint16_max_linear",
+      "ports": [
+        65531,
+        65533,
+        65535
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 2
+    }
+  ],
+  "classify_nat_with_multi_stun": [
+    {
+      "name": "eim_same_port_2_servers",
+      "primary_ports": [
+        40000
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          41234
+        ],
+        [
+          "198.51.100.1",
+          41234
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 1,
+      "port_step": 0,
+      "reason": "eim_same_port_across_servers"
+    },
+    {
+      "name": "eim_same_port_3_servers",
+      "primary_ports": [
+        40000,
+        40005
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          41234
+        ],
+        [
+          "198.51.100.1",
+          41234
+        ],
+        [
+          "198.51.100.1",
+          41234
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 1,
+      "port_step": 0,
+      "reason": "eim_same_port_across_servers"
+    },
+    {
+      "name": "edm_linear_step_1",
+      "primary_ports": [
+        40000
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          41000
+        ],
+        [
+          "198.51.100.1",
+          41001
+        ],
+        [
+          "198.51.100.1",
+          41002
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 1,
+      "reason": "edm_linear_same_socket"
+    },
+    {
+      "name": "edm_linear_step_2",
+      "primary_ports": [
+        40000
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          41000
+        ],
+        [
+          "198.51.100.1",
+          41002
+        ],
+        [
+          "198.51.100.1",
+          41004
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 2,
+      "reason": "edm_linear_same_socket"
+    },
+    {
+      "name": "edm_linear_step_5",
+      "primary_ports": [
+        40000
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          41000
+        ],
+        [
+          "198.51.100.1",
+          41005
+        ],
+        [
+          "198.51.100.1",
+          41010
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 5,
+      "reason": "edm_linear_same_socket"
+    },
+    {
+      "name": "edm_linear_step_1024_boundary",
+      "primary_ports": [
+        40000
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          10000
+        ],
+        [
+          "198.51.100.1",
+          11024
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 1024,
+      "reason": "edm_linear_same_socket"
+    },
+    {
+      "name": "edm_step_gt_1024",
+      "primary_ports": [
+        40000
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          10000
+        ],
+        [
+          "198.51.100.1",
+          11025
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0,
+      "reason": "edm_random_same_socket"
+    },
+    {
+      "name": "edm_negative_delta",
+      "primary_ports": [
+        40000
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          41004
+        ],
+        [
+          "198.51.100.1",
+          41002
+        ],
+        [
+          "198.51.100.1",
+          41000
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0,
+      "reason": "edm_random_same_socket"
+    },
+    {
+      "name": "edm_random_unequal_deltas",
+      "primary_ports": [
+        40000
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          41000
+        ],
+        [
+          "198.51.100.1",
+          41002
+        ],
+        [
+          "198.51.100.1",
+          41007
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0,
+      "reason": "edm_random_same_socket"
+    },
+    {
+      "name": "edm_multi_public_ip",
+      "primary_ports": [
+        40000
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          41000
+        ],
+        [
+          "198.51.100.2",
+          41000
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 3,
+      "port_step": 0,
+      "reason": "edm_multi_public_ip"
+    },
+    {
+      "name": "fallback_none_mappings_gate_true",
+      "primary_ports": [
+        40000
+      ],
+      "same_socket_mappings": null,
+      "single_nat_gate": true,
+      "nat_type": 1,
+      "port_step": 0,
+      "reason": "fallback_candidate_ports"
+    },
+    {
+      "name": "fallback_empty_mappings_linear",
+      "primary_ports": [
+        40000,
+        40002,
+        40004
+      ],
+      "same_socket_mappings": [],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 2,
+      "reason": "fallback_candidate_ports"
+    },
+    {
+      "name": "fallback_single_mapping",
+      "primary_ports": [
+        40000,
+        40003,
+        40006
+      ],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          41000
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 2,
+      "port_step": 3,
+      "reason": "fallback_candidate_ports"
+    },
+    {
+      "name": "fallback_no_candidates",
+      "primary_ports": [],
+      "same_socket_mappings": [
+        [
+          "198.51.100.1",
+          41000
+        ]
+      ],
+      "single_nat_gate": false,
+      "nat_type": 0,
+      "port_step": 0,
+      "reason": "fallback_candidate_ports"
+    }
+  ],
+  "select_mode": [
+    {
+      "local_nat": 0,
+      "remote_nat": 0,
+      "mode": 0
+    },
+    {
+      "local_nat": 0,
+      "remote_nat": 1,
+      "mode": 0
+    },
+    {
+      "local_nat": 0,
+      "remote_nat": 2,
+      "mode": 0
+    },
+    {
+      "local_nat": 0,
+      "remote_nat": 3,
+      "mode": 0
+    },
+    {
+      "local_nat": 0,
+      "remote_nat": 4,
+      "mode": 0
+    },
+    {
+      "local_nat": 1,
+      "remote_nat": 0,
+      "mode": 0
+    },
+    {
+      "local_nat": 1,
+      "remote_nat": 1,
+      "mode": 1
+    },
+    {
+      "local_nat": 1,
+      "remote_nat": 2,
+      "mode": 2
+    },
+    {
+      "local_nat": 1,
+      "remote_nat": 3,
+      "mode": 4
+    },
+    {
+      "local_nat": 1,
+      "remote_nat": 4,
+      "mode": 10
+    },
+    {
+      "local_nat": 2,
+      "remote_nat": 0,
+      "mode": 0
+    },
+    {
+      "local_nat": 2,
+      "remote_nat": 1,
+      "mode": 3
+    },
+    {
+      "local_nat": 2,
+      "remote_nat": 2,
+      "mode": 6
+    },
+    {
+      "local_nat": 2,
+      "remote_nat": 3,
+      "mode": 7
+    },
+    {
+      "local_nat": 2,
+      "remote_nat": 4,
+      "mode": 10
+    },
+    {
+      "local_nat": 3,
+      "remote_nat": 0,
+      "mode": 0
+    },
+    {
+      "local_nat": 3,
+      "remote_nat": 1,
+      "mode": 5
+    },
+    {
+      "local_nat": 3,
+      "remote_nat": 2,
+      "mode": 8
+    },
+    {
+      "local_nat": 3,
+      "remote_nat": 3,
+      "mode": 9
+    },
+    {
+      "local_nat": 3,
+      "remote_nat": 4,
+      "mode": 10
+    },
+    {
+      "local_nat": 4,
+      "remote_nat": 0,
+      "mode": 0
+    },
+    {
+      "local_nat": 4,
+      "remote_nat": 1,
+      "mode": 10
+    },
+    {
+      "local_nat": 4,
+      "remote_nat": 2,
+      "mode": 10
+    },
+    {
+      "local_nat": 4,
+      "remote_nat": 3,
+      "mode": 10
+    },
+    {
+      "local_nat": 4,
+      "remote_nat": 4,
+      "mode": 10
+    },
+    {
+      "local_nat": -1,
+      "remote_nat": 1,
+      "mode": 10
+    },
+    {
+      "local_nat": 99,
+      "remote_nat": 2,
+      "mode": 10
+    },
+    {
+      "local_nat": 99,
+      "remote_nat": 0,
+      "mode": 0
+    }
+  ],
+  "predict_port": [
+    {
+      "name": "basic_count_1",
+      "remote_port": 40000,
+      "port_step": 2,
+      "count": 1,
+      "result": 40002
+    },
+    {
+      "name": "basic_count_30",
+      "remote_port": 40000,
+      "port_step": 2,
+      "count": 30,
+      "result": 40060
+    },
+    {
+      "name": "basic_count_50",
+      "remote_port": 40000,
+      "port_step": 2,
+      "count": 50,
+      "result": 40100
+    },
+    {
+      "name": "wraparound_exact_65536",
+      "remote_port": 65530,
+      "port_step": 6,
+      "count": 1,
+      "result": 0
+    },
+    {
+      "name": "wraparound_past_65536",
+      "remote_port": 65530,
+      "port_step": 2,
+      "count": 5,
+      "result": 4
+    },
+    {
+      "name": "wraparound_large_count",
+      "remote_port": 65500,
+      "port_step": 2,
+      "count": 30,
+      "result": 24
+    },
+    {
+      "name": "step_zero_count_1",
+      "remote_port": 40000,
+      "port_step": 0,
+      "count": 1,
+      "result": 40000
+    },
+    {
+      "name": "step_zero_count_30",
+      "remote_port": 40000,
+      "port_step": 0,
+      "count": 30,
+      "result": 40000
+    },
+    {
+      "name": "step_zero_count_50",
+      "remote_port": 40000,
+      "port_step": 0,
+      "count": 50,
+      "result": 40000
+    },
+    {
+      "name": "negative_step",
+      "remote_port": 40010,
+      "port_step": -2,
+      "count": 1,
+      "result": 40008
+    },
+    {
+      "name": "negative_step_wraparound",
+      "remote_port": 5,
+      "port_step": -2,
+      "count": 5,
+      "result": 65531
+    },
+    {
+      "name": "count_zero",
+      "remote_port": 40000,
+      "port_step": 5,
+      "count": 0,
+      "result": 40000
+    }
+  ],
+  "predict_port_window": [
+    {
+      "name": "forward_basic_5",
+      "base_port": 40000,
+      "port_step": 2,
+      "center_offset": 0,
+      "radius": 0,
+      "count": 5,
+      "direction": "forward",
+      "ports": [
+        40002,
+        40004,
+        40006,
+        40008,
+        40010
+      ]
+    },
+    {
+      "name": "forward_skip_port_zero",
+      "base_port": 65532,
+      "port_step": 2,
+      "center_offset": 0,
+      "radius": 0,
+      "count": 5,
+      "direction": "forward",
+      "ports": [
+        65534,
+        2,
+        4,
+        6
+      ]
+    },
+    {
+      "name": "forward_wraparound",
+      "base_port": 65530,
+      "port_step": 3,
+      "center_offset": 0,
+      "radius": 0,
+      "count": 6,
+      "direction": "forward",
+      "ports": [
+        65533,
+        3,
+        6,
+        9,
+        12
+      ]
+    },
+    {
+      "name": "forward_step_zero",
+      "base_port": 40000,
+      "port_step": 0,
+      "center_offset": 0,
+      "radius": 0,
+      "count": 5,
+      "direction": "forward",
+      "ports": [
+        40000
+      ]
+    },
+    {
+      "name": "forward_count_zero",
+      "base_port": 40000,
+      "port_step": 2,
+      "center_offset": 0,
+      "radius": 0,
+      "count": 0,
+      "direction": "forward",
+      "ports": []
+    },
+    {
+      "name": "window_basic_r3",
+      "base_port": 40000,
+      "port_step": 2,
+      "center_offset": 0,
+      "radius": 3,
+      "count": 50,
+      "direction": "window",
+      "ports": [
+        40000,
+        40002,
+        39998,
+        40004,
+        39996,
+        40006,
+        39994
+      ]
+    },
+    {
+      "name": "window_center_offset_30_r3",
+      "base_port": 40000,
+      "port_step": 2,
+      "center_offset": 30,
+      "radius": 3,
+      "count": 50,
+      "direction": "window",
+      "ports": [
+        40060,
+        40062,
+        40058,
+        40064,
+        40056,
+        40066,
+        40054
+      ]
+    },
+    {
+      "name": "window_skip_port_zero",
+      "base_port": 0,
+      "port_step": 2,
+      "center_offset": 0,
+      "radius": 2,
+      "count": 50,
+      "direction": "window",
+      "ports": [
+        2,
+        65534,
+        4,
+        65532
+      ]
+    },
+    {
+      "name": "window_wraparound",
+      "base_port": 65534,
+      "port_step": 2,
+      "center_offset": 0,
+      "radius": 3,
+      "count": 50,
+      "direction": "window",
+      "ports": [
+        65534,
+        65532,
+        2,
+        65530,
+        4,
+        65528
+      ]
+    },
+    {
+      "name": "window_step_zero_fallback_to_1",
+      "base_port": 40000,
+      "port_step": 0,
+      "center_offset": 0,
+      "radius": 3,
+      "count": 50,
+      "direction": "window",
+      "ports": [
+        40000,
+        40001,
+        39999,
+        40002,
+        39998,
+        40003,
+        39997
+      ]
+    },
+    {
+      "name": "window_step_zero_radius_zero",
+      "base_port": 40000,
+      "port_step": 0,
+      "center_offset": 0,
+      "radius": 0,
+      "count": 50,
+      "direction": "window",
+      "ports": [
+        40000
+      ]
+    },
+    {
+      "name": "window_step_zero_radius_zero_base_zero",
+      "base_port": 0,
+      "port_step": 0,
+      "center_offset": 0,
+      "radius": 0,
+      "count": 50,
+      "direction": "window",
+      "ports": []
+    }
+  ],
+  "mode_plans": [
+    {
+      "name": "mode_0_role_0_epoch_0",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 0,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 0,
+        "epoch": 0,
+        "ice_role": 0
+      },
+      "expected": {
+        "mode": 0,
+        "handler": "RandomSymmericPunchToCone",
+        "socket_count": 300,
+        "predicted_ports": [],
+        "targets_count": 1,
+        "first_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 20000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_0_role_1_epoch_0",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 0,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 0,
+        "epoch": 0,
+        "ice_role": 1
+      },
+      "expected": {
+        "mode": 0,
+        "handler": "ConePunchToRandomSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 250,
+        "first_target": [
+          "10.0.0.2",
+          40485
+        ],
+        "last_target": [
+          "10.0.0.2",
+          26371
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 10000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_0_role_none_epoch_0",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 0,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 0,
+        "epoch": 0,
+        "ice_role": null
+      },
+      "expected": {
+        "mode": 0,
+        "handler": "ConePunchToRandomSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 250,
+        "first_target": [
+          "10.0.0.2",
+          40485
+        ],
+        "last_target": [
+          "10.0.0.2",
+          26371
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 10000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      },
+      "variants_non_recursive": true,
+      "variants": {
+        "0": {
+          "mode": 0,
+          "handler": "RandomSymmericPunchToCone",
+          "socket_count": 300,
+          "predicted_ports": [],
+          "targets_count": 1,
+          "first_target": [
+            "10.0.0.2",
+            40004
+          ],
+          "last_target": [
+            "10.0.0.2",
+            40004
+          ],
+          "repost_ms": 5000,
+          "retry_ms": 20000,
+          "sleep_before_ms": 0,
+          "fallback_mode": null,
+          "fallback_after_ms": null,
+          "fallback_retry_ms": null,
+          "note": ""
+        },
+        "1": {
+          "mode": 0,
+          "handler": "ConePunchToRandomSymmeric",
+          "socket_count": 0,
+          "predicted_ports": [],
+          "targets_count": 250,
+          "first_target": [
+            "10.0.0.2",
+            40485
+          ],
+          "last_target": [
+            "10.0.0.2",
+            26371
+          ],
+          "repost_ms": 5000,
+          "retry_ms": 10000,
+          "sleep_before_ms": 0,
+          "fallback_mode": null,
+          "fallback_after_ms": null,
+          "fallback_retry_ms": null,
+          "note": ""
+        }
+      }
+    },
+    {
+      "name": "mode_0_role_0_epoch_5",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 0,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 0,
+        "epoch": 5,
+        "ice_role": 0
+      },
+      "expected": {
+        "mode": 0,
+        "handler": "ConePunchToRandomSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 250,
+        "first_target": [
+          "10.0.0.2",
+          40485
+        ],
+        "last_target": [
+          "10.0.0.2",
+          26371
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 10000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_0_role_1_epoch_5",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 0,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 0,
+        "epoch": 5,
+        "ice_role": 1
+      },
+      "expected": {
+        "mode": 0,
+        "handler": "RandomSymmericPunchToCone",
+        "socket_count": 300,
+        "predicted_ports": [],
+        "targets_count": 1,
+        "first_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 20000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_0_role_none_epoch_5",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 0,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 0,
+        "epoch": 5,
+        "ice_role": null
+      },
+      "expected": {
+        "mode": 0,
+        "handler": "RandomSymmericPunchToCone",
+        "socket_count": 300,
+        "predicted_ports": [],
+        "targets_count": 1,
+        "first_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 20000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      },
+      "variants_non_recursive": true,
+      "variants": {
+        "0": {
+          "mode": 0,
+          "handler": "ConePunchToRandomSymmeric",
+          "socket_count": 0,
+          "predicted_ports": [],
+          "targets_count": 250,
+          "first_target": [
+            "10.0.0.2",
+            40485
+          ],
+          "last_target": [
+            "10.0.0.2",
+            26371
+          ],
+          "repost_ms": 5000,
+          "retry_ms": 10000,
+          "sleep_before_ms": 0,
+          "fallback_mode": null,
+          "fallback_after_ms": null,
+          "fallback_retry_ms": null,
+          "note": ""
+        },
+        "1": {
+          "mode": 0,
+          "handler": "RandomSymmericPunchToCone",
+          "socket_count": 300,
+          "predicted_ports": [],
+          "targets_count": 1,
+          "first_target": [
+            "10.0.0.2",
+            40004
+          ],
+          "last_target": [
+            "10.0.0.2",
+            40004
+          ],
+          "repost_ms": 5000,
+          "retry_ms": 20000,
+          "sleep_before_ms": 0,
+          "fallback_mode": null,
+          "fallback_after_ms": null,
+          "fallback_retry_ms": null,
+          "note": ""
+        }
+      }
+    },
+    {
+      "name": "mode_1_role_0_epoch_0",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 1,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 1,
+        "epoch": 0,
+        "ice_role": 0
+      },
+      "expected": {
+        "mode": 1,
+        "handler": "RandomSymmericPunchToCone",
+        "socket_count": 300,
+        "predicted_ports": [],
+        "targets_count": 1,
+        "first_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 20000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_1_role_1_epoch_0",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 1,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 1,
+        "epoch": 0,
+        "ice_role": 1
+      },
+      "expected": {
+        "mode": 1,
+        "handler": "ConePunchToRandomSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 250,
+        "first_target": [
+          "10.0.0.2",
+          40485
+        ],
+        "last_target": [
+          "10.0.0.2",
+          26371
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 10000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_1_role_none_epoch_0",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 1,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 1,
+        "epoch": 0,
+        "ice_role": null
+      },
+      "expected": {
+        "mode": 1,
+        "handler": "ConePunchToRandomSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 250,
+        "first_target": [
+          "10.0.0.2",
+          40485
+        ],
+        "last_target": [
+          "10.0.0.2",
+          26371
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 10000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      },
+      "variants_non_recursive": true,
+      "variants": {
+        "0": {
+          "mode": 1,
+          "handler": "RandomSymmericPunchToCone",
+          "socket_count": 300,
+          "predicted_ports": [],
+          "targets_count": 1,
+          "first_target": [
+            "10.0.0.2",
+            40004
+          ],
+          "last_target": [
+            "10.0.0.2",
+            40004
+          ],
+          "repost_ms": 5000,
+          "retry_ms": 20000,
+          "sleep_before_ms": 0,
+          "fallback_mode": null,
+          "fallback_after_ms": null,
+          "fallback_retry_ms": null,
+          "note": ""
+        },
+        "1": {
+          "mode": 1,
+          "handler": "ConePunchToRandomSymmeric",
+          "socket_count": 0,
+          "predicted_ports": [],
+          "targets_count": 250,
+          "first_target": [
+            "10.0.0.2",
+            40485
+          ],
+          "last_target": [
+            "10.0.0.2",
+            26371
+          ],
+          "repost_ms": 5000,
+          "retry_ms": 10000,
+          "sleep_before_ms": 0,
+          "fallback_mode": null,
+          "fallback_after_ms": null,
+          "fallback_retry_ms": null,
+          "note": ""
+        }
+      }
+    },
+    {
+      "name": "mode_1_role_0_epoch_5",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 1,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 1,
+        "epoch": 5,
+        "ice_role": 0
+      },
+      "expected": {
+        "mode": 1,
+        "handler": "ConePunchToRandomSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 250,
+        "first_target": [
+          "10.0.0.2",
+          40485
+        ],
+        "last_target": [
+          "10.0.0.2",
+          26371
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 10000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_1_role_1_epoch_5",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 1,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 1,
+        "epoch": 5,
+        "ice_role": 1
+      },
+      "expected": {
+        "mode": 1,
+        "handler": "RandomSymmericPunchToCone",
+        "socket_count": 300,
+        "predicted_ports": [],
+        "targets_count": 1,
+        "first_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 20000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_1_role_none_epoch_5",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 1,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 1,
+        "epoch": 5,
+        "ice_role": null
+      },
+      "expected": {
+        "mode": 1,
+        "handler": "RandomSymmericPunchToCone",
+        "socket_count": 300,
+        "predicted_ports": [],
+        "targets_count": 1,
+        "first_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 20000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      },
+      "variants_non_recursive": true,
+      "variants": {
+        "0": {
+          "mode": 1,
+          "handler": "ConePunchToRandomSymmeric",
+          "socket_count": 0,
+          "predicted_ports": [],
+          "targets_count": 250,
+          "first_target": [
+            "10.0.0.2",
+            40485
+          ],
+          "last_target": [
+            "10.0.0.2",
+            26371
+          ],
+          "repost_ms": 5000,
+          "retry_ms": 10000,
+          "sleep_before_ms": 0,
+          "fallback_mode": null,
+          "fallback_after_ms": null,
+          "fallback_retry_ms": null,
+          "note": ""
+        },
+        "1": {
+          "mode": 1,
+          "handler": "RandomSymmericPunchToCone",
+          "socket_count": 300,
+          "predicted_ports": [],
+          "targets_count": 1,
+          "first_target": [
+            "10.0.0.2",
+            40004
+          ],
+          "last_target": [
+            "10.0.0.2",
+            40004
+          ],
+          "repost_ms": 5000,
+          "retry_ms": 20000,
+          "sleep_before_ms": 0,
+          "fallback_mode": null,
+          "fallback_after_ms": null,
+          "fallback_retry_ms": null,
+          "note": ""
+        }
+      }
+    },
+    {
+      "name": "mode_1_role_unknown_2",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 1,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 1,
+        "epoch": 0,
+        "ice_role": 2
+      },
+      "expected": {
+        "mode": 1,
+        "handler": "None",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 0,
+        "first_target": null,
+        "last_target": null,
+        "repost_ms": 5000,
+        "retry_ms": 0,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": "unknown_ice_role"
+      }
+    },
+    {
+      "name": "mode_2_default",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 2,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 2,
+        "epoch": 0
+      },
+      "expected": {
+        "mode": 2,
+        "handler": "ConePunchToLinearSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [
+          40006,
+          40008,
+          40010,
+          40012,
+          40014,
+          40016,
+          40018,
+          40020,
+          40022,
+          40024,
+          40026,
+          40028,
+          40030,
+          40032,
+          40034,
+          40036,
+          40038,
+          40040,
+          40042,
+          40044,
+          40046,
+          40048,
+          40050,
+          40052,
+          40054,
+          40056,
+          40058,
+          40060,
+          40062,
+          40064,
+          40066,
+          40068,
+          40070,
+          40072,
+          40074,
+          40076,
+          40078,
+          40080,
+          40082,
+          40084,
+          40086,
+          40088,
+          40090,
+          40092,
+          40094,
+          40096,
+          40098,
+          40100,
+          40102,
+          40104
+        ],
+        "targets_count": 50,
+        "first_target": [
+          "10.0.0.2",
+          40006
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40104
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 0,
+        "sleep_before_ms": 0,
+        "fallback_mode": 4,
+        "fallback_after_ms": 5000,
+        "fallback_retry_ms": 180000,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_2_unsorted",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 2,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.9",
+            40004
+          ],
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.7",
+            40002
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 2,
+        "epoch": 0
+      },
+      "expected": {
+        "mode": 2,
+        "handler": "ConePunchToLinearSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [
+          40006,
+          40008,
+          40010,
+          40012,
+          40014,
+          40016,
+          40018,
+          40020,
+          40022,
+          40024,
+          40026,
+          40028,
+          40030,
+          40032,
+          40034,
+          40036,
+          40038,
+          40040,
+          40042,
+          40044,
+          40046,
+          40048,
+          40050,
+          40052,
+          40054,
+          40056,
+          40058,
+          40060,
+          40062,
+          40064,
+          40066,
+          40068,
+          40070,
+          40072,
+          40074,
+          40076,
+          40078,
+          40080,
+          40082,
+          40084,
+          40086,
+          40088,
+          40090,
+          40092,
+          40094,
+          40096,
+          40098,
+          40100,
+          40102,
+          40104
+        ],
+        "targets_count": 50,
+        "first_target": [
+          "10.0.0.9",
+          40006
+        ],
+        "last_target": [
+          "10.0.0.9",
+          40104
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 0,
+        "sleep_before_ms": 0,
+        "fallback_mode": 4,
+        "fallback_after_ms": 5000,
+        "fallback_retry_ms": 180000,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_3_default",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 3,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 2,
+        "remote_nat": 1,
+        "epoch": 0
+      },
+      "expected": {
+        "mode": 3,
+        "handler": "LinearSymmericPunchToCone",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 0,
+        "first_target": null,
+        "last_target": null,
+        "repost_ms": 5000,
+        "retry_ms": 0,
+        "sleep_before_ms": 2000,
+        "fallback_mode": 5,
+        "fallback_after_ms": 5000,
+        "fallback_retry_ms": 15000,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_4_default",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 4,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.3",
+            40001
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 3,
+        "epoch": 0
+      },
+      "expected": {
+        "mode": 4,
+        "handler": "ConePunchToRandomSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 1000,
+        "first_target": [
+          "10.0.0.2",
+          40485
+        ],
+        "last_target": [
+          "10.0.0.3",
+          27386
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 60000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_5_default",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 5,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 3,
+        "remote_nat": 1,
+        "epoch": 0
+      },
+      "expected": {
+        "mode": 5,
+        "handler": "RandomSymmericPunchToCone",
+        "socket_count": 150,
+        "predicted_ports": [],
+        "targets_count": 1,
+        "first_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 6000,
+        "sleep_before_ms": 2000,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_6_default",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 6,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 2,
+        "remote_nat": 2,
+        "epoch": 0
+      },
+      "expected": {
+        "mode": 6,
+        "handler": "BothLinearSymmericPunch",
+        "socket_count": 30,
+        "predicted_ports": [
+          40064
+        ],
+        "targets_count": 1,
+        "first_target": [
+          "10.0.0.2",
+          40064
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40064
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 0,
+        "sleep_before_ms": 0,
+        "fallback_mode": 7,
+        "fallback_after_ms": 5000,
+        "fallback_retry_ms": 60000,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_7_default",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 7,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.3",
+            40001
+          ]
+        ],
+        "local_nat": 2,
+        "remote_nat": 3,
+        "epoch": 0
+      },
+      "expected": {
+        "mode": 7,
+        "handler": "LinearSymmericPunchToRandomSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 200,
+        "first_target": [
+          "10.0.0.2",
+          40485
+        ],
+        "last_target": [
+          "10.0.0.3",
+          37268
+        ],
+        "repost_ms": 120000,
+        "retry_ms": 60000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_8_default",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 8,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.3",
+            40001
+          ]
+        ],
+        "local_nat": 3,
+        "remote_nat": 2,
+        "epoch": 0
+      },
+      "expected": {
+        "mode": 8,
+        "handler": "RandomSymmericPunchToLinearSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 100,
+        "first_target": [
+          "10.0.0.3",
+          40485
+        ],
+        "last_target": [
+          "10.0.0.3",
+          37268
+        ],
+        "repost_ms": 120000,
+        "retry_ms": 60000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_9_default",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 9,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.3",
+            40001
+          ]
+        ],
+        "local_nat": 3,
+        "remote_nat": 3,
+        "epoch": 0
+      },
+      "expected": {
+        "mode": 9,
+        "handler": "BothRandomSymmericPunch",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 200,
+        "first_target": [
+          "10.0.0.2",
+          40485
+        ],
+        "last_target": [
+          "10.0.0.3",
+          37268
+        ],
+        "repost_ms": 120000,
+        "retry_ms": 60000,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_10_default",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 10,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 4,
+        "remote_nat": 1,
+        "epoch": 0
+      },
+      "expected": {
+        "mode": 10,
+        "handler": "None",
+        "socket_count": 0,
+        "predicted_ports": [],
+        "targets_count": 0,
+        "first_target": null,
+        "last_target": null,
+        "repost_ms": 5000,
+        "retry_ms": 0,
+        "sleep_before_ms": 0,
+        "fallback_mode": null,
+        "fallback_after_ms": null,
+        "fallback_retry_ms": null,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_2_enhanced_c120_w16",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 2,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 1,
+        "remote_nat": 2,
+        "epoch": 0,
+        "predict_count": 120,
+        "predict_window": 16
+      },
+      "expected": {
+        "mode": 2,
+        "handler": "ConePunchToLinearSymmeric",
+        "socket_count": 0,
+        "predicted_ports": [
+          40004,
+          40006,
+          40008,
+          40010,
+          40012,
+          40014,
+          40016,
+          40018,
+          40020,
+          40022,
+          40024,
+          40026,
+          40028,
+          40030,
+          40032,
+          40034,
+          40036,
+          40038,
+          40040,
+          40042,
+          40044,
+          40046,
+          40048,
+          40050,
+          40052,
+          40054,
+          40056,
+          40058,
+          40060,
+          40062,
+          40064,
+          40066,
+          40068,
+          40070,
+          40072,
+          40074,
+          40076,
+          40078,
+          40080,
+          40082,
+          40084,
+          40086,
+          40088,
+          40090,
+          40092,
+          40094,
+          40096,
+          40098,
+          40100,
+          40102,
+          40104,
+          40106,
+          40108,
+          40110,
+          40112,
+          40114,
+          40116,
+          40118,
+          40120,
+          40122,
+          40124,
+          40126,
+          40128,
+          40130,
+          40132,
+          40134,
+          40136,
+          40138,
+          40140,
+          40142,
+          40144,
+          40146,
+          40148,
+          40150,
+          40152,
+          40154,
+          40156,
+          40158,
+          40160,
+          40162,
+          40164,
+          40166,
+          40168,
+          40170,
+          40172,
+          40174,
+          40176,
+          40178,
+          40180,
+          40182,
+          40184,
+          40186,
+          40188,
+          40190,
+          40192,
+          40194,
+          40196,
+          40198,
+          40200,
+          40202,
+          40204,
+          40206,
+          40208,
+          40210,
+          40212,
+          40214,
+          40216,
+          40218,
+          40220,
+          40222,
+          40224,
+          40226,
+          40228,
+          40230,
+          40232,
+          40234,
+          40236,
+          40238,
+          40240,
+          40242,
+          40244,
+          40002,
+          40000,
+          39998,
+          39996,
+          39994,
+          39992,
+          39990,
+          39988,
+          39986,
+          39984,
+          39982,
+          39980,
+          39978,
+          39976,
+          39974,
+          39972,
+          40246,
+          40248,
+          40250,
+          40252,
+          40254,
+          40256,
+          40258,
+          40260,
+          40262,
+          40264,
+          40266,
+          40268,
+          40270,
+          40272,
+          40274,
+          40276
+        ],
+        "targets_count": 153,
+        "first_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40276
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 0,
+        "sleep_before_ms": 0,
+        "fallback_mode": 4,
+        "fallback_after_ms": 5000,
+        "fallback_retry_ms": 180000,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_3_enhanced_w16_s64",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 3,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 2,
+        "remote_nat": 1,
+        "epoch": 0,
+        "predict_window": 16,
+        "extra_sockets": 64
+      },
+      "expected": {
+        "mode": 3,
+        "handler": "LinearSymmericPunchToCone",
+        "socket_count": 64,
+        "predicted_ports": [],
+        "targets_count": 1,
+        "first_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "last_target": [
+          "10.0.0.2",
+          40004
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 0,
+        "sleep_before_ms": 0,
+        "fallback_mode": 5,
+        "fallback_after_ms": 5000,
+        "fallback_retry_ms": 15000,
+        "note": ""
+      }
+    },
+    {
+      "name": "mode_6_enhanced_w24_s64",
+      "rng_seed": 1337,
+      "input": {
+        "mode": 6,
+        "local_ip": "10.0.0.1",
+        "remote_candidates": [
+          [
+            "10.0.0.2",
+            40000
+          ],
+          [
+            "10.0.0.2",
+            40002
+          ],
+          [
+            "10.0.0.2",
+            40004
+          ]
+        ],
+        "local_nat": 2,
+        "remote_nat": 2,
+        "epoch": 0,
+        "predict_window": 24,
+        "extra_sockets": 64
+      },
+      "expected": {
+        "mode": 6,
+        "handler": "BothLinearSymmericPunch",
+        "socket_count": 64,
+        "predicted_ports": [
+          40132,
+          40134,
+          40130,
+          40136,
+          40128,
+          40138,
+          40126,
+          40140,
+          40124,
+          40142,
+          40122,
+          40144,
+          40120,
+          40146,
+          40118,
+          40148,
+          40116,
+          40150,
+          40114,
+          40152,
+          40112,
+          40154,
+          40110,
+          40156,
+          40108,
+          40158,
+          40106,
+          40160,
+          40104,
+          40162,
+          40102,
+          40164,
+          40100,
+          40166,
+          40098,
+          40168,
+          40096,
+          40170,
+          40094,
+          40172,
+          40092,
+          40174,
+          40090,
+          40176,
+          40088,
+          40178,
+          40086,
+          40180,
+          40084,
+          40004,
+          40006,
+          40002,
+          40008,
+          40000,
+          40010,
+          39998,
+          40012,
+          39996,
+          40014,
+          39994,
+          40016,
+          39992,
+          40018,
+          39990,
+          40020,
+          39988,
+          40022,
+          39986,
+          40024,
+          39984,
+          40026,
+          39982,
+          40028,
+          39980,
+          40030,
+          39978,
+          40032,
+          39976,
+          40034,
+          39974,
+          40036,
+          39972,
+          40038,
+          39970,
+          40040,
+          39968,
+          40042,
+          39966,
+          40044,
+          39964,
+          40046,
+          39962,
+          40048,
+          39960,
+          40050,
+          39958,
+          40052,
+          39956
+        ],
+        "targets_count": 98,
+        "first_target": [
+          "10.0.0.2",
+          40132
+        ],
+        "last_target": [
+          "10.0.0.2",
+          39956
+        ],
+        "repost_ms": 5000,
+        "retry_ms": 0,
+        "sleep_before_ms": 0,
+        "fallback_mode": 7,
+        "fallback_after_ms": 5000,
+        "fallback_retry_ms": 60000,
+        "note": ""
+      }
+    }
+  ],
+  "stun": {
+    "binding_request": {
+      "txid_hex": "0102030405060708090a0b0c",
+      "packet_hex": "000100002112a4420102030405060708090a0b0c"
+    },
+    "valid_responses": [
+      {
+        "name": "ipv4_xor_mapped",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "0101000c2112a4420102030405060708090a0b0c002000080001f523ea12d568",
+        "expected_ip": "203.0.113.42",
+        "expected_port": 54321
+      },
+      {
+        "name": "ipv6_xor_mapped",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "010100182112a4420102030405060708090a0b0c002000140002937c0113a9fa0102030405060708090a0b4e",
+        "expected_ip": "2001:db8::42",
+        "expected_port": 45678
+      },
+      {
+        "name": "ipv4_mapped_fallback",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "0101000c2112a4420102030405060708090a0b0c0001000800018707c6336407",
+        "expected_ip": "198.51.100.7",
+        "expected_port": 34567
+      },
+      {
+        "name": "precedence_xor_wins_over_mapped",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "010100182112a4420102030405060708090a0b0c0001000800012b67c633640700200008000177dcea12d521",
+        "expected_ip": "203.0.113.99",
+        "expected_port": 22222
+      }
+    ],
+    "malformed_responses": [
+      {
+        "name": "too_short_19b",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "00000000000000000000000000000000000000",
+        "error": "STUN 响应过短: 19 字节（至少 20）"
+      },
+      {
+        "name": "wrong_type_request",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "000100002112a4420102030405060708090a0b0c",
+        "error": "不是 STUN Binding Success Response: type=0x0001"
+      },
+      {
+        "name": "error_response",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "011100002112a4420102030405060708090a0b0c",
+        "error": "STUN Binding Error Response (0x0111)"
+      },
+      {
+        "name": "bad_cookie",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "01010000deadbeef0102030405060708090a0b0c",
+        "error": "magic cookie 不匹配: 0xdeadbeef"
+      },
+      {
+        "name": "wrong_length",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "010100042112a4420102030405060708090a0b0c002000080001f523ea12d568",
+        "error": "STUN message length 与数据长度不符: length=4, actual=12"
+      },
+      {
+        "name": "missing_attr",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "010100002112a4420102030405060708090a0b0c",
+        "error": "STUN 响应缺少 XOR-MAPPED-ADDRESS / MAPPED-ADDRESS"
+      },
+      {
+        "name": "unknown_family",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "0101000c2112a4420102030405060708090a0b0c00200008000304d201020304",
+        "error": "未知地址族: 0x03"
+      },
+      {
+        "name": "wrong_txid",
+        "expected_txid_hex": "0102030405060708090a0b0c",
+        "response_hex": "0101000c2112a442ff02030405060708090a0b0c002000080001f523ea12d568",
+        "error": "STUN transaction id 不匹配"
+      }
+    ]
+  },
+  "firewall": [
+    {
+      "input": 10054,
+      "normalized": 10054,
+      "is_firewall": true
+    },
+    {
+      "input": 10060,
+      "normalized": 10060,
+      "is_firewall": true
+    },
+    {
+      "input": 10061,
+      "normalized": 10061,
+      "is_firewall": true
+    },
+    {
+      "input": 104,
+      "normalized": 10054,
+      "is_firewall": true
+    },
+    {
+      "input": 110,
+      "normalized": 10060,
+      "is_firewall": true
+    },
+    {
+      "input": 111,
+      "normalized": 10061,
+      "is_firewall": true
+    },
+    {
+      "input": 0,
+      "normalized": 0,
+      "is_firewall": false
+    },
+    {
+      "input": 1,
+      "normalized": 1,
+      "is_firewall": false
+    },
+    {
+      "input": 10051,
+      "normalized": 10051,
+      "is_firewall": false
+    },
+    {
+      "input": 10065,
+      "normalized": 10065,
+      "is_firewall": false
+    },
+    {
+      "input": 113,
+      "normalized": 113,
+      "is_firewall": false
+    },
+    {
+      "input": null,
+      "normalized": null,
+      "is_firewall": false
+    },
+    {
+      "input": true,
+      "normalized": null,
+      "is_firewall": false
+    },
+    {
+      "input": false,
+      "normalized": null,
+      "is_firewall": false
+    },
+    {
+      "input": "10054",
+      "normalized": 10054,
+      "is_firewall": true
+    },
+    {
+      "input": "bad",
+      "normalized": null,
+      "is_firewall": false
+    }
+  ]
+}

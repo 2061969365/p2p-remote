@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/p2p-core",
+    "crates/p2p-tunnel",
+    "crates/p2p-proto",
+    "crates/p2p-rpc",
+    "crates/p2p-tun",
+    "crates/p2p-controller",
+    "crates/p2p-agent",
+    "crates/p2p-tray",
+    "crates/p2p-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "io-util", "signal", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chacha20poly1305 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+hkdf = "0.12"
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+socket2 = "0.5"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }
+hex = "0.4"
+base64 = "0.22"
+
+p2p-core = { path = "crates/p2p-core" }
+p2p-tunnel = { path = "crates/p2p-tunnel" }
+p2p-proto = { path = "crates/p2p-proto" }
+p2p-rpc = { path = "crates/p2p-rpc" }
+p2p-tun = { path = "crates/p2p-tun" }

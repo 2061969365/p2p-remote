@@ -1,0 +1,25 @@
+[package]
+name = "p2p-tray"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows system tray companion for p2p-remote"
+
+[dependencies]
+p2p-proto.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_System_LibraryLoader",
+    "Win32_Graphics_Gdi",
+] }

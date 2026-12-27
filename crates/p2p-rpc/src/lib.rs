@@ -1,0 +1,18 @@
+//! Remote file management and power-control RPC over encrypted P2P tunnels.
+
+pub mod error;
+pub mod fs_client;
+pub mod fs_server;
+pub mod power_server;
+pub mod server;
+pub mod wire;
+
+pub use error::RpcError;
+pub use fs_client::{RpcClient, DEFAULT_CHUNK_SIZE};
+pub use fs_server::{discover_os_roots, FsPolicy};
+pub use power_server::{format_power_command, OsPowerExecutor, PowerExecutor, PowerPolicy};
+pub use server::handle_rpc_stream;
+pub use wire::{
+    decode_frame, encode_frame, recv_request, recv_response, send_request, send_response,
+    TunnelFrameStream, MAX_FRAME_LEN,
+};

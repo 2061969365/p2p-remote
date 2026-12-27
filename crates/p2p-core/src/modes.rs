@@ -1,0 +1,749 @@
+//! Mode selection, port prediction, and per-round plan builder ported from
+//! `p2p-repro/punch/modes.py`.
+
+use std::collections::{BTreeMap, HashSet};
+
+use rand::rngs::StdRng;
+use rand::{RngCore, SeedableRng};
+use serde::{Deserialize, Serialize};
+
+use crate::constants::{
+    DEFAULT_CONE_TO_RANDOM_RETRY_MS, DEFAULT_RANDOM_TO_CONE_RETRY_MS, MODE2_FALLBACK_COUNT,
+    MODE2_FALLBACK_MS, MODE2_FALLBACK_RETRY_MS, MODE3_FALLBACK_COUNT, MODE3_FALLBACK_MS,
+    MODE3_FALLBACK_RETRY_MS, MODE4_RETRY_MS, MODE5_RETRY_MS, MODE6_FALLBACK_MS, MODE7_RETRY_MS,
+    MODE_01_CONE_COUNT, MODE_1_LOCAL_SOCKETS, MODE_2_LINEAR_COUNT, MODE_4_RANDOM_COUNT,
+    MODE_5_LOCAL_SOCKETS, MODE_6_LOCAL_SOCKETS, MODE_7_RANDOM_COUNT, NAT_LINEAR_SYMMETRIC,
+    NAT_NONE, PRE_SLEEP_MS, RETRY_LONG_MS, RETRY_SHORT_MS,
+};
+use crate::nat::classify_candidates;
+
+/// Source of 16-bit random ports for punch planning.
+pub trait PortRng {
+    fn next_u16(&mut self) -> u16;
+}
+
+/// Standard RNG implementation backed by `rand::rngs::StdRng`.
+#[derive(Debug, Clone)]
+pub struct StdPortRng {
+    inner: StdRng,
+}
+
+impl StdPortRng {
+    pub fn from_seed(seed: u64) -> Self {
+        Self {
+            inner: StdRng::seed_from_u64(seed),
+        }
+    }
+
+    pub fn from_entropy() -> Self {
+        Self {
+            inner: StdRng::from_entropy(),
+        }
+    }
+}
+
+impl Default for StdPortRng {
+    fn default() -> Self {
+        Self::from_entropy()
+    }
+}
+
+impl PortRng for StdPortRng {
+    fn next_u16(&mut self) -> u16 {
+        (self.inner.next_u32() >> 16) as u16
+    }
+}
+
+/// Maps `(local_nat, remote_nat)` to punch mode `0..=10`.
+pub fn select_mode(local_nat: i32, remote_nat: i32) -> i32 {
+    if local_nat == NAT_NONE || remote_nat == NAT_NONE {
+        return 0;
+    }
+    match (local_nat, remote_nat) {
+        (1, 1) => 1,
+        (1, 2) => 2,
+        (2, 1) => 3,
+        (1, 3) => 4,
+        (3, 1) => 5,
+        (2, 2) => 6,
+        (2, 3) => 7,
+        (3, 2) => 8,
+        (3, 3) => 9,
+        _ => 10,
+    }
+}
+
+/// Linearly predicts a port: `(remote_port + port_step * count) & 0xFFFF`.
+pub fn predict_port(remote_port: i32, port_step: i32, count: i32) -> u16 {
+    let val = (remote_port as i64) + (port_step as i64) * (count as i64);
+    (val & 0xFFFF) as u16
+}
+
+/// Generates `count` unique 16-bit random ports in generation order (does not filter `0`).
+pub fn random_ports(count: usize, rng: &mut dyn PortRng) -> Vec<u16> {
+    let clamped = count.min(0x10000);
+    let mut ports = Vec::with_capacity(clamped);
+    let mut seen = HashSet::with_capacity(clamped);
+    while ports.len() < clamped {
+        let port = rng.next_u16();
+        if seen.insert(port) {
+            ports.push(port);
+        }
+    }
+    ports
+}
+
+/// Predicts a window of non-zero unique ports, either `"forward"` or spiral `"window"`.
+pub fn predict_port_window(
+    base_port: i32,
+    port_step: i32,
+    center_offset: i32,
+    radius: usize,
+    count: usize,
+    direction: &str,
+) -> Result<Vec<u16>, String> {
+    let base = base_port as i64;
+    let step = port_step as i64;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    match direction {
+        "forward" => {
+            for i in 1..=(count as i64) {
+                let port = ((base + i * step) & 0xFFFF) as u16;
+                if port != 0 && seen.insert(port) {
+                    out.push(port);
+                }
+            }
+            Ok(out)
+        }
+        "window" => {
+            let eff_step = if step != 0 {
+                step
+            } else if radius > 0 {
+                1
+            } else {
+                0
+            };
+            let center = center_offset as i64;
+            let mut offsets = Vec::with_capacity(1 + radius * 2);
+            offsets.push(0i64);
+            for d in 1..=(radius as i64) {
+                offsets.push(d);
+                offsets.push(-d);
+            }
+            for d in offsets {
+                let port = ((base + (center + d) * eff_step) & 0xFFFF) as u16;
+                if port != 0 && seen.insert(port) {
+                    out.push(port);
+                }
+            }
+            Ok(out)
+        }
+        other => Err(format!("unknown direction: {other:?}")),
+    }
+}
+
+/// One round of hole-punching plan.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ModePlan {
+    pub mode: i32,
+    pub handler: String,
+    pub socket_count: usize,
+    pub targets: Vec<(String, u16)>,
+    pub random_ports: Vec<u16>,
+    pub predicted_ports: Vec<u16>,
+    pub repost_ms: u64,
+    pub retry_ms: u64,
+    pub sleep_before_ms: u64,
+    pub fallback: Option<Box<ModePlan>>,
+    pub fallback_mode: Option<i32>,
+    pub fallback_after_ms: Option<u64>,
+    pub remote_ips: Vec<String>,
+    pub local_ip: String,
+    pub local_nat: i32,
+    pub remote_nat: i32,
+    pub port_step: i32,
+    pub epoch: i32,
+    pub note: String,
+    pub variants: Option<BTreeMap<i32, ModePlan>>,
+}
+
+/// Optional parameters for `build_mode_plan`.
+#[derive(Debug, Clone, Default)]
+pub struct PlanOptions {
+    pub ice_role: Option<i32>,
+    pub port_step: i32,
+    pub predict_count: Option<usize>,
+    pub predict_window: usize,
+    pub extra_sockets: Option<usize>,
+}
+
+struct PlanBase {
+    local_ip: String,
+    local_nat: i32,
+    remote_nat: i32,
+    epoch: i32,
+    remote_ips: Vec<String>,
+}
+
+fn unique_ips(candidates: &[(String, u16)]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for (ip, _) in candidates {
+        if seen.insert(ip.as_str()) {
+            out.push(ip.clone());
+        }
+    }
+    out
+}
+
+fn all_ip_targets(ips: &[String], ports: &[u16]) -> Vec<(String, u16)> {
+    let mut out = Vec::with_capacity(ips.len() * ports.len());
+    for &port in ports {
+        for ip in ips {
+            out.push((ip.clone(), port));
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_plan(
+    mode: i32,
+    handler: &str,
+    base: &PlanBase,
+    step: i32,
+    socket_count: usize,
+    targets: Vec<(String, u16)>,
+    random_ports_list: Vec<u16>,
+    predicted_ports: Vec<u16>,
+    repost_ms: u64,
+    retry_ms: u64,
+    sleep_before_ms: u64,
+    fallback: Option<ModePlan>,
+    fallback_after_ms: Option<u64>,
+    note: &str,
+) -> ModePlan {
+    let resolved_note = if note.is_empty() && base.remote_ips.is_empty() && handler != "None" {
+        "no_remote_candidates".to_string()
+    } else {
+        note.to_string()
+    };
+    let fallback_mode = fallback.as_ref().map(|f| f.mode);
+    ModePlan {
+        mode,
+        handler: handler.to_string(),
+        socket_count,
+        targets,
+        random_ports: random_ports_list,
+        predicted_ports,
+        repost_ms,
+        retry_ms,
+        sleep_before_ms,
+        fallback: fallback.map(Box::new),
+        fallback_mode,
+        fallback_after_ms,
+        remote_ips: base.remote_ips.clone(),
+        local_ip: base.local_ip.clone(),
+        local_nat: base.local_nat,
+        remote_nat: base.remote_nat,
+        port_step: step,
+        epoch: base.epoch,
+        note: resolved_note,
+        variants: None,
+    }
+}
+
+fn cone_to_random(
+    mode: i32,
+    count: usize,
+    base: &PlanBase,
+    step: i32,
+    rng: &mut dyn PortRng,
+    repost_ms: u64,
+    retry_ms: u64,
+) -> ModePlan {
+    let ports = random_ports(count, rng);
+    let targets = all_ip_targets(&base.remote_ips, &ports);
+    make_plan(
+        mode,
+        "ConePunchToRandomSymmeric",
+        base,
+        step,
+        0,
+        targets,
+        ports,
+        Vec::new(),
+        repost_ms,
+        retry_ms,
+        0,
+        None,
+        None,
+        "",
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn random_to_cone(
+    mode: i32,
+    count: usize,
+    base: &PlanBase,
+    step: i32,
+    last: Option<&(String, u16)>,
+    repost_ms: u64,
+    retry_ms: u64,
+    sleep_before_ms: u64,
+) -> ModePlan {
+    let targets = match last {
+        Some((ip, port)) => vec![(ip.clone(), *port)],
+        None => Vec::new(),
+    };
+    make_plan(
+        mode,
+        "RandomSymmericPunchToCone",
+        base,
+        step,
+        count,
+        targets,
+        Vec::new(),
+        Vec::new(),
+        repost_ms,
+        retry_ms,
+        sleep_before_ms,
+        None,
+        None,
+        "",
+    )
+}
+
+fn default_branch_plan(
+    ice_role: i32,
+    mode: i32,
+    base: &PlanBase,
+    step: i32,
+    last: Option<&(String, u16)>,
+    rng: &mut dyn PortRng,
+) -> ModePlan {
+    let bit = base.epoch.div_euclid(5) & 1;
+    if ((ice_role ^ bit) & 1) == 1 {
+        cone_to_random(
+            mode,
+            MODE_01_CONE_COUNT,
+            base,
+            step,
+            rng,
+            RETRY_SHORT_MS,
+            DEFAULT_CONE_TO_RANDOM_RETRY_MS,
+        )
+    } else {
+        random_to_cone(
+            mode,
+            MODE_1_LOCAL_SOCKETS,
+            base,
+            step,
+            last,
+            RETRY_SHORT_MS,
+            DEFAULT_RANDOM_TO_CONE_RETRY_MS,
+            0,
+        )
+    }
+}
+
+/// Builds a `ModePlan` matching `p2p-repro/punch/modes.py::build_mode_plan`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_mode_plan(
+    mode: i32,
+    local_ip: &str,
+    remote_candidates: &[(String, i32)],
+    local_nat: i32,
+    remote_nat: i32,
+    epoch: i32,
+    rng: &mut dyn PortRng,
+    opts: &PlanOptions,
+) -> ModePlan {
+    let mut remote: Vec<(String, u16)> = remote_candidates
+        .iter()
+        .map(|(ip, port)| (ip.clone(), (*port & 0xFFFF) as u16))
+        .collect();
+    remote.sort_by_key(|(_, port)| *port);
+    let ips = unique_ips(&remote);
+    let last = remote.last();
+
+    let step = if opts.port_step != 0 {
+        opts.port_step
+    } else {
+        let ports: Vec<i32> = remote.iter().map(|(_, p)| *p as i32).collect();
+        let (auto_nat, derived_step) = classify_candidates(&ports, false);
+        if auto_nat == NAT_LINEAR_SYMMETRIC {
+            derived_step
+        } else {
+            0
+        }
+    };
+
+    let base = PlanBase {
+        local_ip: local_ip.to_string(),
+        local_nat,
+        remote_nat,
+        epoch,
+        remote_ips: ips,
+    };
+
+    if mode == 0 || mode == 1 {
+        return match opts.ice_role {
+            None => {
+                let v0 = default_branch_plan(0, mode, &base, step, last, rng);
+                let v1 = default_branch_plan(1, mode, &base, step, last, rng);
+                let mut top = v1.clone();
+                let mut variants = BTreeMap::new();
+                variants.insert(0, v0);
+                variants.insert(1, v1);
+                top.variants = Some(variants);
+                top
+            }
+            Some(role) if role == 0 || role == 1 => {
+                default_branch_plan(role, mode, &base, step, last, rng)
+            }
+            Some(_) => make_plan(
+                mode,
+                "None",
+                &base,
+                step,
+                0,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                RETRY_SHORT_MS,
+                0,
+                0,
+                None,
+                None,
+                "unknown_ice_role",
+            ),
+        };
+    }
+
+    let win = opts.predict_window;
+
+    match mode {
+        2 => {
+            let fallback = cone_to_random(
+                4,
+                MODE2_FALLBACK_COUNT,
+                &base,
+                step,
+                rng,
+                RETRY_SHORT_MS,
+                MODE2_FALLBACK_RETRY_MS,
+            );
+            let eff_count = opts.predict_count.unwrap_or(MODE_2_LINEAR_COUNT);
+            let sc = opts.extra_sockets.unwrap_or(0);
+            let mut predicted = Vec::new();
+            let mut targets = Vec::new();
+            if let Some((last_ip, last_port)) = last {
+                let mut seen = HashSet::new();
+                if win > 0 {
+                    let eff_step = if step != 0 { step } else { 1 };
+                    let base_port = *last_port as i32;
+                    if *last_port != 0 && seen.insert(*last_port) {
+                        predicted.push(*last_port);
+                    }
+                    if let Ok(fwd) =
+                        predict_port_window(base_port, eff_step, 0, 0, eff_count, "forward")
+                    {
+                        for p in fwd {
+                            if seen.insert(p) {
+                                predicted.push(p);
+                            }
+                        }
+                    }
+                    if let Ok(w0) = predict_port_window(base_port, eff_step, 0, win, 50, "window") {
+                        for p in w0 {
+                            if seen.insert(p) {
+                                predicted.push(p);
+                            }
+                        }
+                    }
+                    if let Ok(w1) = predict_port_window(
+                        base_port,
+                        eff_step,
+                        eff_count as i32,
+                        win,
+                        50,
+                        "window",
+                    ) {
+                        for p in w1 {
+                            if seen.insert(p) {
+                                predicted.push(p);
+                            }
+                        }
+                    }
+                } else {
+                    let mut port = *last_port as i32;
+                    for _ in 0..eff_count {
+                        port = (port + step) & 0xFFFF;
+                        let p = port as u16;
+                        if p != 0 && seen.insert(p) {
+                            predicted.push(p);
+                        }
+                    }
+                }
+                targets = predicted.iter().map(|&p| (last_ip.clone(), p)).collect();
+            }
+            make_plan(
+                2,
+                "ConePunchToLinearSymmeric",
+                &base,
+                step,
+                sc,
+                targets,
+                Vec::new(),
+                predicted,
+                RETRY_SHORT_MS,
+                0,
+                0,
+                Some(fallback),
+                Some(MODE2_FALLBACK_MS),
+                "",
+            )
+        }
+        3 => {
+            let fallback = random_to_cone(
+                5,
+                MODE3_FALLBACK_COUNT,
+                &base,
+                step,
+                last,
+                RETRY_SHORT_MS,
+                MODE3_FALLBACK_RETRY_MS,
+                0,
+            );
+            let (sc, targets, sleep_ms) = if win > 0 || opts.extra_sockets.is_some() {
+                let sc = opts.extra_sockets.unwrap_or(0);
+                let targets = match last {
+                    Some((ip, port)) => vec![(ip.clone(), *port)],
+                    None => Vec::new(),
+                };
+                (sc, targets, 0)
+            } else {
+                (0, Vec::new(), PRE_SLEEP_MS)
+            };
+            make_plan(
+                3,
+                "LinearSymmericPunchToCone",
+                &base,
+                step,
+                sc,
+                targets,
+                Vec::new(),
+                Vec::new(),
+                RETRY_SHORT_MS,
+                0,
+                sleep_ms,
+                Some(fallback),
+                Some(MODE3_FALLBACK_MS),
+                "",
+            )
+        }
+        4 => {
+            let ports = random_ports(MODE_4_RANDOM_COUNT, rng);
+            let sc = opts.extra_sockets.unwrap_or(0);
+            let targets = all_ip_targets(&base.remote_ips, &ports);
+            make_plan(
+                4,
+                "ConePunchToRandomSymmeric",
+                &base,
+                step,
+                sc,
+                targets,
+                ports,
+                Vec::new(),
+                RETRY_SHORT_MS,
+                MODE4_RETRY_MS,
+                0,
+                None,
+                None,
+                "",
+            )
+        }
+        5 => {
+            let sc = opts.extra_sockets.unwrap_or(MODE_5_LOCAL_SOCKETS);
+            random_to_cone(
+                5,
+                sc,
+                &base,
+                step,
+                last,
+                RETRY_SHORT_MS,
+                MODE5_RETRY_MS,
+                PRE_SLEEP_MS,
+            )
+        }
+        6 => {
+            let sc = opts.extra_sockets.unwrap_or(MODE_6_LOCAL_SOCKETS);
+            let mut predicted = Vec::new();
+            let mut targets = Vec::new();
+            if let Some((last_ip, last_port)) = last {
+                if win > 0 {
+                    let eff_step = if step != 0 { step } else { 1 };
+                    let mut seen = HashSet::new();
+                    if let Ok(w0) = predict_port_window(
+                        *last_port as i32,
+                        eff_step,
+                        sc as i32,
+                        win,
+                        50,
+                        "window",
+                    ) {
+                        for p in w0 {
+                            if seen.insert(p) {
+                                predicted.push(p);
+                            }
+                        }
+                    }
+                    if let Ok(w1) = predict_port_window(
+                        *last_port as i32,
+                        eff_step,
+                        0,
+                        sc.min(win),
+                        50,
+                        "window",
+                    ) {
+                        for p in w1 {
+                            if seen.insert(p) {
+                                predicted.push(p);
+                            }
+                        }
+                    }
+                    targets = predicted.iter().map(|&p| (last_ip.clone(), p)).collect();
+                } else {
+                    let mut pred = ((*last_port as i64
+                        + (step as i64) * (MODE_6_LOCAL_SOCKETS as i64))
+                        & 0xFFFF) as u16;
+                    if pred == 0 {
+                        pred = (step & 0xFFFF) as u16;
+                    }
+                    predicted.push(pred);
+                    targets.push((last_ip.clone(), pred));
+                }
+            }
+            let fb_ports = random_ports(MODE_7_RANDOM_COUNT, rng);
+            let fb_targets = all_ip_targets(&base.remote_ips, &fb_ports);
+            let fallback = make_plan(
+                7,
+                "LinearSymmericPunchToRandomSymmeric",
+                &base,
+                step,
+                0,
+                fb_targets,
+                fb_ports,
+                Vec::new(),
+                RETRY_LONG_MS,
+                MODE7_RETRY_MS,
+                0,
+                None,
+                None,
+                "",
+            );
+            make_plan(
+                6,
+                "BothLinearSymmericPunch",
+                &base,
+                step,
+                sc,
+                targets,
+                Vec::new(),
+                predicted,
+                RETRY_SHORT_MS,
+                0,
+                0,
+                Some(fallback),
+                Some(MODE6_FALLBACK_MS),
+                "",
+            )
+        }
+        7 => {
+            let ports = random_ports(MODE_7_RANDOM_COUNT, rng);
+            let sc = opts.extra_sockets.unwrap_or(0);
+            let targets = all_ip_targets(&base.remote_ips, &ports);
+            make_plan(
+                7,
+                "LinearSymmericPunchToRandomSymmeric",
+                &base,
+                step,
+                sc,
+                targets,
+                ports,
+                Vec::new(),
+                RETRY_LONG_MS,
+                MODE7_RETRY_MS,
+                0,
+                None,
+                None,
+                "",
+            )
+        }
+        8 => {
+            let ports = random_ports(MODE_7_RANDOM_COUNT, rng);
+            let sc = opts.extra_sockets.unwrap_or(0);
+            let targets = match last {
+                Some((ip, _)) => ports.iter().map(|&p| (ip.clone(), p)).collect(),
+                None => Vec::new(),
+            };
+            make_plan(
+                8,
+                "RandomSymmericPunchToLinearSymmeric",
+                &base,
+                step,
+                sc,
+                targets,
+                ports,
+                Vec::new(),
+                RETRY_LONG_MS,
+                MODE7_RETRY_MS,
+                0,
+                None,
+                None,
+                "",
+            )
+        }
+        9 => {
+            let ports = random_ports(MODE_7_RANDOM_COUNT, rng);
+            let sc = opts.extra_sockets.unwrap_or(0);
+            let targets = all_ip_targets(&base.remote_ips, &ports);
+            make_plan(
+                9,
+                "BothRandomSymmericPunch",
+                &base,
+                step,
+                sc,
+                targets,
+                ports,
+                Vec::new(),
+                RETRY_LONG_MS,
+                MODE7_RETRY_MS,
+                0,
+                None,
+                None,
+                "",
+            )
+        }
+        _ => make_plan(
+            mode,
+            "None",
+            &base,
+            step,
+            0,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            RETRY_SHORT_MS,
+            0,
+            0,
+            None,
+            None,
+            "",
+        ),
+    }
+}

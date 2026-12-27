@@ -1,0 +1,159 @@
+name: Matrix Linux-Windows & TUN CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-full-matrix:
+    name: Linux Full Matrix & /dev/net/tun
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build p2p-controller and p2p-agent (release)
+        run: cargo build --release -p p2p-controller -p p2p-agent
+
+      - name: Run unit and integration tests
+        run: cargo test -p p2p-agent -p p2p-rpc -p p2p-tun -p p2p-controller
+
+      - name: Run Linux E2E matrix harness
+        run: python3 scripts/ci/run-matrix-e2e.py --mode local-matrix --report matrix-linux.json
+
+      - name: Live /dev/net/tun test (10.3.2.x / 10.200.0.1)
+        run: sudo P2P_RUN_TUN_TESTS=1 cargo test -p p2p-tun -- --ignored
+
+      - name: Upload Linux matrix report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-linux
+          path: matrix-linux.json
+          if-no-files-found: warn
+
+  windows-full-matrix:
+    name: Windows Full Matrix & Wintun Probe
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build p2p-controller, p2p-agent, and p2p-tray (release)
+        run: cargo build --release -p p2p-controller -p p2p-agent -p p2p-tray
+
+      - name: Run unit and integration tests
+        run: cargo test -p p2p-agent -p p2p-rpc -p p2p-tun -p p2p-controller -p p2p-tray
+
+      - name: Run Windows E2E matrix harness
+        run: python scripts/ci/run-matrix-e2e.py --mode local-matrix --report matrix-windows.json
+
+      - name: Smoke check p2p-tray --once
+        run: target\release\p2p-tray.exe --once
+
+      - name: Optional Wintun 0.14.1 DLL load probe (non-fatal)
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = Join-Path $env:RUNNER_TEMP "wintun-0.14.1.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "wintun-0.14.1"
+          Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile $zipPath -TimeoutSec 20
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $dll = Join-Path $extractDir "wintun\bin\amd64\wintun.dll"
+          if (Test-Path $dll) {
+            Copy-Item $dll (Join-Path (Get-Location) "wintun.dll") -Force
+            Write-Host "Loaded official wintun.dll ($( (Get-Item $dll).Length ) bytes); re-running probe"
+            cargo test -p p2p-tun windows_wintun_availability_probe_does_not_panic -- --nocapture
+            Remove-Item (Join-Path (Get-Location) "wintun.dll") -Force -ErrorAction SilentlyContinue
+          } else {
+            Write-Host "wintun.dll not found in archive"
+          }
+
+      - name: Upload Windows matrix report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: matrix-windows
+          path: matrix-windows.json
+          if-no-files-found: warn
+
+  cross-runner-nat-probe:
+    name: Cross-Runner STUN NAT Probe (${{ matrix.os }})
+    needs: [linux-full-matrix, windows-full-matrix]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Probe runner STUN NAT classification (zero-relay)
+        shell: pwsh
+        run: |
+          $py = if (Get-Command python3 -ErrorAction SilentlyContinue) { "python3" } else { "python" }
+          & $py -c @"
+          import os, socket, struct, secrets, platform
+
+          def stun_binding(server_host, server_port, sock):
+              tx_id = secrets.token_bytes(12)
+              req = struct.pack('!HHI12s', 0x0001, 0, 0x2112A442, tx_id)
+              sock.sendto(req, (server_host, server_port))
+              data, _ = sock.recvfrom(2048)
+              if len(data) < 20:
+                  return None
+              msg_type, msg_len, cookie, r_tx = struct.unpack('!HHI12s', data[:20])
+              if r_tx != tx_id:
+                  return None
+              offset = 20
+              while offset + 4 <= 20 + msg_len and offset + 4 <= len(data):
+                  attr_type, attr_len = struct.unpack('!HH', data[offset:offset+4])
+                  val = data[offset+4:offset+4+attr_len]
+                  offset += 4 + ((attr_len + 3) & ~3)
+                  if attr_type == 0x0020 and len(val) >= 8 and val[1] == 0x01:
+                      port = struct.unpack('!H', val[2:4])[0] ^ (cookie >> 16)
+                      ip_int = struct.unpack('!I', val[4:8])[0] ^ cookie
+                      ip = socket.inet_ntoa(struct.pack('!I', ip_int))
+                      return f'{ip}:{port}'
+              return None
+
+          servers = [('stun.cloudflare.com', 3478), ('stun.l.google.com', 19302)]
+          sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          sock.settimeout(3.0)
+          sock.bind(('0.0.0.0', 0))
+          mapped = []
+          for host, port in servers:
+              try:
+                  res = stun_binding(host, port, sock)
+                  if res:
+                      mapped.append((host, res))
+              except Exception as exc:
+                  print(f'STUN {host}:{port} error: {exc}')
+          sock.close()
+          print(f'OS={platform.system()} MAPPED={mapped}')
+          ports = {m[1].rsplit(':', 1)[1] for m in mapped}
+          if len(mapped) == 0:
+              print('NAT_CLASS=blocked_or_unreachable')
+          elif len(ports) == 1:
+              print('NAT_CLASS=cone_compatible')
+          else:
+              print('NAT_CLASS=symmetric_or_varying_port')
+          "@

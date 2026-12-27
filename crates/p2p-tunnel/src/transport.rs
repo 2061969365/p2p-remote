@@ -1,0 +1,296 @@
+//! Abstract tunnel transport with multi-socket UDP support and deterministic
+//! fault-injecting in-memory transport for unit/integration testing.
+
+use std::future::Future;
+use std::io::{Error, ErrorKind, Result as IoResult};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::{Arc, RwLock};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
+use tokio::io::ReadBuf;
+use tokio::net::UdpSocket;
+use tokio::sync::{mpsc, Mutex};
+
+/// Boxed `Send` future used for dyn-compatible `TunnelTransport` methods
+/// without requiring the `async-trait` proc macro crate.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Datagram transport backing a `TunnelSession`.
+pub trait TunnelTransport: Send + Sync {
+    /// Send a packet to the currently active peer address.
+    fn send<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, IoResult<()>>;
+
+    /// Receive the next packet along with its source address (if available).
+    fn recv<'a>(&'a self) -> BoxFuture<'a, IoResult<(Vec<u8>, Option<SocketAddr>)>>;
+
+    /// Send a packet to an explicit destination address (defaults to `send`).
+    fn send_to<'a>(&'a self, data: &'a [u8], _addr: SocketAddr) -> BoxFuture<'a, IoResult<()>> {
+        self.send(data)
+    }
+
+    /// Return the currently active peer address, if known.
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
+    /// Update the active peer address after authenticated address migration.
+    fn set_peer_addr(&self, _addr: SocketAddr) {}
+}
+
+fn is_transient_udp_err(err: &Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::TimedOut
+            | ErrorKind::WouldBlock
+            | ErrorKind::Interrupted
+    )
+}
+
+/// UDP transport reusing punched `(socket, peer)` pairs with multi-socket receive
+/// and authenticated peer address migration.
+pub struct UdpTransport {
+    pairs: Vec<(Arc<UdpSocket>, SocketAddr)>,
+    active: RwLock<(usize, SocketAddr)>,
+}
+
+impl UdpTransport {
+    /// Wrap one or more `(UdpSocket, peer_addr)` pairs produced by hole punching.
+    pub fn new(pairs: Vec<(Arc<UdpSocket>, SocketAddr)>) -> IoResult<Self> {
+        let Some((_, first_peer)) = pairs.first() else {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "UdpTransport requires at least one socket pair",
+            ));
+        };
+        let active = (0, *first_peer);
+        Ok(Self {
+            pairs,
+            active: RwLock::new(active),
+        })
+    }
+
+    /// Convenience constructor for a single `(socket, peer)` pair.
+    pub fn single(sock: Arc<UdpSocket>, peer: SocketAddr) -> Self {
+        Self {
+            pairs: vec![(sock, peer)],
+            active: RwLock::new((0, peer)),
+        }
+    }
+
+    /// Number of underlying UDP sockets.
+    pub fn socket_count(&self) -> usize {
+        self.pairs.len()
+    }
+
+    fn poll_recv_any(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut [u8],
+    ) -> Poll<IoResult<(usize, SocketAddr)>> {
+        for (sock, _) in &self.pairs {
+            loop {
+                let mut read_buf = ReadBuf::new(buf);
+                match sock.poll_recv_from(cx, &mut read_buf) {
+                    Poll::Ready(Ok(addr)) => {
+                        let n = read_buf.filled().len();
+                        return Poll::Ready(Ok((n, addr)));
+                    }
+                    Poll::Ready(Err(e)) if is_transient_udp_err(&e) => continue,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => break,
+                }
+            }
+        }
+        Poll::Pending
+    }
+}
+
+impl TunnelTransport for UdpTransport {
+    fn send<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, IoResult<()>> {
+        Box::pin(async move {
+            let (idx, addr) = *self.active.read().expect("active lock poisoned");
+            let sock = &self.pairs[idx].0;
+            sock.send_to(data, addr).await?;
+            Ok(())
+        })
+    }
+
+    fn recv<'a>(&'a self) -> BoxFuture<'a, IoResult<(Vec<u8>, Option<SocketAddr>)>> {
+        Box::pin(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                match std::future::poll_fn(|cx| self.poll_recv_any(cx, &mut buf)).await {
+                    Ok((n, addr)) => {
+                        buf.truncate(n);
+                        return Ok((buf, Some(addr)));
+                    }
+                    Err(e) if is_transient_udp_err(&e) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+    }
+
+    fn send_to<'a>(&'a self, data: &'a [u8], addr: SocketAddr) -> BoxFuture<'a, IoResult<()>> {
+        Box::pin(async move {
+            let (idx, _) = *self.active.read().expect("active lock poisoned");
+            let sock = &self.pairs[idx].0;
+            sock.send_to(data, addr).await?;
+            Ok(())
+        })
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        Some(self.active.read().expect("active lock poisoned").1)
+    }
+
+    fn set_peer_addr(&self, addr: SocketAddr) {
+        let mut guard = self.active.write().expect("active lock poisoned");
+        guard.1 = addr;
+    }
+}
+
+/// Deterministic fault-injection parameters for `InMemoryTransport`.
+#[derive(Debug, Clone, Default)]
+pub struct FaultConfig {
+    pub loss_rate: f64,
+    pub reorder_rate: f64,
+    pub dup_rate: f64,
+    pub delay_ms: u64,
+    pub seed: u64,
+}
+
+struct FaultInjector {
+    config: FaultConfig,
+    rng: StdRng,
+    held_packet: Option<Vec<u8>>,
+}
+
+impl FaultInjector {
+    fn new(config: FaultConfig) -> Self {
+        let rng = StdRng::seed_from_u64(config.seed);
+        Self {
+            config,
+            rng,
+            held_packet: None,
+        }
+    }
+
+    fn apply(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
+        if self.config.loss_rate > 0.0 && self.rng.gen::<f64>() < self.config.loss_rate {
+            return Vec::new();
+        }
+
+        let mut packets = Vec::with_capacity(2);
+        packets.push(data.to_vec());
+        if self.config.dup_rate > 0.0 && self.rng.gen::<f64>() < self.config.dup_rate {
+            packets.push(data.to_vec());
+        }
+
+        if self.config.reorder_rate > 0.0 {
+            if let Some(held) = self.held_packet.take() {
+                // Release current packet(s) before previously held packet.
+                packets.push(held);
+                return packets;
+            }
+            if self.rng.gen::<f64>() < self.config.reorder_rate {
+                self.held_packet = packets.pop();
+            }
+        }
+
+        packets
+    }
+}
+
+/// In-memory transport backed by `tokio::sync::mpsc` with seeded fault injection.
+pub struct InMemoryTransport {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    rx: Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    fault: std::sync::Mutex<FaultInjector>,
+    peer: RwLock<Option<SocketAddr>>,
+}
+
+impl TunnelTransport for InMemoryTransport {
+    fn send<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, IoResult<()>> {
+        let to_send = {
+            let mut injector = self.fault.lock().expect("fault lock poisoned");
+            injector.apply(data)
+        };
+        let delay_ms = self
+            .fault
+            .lock()
+            .expect("fault lock poisoned")
+            .config
+            .delay_ms;
+
+        Box::pin(async move {
+            if delay_ms > 0 {
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    for pkt in to_send {
+                        let _ = tx.send(pkt);
+                    }
+                });
+                return Ok(());
+            }
+
+            for pkt in to_send {
+                self.tx
+                    .send(pkt)
+                    .map_err(|_| Error::new(ErrorKind::BrokenPipe, "peer transport closed"))?;
+            }
+            Ok(())
+        })
+    }
+
+    fn recv<'a>(&'a self) -> BoxFuture<'a, IoResult<(Vec<u8>, Option<SocketAddr>)>> {
+        Box::pin(async move {
+            let mut rx = self.rx.lock().await;
+            match rx.recv().await {
+                Some(data) => Ok((data, self.peer_addr())),
+                None => Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "peer transport closed",
+                )),
+            }
+        })
+    }
+
+    fn peer_addr(&self) -> Option<SocketAddr> {
+        *self.peer.read().expect("peer lock poisoned")
+    }
+
+    fn set_peer_addr(&self, addr: SocketAddr) {
+        *self.peer.write().expect("peer lock poisoned") = Some(addr);
+    }
+}
+
+/// Create a connected pair of in-memory transports with directional fault configs.
+pub fn in_memory_pair(
+    fault_a_to_b: FaultConfig,
+    fault_b_to_a: FaultConfig,
+) -> (InMemoryTransport, InMemoryTransport) {
+    let (tx_ab, rx_ab) = mpsc::unbounded_channel();
+    let (tx_ba, rx_ba) = mpsc::unbounded_channel();
+
+    let a = InMemoryTransport {
+        tx: tx_ab,
+        rx: Mutex::new(rx_ba),
+        fault: std::sync::Mutex::new(FaultInjector::new(fault_a_to_b)),
+        peer: RwLock::new(None),
+    };
+    let b = InMemoryTransport {
+        tx: tx_ba,
+        rx: Mutex::new(rx_ab),
+        fault: std::sync::Mutex::new(FaultInjector::new(fault_b_to_a)),
+        peer: RwLock::new(None),
+    };
+    (a, b)
+}

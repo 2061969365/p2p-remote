@@ -1,0 +1,428 @@
+//! Shared, versioned `serde` protocol contract crate for `p2p-remote-public`.
+
+pub mod rpc;
+pub mod types;
+pub mod ws;
+
+use thiserror::Error;
+
+/// Current control-plane protocol version.
+pub const PROTOCOL_VERSION: u32 = 1;
+
+/// Dedicated encrypted TCP mux stream index for File Manager + Power Control RPC.
+pub const CONTROL_RPC_RULE_IDX: u16 = 0xFFFE;
+
+/// Dedicated zero-HoL UDP datagram channel ID for optional TUN IPv4 overlay packets.
+pub const TUN_CHANNEL_ID: u16 = 0xFFFD;
+
+/// Errors raised when validating protocol structures.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum ProtoError {
+    #[error("relay mode is forbidden: allow_relay must be false")]
+    RelayForbidden,
+}
+
+pub use rpc::{FileEntry, PowerActionKind, PowerResult, RpcData, RpcOp, RpcRequest, RpcResponse};
+pub use types::{
+    sunshine_preset_rules, DeviceCapabilities, DeviceInfo, DeviceOs, LinkPathKind, LinkStatus,
+    MappingProto, MemberConfig, NetworkConfig, NetworkMode, PortMappingRule, ReleaseArtifact,
+    TransportPreference,
+};
+pub use ws::{AgentToController, ControllerToAgent};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::DeserializeOwned;
+    use serde::Serialize;
+
+    fn roundtrip<T>(value: &T) -> T
+    where
+        T: Serialize + DeserializeOwned + PartialEq + std::fmt::Debug,
+    {
+        let json = serde_json::to_string(value).expect("serialize");
+        let decoded: T = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(&decoded, value);
+        decoded
+    }
+
+    fn sample_device() -> DeviceInfo {
+        DeviceInfo {
+            device_id: "dev-01".to_string(),
+            name: "Workstation".to_string(),
+            os: DeviceOs::Windows,
+            arch: "x86_64".to_string(),
+            version: "0.1.0".to_string(),
+            online: true,
+            nat_type: "symmetric".to_string(),
+            port_step: 4,
+            ipv4_candidates: vec!["1.2.3.4:40000".to_string()],
+            ipv6_candidates: vec!["[2001:db8::1]:40000".to_string()],
+            virtual_ip: Some("10.3.2.10".to_string()),
+            last_seen_unix: 1_700_000_000,
+            capabilities: DeviceCapabilities {
+                file_manager: true,
+                power_control: true,
+                tun_supported: true,
+            },
+        }
+    }
+
+    #[test]
+    fn constants_match_spec() {
+        assert_eq!(PROTOCOL_VERSION, 1);
+        assert_eq!(CONTROL_RPC_RULE_IDX, 0xFFFE);
+        assert_eq!(TUN_CHANNEL_ID, 0xFFFD);
+    }
+
+    #[test]
+    fn network_config_defaults_and_validation() {
+        let mut cfg = NetworkConfig::default();
+        assert_eq!(cfg.mode, NetworkMode::PortForward);
+        assert_eq!(cfg.virtual_cidr, "10.3.2.0/24");
+        assert_eq!(cfg.transport_pref, TransportPreference::Ipv6First);
+        assert_eq!(cfg.udp_fec_k, 4);
+        assert_eq!(cfg.dense_large_step_window, 256);
+        assert!(!cfg.allow_relay);
+        assert!(cfg.validate().is_ok());
+
+        cfg.allow_relay = true;
+        assert_eq!(cfg.validate(), Err(ProtoError::RelayForbidden));
+    }
+
+    #[test]
+    fn sunshine_preset_rules_returns_seven_expected_rules() {
+        let rules = sunshine_preset_rules("client-a", "host-b");
+        assert_eq!(rules.len(), 7);
+
+        let tcp_ports: Vec<&str> = rules
+            .iter()
+            .filter(|r| r.proto == MappingProto::Tcp)
+            .map(|r| r.listen_addr.as_str())
+            .collect();
+        assert_eq!(
+            tcp_ports,
+            vec![
+                "127.0.0.1:47984",
+                "127.0.0.1:47989",
+                "127.0.0.1:47990",
+                "127.0.0.1:48010",
+            ]
+        );
+
+        let udp_ports: Vec<&str> = rules
+            .iter()
+            .filter(|r| r.proto == MappingProto::Udp)
+            .map(|r| r.listen_addr.as_str())
+            .collect();
+        assert_eq!(
+            udp_ports,
+            vec!["127.0.0.1:47998", "127.0.0.1:47999", "127.0.0.1:48000",]
+        );
+
+        for rule in &rules {
+            assert_eq!(rule.preset.as_deref(), Some("sunshine"));
+            assert_eq!(rule.source_device_id, "client-a");
+            assert_eq!(rule.target_device_id, "host-b");
+            assert!(rule.enabled);
+        }
+    }
+
+    #[test]
+    fn core_types_json_roundtrip() {
+        let dev = sample_device();
+        roundtrip(&dev);
+        roundtrip(&DeviceOs::MacOS);
+        assert_eq!(
+            serde_json::to_string(&DeviceOs::MacOS).unwrap(),
+            "\"macos\""
+        );
+
+        let cfg = NetworkConfig {
+            mode: NetworkMode::Hybrid,
+            members: vec![MemberConfig {
+                device_id: "dev-01".to_string(),
+                name: "Workstation".to_string(),
+                virtual_ip: Some("10.3.2.10".to_string()),
+                shared_routes: vec!["192.168.10.0/24".to_string()],
+                role_hint: Some("host".to_string()),
+            }],
+            port_mappings: sunshine_preset_rules("dev-02", "dev-01"),
+            updated_at_unix: 1_700_000_010,
+            ..NetworkConfig::default()
+        };
+        roundtrip(&cfg);
+
+        let link = LinkStatus {
+            from_device_id: "dev-01".to_string(),
+            to_device_id: "dev-02".to_string(),
+            state: "connected".to_string(),
+            path_kind: LinkPathKind::DirectIpv6,
+            peer_endpoint: "[2001:db8::2]:40001".to_string(),
+            rtt_ms: 12.5,
+            loss_pct: 0.1,
+            tx_bytes: 1024,
+            rx_bytes: 2048,
+            retransmits: 1,
+            udp_fec_sent: 100,
+            udp_fec_recovered: 2,
+            updated_at_unix: 1_700_000_020,
+        };
+        roundtrip(&link);
+
+        let artifact = ReleaseArtifact {
+            platform: "windows".to_string(),
+            arch: "x86_64".to_string(),
+            version: "0.1.0".to_string(),
+            filename: "p2p-agent-windows-x86_64.zip".to_string(),
+            size_bytes: 4_200_000,
+            sha256: "deadbeef".to_string(),
+            download_url: "https://example.invalid/p2p-agent.zip".to_string(),
+        };
+        roundtrip(&artifact);
+    }
+
+    #[test]
+    fn ws_envelopes_json_roundtrip() {
+        let dev = sample_device();
+        let a2c = vec![
+            AgentToController::Register {
+                device: dev.clone(),
+                token: "tok-123".to_string(),
+            },
+            AgentToController::Heartbeat { device: dev },
+            AgentToController::PunchOffer {
+                to_device_id: "dev-02".to_string(),
+                session_id: "sess-1".to_string(),
+                psk_hint: "hint-1".to_string(),
+                candidates: vec!["1.2.3.4:5000".to_string()],
+                ipv6_candidates: vec!["[2001:db8::1]:5000".to_string()],
+                nat_type: "cone".to_string(),
+                port_step: 1,
+            },
+            AgentToController::PunchAnswer {
+                to_device_id: "dev-01".to_string(),
+                session_id: "sess-1".to_string(),
+                candidates: vec!["5.6.7.8:6000".to_string()],
+                ipv6_candidates: vec![],
+                nat_type: "symmetric".to_string(),
+                port_step: 2,
+            },
+            AgentToController::LinkReport {
+                links: vec![LinkStatus {
+                    from_device_id: "dev-01".to_string(),
+                    to_device_id: "dev-02".to_string(),
+                    state: "connected".to_string(),
+                    path_kind: LinkPathKind::DirectIpv4,
+                    peer_endpoint: "5.6.7.8:6000".to_string(),
+                    rtt_ms: 20.0,
+                    loss_pct: 0.0,
+                    tx_bytes: 10,
+                    rx_bytes: 20,
+                    retransmits: 0,
+                    udp_fec_sent: 4,
+                    udp_fec_recovered: 0,
+                    updated_at_unix: 1_700_000_030,
+                }],
+            },
+        ];
+        for msg in &a2c {
+            roundtrip(msg);
+        }
+
+        let reg_json = serde_json::to_value(&a2c[0]).unwrap();
+        assert_eq!(reg_json["type"], "register");
+
+        let c2a = vec![
+            ControllerToAgent::Welcome {
+                protocol_version: PROTOCOL_VERSION,
+                device_id: "dev-01".to_string(),
+                config: NetworkConfig::default(),
+            },
+            ControllerToAgent::ConfigPush {
+                config: NetworkConfig::default(),
+            },
+            ControllerToAgent::PeerCandidates {
+                from_device_id: "dev-02".to_string(),
+                session_id: "sess-1".to_string(),
+                is_answer: true,
+                psk_hint: None,
+                candidates: vec!["5.6.7.8:6000".to_string()],
+                ipv6_candidates: vec![],
+                nat_type: "symmetric".to_string(),
+                port_step: 2,
+            },
+            ControllerToAgent::TriggerTransferTask {
+                task_id: "task-1".to_string(),
+                target_device_id: "dev-02".to_string(),
+            },
+            ControllerToAgent::TriggerPowerCheck {
+                task_id: "task-2".to_string(),
+                target_device_id: "dev-02".to_string(),
+            },
+            ControllerToAgent::Error {
+                code: "relay_forbidden".to_string(),
+                message: "allow_relay must be false".to_string(),
+            },
+        ];
+        for msg in &c2a {
+            roundtrip(msg);
+        }
+
+        let err_json = serde_json::to_value(&c2a[5]).unwrap();
+        assert_eq!(err_json["type"], "error");
+    }
+
+    #[test]
+    fn rpc_envelopes_json_roundtrip() {
+        let requests = vec![
+            RpcRequest {
+                id: 1,
+                op: RpcOp::ListRoots,
+            },
+            RpcRequest {
+                id: 2,
+                op: RpcOp::ListDir {
+                    path: "C:\\".to_string(),
+                },
+            },
+            RpcRequest {
+                id: 3,
+                op: RpcOp::Stat {
+                    path: "C:\\test.bin".to_string(),
+                },
+            },
+            RpcRequest {
+                id: 4,
+                op: RpcOp::ReadChunk {
+                    path: "C:\\test.bin".to_string(),
+                    offset: 0,
+                    len: 65536,
+                },
+            },
+            RpcRequest {
+                id: 5,
+                op: RpcOp::WriteChunk {
+                    path: "C:\\test.bin".to_string(),
+                    offset: 0,
+                    data_b64: "aGVsbG8=".to_string(),
+                    truncate: true,
+                    sha256_final: Some("2cf24dba".to_string()),
+                },
+            },
+            RpcRequest {
+                id: 6,
+                op: RpcOp::Mkdir {
+                    path: "C:\\dir".to_string(),
+                },
+            },
+            RpcRequest {
+                id: 7,
+                op: RpcOp::Rename {
+                    from: "C:\\a".to_string(),
+                    to: "C:\\b".to_string(),
+                },
+            },
+            RpcRequest {
+                id: 8,
+                op: RpcOp::Delete {
+                    path: "C:\\b".to_string(),
+                    recursive: true,
+                },
+            },
+            RpcRequest {
+                id: 9,
+                op: RpcOp::PowerAction {
+                    action: PowerActionKind::Reboot,
+                    delay_secs: 30,
+                    confirm_token: "confirm-me".to_string(),
+                },
+            },
+        ];
+        for req in &requests {
+            roundtrip(req);
+        }
+
+        let op_json = serde_json::to_value(&requests[4].op).unwrap();
+        assert_eq!(op_json["op"], "write_chunk");
+
+        let entry = FileEntry {
+            name: "test.bin".to_string(),
+            path: "C:\\test.bin".to_string(),
+            is_dir: false,
+            size: 128,
+            modified_unix: 1_700_000_040,
+            readonly: false,
+        };
+        let responses = vec![
+            RpcResponse {
+                id: 1,
+                ok: true,
+                error: None,
+                data: Some(RpcData::Roots {
+                    roots: vec!["C:\\".to_string(), "D:\\".to_string()],
+                }),
+            },
+            RpcResponse {
+                id: 2,
+                ok: true,
+                error: None,
+                data: Some(RpcData::DirEntries {
+                    entries: vec![entry.clone()],
+                }),
+            },
+            RpcResponse {
+                id: 3,
+                ok: true,
+                error: None,
+                data: Some(RpcData::FileStat { entry }),
+            },
+            RpcResponse {
+                id: 4,
+                ok: true,
+                error: None,
+                data: Some(RpcData::ChunkData {
+                    offset: 0,
+                    data_b64: "aGVsbG8=".to_string(),
+                    eof: true,
+                    total_size: 5,
+                }),
+            },
+            RpcResponse {
+                id: 5,
+                ok: true,
+                error: None,
+                data: Some(RpcData::WriteAck {
+                    offset: 0,
+                    bytes_written: 5,
+                    sha256_verified: Some(true),
+                }),
+            },
+            RpcResponse {
+                id: 6,
+                ok: true,
+                error: None,
+                data: Some(RpcData::Unit),
+            },
+            RpcResponse {
+                id: 9,
+                ok: true,
+                error: None,
+                data: Some(RpcData::Power {
+                    result: PowerResult {
+                        accepted: true,
+                        dry_run: true,
+                        executed_command: "shutdown /r /t 30".to_string(),
+                        message: "dry run".to_string(),
+                    },
+                }),
+            },
+        ];
+        for resp in &responses {
+            roundtrip(resp);
+        }
+
+        let data_json = serde_json::to_value(responses[6].data.as_ref().unwrap()).unwrap();
+        assert_eq!(data_json["kind"], "power");
+    }
+}

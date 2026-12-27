@@ -1,0 +1,1582 @@
+//! Async Tokio UDP hole-punching engine ported from `p2p-repro/punch/engine.py`.
+//!
+//! Zero global mutable singletons (FFI-friendly). No TURN/relay/WebSocket relay code.
+
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::io::{self, ErrorKind};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use socket2::{Domain, Protocol, Socket, Type};
+use tokio::net::UdpSocket;
+use tokio::task::JoinHandle;
+use tracing::{debug, trace};
+
+use crate::constants::{
+    role_to_ice_role, FIREWALL_DELAY_MS, FIREWALL_TARGETS, FIREWALL_TIMEOUT_MS,
+    MODE2_FALLBACK_RETRY_MS, MODE3_FALLBACK_RETRY_MS, NAT_LINEAR_SYMMETRIC, NAT_RANDOM_SYMMETRIC,
+    REQUEST_MAGIC, RESEND_MS, RETRY_LONG_MS, RETRY_SHORT_MS, ROUND_PERIOD_MS, START_DELAY_MS,
+};
+use crate::firewall::{run_firewall_probe, FirewallResult};
+use crate::magic::{is_request, is_response, response_for};
+use crate::modes::{build_mode_plan, select_mode, ModePlan, PlanOptions, StdPortRng};
+use crate::nat::classify_candidates;
+
+const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024; // 4 MiB best-effort SO_SNDBUF / SO_RCVBUF
+const MAX_ESTABLISHED_PAIRS: usize = 16;
+const MAX_DRAIN_PER_SOCKET: usize = 256;
+const MAX_POLL_SLEEP: Duration = Duration::from_millis(2);
+
+/// A live established UDP socket paired with the remote peer address.
+pub type EstablishedPair = (Arc<UdpSocket>, SocketAddr);
+
+/// Runtime packet and lifecycle counters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PunchStats {
+    pub sent_requests: u64,
+    pub sent_responses: u64,
+    pub received_requests: u64,
+    pub received_responses: u64,
+    pub epoch: i32,
+    pub established: bool,
+    pub stopped_reason: Option<String>,
+}
+
+/// Snapshot returned when `PunchEngine::run` finishes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PunchResult {
+    pub established: bool,
+    pub peer_addr: Option<SocketAddr>,
+    pub reason: String,
+    pub stats: PunchStats,
+    pub elapsed_s: f64,
+    pub epoch: i32,
+    pub mode: Option<i32>,
+    pub local_nat: Option<i32>,
+    pub remote_nat: Option<i32>,
+    pub port_step: i32,
+    pub learned_remote_candidates: Vec<SocketAddr>,
+    pub learned_predicted_addresses: Vec<SocketAddr>,
+}
+
+/// Configuration for `PunchEngine`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PunchConfig {
+    pub role: String,
+    pub local_candidates: Vec<SocketAddr>,
+    pub remote_candidates: Vec<SocketAddr>,
+    pub advertised_candidates: Option<Vec<SocketAddr>>,
+    pub local_nat: Option<i32>,
+    pub remote_nat: Option<i32>,
+    pub port_step: i32,
+    pub mode_override: Option<i32>,
+    pub single_nat_gate: bool,
+    pub firewall_check: bool,
+    pub time_scale: f64,
+    pub startup_delay_ms: u64,
+    pub fidelity: bool,
+    pub finish_interval_ms: u64,
+    pub establish_on_request: bool,
+    pub stop_on_established: bool,
+    pub keep_established_sockets: bool,
+    pub punch_all_candidates: bool,
+    pub learn_candidates: bool,
+    pub learn_predict_count: usize,
+    pub predict_count: Option<usize>,
+    pub predict_window: usize,
+    pub dense_large_step_window: usize,
+    pub extra_sockets: Option<usize>,
+    pub target_all_remote_candidates: bool,
+    pub max_learned_candidates: usize,
+    pub max_learned_sockets: usize,
+    pub seed: Option<u64>,
+}
+
+impl Default for PunchConfig {
+    fn default() -> Self {
+        Self {
+            role: "controller".to_string(),
+            local_candidates: Vec::new(),
+            remote_candidates: Vec::new(),
+            advertised_candidates: None,
+            local_nat: None,
+            remote_nat: None,
+            port_step: 0,
+            mode_override: None,
+            single_nat_gate: false,
+            firewall_check: false,
+            time_scale: 1.0,
+            startup_delay_ms: START_DELAY_MS,
+            fidelity: false,
+            finish_interval_ms: RESEND_MS,
+            establish_on_request: true,
+            stop_on_established: true,
+            keep_established_sockets: false,
+            punch_all_candidates: false,
+            learn_candidates: false,
+            learn_predict_count: 3,
+            predict_count: None,
+            predict_window: 0,
+            dense_large_step_window: 0,
+            extra_sockets: None,
+            target_all_remote_candidates: false,
+            max_learned_candidates: 256,
+            max_learned_sockets: 32,
+            seed: None,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum FidKind {
+    Round {
+        round_index: usize,
+        epoch: i32,
+    },
+    Handler {
+        plan: Box<ModePlan>,
+        epoch: i32,
+        round_index: usize,
+    },
+    Retry {
+        mode: i32,
+        epoch: i32,
+        round_index: usize,
+        retry_ms: u64,
+    },
+    Fallback {
+        from_mode: i32,
+        to_mode: i32,
+        epoch: i32,
+        round_index: usize,
+    },
+    Epoch {
+        epoch: i32,
+        round_index: usize,
+    },
+    Firewall {
+        epoch: i32,
+    },
+    Finish {
+        epoch: i32,
+    },
+}
+
+struct FidTask {
+    due: Instant,
+    priority: u8,
+    seq: u64,
+    kind: FidKind,
+}
+
+impl PartialEq for FidTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.due == other.due && self.priority == other.priority && self.seq == other.seq
+    }
+}
+impl Eq for FidTask {}
+impl PartialOrd for FidTask {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for FidTask {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.due
+            .cmp(&other.due)
+            .then_with(|| self.priority.cmp(&other.priority))
+            .then_with(|| self.seq.cmp(&other.seq))
+    }
+}
+
+/// Async direct UDP hole-punching engine.
+pub struct PunchEngine {
+    config: PunchConfig,
+    ice_role: i32,
+    rng: StdPortRng,
+    stats: PunchStats,
+    epoch: i32,
+    local_nat: Option<i32>,
+    remote_nat: Option<i32>,
+    port_step: i32,
+    mode: Option<i32>,
+    plan: Option<ModePlan>,
+    established: bool,
+    peer_addr: Option<SocketAddr>,
+    local_ip: IpAddr,
+
+    started: bool,
+    stopped: bool,
+    pending_stop: Option<String>,
+    start_time: Option<Instant>,
+    end_time: Option<Instant>,
+
+    prebound_sockets: HashMap<u16, Arc<UdpSocket>>,
+    candidate_sockets: Vec<Arc<UdpSocket>>,
+    extras: Vec<Arc<UdpSocket>>,
+    learned_sockets: Vec<Arc<UdpSocket>>,
+    sockets: Vec<Arc<UdpSocket>>,
+    primary: Option<Arc<UdpSocket>>,
+    established_pairs: Vec<EstablishedPair>,
+    kept_sockets: Vec<Arc<UdpSocket>>,
+
+    pub learned_remote_candidates: Vec<SocketAddr>,
+    pub learned_predicted_addresses: Vec<SocketAddr>,
+
+    next_send_at: Option<Instant>,
+    fallback_at: Option<Instant>,
+    next_fw_at: Option<Instant>,
+    fw_handle: Option<JoinHandle<FirewallResult>>,
+
+    // fidelity scheduler state
+    fid_tasks: BinaryHeap<Reverse<FidTask>>,
+    fid_seq: u64,
+    fid_a18_ms: u64,
+    fid_a_backup: Vec<SocketAddr>,
+    fid_a_queue: VecDeque<SocketAddr>,
+    fid_b_backup: Vec<(SocketAddr, Arc<UdpSocket>)>,
+    fid_b_queue: VecDeque<(SocketAddr, Arc<UdpSocket>)>,
+    fid_reload_at: Option<Instant>,
+    fid_fw_pending_epoch: Option<i32>,
+}
+
+impl PunchEngine {
+    /// Creates a new `PunchEngine` from `config`. Zero global state is touched.
+    pub fn new(config: PunchConfig) -> Self {
+        let ice_role = role_to_ice_role(&config.role);
+        let rng = match config.seed {
+            Some(seed) => StdPortRng::from_seed(seed),
+            None => StdPortRng::from_entropy(),
+        };
+        let local_ip = config
+            .local_candidates
+            .first()
+            .map(|a| a.ip())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+
+        Self {
+            config,
+            ice_role,
+            rng,
+            stats: PunchStats::default(),
+            epoch: 0,
+            local_nat: None,
+            remote_nat: None,
+            port_step: 0,
+            mode: None,
+            plan: None,
+            established: false,
+            peer_addr: None,
+            local_ip,
+            started: false,
+            stopped: false,
+            pending_stop: None,
+            start_time: None,
+            end_time: None,
+            prebound_sockets: HashMap::new(),
+            candidate_sockets: Vec::new(),
+            extras: Vec::new(),
+            learned_sockets: Vec::new(),
+            sockets: Vec::new(),
+            primary: None,
+            established_pairs: Vec::new(),
+            kept_sockets: Vec::new(),
+            learned_remote_candidates: Vec::new(),
+            learned_predicted_addresses: Vec::new(),
+            next_send_at: None,
+            fallback_at: None,
+            next_fw_at: None,
+            fw_handle: None,
+            fid_tasks: BinaryHeap::new(),
+            fid_seq: 0,
+            fid_a18_ms: RETRY_SHORT_MS,
+            fid_a_backup: Vec::new(),
+            fid_a_queue: VecDeque::new(),
+            fid_b_backup: Vec::new(),
+            fid_b_queue: VecDeque::new(),
+            fid_reload_at: None,
+            fid_fw_pending_epoch: None,
+        }
+    }
+
+    /// Supplies pre-bound sockets (matched to `local_candidates` by bound port).
+    pub fn with_prebound_sockets(mut self, sockets: Vec<Arc<UdpSocket>>) -> Self {
+        for sock in sockets {
+            if let Ok(addr) = sock.local_addr() {
+                self.prebound_sockets.insert(addr.port(), sock);
+            }
+        }
+        self
+    }
+
+    /// Binds a non-blocking tokio `UdpSocket` with best-effort 4 MiB send/recv buffers.
+    pub async fn bind_direct_socket(bind_addr: SocketAddr) -> Result<Arc<UdpSocket>, io::Error> {
+        let domain = Domain::for_address(bind_addr);
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
+        // Best-effort buffer sizing; ignore OS caps.
+        let _ = socket.set_send_buffer_size(SOCKET_BUF_BYTES);
+        let _ = socket.set_recv_buffer_size(SOCKET_BUF_BYTES);
+        socket.set_nonblocking(true)?;
+        socket.bind(&bind_addr.into())?;
+        let std_sock: std::net::UdpSocket = socket.into();
+        let tokio_sock = UdpSocket::from_std(std_sock)?;
+        Ok(Arc::new(tokio_sock))
+    }
+
+    /// Predicts linear subsequent ports from `remote` (skipping port 0, deduplicated, ordered).
+    pub fn predict_punch_address(
+        &self,
+        remote: SocketAddr,
+        count: usize,
+        step: Option<i32>,
+    ) -> Vec<SocketAddr> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let eff_step = step.unwrap_or(if self.port_step != 0 {
+            self.port_step
+        } else {
+            1
+        });
+        let ip = remote.ip();
+        let base_port = remote.port() as i64;
+        let mut out = Vec::with_capacity(count);
+        let mut seen = HashSet::with_capacity(count);
+        for i in 1..=(count as i64) {
+            let p = ((base_port + i * (eff_step as i64)) & 0xFFFF) as u16;
+            if p != 0 && seen.insert(p) {
+                out.push(SocketAddr::new(ip, p));
+            }
+        }
+        out
+    }
+
+    /// Transfers ownership of established live sockets to the caller (when `keep_established_sockets` is true).
+    pub fn detach_established_sockets(&mut self) -> Vec<EstablishedPair> {
+        self.kept_sockets.clear();
+        std::mem::take(&mut self.established_pairs)
+    }
+
+    /// Runs the hole-punching engine until established (if `stop_on_established`), firewall stop, or timeout.
+    pub async fn run(&mut self, duration: Duration) -> Result<PunchResult, io::Error> {
+        if !self.config.time_scale.is_finite() || self.config.time_scale <= 0.0 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "time_scale must be positive and finite",
+            ));
+        }
+
+        if !self.started {
+            self.start().await?;
+        }
+        if self.stopped {
+            return Ok(self.snapshot());
+        }
+
+        let deadline = Instant::now() + duration;
+        let mut recv_buf = vec![0u8; 2048];
+
+        while !self.stopped {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+
+            self.run_due_timers(now).await;
+            if self.stopped {
+                break;
+            }
+            self.poll_firewall(now);
+            if self.stopped {
+                break;
+            }
+
+            // Drain all currently readable packets across every socket.
+            let sockets_snapshot = self.sockets.clone();
+            let mut got_any = false;
+            for sock in sockets_snapshot {
+                if self.stopped {
+                    break;
+                }
+                for _ in 0..MAX_DRAIN_PER_SOCKET {
+                    if self.stopped {
+                        break;
+                    }
+                    match sock.try_recv_from(&mut recv_buf) {
+                        Ok((n, peer)) => {
+                            got_any = true;
+                            self.handle_packet(&sock, &recv_buf[..n], peer).await;
+                        }
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(ref e)
+                            if e.kind() == ErrorKind::ConnectionReset
+                                || e.kind() == ErrorKind::ConnectionAborted =>
+                        {
+                            break;
+                        }
+                        Err(e) => {
+                            trace!(error = %e, "udp recv error");
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(reason) = self.pending_stop.take() {
+                if !self.stopped {
+                    self.shutdown(&reason, Instant::now());
+                    break;
+                }
+            }
+
+            let after = Instant::now();
+            if !self.stopped {
+                self.run_due_timers(after).await;
+            }
+            if !self.stopped {
+                self.poll_firewall(after);
+            }
+            if self.stopped {
+                break;
+            }
+            if after >= deadline {
+                break;
+            }
+
+            if !got_any {
+                let next_due = self.next_timer_deadline(deadline);
+                let wait = next_due
+                    .saturating_duration_since(after)
+                    .min(MAX_POLL_SLEEP);
+                if wait > Duration::ZERO {
+                    tokio::time::sleep(wait).await;
+                } else {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+
+        if !self.stopped {
+            self.shutdown("timeout", Instant::now());
+        }
+        Ok(self.snapshot())
+    }
+
+    async fn start(&mut self) -> Result<(), io::Error> {
+        self.start_time = Some(Instant::now());
+        self.started = true;
+
+        let advertised = self
+            .config
+            .advertised_candidates
+            .as_deref()
+            .unwrap_or(&self.config.local_candidates);
+        let advertised_ports: Vec<i32> = advertised.iter().map(|a| a.port() as i32).collect();
+        let remote_ports: Vec<i32> = self
+            .config
+            .remote_candidates
+            .iter()
+            .map(|a| a.port() as i32)
+            .collect();
+
+        let (auto_local_nat, local_step) =
+            classify_candidates(&advertised_ports, self.config.single_nat_gate);
+        let (auto_remote_nat, remote_step) =
+            classify_candidates(&remote_ports, self.config.single_nat_gate);
+
+        let local_nat = self.config.local_nat.unwrap_or(auto_local_nat);
+        let remote_nat = self.config.remote_nat.unwrap_or(auto_remote_nat);
+        self.local_nat = Some(local_nat);
+        self.remote_nat = Some(remote_nat);
+
+        self.port_step = if self.config.port_step != 0 {
+            self.config.port_step
+        } else if remote_nat == NAT_LINEAR_SYMMETRIC && remote_step != 0 {
+            remote_step
+        } else if local_nat == NAT_LINEAR_SYMMETRIC && local_step != 0 {
+            local_step
+        } else {
+            0
+        };
+
+        let mode = self
+            .config
+            .mode_override
+            .unwrap_or_else(|| select_mode(local_nat, remote_nat));
+        self.mode = Some(mode);
+
+        self.open_sockets().await?;
+        self.stats.epoch = self.epoch;
+
+        let now = Instant::now();
+        debug!(
+            role = %self.config.role,
+            mode,
+            local_nat,
+            remote_nat,
+            port_step = self.port_step,
+            fidelity = self.config.fidelity,
+            sockets = self.sockets.len(),
+            "punch engine started"
+        );
+
+        if self.config.fidelity {
+            self.fid_a18_ms = RETRY_SHORT_MS;
+            let delay = self.scaled_ms(self.config.startup_delay_ms);
+            self.fid_schedule(
+                now + delay,
+                1,
+                FidKind::Round {
+                    round_index: 0,
+                    epoch: self.epoch,
+                },
+            );
+            self.run_due_timers(now).await;
+            return Ok(());
+        }
+
+        let plan = self.build_plan(mode, self.epoch, false);
+        let startup_delay = self.config.startup_delay_ms;
+        self.activate_plan(plan, now, startup_delay).await;
+        if self.config.firewall_check {
+            self.next_fw_at = Some(now + self.scaled_ms(startup_delay + FIREWALL_DELAY_MS));
+        }
+        Ok(())
+    }
+
+    async fn open_sockets(&mut self) -> Result<(), io::Error> {
+        let mut candidates: Vec<SocketAddr> = Vec::new();
+        let mut seen = HashSet::new();
+        for &addr in &self.config.local_candidates {
+            if seen.insert(addr) {
+                candidates.push(addr);
+            }
+        }
+        if candidates.is_empty() {
+            let fallback_ip = self.local_ip;
+            candidates.push(SocketAddr::new(fallback_ip, 0));
+        }
+        candidates.sort_by_key(|a| a.port());
+        self.local_ip = candidates[0].ip();
+
+        let mut consumed = HashSet::new();
+        for (idx, addr) in candidates.into_iter().enumerate() {
+            let port_key = addr.port();
+            if let Some(pre) = self.prebound_sockets.remove(&port_key) {
+                if !consumed.contains(&port_key) {
+                    if let Ok(actual) = pre.local_addr() {
+                        if actual.port() == port_key {
+                            consumed.insert(port_key);
+                            self.candidate_sockets.push(pre);
+                            continue;
+                        }
+                    }
+                }
+            }
+            match Self::bind_direct_socket(addr).await {
+                Ok(sock) => {
+                    self.candidate_sockets.push(sock);
+                }
+                Err(e) => {
+                    if idx == 0 {
+                        return Err(e);
+                    }
+                    debug!(%addr, error = %e, "candidate bind failed");
+                }
+            }
+        }
+
+        if self.candidate_sockets.is_empty() {
+            return Err(io::Error::new(
+                ErrorKind::AddrNotAvailable,
+                "failed to bind any local candidate socket",
+            ));
+        }
+        self.prebound_sockets.clear();
+        self.primary = Some(Arc::clone(&self.candidate_sockets[0]));
+        self.rebuild_socket_list();
+        Ok(())
+    }
+
+    async fn ensure_extra_sockets(&mut self, count: usize, force: bool) {
+        if count == self.extras.len() && !force {
+            return;
+        }
+        self.extras.clear();
+        if !self.stopped && self.primary.is_some() {
+            let bind_ip = self.local_ip;
+            let bind_addr = match bind_ip {
+                IpAddr::V4(_) => SocketAddr::new(bind_ip, 0),
+                IpAddr::V6(_) => SocketAddr::new(bind_ip, 0),
+            };
+            for _ in 0..count {
+                match Self::bind_direct_socket(bind_addr).await {
+                    Ok(sock) => self.extras.push(sock),
+                    Err(e) => {
+                        debug!(error = %e, bound = self.extras.len(), wanted = count, "extra socket bind failed");
+                        break;
+                    }
+                }
+            }
+        }
+        self.rebuild_socket_list();
+    }
+
+    fn rebuild_socket_list(&mut self) {
+        self.sockets.clear();
+        self.sockets.extend(self.candidate_sockets.iter().cloned());
+        self.sockets.extend(self.extras.iter().cloned());
+        self.sockets.extend(self.learned_sockets.iter().cloned());
+    }
+
+    fn scaled_ms(&self, ms: u64) -> Duration {
+        let secs = (ms as f64 / 1000.0) * self.config.time_scale;
+        if secs <= 0.0 || !secs.is_finite() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs_f64(secs)
+        }
+    }
+
+    fn remote_candidates_tuples(&self) -> Vec<(String, i32)> {
+        self.config
+            .remote_candidates
+            .iter()
+            .map(|a| (a.ip().to_string(), a.port() as i32))
+            .collect()
+    }
+
+    fn parse_plan_targets(plan: &ModePlan) -> Vec<SocketAddr> {
+        let mut out = Vec::with_capacity(plan.targets.len());
+        for (ip, port) in &plan.targets {
+            if *port == 0 {
+                continue;
+            }
+            if let Ok(parsed) = ip.parse::<IpAddr>() {
+                out.push(SocketAddr::new(parsed, *port));
+            }
+        }
+        out
+    }
+
+    fn merge_target_all_remote(&self, plan: &mut ModePlan) {
+        if !self.config.target_all_remote_candidates {
+            return;
+        }
+        let mut seen: HashSet<(String, u16)> = plan.targets.iter().cloned().collect();
+        for addr in &self.config.remote_candidates {
+            if addr.port() == 0 {
+                continue;
+            }
+            let key = (addr.ip().to_string(), addr.port());
+            if seen.insert(key.clone()) {
+                plan.targets.push(key);
+            }
+        }
+    }
+
+    fn merge_dense_large_step_targets(&self, plan: &mut ModePlan) {
+        let window = self.config.dense_large_step_window;
+        if window == 0 {
+            return;
+        }
+        let remote_is_symmetric = matches!(
+            self.remote_nat,
+            Some(NAT_LINEAR_SYMMETRIC) | Some(NAT_RANDOM_SYMMETRIC)
+        );
+        if self.port_step.unsigned_abs() < 3 && !remote_is_symmetric {
+            return;
+        }
+        let Some(max_remote) = self
+            .config
+            .remote_candidates
+            .iter()
+            .filter(|a| a.port() != 0)
+            .max_by_key(|a| a.port())
+        else {
+            return;
+        };
+        let ip = max_remote.ip().to_string();
+        let base = max_remote.port();
+        let back = (window / 4).min(24);
+        let mut seen: HashSet<(String, u16)> = plan.targets.iter().cloned().collect();
+
+        let down_start = base.saturating_sub(back.min(u16::MAX as usize) as u16);
+        for port in down_start..base {
+            if port == 0 {
+                continue;
+            }
+            let key = (ip.clone(), port);
+            if seen.insert(key.clone()) {
+                plan.targets.push(key);
+            }
+        }
+
+        let up_end = base.saturating_add(window.min(u16::MAX as usize) as u16);
+        for port in base.saturating_add(1)..=up_end {
+            if port == 0 || port == base {
+                continue;
+            }
+            let key = (ip.clone(), port);
+            if seen.insert(key.clone()) {
+                plan.targets.push(key);
+            }
+        }
+    }
+
+    fn build_plan(&mut self, mode: i32, epoch: i32, for_fidelity: bool) -> ModePlan {
+        let local_ip = self.local_ip.to_string();
+        let remote = self.remote_candidates_tuples();
+        let local_nat = self.local_nat.unwrap_or(0);
+        let remote_nat = self.remote_nat.unwrap_or(0);
+        let opts = PlanOptions {
+            ice_role: Some(self.ice_role),
+            port_step: self.port_step,
+            predict_count: self.config.predict_count,
+            predict_window: self.config.predict_window,
+            extra_sockets: self.config.extra_sockets,
+        };
+        let mut plan = if for_fidelity && matches!(mode, 2 | 3 | 6) {
+            let mut tmp_rng = StdPortRng::from_seed(0);
+            let mut p = build_mode_plan(
+                mode,
+                &local_ip,
+                &remote,
+                local_nat,
+                remote_nat,
+                epoch,
+                &mut tmp_rng,
+                &opts,
+            );
+            p.fallback = None;
+            p
+        } else {
+            build_mode_plan(
+                mode,
+                &local_ip,
+                &remote,
+                local_nat,
+                remote_nat,
+                epoch,
+                &mut self.rng,
+                &opts,
+            )
+        };
+        self.merge_target_all_remote(&mut plan);
+        self.merge_dense_large_step_targets(&mut plan);
+        plan
+    }
+
+    fn ordered_senders(&self) -> Vec<Arc<UdpSocket>> {
+        let mut out = Vec::new();
+        if self.config.punch_all_candidates {
+            out.extend(self.candidate_sockets.iter().rev().cloned());
+        } else if let Some(ref primary) = self.primary {
+            out.push(Arc::clone(primary));
+        }
+        out.extend(self.extras.iter().cloned());
+        out.extend(self.learned_sockets.iter().cloned());
+        out
+    }
+
+    fn fid_extra_pool(&self) -> Vec<Arc<UdpSocket>> {
+        let mut out = Vec::new();
+        if self.config.punch_all_candidates {
+            let primary_ptr = self.primary.as_ref().map(Arc::as_ptr);
+            let many = self.candidate_sockets.len() > 1;
+            for sock in self.candidate_sockets.iter().rev() {
+                if many && Some(Arc::as_ptr(sock)) == primary_ptr {
+                    continue;
+                }
+                out.push(Arc::clone(sock));
+            }
+        }
+        out.extend(self.extras.iter().cloned());
+        out.extend(self.learned_sockets.iter().cloned());
+        out
+    }
+
+    async fn activate_plan(&mut self, plan: ModePlan, now: Instant, extra_delay_ms: u64) {
+        let socket_count = plan.socket_count;
+        let delay_ms = plan.sleep_before_ms;
+        let has_fallback = plan.fallback.is_some();
+        let fallback_after_ms = plan.fallback_after_ms.unwrap_or(0);
+        let has_targets = !plan.targets.is_empty();
+
+        self.plan = Some(plan);
+        self.fallback_at = None;
+        self.next_send_at = None;
+        self.ensure_extra_sockets(socket_count, false).await;
+
+        let total_lead = extra_delay_ms.saturating_add(delay_ms);
+        if has_fallback {
+            self.fallback_at =
+                Some(now + self.scaled_ms(total_lead.saturating_add(fallback_after_ms)));
+        }
+        if has_targets {
+            if total_lead > 0 {
+                self.next_send_at = Some(now + self.scaled_ms(total_lead));
+            } else {
+                self.do_send().await;
+                self.schedule_next_send(now);
+            }
+        }
+    }
+
+    fn schedule_next_send(&mut self, now: Instant) {
+        if self.stopped {
+            self.next_send_at = None;
+            return;
+        }
+        if let Some(ref plan) = self.plan {
+            if !plan.targets.is_empty() {
+                let interval = self.scaled_ms(plan.repost_ms).max(Duration::from_nanos(1));
+                self.next_send_at = Some(now + interval);
+                return;
+            }
+        }
+        self.next_send_at = None;
+    }
+
+    async fn do_send(&mut self) -> u64 {
+        if self.stopped {
+            return 0;
+        }
+        let targets = match self.plan.as_ref() {
+            Some(plan) if !plan.targets.is_empty() => Self::parse_plan_targets(plan),
+            _ => return 0,
+        };
+        if targets.is_empty() {
+            return 0;
+        }
+        let senders = self.ordered_senders();
+        let mut sent = 0u64;
+        for sock in &senders {
+            for &target in &targets {
+                match sock.try_send_to(&REQUEST_MAGIC, target) {
+                    Ok(_) => sent += 1,
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        if sock.send_to(&REQUEST_MAGIC, target).await.is_ok() {
+                            sent += 1;
+                        }
+                    }
+                    Err(e) => {
+                        trace!(%target, error = %e, "punch send error");
+                    }
+                }
+            }
+        }
+        self.stats.sent_requests += sent;
+        sent
+    }
+
+    async fn run_due_timers(&mut self, now: Instant) {
+        if self.stopped {
+            return;
+        }
+        if self.config.fidelity {
+            self.fid_run_tasks(now).await;
+            return;
+        }
+
+        // 1) Firewall probe
+        if self.config.firewall_check && self.fw_handle.is_none() {
+            if let Some(due) = self.next_fw_at {
+                if now >= due {
+                    self.next_fw_at = None;
+                    self.start_firewall_probe();
+                }
+            }
+        }
+
+        // 2) Fallback transition (before resend)
+        if let Some(due) = self.fallback_at {
+            if now >= due {
+                self.fallback_at = None;
+                let fallback = self
+                    .plan
+                    .as_mut()
+                    .and_then(|p| p.fallback.take())
+                    .map(|b| *b);
+                if let Some(mut fb) = fallback {
+                    self.merge_target_all_remote(&mut fb);
+                    self.merge_dense_large_step_targets(&mut fb);
+                    self.activate_plan(fb, now, 0).await;
+                    if self.stopped {
+                        return;
+                    }
+                }
+            }
+        }
+
+        // 3) Periodic resend
+        if let Some(due) = self.next_send_at {
+            if now >= due {
+                self.next_send_at = None;
+                self.do_send().await;
+                self.schedule_next_send(now);
+            }
+        }
+    }
+
+    fn next_timer_deadline(&self, hard_deadline: Instant) -> Instant {
+        let mut min_due = hard_deadline;
+        for due in [self.next_send_at, self.fallback_at, self.next_fw_at]
+            .into_iter()
+            .flatten()
+        {
+            if due < min_due {
+                min_due = due;
+            }
+        }
+        if let Some(Reverse(top)) = self.fid_tasks.peek() {
+            if top.due < min_due {
+                min_due = top.due;
+            }
+        }
+        if self.fw_handle.is_some() {
+            min_due = min_due.min(Instant::now() + Duration::from_millis(5));
+        }
+        min_due
+    }
+
+    // ------------------------------------------------------------------ fidelity scheduler
+    fn fid_schedule(&mut self, due: Instant, priority: u8, kind: FidKind) {
+        let seq = self.fid_seq;
+        self.fid_seq += 1;
+        self.fid_tasks.push(Reverse(FidTask {
+            due,
+            priority,
+            seq,
+            kind,
+        }));
+    }
+
+    async fn fid_run_tasks(&mut self, now: Instant) {
+        while !self.stopped {
+            let is_due = self
+                .fid_tasks
+                .peek()
+                .map(|Reverse(t)| t.due <= now)
+                .unwrap_or(false);
+            if !is_due {
+                break;
+            }
+            let Some(Reverse(task)) = self.fid_tasks.pop() else {
+                break;
+            };
+            let due = task.due;
+            match task.kind {
+                FidKind::Round { round_index, epoch } => {
+                    self.fid_begin_round(due, round_index, epoch);
+                }
+                FidKind::Handler {
+                    plan,
+                    epoch,
+                    round_index,
+                } => {
+                    self.fid_handler_call(*plan, epoch, due, round_index, true)
+                        .await;
+                }
+                FidKind::Retry {
+                    mode,
+                    epoch,
+                    round_index,
+                    retry_ms,
+                } => {
+                    self.fid_on_retry(due, mode, epoch, round_index, retry_ms)
+                        .await;
+                }
+                FidKind::Fallback {
+                    from_mode,
+                    to_mode,
+                    epoch,
+                    round_index,
+                } => {
+                    self.fid_on_fallback(due, from_mode, to_mode, epoch, round_index)
+                        .await;
+                }
+                FidKind::Epoch { epoch, round_index } => {
+                    self.fid_on_epoch(due, epoch, round_index);
+                }
+                FidKind::Firewall { epoch } => {
+                    self.fid_on_firewall(epoch);
+                }
+                FidKind::Finish { epoch } => {
+                    self.fid_finish_tick(due, epoch).await;
+                }
+            }
+        }
+    }
+
+    fn fid_begin_round(&mut self, round_start: Instant, round_index: usize, epoch: i32) {
+        if self.stopped || epoch != self.epoch {
+            return;
+        }
+        let mode = self.mode.unwrap_or(10);
+        let plan = self.build_plan(mode, epoch, true);
+        let handler_at = round_start + self.scaled_ms(plan.sleep_before_ms);
+        self.plan = Some(plan.clone());
+        self.fid_schedule(
+            handler_at,
+            1,
+            FidKind::Handler {
+                plan: Box::new(plan),
+                epoch,
+                round_index,
+            },
+        );
+    }
+
+    async fn fid_handler_call(
+        &mut self,
+        plan: ModePlan,
+        epoch: i32,
+        when: Instant,
+        round_index: usize,
+        is_round: bool,
+    ) {
+        if self.stopped {
+            return;
+        }
+        self.fid_a18_ms = plan.repost_ms;
+        if epoch != self.epoch {
+            return;
+        }
+        let handler_is_none = plan.handler == "None";
+        let is_mode3_noop = plan.handler == "LinearSymmericPunchToCone"
+            && plan.targets.is_empty()
+            && plan.socket_count == 0;
+        let retry_ms = plan.retry_ms;
+        let mode = plan.mode;
+        let socket_count = plan.socket_count;
+        let fb_mode = plan.fallback_mode;
+        let fb_after = plan.fallback_after_ms;
+        let repost_ms = plan.repost_ms;
+
+        self.plan = Some(plan);
+
+        if handler_is_none {
+            self.fid_a_backup.clear();
+            self.fid_b_backup.clear();
+            self.fid_a_queue.clear();
+            self.fid_b_queue.clear();
+            self.fid_reload_at = if repost_ms > 0 {
+                Some(when + self.scaled_ms(repost_ms))
+            } else {
+                None
+            };
+        } else if !is_mode3_noop {
+            self.ensure_extra_sockets(socket_count, true).await;
+            self.fid_reset_queues(when);
+        }
+
+        if retry_ms > 0 {
+            self.fid_schedule(
+                when + self.scaled_ms(retry_ms),
+                0,
+                FidKind::Retry {
+                    mode,
+                    epoch,
+                    round_index,
+                    retry_ms,
+                },
+            );
+        }
+        if let (Some(to_mode), Some(after_ms)) = (fb_mode, fb_after) {
+            self.fid_schedule(
+                when + self.scaled_ms(after_ms),
+                0,
+                FidKind::Fallback {
+                    from_mode: mode,
+                    to_mode,
+                    epoch,
+                    round_index,
+                },
+            );
+        }
+        if is_round {
+            self.fid_schedule(
+                when + self.scaled_ms(ROUND_PERIOD_MS),
+                1,
+                FidKind::Epoch { epoch, round_index },
+            );
+            if self.config.firewall_check {
+                self.fid_schedule(
+                    when + self.scaled_ms(FIREWALL_DELAY_MS),
+                    1,
+                    FidKind::Firewall { epoch },
+                );
+            }
+            self.fid_schedule(when, 1, FidKind::Finish { epoch });
+        }
+    }
+
+    fn fid_reset_queues(&mut self, when: Instant) {
+        let Some(ref plan) = self.plan else {
+            self.fid_a_backup.clear();
+            self.fid_b_backup.clear();
+            self.fid_a_queue.clear();
+            self.fid_b_queue.clear();
+            self.fid_reload_at = None;
+            return;
+        };
+        if plan.handler == "None" {
+            self.fid_a_backup.clear();
+            self.fid_b_backup.clear();
+        } else {
+            let targets = Self::parse_plan_targets(plan);
+            let extra_pool = self.fid_extra_pool();
+            self.fid_a_backup = targets.clone();
+            self.fid_b_backup = Vec::with_capacity(extra_pool.len() * targets.len());
+            for sock in extra_pool {
+                for &t in &targets {
+                    self.fid_b_backup.push((t, Arc::clone(&sock)));
+                }
+            }
+        }
+        self.fid_a_queue.clear();
+        self.fid_b_queue.clear();
+        self.fid_reload_at = if plan.repost_ms > 0 {
+            Some(when + self.scaled_ms(plan.repost_ms))
+        } else {
+            None
+        };
+    }
+
+    async fn fid_on_retry(
+        &mut self,
+        when: Instant,
+        mode: i32,
+        epoch: i32,
+        round_index: usize,
+        retry_ms: u64,
+    ) {
+        if self.stopped {
+            return;
+        }
+        self.fid_a18_ms = if matches!(mode, 7..=9) {
+            RETRY_LONG_MS
+        } else {
+            RETRY_SHORT_MS
+        };
+        if epoch != self.epoch {
+            return;
+        }
+        let mut plan = self.build_plan(mode, epoch, true);
+        plan.retry_ms = retry_ms;
+        plan.sleep_before_ms = 0;
+        self.fid_handler_call(plan, epoch, when, round_index, false)
+            .await;
+    }
+
+    async fn fid_on_fallback(
+        &mut self,
+        when: Instant,
+        from_mode: i32,
+        to_mode: i32,
+        epoch: i32,
+        round_index: usize,
+    ) {
+        if self.stopped {
+            return;
+        }
+        self.fid_a18_ms = if matches!(to_mode, 7..=9) {
+            RETRY_LONG_MS
+        } else {
+            RETRY_SHORT_MS
+        };
+        if epoch != self.epoch {
+            return;
+        }
+        let mut plan = self.build_plan(to_mode, epoch, true);
+        if from_mode == 2 && to_mode == 4 {
+            plan.retry_ms = MODE2_FALLBACK_RETRY_MS;
+        } else if from_mode == 3 && to_mode == 5 {
+            plan.retry_ms = MODE3_FALLBACK_RETRY_MS;
+        }
+        plan.sleep_before_ms = 0;
+        self.fid_handler_call(plan, epoch, when, round_index, false)
+            .await;
+    }
+
+    fn fid_on_epoch(&mut self, when: Instant, epoch: i32, round_index: usize) {
+        if self.stopped || epoch != self.epoch {
+            return;
+        }
+        self.epoch = epoch + 1;
+        self.stats.epoch = self.epoch;
+        let next_round_at = when + self.scaled_ms(self.fid_a18_ms);
+        self.fid_schedule(
+            next_round_at,
+            1,
+            FidKind::Round {
+                round_index: round_index + 1,
+                epoch: self.epoch,
+            },
+        );
+    }
+
+    fn fid_on_firewall(&mut self, epoch: i32) {
+        if self.stopped || epoch != self.epoch {
+            return;
+        }
+        if self.fw_handle.is_some() {
+            self.fid_fw_pending_epoch = Some(epoch);
+            return;
+        }
+        self.start_firewall_probe();
+    }
+
+    async fn fid_finish_tick(&mut self, when: Instant, epoch: i32) {
+        if self.stopped || epoch != self.epoch {
+            return;
+        }
+
+        if let Some(reload_at) = self.fid_reload_at {
+            if when >= reload_at {
+                if let Some(ref plan) = self.plan {
+                    let is_noop = plan.handler == "None"
+                        || (plan.handler == "LinearSymmericPunchToCone"
+                            && plan.targets.is_empty()
+                            && plan.socket_count == 0);
+                    if !is_noop {
+                        let targets = Self::parse_plan_targets(plan);
+                        let extra_pool = self.fid_extra_pool();
+                        self.fid_a_backup = targets.clone();
+                        self.fid_b_backup = Vec::with_capacity(extra_pool.len() * targets.len());
+                        for sock in extra_pool {
+                            for &t in &targets {
+                                self.fid_b_backup.push((t, Arc::clone(&sock)));
+                            }
+                        }
+                    }
+                    let repost_ms = if plan.repost_ms > 0 {
+                        plan.repost_ms
+                    } else {
+                        RETRY_SHORT_MS
+                    };
+                    self.fid_reload_at = Some(when + self.scaled_ms(repost_ms));
+                }
+            }
+        }
+
+        let mut sent = 0u64;
+        if self.fid_a_queue.is_empty() && !self.fid_a_backup.is_empty() {
+            self.fid_a_queue.extend(self.fid_a_backup.iter().copied());
+        }
+        if let Some(target) = self.fid_a_queue.pop_front() {
+            if let Some(ref primary) = self.primary {
+                if primary.try_send_to(&REQUEST_MAGIC, target).is_ok() {
+                    sent += 1;
+                }
+            }
+        }
+
+        if self.fid_b_queue.is_empty() && !self.fid_b_backup.is_empty() {
+            self.fid_b_queue.extend(self.fid_b_backup.iter().cloned());
+        }
+        if let Some((target, sock)) = self.fid_b_queue.pop_front() {
+            if sock.try_send_to(&REQUEST_MAGIC, target).is_ok() {
+                sent += 1;
+            }
+        }
+
+        self.stats.sent_requests += sent;
+        let interval = self.scaled_ms(self.config.finish_interval_ms.max(1));
+        self.fid_schedule(when + interval, 1, FidKind::Finish { epoch });
+    }
+
+    // ------------------------------------------------------------------ candidate learning
+    fn inject_learned_target(&mut self, addr: SocketAddr) {
+        let key = (addr.ip().to_string(), addr.port());
+        if let Some(ref mut plan) = self.plan {
+            if !plan.targets.contains(&key) {
+                plan.targets.push(key);
+            }
+        }
+        if self.config.fidelity {
+            if !self.fid_a_backup.contains(&addr) {
+                self.fid_a_backup.push(addr);
+            }
+            self.fid_a_queue.push_front(addr);
+            let extra_pool = self.fid_extra_pool();
+            for sock in extra_pool {
+                let ptr = Arc::as_ptr(&sock);
+                let exists = self
+                    .fid_b_backup
+                    .iter()
+                    .any(|(t, s)| *t == addr && Arc::as_ptr(s) == ptr);
+                if !exists {
+                    self.fid_b_backup.push((addr, sock));
+                }
+            }
+        }
+    }
+
+    async fn add_learned_remote_candidate(
+        &mut self,
+        peer: SocketAddr,
+        local_sock: Option<&Arc<UdpSocket>>,
+    ) {
+        if peer.port() == 0 {
+            return;
+        }
+        if !self.learned_remote_candidates.contains(&peer)
+            && self.learned_remote_candidates.len() < self.config.max_learned_candidates
+        {
+            self.learned_remote_candidates.push(peer);
+            self.inject_learned_target(peer);
+        }
+
+        let predict_count = self.config.learn_predict_count;
+        if predict_count > 0 {
+            let predicted = self.predict_punch_address(peer, predict_count, None);
+            for paddr in predicted {
+                if !self.learned_predicted_addresses.contains(&paddr)
+                    && self.learned_predicted_addresses.len() < self.config.max_learned_candidates
+                {
+                    self.learned_predicted_addresses.push(paddr);
+                    self.inject_learned_target(paddr);
+                }
+            }
+        }
+
+        if let Some(sock) = local_sock {
+            if !self.stopped && sock.try_send_to(&REQUEST_MAGIC, peer).is_ok() {
+                self.stats.sent_requests += 1;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ packet handling
+    async fn handle_packet(&mut self, sock: &Arc<UdpSocket>, data: &[u8], peer: SocketAddr) {
+        if is_request(data) {
+            self.stats.received_requests += 1;
+            self.record_established_pair(sock, peer);
+            if let Some(reply) = response_for(data) {
+                match sock.try_send_to(&reply, peer) {
+                    Ok(_) => self.stats.sent_responses += 1,
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        if sock.send_to(&reply, peer).await.is_ok() {
+                            self.stats.sent_responses += 1;
+                        }
+                    }
+                    Err(e) => {
+                        trace!(%peer, error = %e, "response send error");
+                    }
+                }
+            }
+            if self.config.learn_candidates {
+                self.add_learned_remote_candidate(peer, Some(sock)).await;
+            }
+            if self.config.establish_on_request && !self.established {
+                self.set_established(peer);
+            }
+            if self.established && self.config.stop_on_established {
+                self.request_stop("established");
+            }
+            return;
+        }
+        if is_response(data) {
+            self.stats.received_responses += 1;
+            self.record_established_pair(sock, peer);
+            if self.config.learn_candidates {
+                self.add_learned_remote_candidate(peer, Some(sock)).await;
+            }
+            if !self.established {
+                self.set_established(peer);
+            }
+            if self.config.stop_on_established {
+                self.request_stop("established");
+            }
+        }
+    }
+
+    fn record_established_pair(&mut self, sock: &Arc<UdpSocket>, peer: SocketAddr) {
+        if peer.port() == 0 || self.established_pairs.len() >= MAX_ESTABLISHED_PAIRS {
+            return;
+        }
+        let ptr = Arc::as_ptr(sock);
+        let exists = self
+            .established_pairs
+            .iter()
+            .any(|(s, p)| Arc::as_ptr(s) == ptr && *p == peer);
+        if !exists {
+            self.established_pairs.push((Arc::clone(sock), peer));
+        }
+    }
+
+    fn set_established(&mut self, peer: SocketAddr) {
+        self.established = true;
+        if self.peer_addr.is_none() {
+            self.peer_addr = Some(peer);
+        }
+        self.stats.established = true;
+    }
+
+    fn request_stop(&mut self, reason: &str) {
+        if !self.stopped {
+            self.pending_stop = Some(reason.to_string());
+        }
+    }
+
+    // ------------------------------------------------------------------ optional firewall probe
+    fn start_firewall_probe(&mut self) {
+        if self.stopped || self.fw_handle.is_some() {
+            return;
+        }
+        let timeout = self
+            .scaled_ms(FIREWALL_TIMEOUT_MS)
+            .max(Duration::from_millis(1));
+        let targets: Vec<(&'static str, u16)> = FIREWALL_TARGETS.to_vec();
+        self.fw_handle = Some(tokio::task::spawn_blocking(move || {
+            run_firewall_probe(&targets, timeout)
+        }));
+    }
+
+    fn poll_firewall(&mut self, now: Instant) {
+        if !self.config.firewall_check {
+            return;
+        }
+        let finished = self
+            .fw_handle
+            .as_ref()
+            .map(|h| h.is_finished())
+            .unwrap_or(false);
+        if !finished {
+            return;
+        }
+        let Some(handle) = self.fw_handle.take() else {
+            return;
+        };
+        let pending_epoch = self.fid_fw_pending_epoch.take();
+        // We cannot synchronously await a JoinHandle here, so use a tiny non-blocking check via futures?
+        // Actually in tokio, when is_finished() is true, block_in_place or futures::now_or_never isn't needed;
+        // we can abort? No, we need the result. Since spawn_blocking is already finished, try polling with a no-op waker.
+        let result = poll_finished_join_handle(handle);
+        match result {
+            Some(Ok(fw)) if fw.found => {
+                self.shutdown("firewall", now);
+            }
+            _ => {
+                if self.config.fidelity {
+                    if let Some(ep) = pending_epoch {
+                        if ep == self.epoch {
+                            self.start_firewall_probe();
+                        }
+                    }
+                } else {
+                    self.next_fw_at = Some(now + self.scaled_ms(FIREWALL_DELAY_MS));
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ shutdown & snapshot
+    fn shutdown(&mut self, reason: &str, now: Instant) {
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.pending_stop = None;
+        self.end_time = Some(now);
+        self.epoch += 1;
+        self.stats.epoch = self.epoch;
+        self.stats.established = self.established;
+        self.stats.stopped_reason = Some(reason.to_string());
+        self.next_send_at = None;
+        self.fallback_at = None;
+        self.next_fw_at = None;
+        self.fid_tasks.clear();
+        self.fid_a_backup.clear();
+        self.fid_a_queue.clear();
+        self.fid_b_backup.clear();
+        self.fid_b_queue.clear();
+        self.fid_reload_at = None;
+        self.fid_fw_pending_epoch = None;
+
+        if self.config.keep_established_sockets
+            && self.established
+            && !self.established_pairs.is_empty()
+        {
+            let mut seen_ptrs = HashSet::new();
+            self.kept_sockets.clear();
+            for (sock, _) in &self.established_pairs {
+                if seen_ptrs.insert(Arc::as_ptr(sock)) {
+                    self.kept_sockets.push(Arc::clone(sock));
+                }
+            }
+        } else {
+            self.kept_sockets.clear();
+            self.established_pairs.clear();
+        }
+
+        self.sockets.clear();
+        self.candidate_sockets.clear();
+        self.extras.clear();
+        self.learned_sockets.clear();
+        self.primary = None;
+        self.prebound_sockets.clear();
+
+        if let Some(handle) = self.fw_handle.take() {
+            handle.abort();
+        }
+    }
+
+    fn snapshot(&self) -> PunchResult {
+        let reason = self.stats.stopped_reason.clone().unwrap_or_else(|| {
+            if self.established {
+                "established".to_string()
+            } else if self.started {
+                "running".to_string()
+            } else {
+                "not_started".to_string()
+            }
+        });
+        let elapsed_s = match (self.start_time, self.end_time) {
+            (Some(s), Some(e)) => e.saturating_duration_since(s).as_secs_f64(),
+            (Some(s), None) => Instant::now().saturating_duration_since(s).as_secs_f64(),
+            _ => 0.0,
+        };
+        PunchResult {
+            established: self.established,
+            peer_addr: self.peer_addr,
+            reason,
+            stats: self.stats.clone(),
+            elapsed_s,
+            epoch: self.epoch,
+            mode: self.mode,
+            local_nat: self.local_nat,
+            remote_nat: self.remote_nat,
+            port_step: self.port_step,
+            learned_remote_candidates: self.learned_remote_candidates.clone(),
+            learned_predicted_addresses: self.learned_predicted_addresses.clone(),
+        }
+    }
+}
+
+fn poll_finished_join_handle<T>(
+    mut handle: JoinHandle<T>,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+    fn noop_clone(_: *const ()) -> RawWaker {
+        RawWaker::new(std::ptr::null(), &VTABLE)
+    }
+    fn noop(_: *const ()) {}
+    static VTABLE: RawWakerVTable = RawWakerVTable::new(noop_clone, noop, noop, noop);
+
+    let raw = RawWaker::new(std::ptr::null(), &VTABLE);
+    let waker = unsafe { Waker::from_raw(raw) };
+    let mut cx = Context::from_waker(&waker);
+    match Pin::new(&mut handle).poll(&mut cx) {
+        Poll::Ready(res) => Some(res),
+        Poll::Pending => None,
+    }
+}

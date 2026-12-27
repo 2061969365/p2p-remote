@@ -1,0 +1,167 @@
+name: Android Emulator E2E
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-emulator-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_ABI: x86_64
+  CONTROLLER_PORT: "18080"
+  HOST_DIRECT_PORT: "47500"
+  HOST_LOCAL_API_PORT: "18800"
+  E2E_LOG_DIR: /tmp/p2p-e2e-logs
+  E2E_REMOTE_DIR: /tmp/p2p-e2e-remote
+
+jobs:
+  emulator-e2e:
+    name: API 34 x86_64 Direct Tunnel E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable KVM permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK for cargo-ndk
+        run: |
+          sdkmanager --install "ndk;26.3.11579264"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/26.3.11579264" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Linux host binaries
+        run: cargo build --release -p p2p-controller -p p2p-agent
+
+      - name: Build Android x86_64 native library (p2p-ffi)
+        run: cargo ndk -t x86_64 -o android/app/src/main/jniLibs build --release -p p2p-ffi
+
+      - name: Run Android JVM unit tests
+        run: gradle -p android :app:testDebugUnitTest --no-daemon
+
+      - name: Start p2p-controller and Linux p2p-agent host
+        run: |
+          set -euo pipefail
+          mkdir -p "${E2E_LOG_DIR}" "${E2E_REMOTE_DIR}"
+
+          CONTROLLER_TOKEN="$(openssl rand -hex 24)"
+          P2P_TEST_PSK="$(openssl rand -base64 32 | tr -d '\n')"
+          echo "::add-mask::${CONTROLLER_TOKEN}"
+          echo "::add-mask::${P2P_TEST_PSK}"
+          echo "P2P_MASTER_TOKEN=${CONTROLLER_TOKEN}" >> "$GITHUB_ENV"
+          echo "P2P_TEST_PSK=${P2P_TEST_PSK}" >> "$GITHUB_ENV"
+
+          nohup ./target/release/p2p-controller \
+            --listen "0.0.0.0:${CONTROLLER_PORT}" \
+            --db "${E2E_LOG_DIR}/controller.db" \
+            --master-token "${CONTROLLER_TOKEN}" \
+            --public-url "http://10.0.2.2:${CONTROLLER_PORT}" \
+            >"${E2E_LOG_DIR}/controller.log" 2>&1 &
+          echo "CONTROLLER_PID=$!" >> "$GITHUB_ENV"
+
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:${CONTROLLER_PORT}/api/v1/health" > "${E2E_LOG_DIR}/health.json"; then
+              echo "Controller is healthy:"
+              cat "${E2E_LOG_DIR}/health.json"
+              echo
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "Controller failed to become healthy" >&2
+              cat "${E2E_LOG_DIR}/controller.log" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          nohup ./target/release/p2p-agent \
+            --controller "http://127.0.0.1:${CONTROLLER_PORT}" \
+            --token "${CONTROLLER_TOKEN}" \
+            --device-id "ci-linux-host" \
+            --name "ci-linux-host" \
+            --role host \
+            --local-api "127.0.0.1:${HOST_LOCAL_API_PORT}" \
+            --power-dry-run \
+            --fs-root "${E2E_REMOTE_DIR}" \
+            --direct-role host \
+            --direct-bind "0.0.0.0:${HOST_DIRECT_PORT}" \
+            --psk "${P2P_TEST_PSK}" \
+            >"${E2E_LOG_DIR}/agent-host.log" 2>&1 &
+          echo "AGENT_PID=$!" >> "$GITHUB_ENV"
+
+          sleep 2
+          if ! kill -0 "$(grep '^AGENT_PID=' "$GITHUB_ENV" | tail -n1 | cut -d= -f2)" 2>/dev/null; then
+            echo "p2p-agent host exited prematurely" >&2
+            cat "${E2E_LOG_DIR}/agent-host.log" >&2 || true
+            exit 1
+          fi
+
+      - name: Run instrumented E2E tests on Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: |
+            gradle -p android :app:connectedDebugAndroidTest --no-daemon \
+              -Pandroid.testInstrumentationRunnerArguments.peer_addr=10.0.2.2:${HOST_DIRECT_PORT} \
+              -Pandroid.testInstrumentationRunnerArguments.psk_b64="${P2P_TEST_PSK}" \
+              -Pandroid.testInstrumentationRunnerArguments.remote_dir="${E2E_REMOTE_DIR}"
+
+      - name: Stop background services
+        if: always()
+        run: |
+          if [ -n "${AGENT_PID:-}" ]; then kill "${AGENT_PID}" 2>/dev/null || true; fi
+          if [ -n "${CONTROLLER_PID:-}" ]; then kill "${CONTROLLER_PID}" 2>/dev/null || true; fi
+          sleep 1
+
+      - name: Upload Android test reports and runner logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-e2e-reports
+          if-no-files-found: warn
+          path: |
+            android/app/build/reports/androidTests/
+            /tmp/p2p-e2e-logs/controller.log
+            /tmp/p2p-e2e-logs/agent-host.log
+            /tmp/p2p-e2e-logs/health.json

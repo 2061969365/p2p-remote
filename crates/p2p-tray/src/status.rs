@@ -1,0 +1,421 @@
+use std::path::{Path, PathBuf};
+
+use p2p_proto::{LinkPathKind, LinkStatus, NetworkMode};
+use serde::{Deserialize, Serialize};
+
+/// Status snapshot returned by `GET http://127.0.0.1:18800/local-api/status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AgentStatusSnapshot {
+    pub device_id: String,
+    pub controller_connected: bool,
+    pub active_mode: NetworkMode,
+    pub tun_active: bool,
+    #[serde(default)]
+    pub links: Vec<LinkStatus>,
+}
+
+/// High-level health state displayed by the tray icon dot indicator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrayHealth {
+    /// Controller connected and at least one direct P2P link is active.
+    Green,
+    /// Agent is reachable, but controller is disconnected/reconnecting or no active direct link yet.
+    Yellow,
+    /// Local agent API is unreachable or returned an error.
+    Red,
+}
+
+/// Structured status summary printed by `--once` mode (suitable for CI smoke tests).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OnceReport {
+    pub health: TrayHealth,
+    pub tooltip: String,
+    pub agent_api: String,
+    pub console_url: String,
+    pub moonlight_found: bool,
+    pub moonlight_path: Option<String>,
+    pub snapshot: Option<AgentStatusSnapshot>,
+    pub error: Option<String>,
+}
+
+fn is_active_link(link: &LinkStatus) -> bool {
+    matches!(
+        link.state.to_ascii_lowercase().as_str(),
+        "connected" | "active" | "direct" | "up" | "ok"
+    )
+}
+
+/// Classifies the tray health indicator from the latest agent status snapshot.
+pub fn classify_health(snapshot: Option<&AgentStatusSnapshot>) -> TrayHealth {
+    let Some(s) = snapshot else {
+        return TrayHealth::Red;
+    };
+
+    if s.controller_connected && s.links.iter().any(is_active_link) {
+        TrayHealth::Green
+    } else {
+        TrayHealth::Yellow
+    }
+}
+
+/// Formats a concise tray tooltip summarizing state, IPv6/IPv4 badge, active peer count, and min/avg RTT.
+pub fn summarize_tooltip(snapshot: Option<&AgentStatusSnapshot>) -> String {
+    let Some(s) = snapshot else {
+        return "P2P Remote: Agent unreachable".to_string();
+    };
+
+    if !s.controller_connected {
+        return "P2P Remote [Reconnecting] Controller offline".to_string();
+    }
+
+    let active_links: Vec<&LinkStatus> = s.links.iter().filter(|l| is_active_link(l)).collect();
+    if active_links.is_empty() {
+        return "P2P Remote [Connecting] 0 peers".to_string();
+    }
+
+    let has_v6 = active_links
+        .iter()
+        .any(|l| l.path_kind == LinkPathKind::DirectIpv6);
+    let has_v4 = active_links
+        .iter()
+        .any(|l| l.path_kind == LinkPathKind::DirectIpv4);
+
+    let badge = match (has_v6, has_v4) {
+        (true, true) => "IPv6+IPv4",
+        (true, false) => "IPv6",
+        (false, true) => "IPv4",
+        (false, false) => "Direct",
+    };
+
+    let peer_count = active_links.len();
+    let peer_label = if peer_count == 1 { "peer" } else { "peers" };
+
+    let valid_rtts: Vec<f64> = active_links
+        .iter()
+        .map(|l| l.rtt_ms)
+        .filter(|r| r.is_finite() && *r >= 0.0)
+        .collect();
+
+    if valid_rtts.is_empty() {
+        format!("P2P Remote [OK] {badge} | {peer_count} {peer_label}")
+    } else {
+        let min_rtt = valid_rtts.iter().copied().fold(f64::INFINITY, f64::min);
+        let avg_rtt = valid_rtts.iter().sum::<f64>() / valid_rtts.len() as f64;
+        format!(
+            "P2P Remote [OK] {badge} | {peer_count} {peer_label} | RTT {min_rtt:.1}/{avg_rtt:.1}ms"
+        )
+    }
+}
+
+/// Checks standard Moonlight installation paths and returns the first executable that exists.
+pub fn find_moonlight_exe() -> Option<PathBuf> {
+    let mut candidates = vec![
+        PathBuf::from(r"C:\Program Files\Moonlight Game Streaming\Moonlight.exe"),
+        PathBuf::from(r"C:\Program Files (x86)\Moonlight Game Streaming\Moonlight.exe"),
+    ];
+
+    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+        let path = Path::new(&local_app_data)
+            .join("Programs")
+            .join("Moonlight Game Streaming")
+            .join("Moonlight.exe");
+        candidates.push(path);
+    }
+
+    find_moonlight_exe_in(&candidates)
+}
+
+fn find_moonlight_exe_in(candidates: &[PathBuf]) -> Option<PathBuf> {
+    candidates.iter().find(|p| p.is_file()).cloned()
+}
+
+#[allow(dead_code)]
+fn escape_toml_string(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '"' => out.push_str(r#"\""#),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Generates an `agent.toml` configuration file for `p2p-agent`.
+#[allow(dead_code)]
+pub fn generate_agent_toml(
+    controller_url: &str,
+    token: &str,
+    device_name: &str,
+    enable_tun: bool,
+    power_dry_run: bool,
+) -> String {
+    format!(
+        "controller_url = \"{controller_url}\"\n\
+token = \"{token}\"\n\
+device_name = \"{device_name}\"\n\
+local_api_addr = \"127.0.0.1:18800\"\n\
+tun_enabled = {enable_tun}\n\
+power_dry_run = {power_dry_run}\n",
+        controller_url = escape_toml_string(controller_url),
+        token = escape_toml_string(token),
+        device_name = escape_toml_string(device_name),
+    )
+}
+
+/// Fetches the current status snapshot from the local `p2p-agent` HTTP API.
+pub async fn fetch_status(
+    client: &reqwest::Client,
+    agent_api: &str,
+) -> Result<AgentStatusSnapshot, String> {
+    let url = format!("{}/local-api/status", agent_api.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("request to {url} failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("agent API returned HTTP {}", resp.status()));
+    }
+
+    resp.json::<AgentStatusSnapshot>()
+        .await
+        .map_err(|e| format!("failed to parse status JSON: {e}"))
+}
+
+/// Triggers an immediate reconnect on the local `p2p-agent` HTTP API.
+pub async fn trigger_reconnect(client: &reqwest::Client, agent_api: &str) -> Result<(), String> {
+    let url = format!("{}/local-api/reconnect", agent_api.trim_end_matches('/'));
+    let resp = client
+        .post(&url)
+        .send()
+        .await
+        .map_err(|e| format!("reconnect request to {url} failed: {e}"))?;
+
+    if !resp.status().is_success() {
+        return Err(format!("reconnect API returned HTTP {}", resp.status()));
+    }
+
+    Ok(())
+}
+
+/// Builds a `OnceReport` for CLI `--once` output.
+pub async fn collect_once_report(
+    client: &reqwest::Client,
+    agent_api: &str,
+    console_url: &str,
+) -> OnceReport {
+    let moonlight = find_moonlight_exe();
+    match fetch_status(client, agent_api).await {
+        Ok(snapshot) => {
+            let health = classify_health(Some(&snapshot));
+            let tooltip = summarize_tooltip(Some(&snapshot));
+            OnceReport {
+                health,
+                tooltip,
+                agent_api: agent_api.to_string(),
+                console_url: console_url.to_string(),
+                moonlight_found: moonlight.is_some(),
+                moonlight_path: moonlight.map(|p| p.display().to_string()),
+                snapshot: Some(snapshot),
+                error: None,
+            }
+        }
+        Err(err) => OnceReport {
+            health: classify_health(None),
+            tooltip: summarize_tooltip(None),
+            agent_api: agent_api.to_string(),
+            console_url: console_url.to_string(),
+            moonlight_found: moonlight.is_some(),
+            moonlight_path: moonlight.map(|p| p.display().to_string()),
+            snapshot: None,
+            error: Some(err),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_link(path_kind: LinkPathKind, state: &str, rtt_ms: f64) -> LinkStatus {
+        LinkStatus {
+            from_device_id: "dev-a".to_string(),
+            to_device_id: "dev-b".to_string(),
+            state: state.to_string(),
+            path_kind,
+            peer_endpoint: "[2001:db8::1]:51820".to_string(),
+            rtt_ms,
+            loss_pct: 0.0,
+            tx_bytes: 1024,
+            rx_bytes: 2048,
+            retransmits: 0,
+            udp_fec_sent: 4,
+            udp_fec_recovered: 0,
+            updated_at_unix: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn classify_health_states() {
+        assert_eq!(classify_health(None), TrayHealth::Red);
+
+        let disconnected = AgentStatusSnapshot {
+            device_id: "dev-a".to_string(),
+            controller_connected: false,
+            active_mode: NetworkMode::PortForward,
+            tun_active: false,
+            links: vec![sample_link(LinkPathKind::DirectIpv6, "connected", 10.0)],
+        };
+        assert_eq!(classify_health(Some(&disconnected)), TrayHealth::Yellow);
+
+        let no_active_links = AgentStatusSnapshot {
+            device_id: "dev-a".to_string(),
+            controller_connected: true,
+            active_mode: NetworkMode::PortForward,
+            tun_active: false,
+            links: vec![sample_link(LinkPathKind::DirectIpv4, "connecting", 12.0)],
+        };
+        assert_eq!(classify_health(Some(&no_active_links)), TrayHealth::Yellow);
+
+        let healthy = AgentStatusSnapshot {
+            device_id: "dev-a".to_string(),
+            controller_connected: true,
+            active_mode: NetworkMode::Hybrid,
+            tun_active: true,
+            links: vec![sample_link(LinkPathKind::DirectIpv6, "connected", 8.5)],
+        };
+        assert_eq!(classify_health(Some(&healthy)), TrayHealth::Green);
+    }
+
+    #[test]
+    fn summarize_tooltip_formats_badges_and_rtt() {
+        assert_eq!(summarize_tooltip(None), "P2P Remote: Agent unreachable");
+
+        let offline = AgentStatusSnapshot {
+            device_id: "dev-a".to_string(),
+            controller_connected: false,
+            active_mode: NetworkMode::PortForward,
+            tun_active: false,
+            links: vec![],
+        };
+        assert_eq!(
+            summarize_tooltip(Some(&offline)),
+            "P2P Remote [Reconnecting] Controller offline"
+        );
+
+        let connecting = AgentStatusSnapshot {
+            device_id: "dev-a".to_string(),
+            controller_connected: true,
+            active_mode: NetworkMode::PortForward,
+            tun_active: false,
+            links: vec![],
+        };
+        assert_eq!(
+            summarize_tooltip(Some(&connecting)),
+            "P2P Remote [Connecting] 0 peers"
+        );
+
+        let v6_only = AgentStatusSnapshot {
+            device_id: "dev-a".to_string(),
+            controller_connected: true,
+            active_mode: NetworkMode::PortForward,
+            tun_active: false,
+            links: vec![sample_link(LinkPathKind::DirectIpv6, "connected", 7.2)],
+        };
+        assert_eq!(
+            summarize_tooltip(Some(&v6_only)),
+            "P2P Remote [OK] IPv6 | 1 peer | RTT 7.2/7.2ms"
+        );
+
+        let dual = AgentStatusSnapshot {
+            device_id: "dev-a".to_string(),
+            controller_connected: true,
+            active_mode: NetworkMode::Hybrid,
+            tun_active: true,
+            links: vec![
+                sample_link(LinkPathKind::DirectIpv6, "connected", 6.0),
+                sample_link(LinkPathKind::DirectIpv4, "active", 14.0),
+            ],
+        };
+        assert_eq!(
+            summarize_tooltip(Some(&dual)),
+            "P2P Remote [OK] IPv6+IPv4 | 2 peers | RTT 6.0/10.0ms"
+        );
+    }
+
+    #[test]
+    fn generate_agent_toml_defaults_and_escaping() {
+        let toml_text = generate_agent_toml(
+            "https://controller.example.com",
+            "tok_test_value",
+            "desk\"pc\\1",
+            false,
+            true,
+        );
+        assert!(toml_text.contains(r#"controller_url = "https://controller.example.com""#));
+        assert!(toml_text.contains(r#"token = "tok_test_value""#));
+        assert!(toml_text.contains(r#"device_name = "desk\"pc\\1""#));
+        assert!(toml_text.contains("tun_enabled = false"));
+        assert!(toml_text.contains("power_dry_run = true"));
+        assert!(toml_text.contains(r#"local_api_addr = "127.0.0.1:18800""#));
+    }
+
+    #[test]
+    fn deserializes_agent_status_json() {
+        let raw = r#"{
+            "device_id": "win-desk-01",
+            "controller_connected": true,
+            "active_mode": "port_forward",
+            "tun_active": false,
+            "links": [
+                {
+                    "from_device_id": "win-desk-01",
+                    "to_device_id": "linux-nas-01",
+                    "state": "connected",
+                    "path_kind": "direct_ipv4",
+                    "peer_endpoint": "198.51.100.10:51820",
+                    "rtt_ms": 11.4,
+                    "loss_pct": 0.1,
+                    "tx_bytes": 1000,
+                    "rx_bytes": 2000,
+                    "retransmits": 1,
+                    "udp_fec_sent": 16,
+                    "udp_fec_recovered": 2,
+                    "updated_at_unix": 1700000001
+                }
+            ]
+        }"#;
+
+        let parsed: AgentStatusSnapshot =
+            serde_json::from_str(raw).expect("valid AgentStatusSnapshot JSON");
+        assert_eq!(parsed.device_id, "win-desk-01");
+        assert!(parsed.controller_connected);
+        assert_eq!(parsed.active_mode, NetworkMode::PortForward);
+        assert!(!parsed.tun_active);
+        assert_eq!(parsed.links.len(), 1);
+        assert_eq!(parsed.links[0].path_kind, LinkPathKind::DirectIpv4);
+        assert_eq!(classify_health(Some(&parsed)), TrayHealth::Green);
+    }
+
+    #[test]
+    fn find_moonlight_exe_in_returns_first_existing_file() {
+        let dir = std::env::temp_dir().join("p2p_tray_moonlight_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let missing = dir.join("Missing.exe");
+        let present = dir.join("Moonlight.exe");
+        std::fs::write(&present, b"stub").expect("write stub file");
+
+        let found = find_moonlight_exe_in(&[missing, present.clone()]);
+        assert_eq!(found, Some(present));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

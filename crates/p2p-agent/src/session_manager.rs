@@ -2,11 +2,12 @@
 //! port mapping, dedicated RPC streams (`CONTROL_RPC_RULE_IDX`), and optional TUN.
 
 use std::collections::{BTreeSet, HashMap};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use p2p_core::constants::{NAT_CONE, NAT_UNCLASSIFIED};
 use p2p_core::{PunchConfig, PunchEngine};
 use p2p_proto::{
     AgentToController, DeviceInfo, LinkPathKind, LinkStatus, MappingProto, NetworkConfig,
@@ -21,7 +22,7 @@ use rand::RngCore;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{mpsc, RwLock};
+use tokio::sync::{mpsc, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -29,11 +30,17 @@ use crate::config::{now_unix, AgentConfig};
 use crate::discovery::{self, DiscoveredCandidates};
 
 const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(60);
+const UNKNOWN_CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(10);
+const FAILED_PHASE_TTL: Duration = Duration::from_secs(15);
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(30);
 const PENDING_OFFER_TTL: Duration = Duration::from_secs(30);
 const PUNCH_ENGINE_TIMEOUT: Duration = Duration::from_secs(10);
+const IPV6_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
+const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 const IPV6_FAILURE_COOLDOWN: Duration = Duration::from_secs(180);
 const FORWARDER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
+const HOST_UDP_IDLE_REBIND: Duration = Duration::from_secs(5);
+const UDP_CLIENT_PORT_NOTIFY_CHANNEL: u16 = 0xFFFF;
 
 /// Errors produced by `SessionManager` operations.
 #[derive(Debug, Error)]
@@ -57,6 +64,8 @@ pub struct PeerSessionEntry {
     pub session_gen: u64,
     pub path_kind: LinkPathKind,
     pub peer_endpoint: String,
+    pub phase_detail: String,
+    pub attempt_count: u32,
     pub established_at_unix: u64,
     event_task: JoinHandle<()>,
 }
@@ -85,11 +94,32 @@ struct PendingOffer {
     v4: Option<Arc<UdpSocket>>,
 }
 
+struct HostUdpSocketEntry {
+    target: String,
+    socket: Arc<UdpSocket>,
+    rx_task: JoinHandle<()>,
+    last_activity: Instant,
+    last_client_port: Option<u16>,
+}
+
+#[derive(Debug, Clone)]
+struct PeerPunchPhase {
+    state: String,
+    path_kind: LinkPathKind,
+    peer_endpoint: String,
+    phase_detail: String,
+    attempt_count: u32,
+    updated_at_unix: u64,
+    updated_instant: Instant,
+}
+
 type GuestUdpClientState = Arc<RwLock<HashMap<u16, (Arc<UdpSocket>, Option<SocketAddr>)>>>;
-type HostUdpSockets = Arc<RwLock<HashMap<(u64, u16), (String, Arc<UdpSocket>, JoinHandle<()>)>>>;
+type HostUdpSockets = Arc<RwLock<HashMap<(u64, u16), HostUdpSocketEntry>>>;
+type PendingClientPorts = Arc<RwLock<HashMap<(u64, u16), u16>>>;
 type PendingOffers = Arc<RwLock<HashMap<String, PendingOffer>>>;
 type InFlightPeers = Arc<RwLock<HashMap<String, (String, Instant)>>>;
 type Ipv6Cooldowns = Arc<RwLock<HashMap<String, Instant>>>;
+type PeerPhases = Arc<RwLock<HashMap<String, PeerPunchPhase>>>;
 
 fn is_transient_udp_error(err: &std::io::Error) -> bool {
     matches!(
@@ -114,6 +144,8 @@ pub struct SessionManager {
     host_rule_map: Arc<RwLock<HashMap<u16, PortMappingRule>>>,
     /// Active host-side UDP forwarding sockets & receiver tasks keyed by `(session_gen, channel_id)`.
     host_udp_sockets: HostUdpSockets,
+    /// Pending guest client ephemeral ports reported via `UDP_CLIENT_PORT_NOTIFY_CHANNEL`.
+    pending_client_ports: PendingClientPorts,
     /// Active guest-side listener tasks keyed by `rule.id`.
     guest_forwarders: Arc<RwLock<HashMap<String, ActiveForwarder>>>,
     /// Active guest-side UDP sockets & last local client address keyed by `channel_id`.
@@ -127,6 +159,14 @@ pub struct SessionManager {
     in_flight_peers: InFlightPeers,
     /// Per-peer IPv6 failure cooldown deadlines; during cooldown bypass IPv6 and punch IPv4.
     ipv6_failed_until: Ipv6Cooldowns,
+    /// Live per-peer punch/handshake/failure phase state for `link_statuses()`.
+    peer_phases: PeerPhases,
+    /// Notifier waking `ws_client` whenever link state or punch phase changes.
+    link_report_notify: Arc<Notify>,
+    /// Notifier waking `ws_client` to send an immediate `Heartbeat` (e.g. on transport_pref change).
+    heartbeat_notify: Arc<Notify>,
+    /// Controller-hosted STUN address received from `Welcome { stun_addr }`.
+    controller_stun_addr: Arc<RwLock<Option<String>>>,
     /// Monotonic generation counter assigned to each registered `PeerSessionEntry`.
     next_session_gen: AtomicU64,
     /// Cached IPv6 / IPv4-STUN candidate discovery metadata.
@@ -155,6 +195,7 @@ impl SessionManager {
             network_config: Arc::new(RwLock::new(NetworkConfig::default())),
             host_rule_map: Arc::new(RwLock::new(HashMap::new())),
             host_udp_sockets: Arc::new(RwLock::new(HashMap::new())),
+            pending_client_ports: Arc::new(RwLock::new(HashMap::new())),
             guest_forwarders: Arc::new(RwLock::new(HashMap::new())),
             guest_udp_clients: Arc::new(RwLock::new(HashMap::new())),
             tun_active: Arc::new(RwLock::new(false)),
@@ -162,6 +203,10 @@ impl SessionManager {
             pending_offers: Arc::new(RwLock::new(HashMap::new())),
             in_flight_peers: Arc::new(RwLock::new(HashMap::new())),
             ipv6_failed_until: Arc::new(RwLock::new(HashMap::new())),
+            peer_phases: Arc::new(RwLock::new(HashMap::new())),
+            link_report_notify: Arc::new(Notify::new()),
+            heartbeat_notify: Arc::new(Notify::new()),
+            controller_stun_addr: Arc::new(RwLock::new(None)),
             next_session_gen: AtomicU64::new(1),
             discovered_cache: Arc::new(RwLock::new(None)),
             discovery_in_flight: Arc::new(AtomicBool::new(false)),
@@ -178,6 +223,34 @@ impl SessionManager {
 
     pub fn device_id(&self) -> &str {
         &self.config.device_id
+    }
+
+    /// Notifier triggered whenever peer session/phase state changes so `ws_client` pushes `LinkReport`.
+    pub fn link_report_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.link_report_notify)
+    }
+
+    /// Notifier triggered when device transport/candidate state changes so `ws_client` pushes `Heartbeat`.
+    pub fn heartbeat_notify(&self) -> Arc<Notify> {
+        Arc::clone(&self.heartbeat_notify)
+    }
+
+    /// Store the controller-hosted STUN address received in `ControllerToAgent::Welcome`.
+    pub async fn set_controller_stun_addr(&self, stun_addr: Option<String>) {
+        let normalized = stun_addr
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        *self.controller_stun_addr.write().await = normalized;
+    }
+
+    /// Clear `in_flight_peers` for a specific peer (e.g. after `peer_offline` error).
+    pub async fn clear_in_flight_peer(&self, peer_id: &str) {
+        self.in_flight_peers.write().await.remove(peer_id);
+    }
+
+    /// Clear all `in_flight_peers`.
+    pub async fn clear_all_in_flight_peers(&self) {
+        self.in_flight_peers.write().await.clear();
     }
 
     /// Attach or detach the controller WebSocket outbound channel.
@@ -210,6 +283,30 @@ impl SessionManager {
         tx.send(msg).await.is_ok()
     }
 
+    /// Force-refresh candidate discovery (using `controller_stun_addr`) and return a `DeviceInfo`.
+    pub async fn refresh_discovery_now(&self) -> DeviceInfo {
+        let disable_ipv6 = self.config.disable_ipv6_discovery
+            || self.network_config.read().await.transport_pref == TransportPreference::Ipv4Only;
+        let mut cands = refresh_discovered_candidates(
+            &self.config,
+            &self.network_config,
+            &self.discovered_cache,
+            &self.controller_stun_addr,
+            true,
+        )
+        .await;
+        if disable_ipv6 {
+            cands.ipv6_candidates.clear();
+        }
+        self.config.build_device_info_with_nat(
+            cands.ipv4_candidates,
+            cands.ipv6_candidates,
+            cands.nat_type,
+            cands.port_step,
+            None,
+        )
+    }
+
     /// Build a `DeviceInfo` populated with cached IPv6/IPv4/NAT metadata without
     /// blocking the caller (e.g. WebSocket event loop) on external STUN queries.
     ///
@@ -223,15 +320,13 @@ impl SessionManager {
                 &self.config,
                 &self.network_config,
                 &self.discovered_cache,
+                &self.controller_stun_addr,
                 force_refresh,
             )
             .await
         } else {
             let snapshot = self.discovered_cache.read().await.clone();
-            let needs_refresh = force_refresh
-                || snapshot
-                    .as_ref()
-                    .is_none_or(|c| c.is_stale(CANDIDATE_CACHE_TTL));
+            let needs_refresh = force_refresh || snapshot.as_ref().is_none_or(is_cache_stale);
             if needs_refresh
                 && self
                     .discovery_in_flight
@@ -241,10 +336,31 @@ impl SessionManager {
                 let cfg = self.config.clone();
                 let net_cfg = Arc::clone(&self.network_config);
                 let cache = Arc::clone(&self.discovered_cache);
+                let stun_addr = Arc::clone(&self.controller_stun_addr);
+                let ws_tx = Arc::clone(&self.ws_out_tx);
                 let flag = Arc::clone(&self.discovery_in_flight);
                 tokio::spawn(async move {
-                    let _ = refresh_discovered_candidates(&cfg, &net_cfg, &cache, true).await;
+                    let mut fresh =
+                        refresh_discovered_candidates(&cfg, &net_cfg, &cache, &stun_addr, true)
+                            .await;
                     flag.store(false, Ordering::Release);
+                    if !fresh.nat_type.eq_ignore_ascii_case("unknown") {
+                        let disable_v6 = cfg.disable_ipv6_discovery
+                            || net_cfg.read().await.transport_pref == TransportPreference::Ipv4Only;
+                        if disable_v6 {
+                            fresh.ipv6_candidates.clear();
+                        }
+                        if let Some(tx) = ws_tx.read().await.clone() {
+                            let dev = cfg.build_device_info_with_nat(
+                                fresh.ipv4_candidates,
+                                fresh.ipv6_candidates,
+                                fresh.nat_type,
+                                fresh.port_step,
+                                None,
+                            );
+                            let _ = tx.try_send(AgentToController::Heartbeat { device: dev });
+                        }
+                    }
                 });
             }
             snapshot.unwrap_or(DiscoveredCandidates {
@@ -272,6 +388,7 @@ impl SessionManager {
             config: self.config.clone(),
             sessions: Arc::clone(&self.sessions),
             host_udp_sockets: Arc::clone(&self.host_udp_sockets),
+            pending_client_ports: Arc::clone(&self.pending_client_ports),
             guest_forwarders: Arc::clone(&self.guest_forwarders),
             guest_udp_clients: Arc::clone(&self.guest_udp_clients),
             network_config: Arc::clone(&self.network_config),
@@ -279,18 +396,24 @@ impl SessionManager {
             pending_offers: Arc::clone(&self.pending_offers),
             in_flight_peers: Arc::clone(&self.in_flight_peers),
             ipv6_failed_until: Arc::clone(&self.ipv6_failed_until),
+            peer_phases: Arc::clone(&self.peer_phases),
+            link_report_notify: Arc::clone(&self.link_report_notify),
+            controller_stun_addr: Arc::clone(&self.controller_stun_addr),
             discovered_cache: Arc::clone(&self.discovered_cache),
+            discovery_in_flight: Arc::clone(&self.discovery_in_flight),
         }
     }
 
     async fn evict_dead_sessions(&self) {
-        evict_dead_sessions_inner(
-            &self.sessions,
-            &self.host_udp_sockets,
-            &self.guest_forwarders,
-            &self.guest_udp_clients,
-        )
-        .await;
+        let any_v6_evicted = evict_dead_sessions_inner(&self.reconcile_ctx()).await;
+        if any_v6_evicted && self.ws_out_tx.read().await.is_some() {
+            let ctx = self.reconcile_ctx();
+            tokio::spawn(async move {
+                let jitter_ms = 150 + (rand::random::<u64>() % 100);
+                tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                ctx.reconcile().await;
+            });
+        }
     }
 
     /// Reconcile desired peer topology from `network_config` and send `PunchOffer`
@@ -367,12 +490,37 @@ impl SessionManager {
             events_rx,
         );
 
+        let attempt_count = {
+            let mut phases = self.peer_phases.write().await;
+            let attempt = phases
+                .get(&peer_device_id)
+                .map(|p| p.attempt_count.max(1))
+                .unwrap_or(1);
+            let detail = format!("connected via {}", path_kind_label(path_kind));
+            phases.insert(
+                peer_device_id.clone(),
+                PeerPunchPhase {
+                    state: "connected".to_string(),
+                    path_kind,
+                    peer_endpoint: peer_endpoint.clone(),
+                    phase_detail: detail,
+                    attempt_count: attempt,
+                    updated_at_unix: now_unix(),
+                    updated_instant: Instant::now(),
+                },
+            );
+            attempt
+        };
+        let phase_detail = format!("connected via {}", path_kind_label(path_kind));
+
         let entry = Arc::new(PeerSessionEntry {
             peer_device_id: peer_device_id.clone(),
             session,
             session_gen,
             path_kind,
             peer_endpoint,
+            phase_detail,
+            attempt_count,
             established_at_unix: now_unix(),
             event_task,
         });
@@ -385,7 +533,12 @@ impl SessionManager {
         if let Some(prev) = previous {
             info!(peer = %peer_device_id, prev_gen = prev.session_gen, new_gen = session_gen, "Replaced existing peer session");
             prev.abort_tasks();
-            abort_host_udp_for_gen(&self.host_udp_sockets, prev.session_gen).await;
+            abort_host_udp_for_gen(
+                &self.host_udp_sockets,
+                &self.pending_client_ports,
+                prev.session_gen,
+            )
+            .await;
             prev.session.close().await;
         }
 
@@ -393,6 +546,7 @@ impl SessionManager {
         // re-binds cleanly to the new session generation.
         let cfg = self.network_config.read().await.clone();
         self.reconcile_guest_forwarders(&cfg).await;
+        self.link_report_notify.notify_one();
 
         entry
     }
@@ -409,11 +563,7 @@ impl SessionManager {
             Arc::new(UdpTransport::single(Arc::new(socket), peer_addr));
         let tcfg = self.tunnel_config().await;
         let (session, events_rx) = TunnelSession::connect_initiator(transport, tcfg).await?;
-        let path_kind = if peer_addr.is_ipv6() {
-            LinkPathKind::DirectIpv6
-        } else {
-            LinkPathKind::DirectIpv4
-        };
+        let path_kind = classify_established_path_kind(peer_addr, false);
         Ok(self
             .register_session(
                 peer_device_id,
@@ -445,8 +595,8 @@ impl SessionManager {
         let tcfg = self.tunnel_config().await;
         let (session, events_rx) = TunnelSession::accept_responder(transport, tcfg).await?;
         let path_kind = match peer_addr {
-            Some(addr) if addr.is_ipv6() => LinkPathKind::DirectIpv6,
-            _ => LinkPathKind::DirectIpv4,
+            Some(addr) => classify_established_path_kind(addr, false),
+            None => LinkPathKind::DirectIpv4,
         };
         let ep = peer_addr
             .map(|a| a.to_string())
@@ -475,8 +625,8 @@ impl SessionManager {
         let tcfg = self.tunnel_config().await;
         let (session, events_rx) = TunnelSession::accept_responder(transport, tcfg).await?;
         let path_kind = match peer_addr {
-            Some(addr) if addr.is_ipv6() => LinkPathKind::DirectIpv6,
-            _ => LinkPathKind::DirectIpv4,
+            Some(addr) => classify_established_path_kind(addr, false),
+            None => LinkPathKind::DirectIpv4,
         };
         let ep = peer_addr
             .map(|a| a.to_string())
@@ -516,19 +666,19 @@ impl SessionManager {
             let mut udp_sockets = self.host_udp_sockets.write().await;
             let stale: Vec<(u64, u16)> = udp_sockets
                 .iter()
-                .filter(|((_, channel_id), (stored_target, _, _))| {
-                    match new_host_map.get(channel_id) {
+                .filter(
+                    |((_, channel_id), entry)| match new_host_map.get(channel_id) {
                         Some(rule) => {
-                            rule.proto != MappingProto::Udp || &rule.target_addr != stored_target
+                            rule.proto != MappingProto::Udp || rule.target_addr != entry.target
                         }
                         None => true,
-                    }
-                })
+                    },
+                )
                 .map(|(&key, _)| key)
                 .collect();
             for key in stale {
-                if let Some((_, _, task)) = udp_sockets.remove(&key) {
-                    task.abort();
+                if let Some(entry) = udp_sockets.remove(&key) {
+                    entry.rx_task.abort();
                 }
             }
         }
@@ -536,10 +686,75 @@ impl SessionManager {
 
         let prev_pref = self.network_config.read().await.transport_pref;
         *self.network_config.write().await = config.clone();
+
         if prev_pref != config.transport_pref {
-            *self.discovered_cache.write().await = None;
+            // Preserve valid cached nat_type / ipv4_candidates; only clear or update ipv6_candidates.
+            if config.transport_pref == TransportPreference::Ipv4Only {
+                if let Some(ref mut cached) = *self.discovered_cache.write().await {
+                    cached.ipv6_candidates.clear();
+                }
+            } else if !is_loopback_controller(&self.config.controller_url)
+                && !self.config.disable_ipv6_discovery
+            {
+                if let Some(ref mut cached) = *self.discovered_cache.write().await {
+                    if let Some(v6) = discovery::discover_global_ipv6() {
+                        cached.ipv6_candidates = vec![format!("[{v6}]:0")];
+                    }
+                }
+            }
         }
+
+        if config.transport_pref == TransportPreference::Ipv4Only {
+            let v6_sessions: Vec<Arc<PeerSessionEntry>> = {
+                let mut guard = self.sessions.write().await;
+                let v6_ids: Vec<String> = guard
+                    .iter()
+                    .filter(|(_, e)| e.path_kind == LinkPathKind::DirectIpv6)
+                    .map(|(id, _)| id.clone())
+                    .collect();
+                v6_ids
+                    .into_iter()
+                    .filter_map(|id| guard.remove(&id))
+                    .collect()
+            };
+            if !v6_sessions.is_empty() {
+                let mut phases = self.peer_phases.write().await;
+                for entry in v6_sessions {
+                    info!(
+                        peer = %entry.peer_device_id,
+                        session_gen = entry.session_gen,
+                        "Closing IPv6 session due to Ipv4Only transport preference"
+                    );
+                    phases.remove(&entry.peer_device_id);
+                    entry.abort_tasks();
+                    abort_host_udp_for_gen(
+                        &self.host_udp_sockets,
+                        &self.pending_client_ports,
+                        entry.session_gen,
+                    )
+                    .await;
+                    abort_forwarders_for_gen(
+                        &self.guest_forwarders,
+                        &self.guest_udp_clients,
+                        entry.session_gen,
+                    )
+                    .await;
+                    entry.session.close().await;
+                }
+            } else {
+                self.peer_phases
+                    .write()
+                    .await
+                    .retain(|_, p| p.path_kind != LinkPathKind::DirectIpv6);
+            }
+        }
+
         self.reconcile_guest_forwarders(&config).await;
+
+        if prev_pref != config.transport_pref {
+            self.link_report_notify.notify_one();
+            self.heartbeat_notify.notify_one();
+        }
 
         if self.ws_out_tx.read().await.is_some() {
             let ctx = self.reconcile_ctx();
@@ -634,8 +849,30 @@ impl SessionManager {
                 .filter(|a| a.is_ipv6())
         };
 
-        let offered_v4_all: Vec<SocketAddr> = parse_ipv4_candidates(&candidates);
+        let offered_v4_raw: Vec<SocketAddr> = parse_ipv4_candidates(&candidates);
+        let local_wan_ips = cached_wan_ipv4s(&self.discovered_cache).await;
+        let local_lan_ip = if is_loopback_controller(&self.config.controller_url) {
+            None
+        } else {
+            discovery::discover_local_ipv4()
+        };
+        let (offered_v4_all, same_lan_24) =
+            prioritize_lan_candidates(offered_v4_raw, &local_wan_ips, local_lan_ip);
         let offered_v4: Option<SocketAddr> = offered_v4_all.first().copied();
+
+        if !is_answer {
+            self.set_peer_phase(
+                from_device_id,
+                "discovering",
+                LinkPathKind::Unknown,
+                "",
+                "preparing responder candidates",
+                true,
+            )
+            .await;
+        }
+
+        let controller_stun = self.controller_stun_addr.read().await.clone();
 
         let (socket_arc, target_addr, path_kind, is_loopback) = if is_answer {
             let pending = self.pending_offers.write().await.remove(&session_id);
@@ -672,10 +909,28 @@ impl SessionManager {
                         session_id = %session_id,
                         "PeerCandidates contained no usable endpoints"
                     );
+                    self.set_peer_phase(
+                        from_device_id,
+                        "failed",
+                        LinkPathKind::Unknown,
+                        "",
+                        "no usable peer endpoints",
+                        false,
+                    )
+                    .await;
                     return;
                 };
                 let Ok(fresh) = UdpSocket::bind(bind).await else {
                     warn!(%bind, "Failed to bind fallback initiator UDP socket");
+                    self.set_peer_phase(
+                        from_device_id,
+                        "failed",
+                        kind,
+                        addr.to_string(),
+                        "failed to bind initiator UDP socket",
+                        false,
+                    )
+                    .await;
                     return;
                 };
                 let loopback = addr.ip().is_loopback();
@@ -693,12 +948,30 @@ impl SessionManager {
                     responder_can_use_ipv6,
                     "PeerCandidates contained no usable endpoints"
                 );
+                self.set_peer_phase(
+                    from_device_id,
+                    "failed",
+                    LinkPathKind::Unknown,
+                    "",
+                    "no usable peer endpoints",
+                    false,
+                )
+                .await;
                 return;
             };
             let sock = match UdpSocket::bind(bind).await {
                 Ok(s) => Arc::new(s),
                 Err(e) => {
                     warn!(error = %e, %bind, "Failed to bind responder punch UDP socket");
+                    self.set_peer_phase(
+                        from_device_id,
+                        "failed",
+                        kind,
+                        addr.to_string(),
+                        "failed to bind responder UDP socket",
+                        false,
+                    )
+                    .await;
                     return;
                 }
             };
@@ -716,8 +989,23 @@ impl SessionManager {
                     (vec![local.to_string()], Vec::new(), "cone".to_string(), 1)
                 }
             } else if kind == LinkPathKind::DirectIpv6 {
-                let Some(resolved) = discovery::resolve_socket_public_addr(&sock, &[]).await else {
+                let Some(resolved) = discovery::resolve_socket_public_addr_with_controller_stun(
+                    &sock,
+                    &[],
+                    controller_stun.as_deref(),
+                )
+                .await
+                else {
                     warn!(peer = %from_device_id, "Failed to resolve responder IPv6 address");
+                    self.set_peer_phase(
+                        from_device_id,
+                        "failed",
+                        LinkPathKind::DirectIpv6,
+                        addr.to_string(),
+                        "failed to resolve responder IPv6 address",
+                        false,
+                    )
+                    .await;
                     return;
                 };
                 (
@@ -727,22 +1015,42 @@ impl SessionManager {
                     0,
                 )
             } else {
-                let mapped = discovery::resolve_socket_public_addr(&sock, &[]).await;
+                let mapped = if same_lan_24 {
+                    None
+                } else {
+                    discovery::resolve_socket_public_addr_with_controller_stun(
+                        &sock,
+                        &[],
+                        controller_stun.as_deref(),
+                    )
+                    .await
+                };
                 let lan_candidate = sock.local_addr().ok().and_then(|local| {
-                    discovery::discover_local_ipv4()
-                        .map(|ip| SocketAddr::new(IpAddr::V4(ip), local.port()))
+                    local_lan_ip.map(|ip| SocketAddr::new(IpAddr::V4(ip), local.port()))
                 });
                 let ans_v4 = collect_advertised_ipv4_candidates(mapped, lan_candidate);
                 if ans_v4.is_empty() {
                     warn!(peer = %from_device_id, "Failed to resolve responder IPv4 STUN or LAN address");
+                    self.set_peer_phase(
+                        from_device_id,
+                        "failed",
+                        LinkPathKind::DirectIpv4,
+                        addr.to_string(),
+                        "failed to resolve responder IPv4 address",
+                        false,
+                    )
+                    .await;
                     return;
                 }
-                let (ans_nat, ans_step) = if mapped.is_some() {
-                    let cached = refresh_discovered_candidates(
+                let (ans_nat, ans_step) = if same_lan_24 {
+                    ("cone".to_string(), 1)
+                } else if mapped.is_some() {
+                    let cached = get_warm_or_refresh_candidates(
                         &self.config,
                         &self.network_config,
                         &self.discovered_cache,
-                        false,
+                        &self.controller_stun_addr,
+                        &self.discovery_in_flight,
                     )
                     .await;
                     (cached.nat_type, cached.port_step)
@@ -774,6 +1082,36 @@ impl SessionManager {
             (sock, addr, kind, loopback)
         };
 
+        let target_is_lan = is_lan_ipv4(target_addr.ip());
+        let (punch_state, punch_kind, punch_detail) = if path_kind == LinkPathKind::DirectIpv6 {
+            (
+                "punching_ipv6",
+                LinkPathKind::DirectIpv6,
+                format!("probing IPv6 {target_addr}"),
+            )
+        } else if target_is_lan {
+            (
+                "punching_lan",
+                LinkPathKind::DirectLan,
+                format!("probing LAN {target_addr}"),
+            )
+        } else {
+            (
+                "punching_ipv4",
+                LinkPathKind::PunchIpv4,
+                format!("punching IPv4 ({} candidates)", offered_v4_all.len().max(1)),
+            )
+        };
+        self.set_peer_phase(
+            from_device_id,
+            punch_state,
+            punch_kind,
+            target_addr.to_string(),
+            &punch_detail,
+            false,
+        )
+        .await;
+
         info!(
             peer = %from_device_id,
             session_id = %session_id,
@@ -781,6 +1119,7 @@ impl SessionManager {
             ?path_kind,
             %target_addr,
             v4_candidate_count = offered_v4_all.len(),
+            same_lan_24,
             is_loopback,
             %nat_type,
             port_step,
@@ -788,38 +1127,62 @@ impl SessionManager {
             "Attempting direct P2P punch from signaling candidates"
         );
 
-        let (final_sock, final_peer) = if !is_loopback && path_kind == LinkPathKind::DirectIpv4 {
-            let local_cached = refresh_discovered_candidates(
-                &self.config,
-                &self.network_config,
-                &self.discovered_cache,
-                false,
-            )
-            .await;
-            let local_nat = discovery::parse_nat_type(&local_cached.nat_type);
-            let remote_nat = discovery::parse_nat_type(&nat_type);
-            let punch_targets = if offered_v4_all.is_empty() {
-                vec![target_addr]
+        let (final_sock, final_peer, punch_established) =
+            if !is_loopback && path_kind == LinkPathKind::DirectIpv4 {
+                let (local_nat, remote_nat) = if same_lan_24 && target_is_lan {
+                    (NAT_CONE, NAT_CONE)
+                } else {
+                    let local_cached = get_warm_or_refresh_candidates(
+                        &self.config,
+                        &self.network_config,
+                        &self.discovered_cache,
+                        &self.controller_stun_addr,
+                        &self.discovery_in_flight,
+                    )
+                    .await;
+                    (
+                        effective_nat_for_punch(&local_cached.nat_type),
+                        effective_nat_for_punch(&nat_type),
+                    )
+                };
+                let punch_targets = if offered_v4_all.is_empty() {
+                    vec![target_addr]
+                } else {
+                    offered_v4_all.clone()
+                };
+                run_ipv4_punch(
+                    socket_arc,
+                    punch_targets,
+                    is_answer,
+                    local_nat,
+                    remote_nat,
+                    port_step,
+                    dense_window,
+                )
+                .await
             } else {
-                offered_v4_all.clone()
+                (socket_arc, target_addr, false)
             };
-            run_ipv4_punch(
-                socket_arc,
-                punch_targets,
-                is_answer,
-                local_nat,
-                remote_nat,
-                port_step,
-                dense_window,
-            )
-            .await
-        } else {
-            (socket_arc, target_addr)
-        };
 
+        let established_kind = classify_established_path_kind(final_peer, punch_established);
+        self.set_peer_phase(
+            from_device_id,
+            "handshaking",
+            established_kind,
+            final_peer.to_string(),
+            format!("X25519/AEAD handshake with {final_peer}"),
+            false,
+        )
+        .await;
+
+        let handshake_timeout = if established_kind == LinkPathKind::DirectIpv6 {
+            IPV6_HANDSHAKE_TIMEOUT
+        } else {
+            IPV4_HANDSHAKE_TIMEOUT
+        };
         let tcfg = TunnelConfig {
             psk: self.psk,
-            handshake_timeout: Duration::from_secs(12),
+            handshake_timeout,
             udp_fec_k: net.udp_fec_k,
             ..TunnelConfig::default()
         };
@@ -838,13 +1201,22 @@ impl SessionManager {
                     from_device_id.to_string(),
                     session,
                     events_rx,
-                    path_kind,
+                    established_kind,
                     final_peer.to_string(),
                 )
                 .await;
             }
             Err(e) => {
-                if path_kind == LinkPathKind::DirectIpv6 {
+                self.set_peer_phase(
+                    from_device_id,
+                    "failed",
+                    established_kind,
+                    final_peer.to_string(),
+                    format!("handshake failed: {e}"),
+                    false,
+                )
+                .await;
+                if established_kind == LinkPathKind::DirectIpv6 {
                     let until = Instant::now() + IPV6_FAILURE_COOLDOWN;
                     self.ipv6_failed_until
                         .write()
@@ -856,6 +1228,18 @@ impl SessionManager {
                         error = %e,
                         "Direct IPv6 punch failed; cooling down IPv6 and falling back to IPv4"
                     );
+                    release_in_flight_if_matches(
+                        &self.in_flight_peers,
+                        from_device_id,
+                        &session_id,
+                    )
+                    .await;
+                    let ctx = self.reconcile_ctx();
+                    tokio::spawn(async move {
+                        let jitter_ms = 150 + (rand::random::<u64>() % 100);
+                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                        ctx.reconcile().await;
+                    });
                 } else {
                     warn!(peer = %from_device_id, error = %e, "Direct P2P punch failed");
                 }
@@ -863,8 +1247,30 @@ impl SessionManager {
         }
     }
 
-    /// Collect live `LinkStatus` entries for every active alive peer session,
-    /// evicting any closed sessions first.
+    async fn set_peer_phase(
+        &self,
+        peer_id: &str,
+        state: &str,
+        path_kind: LinkPathKind,
+        peer_endpoint: impl Into<String>,
+        phase_detail: impl AsRef<str>,
+        increment_attempt: bool,
+    ) {
+        update_peer_phase(
+            &self.peer_phases,
+            &self.link_report_notify,
+            peer_id,
+            state,
+            path_kind,
+            peer_endpoint.into(),
+            phase_detail.as_ref().to_string(),
+            increment_attempt,
+        )
+        .await;
+    }
+
+    /// Collect live `LinkStatus` entries for every active alive peer session as well
+    /// as in-progress or recently-failed (`<= 15s`) punch phases, evicting closed sessions first.
     pub async fn link_statuses(&self) -> Vec<LinkStatus> {
         self.evict_dead_sessions().await;
         let entries: Vec<Arc<PeerSessionEntry>> = self
@@ -877,6 +1283,7 @@ impl SessionManager {
             .collect();
         let now = now_unix();
         let mut links = Vec::with_capacity(entries.len());
+        let mut connected_peers = std::collections::HashSet::with_capacity(entries.len());
         for entry in entries {
             let stats = entry.session.stats().await;
             if !stats.established || entry.session.is_closed() {
@@ -884,6 +1291,7 @@ impl SessionManager {
             }
             let total_tx = stats.tx_packets.max(1) as f64;
             let loss_pct = (stats.retransmits as f64 / total_tx * 100.0).clamp(0.0, 100.0);
+            connected_peers.insert(entry.peer_device_id.clone());
             links.push(LinkStatus {
                 from_device_id: self.config.device_id.clone(),
                 to_device_id: entry.peer_device_id.clone(),
@@ -898,8 +1306,40 @@ impl SessionManager {
                 udp_fec_sent: stats.udp_fec_sent,
                 udp_fec_recovered: stats.udp_fec_recovered,
                 updated_at_unix: now,
+                phase_detail: entry.phase_detail.clone(),
+                attempt_count: entry.attempt_count,
             });
         }
+
+        {
+            let mut phases = self.peer_phases.write().await;
+            phases.retain(|_, p| {
+                !(p.state == "failed" && p.updated_instant.elapsed() >= FAILED_PHASE_TTL)
+            });
+            for (peer_id, phase) in phases.iter() {
+                if connected_peers.contains(peer_id) || phase.state == "connected" {
+                    continue;
+                }
+                links.push(LinkStatus {
+                    from_device_id: self.config.device_id.clone(),
+                    to_device_id: peer_id.clone(),
+                    state: phase.state.clone(),
+                    path_kind: phase.path_kind,
+                    peer_endpoint: phase.peer_endpoint.clone(),
+                    rtt_ms: 0.0,
+                    loss_pct: 0.0,
+                    tx_bytes: 0,
+                    rx_bytes: 0,
+                    retransmits: 0,
+                    udp_fec_sent: 0,
+                    udp_fec_recovered: 0,
+                    updated_at_unix: phase.updated_at_unix,
+                    phase_detail: phase.phase_detail.clone(),
+                    attempt_count: phase.attempt_count,
+                });
+            }
+        }
+
         links.sort_by(|a, b| a.to_device_id.cmp(&b.to_device_id));
         links
     }
@@ -909,11 +1349,13 @@ impl SessionManager {
         self.pending_offers.write().await.clear();
         self.in_flight_peers.write().await.clear();
         self.ipv6_failed_until.write().await.clear();
+        self.peer_phases.write().await.clear();
+        self.pending_client_ports.write().await.clear();
 
         {
             let mut host_udp = self.host_udp_sockets.write().await;
-            for (_, (_, _, task)) in host_udp.drain() {
-                task.abort();
+            for (_, entry) in host_udp.drain() {
+                entry.rx_task.abort();
             }
         }
 
@@ -943,9 +1385,14 @@ impl SessionManager {
         let sessions = Arc::clone(&self.sessions);
         let host_rule_map = Arc::clone(&self.host_rule_map);
         let host_udp_sockets = Arc::clone(&self.host_udp_sockets);
+        let pending_client_ports = Arc::clone(&self.pending_client_ports);
         let guest_forwarders = Arc::clone(&self.guest_forwarders);
         let guest_udp_clients = Arc::clone(&self.guest_udp_clients);
         let tun_active = Arc::clone(&self.tun_active);
+        let ipv6_failed_until = Arc::clone(&self.ipv6_failed_until);
+        let peer_phases = Arc::clone(&self.peer_phases);
+        let link_report_notify = Arc::clone(&self.link_report_notify);
+        let reconcile_ctx = self.reconcile_ctx();
 
         tokio::spawn(async move {
             while let Some(ev) = events_rx.recv().await {
@@ -984,18 +1431,69 @@ impl SessionManager {
                             if *tun_active.read().await {
                                 debug!(peer = %peer_device_id, len = data.len(), "Received TUN overlay packet");
                             }
+                        } else if channel_id == UDP_CLIENT_PORT_NOTIFY_CHANNEL {
+                            if data.len() >= 4 {
+                                let target_channel = u16::from_be_bytes([data[0], data[1]]);
+                                let client_port = u16::from_be_bytes([data[2], data[3]]);
+                                let sock_key = (session_gen, target_channel);
+                                pending_client_ports
+                                    .write()
+                                    .await
+                                    .insert(sock_key, client_port);
+                                let mut guard = host_udp_sockets.write().await;
+                                if let Some(entry) = guard.get(&sock_key) {
+                                    if entry.last_client_port.is_some_and(|p| p != client_port) {
+                                        if let Some(removed) = guard.remove(&sock_key) {
+                                            removed.rx_task.abort();
+                                            debug!(
+                                                channel_id = target_channel,
+                                                old_port = ?removed.last_client_port,
+                                                new_port = client_port,
+                                                "Guest opened new ephemeral UDP port; rotating host UDP socket"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         } else if let Some(rule) =
                             host_rule_map.read().await.get(&channel_id).cloned()
                         {
                             if rule.proto == MappingProto::Udp {
                                 let target = rule.target_addr.clone();
                                 let sock_key = (session_gen, channel_id);
+                                let pending_port =
+                                    pending_client_ports.write().await.remove(&sock_key);
                                 let sock_opt = {
-                                    let guard = host_udp_sockets.read().await;
-                                    guard
-                                        .get(&sock_key)
-                                        .filter(|(t, _, _)| t == &target)
-                                        .map(|(_, s, _)| Arc::clone(s))
+                                    let mut guard = host_udp_sockets.write().await;
+                                    let needs_rebind = match guard.get_mut(&sock_key) {
+                                        Some(entry) => {
+                                            let port_changed = pending_port.is_some_and(|np| {
+                                                entry.last_client_port.is_some_and(|old| old != np)
+                                            });
+                                            if entry.target != target
+                                                || entry.last_activity.elapsed()
+                                                    >= HOST_UDP_IDLE_REBIND
+                                                || port_changed
+                                            {
+                                                true
+                                            } else {
+                                                entry.last_activity = Instant::now();
+                                                if entry.last_client_port.is_none() {
+                                                    entry.last_client_port = pending_port;
+                                                }
+                                                false
+                                            }
+                                        }
+                                        None => false,
+                                    };
+                                    if needs_rebind {
+                                        if let Some(old) = guard.remove(&sock_key) {
+                                            old.rx_task.abort();
+                                        }
+                                        None
+                                    } else {
+                                        guard.get(&sock_key).map(|e| Arc::clone(&e.socket))
+                                    }
                                 };
                                 let sock = match sock_opt {
                                     Some(s) => Some(s),
@@ -1036,13 +1534,19 @@ impl SessionManager {
                                                         }
                                                     }
                                                 });
-                                                if let Some((_, _, old_task)) =
+                                                if let Some(old_entry) =
                                                     host_udp_sockets.write().await.insert(
                                                         sock_key,
-                                                        (target.clone(), Arc::clone(&s), rx_task),
+                                                        HostUdpSocketEntry {
+                                                            target: target.clone(),
+                                                            socket: Arc::clone(&s),
+                                                            rx_task,
+                                                            last_activity: Instant::now(),
+                                                            last_client_port: pending_port,
+                                                        },
                                                     )
                                                 {
-                                                    old_task.abort();
+                                                    old_entry.rx_task.abort();
                                                 }
                                                 Some(s)
                                             }
@@ -1087,9 +1591,25 @@ impl SessionManager {
                     None
                 }
             };
-            if removed.is_some() {
-                abort_host_udp_for_gen(&host_udp_sockets, session_gen).await;
+            if let Some(entry) = removed {
+                abort_host_udp_for_gen(&host_udp_sockets, &pending_client_ports, session_gen).await;
                 abort_forwarders_for_gen(&guest_forwarders, &guest_udp_clients, session_gen).await;
+                peer_phases.write().await.remove(&peer_device_id);
+                if entry.path_kind == LinkPathKind::DirectIpv6 {
+                    ipv6_failed_until.write().await.insert(
+                        peer_device_id.clone(),
+                        Instant::now() + IPV6_FAILURE_COOLDOWN,
+                    );
+                    link_report_notify.notify_one();
+                    let ctx = reconcile_ctx.clone();
+                    tokio::spawn(async move {
+                        let jitter_ms = 150 + (rand::random::<u64>() % 100);
+                        tokio::time::sleep(Duration::from_millis(jitter_ms)).await;
+                        ctx.reconcile().await;
+                    });
+                } else {
+                    link_report_notify.notify_one();
+                }
             }
         })
     }
@@ -1207,6 +1727,7 @@ struct ReconcileCtx {
     config: AgentConfig,
     sessions: Arc<RwLock<HashMap<String, Arc<PeerSessionEntry>>>>,
     host_udp_sockets: HostUdpSockets,
+    pending_client_ports: PendingClientPorts,
     guest_forwarders: Arc<RwLock<HashMap<String, ActiveForwarder>>>,
     guest_udp_clients: GuestUdpClientState,
     network_config: Arc<RwLock<NetworkConfig>>,
@@ -1214,18 +1735,16 @@ struct ReconcileCtx {
     pending_offers: PendingOffers,
     in_flight_peers: InFlightPeers,
     ipv6_failed_until: Ipv6Cooldowns,
+    peer_phases: PeerPhases,
+    link_report_notify: Arc<Notify>,
+    controller_stun_addr: Arc<RwLock<Option<String>>>,
     discovered_cache: Arc<RwLock<Option<DiscoveredCandidates>>>,
+    discovery_in_flight: Arc<AtomicBool>,
 }
 
 impl ReconcileCtx {
     async fn reconcile(self) {
-        evict_dead_sessions_inner(
-            &self.sessions,
-            &self.host_udp_sockets,
-            &self.guest_forwarders,
-            &self.guest_udp_clients,
-        )
-        .await;
+        let _ = evict_dead_sessions_inner(&self).await;
 
         let Some(tx) = self.ws_out_tx.read().await.clone() else {
             return;
@@ -1314,9 +1833,32 @@ impl ReconcileCtx {
                 global_v6
             };
 
+            update_peer_phase(
+                &self.peer_phases,
+                &self.link_report_notify,
+                &peer_id,
+                "discovering",
+                LinkPathKind::Unknown,
+                String::new(),
+                "resolving local STUN & IPv6 candidates".to_string(),
+                true,
+            )
+            .await;
+
             let offer_res = self.prepare_offer(&peer_id, loopback, peer_v6).await;
             let Some((pending_offer, candidates, ipv6_candidates, nat_type, port_step)) = offer_res
             else {
+                update_peer_phase(
+                    &self.peer_phases,
+                    &self.link_report_notify,
+                    &peer_id,
+                    "failed",
+                    LinkPathKind::Unknown,
+                    String::new(),
+                    "failed to prepare local offer candidates".to_string(),
+                    false,
+                )
+                .await;
                 release_in_flight_if_matches(&self.in_flight_peers, &peer_id, &session_id).await;
                 continue;
             };
@@ -1406,10 +1948,16 @@ impl ReconcileCtx {
         };
         let mut port_step = if v6_sock.is_some() { 0 } else { 1 };
 
+        let controller_stun = self.controller_stun_addr.read().await.clone();
         match UdpSocket::bind("0.0.0.0:0").await {
             Ok(s) => {
                 let s = Arc::new(s);
-                let mapped = discovery::resolve_socket_public_addr(&s, &[]).await;
+                let mapped = discovery::resolve_socket_public_addr_with_controller_stun(
+                    &s,
+                    &[],
+                    controller_stun.as_deref(),
+                )
+                .await;
                 let lan_candidate = s.local_addr().ok().and_then(|local| {
                     discovery::discover_local_ipv4()
                         .map(|ip| SocketAddr::new(IpAddr::V4(ip), local.port()))
@@ -1417,11 +1965,12 @@ impl ReconcileCtx {
                 let advertised = collect_advertised_ipv4_candidates(mapped, lan_candidate);
                 if !advertised.is_empty() {
                     if mapped.is_some() {
-                        let cached = refresh_discovered_candidates(
+                        let cached = get_warm_or_refresh_candidates(
                             &self.config,
                             &self.network_config,
                             &self.discovered_cache,
-                            false,
+                            &self.controller_stun_addr,
+                            &self.discovery_in_flight,
                         )
                         .await;
                         nat_type = cached.nat_type;
@@ -1458,6 +2007,150 @@ impl ReconcileCtx {
     }
 }
 
+fn is_cache_stale(c: &DiscoveredCandidates) -> bool {
+    let ttl = if c.nat_type.eq_ignore_ascii_case("unknown") {
+        UNKNOWN_CANDIDATE_CACHE_TTL
+    } else {
+        CANDIDATE_CACHE_TTL
+    };
+    c.is_stale(ttl)
+}
+
+fn is_lan_ipv4(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.is_private() || v4.is_link_local())
+}
+
+fn path_kind_label(kind: LinkPathKind) -> &'static str {
+    match kind {
+        LinkPathKind::DirectLan => "direct_lan",
+        LinkPathKind::DirectIpv6 => "direct_ipv6",
+        LinkPathKind::DirectIpv4 => "direct_ipv4",
+        LinkPathKind::PunchIpv4 => "punch_ipv4",
+        LinkPathKind::Unknown => "unknown",
+    }
+}
+
+fn classify_established_path_kind(peer: SocketAddr, used_punch_engine: bool) -> LinkPathKind {
+    if peer.ip().is_ipv6() {
+        LinkPathKind::DirectIpv6
+    } else if is_lan_ipv4(peer.ip()) {
+        LinkPathKind::DirectLan
+    } else if used_punch_engine {
+        LinkPathKind::PunchIpv4
+    } else {
+        LinkPathKind::DirectIpv4
+    }
+}
+
+fn effective_nat_for_punch(label: &str) -> i32 {
+    let nat = discovery::parse_nat_type(label);
+    if nat == NAT_UNCLASSIFIED {
+        NAT_CONE
+    } else {
+        nat
+    }
+}
+
+async fn cached_wan_ipv4s(cache: &Arc<RwLock<Option<DiscoveredCandidates>>>) -> Vec<IpAddr> {
+    let guard = cache.read().await;
+    let Some(c) = guard.as_ref() else {
+        return Vec::new();
+    };
+    c.ipv4_candidates
+        .iter()
+        .filter_map(|s| s.parse::<SocketAddr>().ok().map(|a| a.ip()))
+        .filter(|ip| ip.is_ipv4() && !is_lan_ipv4(*ip) && !ip.is_loopback())
+        .collect()
+}
+
+/// Prioritize private LAN IPv4 candidates when peers share the same public WAN IPv4
+/// or `/24` LAN subnet so Same-LAN connects immediately without waiting on WAN hairpinning.
+fn prioritize_lan_candidates(
+    candidates: Vec<SocketAddr>,
+    local_wan_ips: &[IpAddr],
+    local_lan_ip: Option<Ipv4Addr>,
+) -> (Vec<SocketAddr>, bool) {
+    if candidates.is_empty() {
+        return (candidates, false);
+    }
+    let shares_wan = candidates
+        .iter()
+        .any(|a| !is_lan_ipv4(a.ip()) && local_wan_ips.contains(&a.ip()));
+    let same_24 = local_lan_ip.is_some_and(|local| {
+        let lo = local.octets();
+        candidates.iter().any(|a| match a.ip() {
+            IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => {
+                let ro = v4.octets();
+                ro[0] == lo[0] && ro[1] == lo[1] && ro[2] == lo[2]
+            }
+            _ => false,
+        })
+    });
+
+    if !(shares_wan || same_24) {
+        return (candidates, false);
+    }
+
+    let mut same_subnet = Vec::new();
+    let mut other_private = Vec::new();
+    let mut public_v4 = Vec::new();
+    for addr in candidates {
+        match addr.ip() {
+            IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => {
+                if let Some(local) = local_lan_ip {
+                    let lo = local.octets();
+                    let ro = v4.octets();
+                    if ro[0] == lo[0] && ro[1] == lo[1] && ro[2] == lo[2] {
+                        same_subnet.push(addr);
+                        continue;
+                    }
+                }
+                other_private.push(addr);
+            }
+            _ => public_v4.push(addr),
+        }
+    }
+    let mut out = Vec::with_capacity(same_subnet.len() + other_private.len() + public_v4.len());
+    out.extend(same_subnet);
+    out.extend(other_private);
+    out.extend(public_v4);
+    (out, same_24)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn update_peer_phase(
+    peer_phases: &PeerPhases,
+    link_report_notify: &Arc<Notify>,
+    peer_id: &str,
+    state: &str,
+    path_kind: LinkPathKind,
+    peer_endpoint: String,
+    phase_detail: String,
+    increment_attempt: bool,
+) {
+    let mut guard = peer_phases.write().await;
+    let prev_attempt = guard.get(peer_id).map(|p| p.attempt_count).unwrap_or(0);
+    let attempt_count = if increment_attempt {
+        prev_attempt.saturating_add(1)
+    } else {
+        prev_attempt.max(1)
+    };
+    guard.insert(
+        peer_id.to_string(),
+        PeerPunchPhase {
+            state: state.to_string(),
+            path_kind,
+            peer_endpoint,
+            phase_detail,
+            attempt_count,
+            updated_at_unix: now_unix(),
+            updated_instant: Instant::now(),
+        },
+    );
+    drop(guard);
+    link_report_notify.notify_one();
+}
+
 fn parse_ipv4_candidates(candidates: &[String]) -> Vec<SocketAddr> {
     let mut out = Vec::new();
     for s in candidates {
@@ -1491,17 +2184,39 @@ fn collect_advertised_ipv4_candidates(
     out
 }
 
+async fn get_warm_or_refresh_candidates(
+    config: &AgentConfig,
+    network_config: &Arc<RwLock<NetworkConfig>>,
+    cache: &Arc<RwLock<Option<DiscoveredCandidates>>>,
+    controller_stun_addr: &Arc<RwLock<Option<String>>>,
+    discovery_in_flight: &Arc<AtomicBool>,
+) -> DiscoveredCandidates {
+    let disable_ipv6 = config.disable_ipv6_discovery
+        || network_config.read().await.transport_pref == TransportPreference::Ipv4Only;
+    if let Some(existing) = cache.read().await.as_ref() {
+        if !is_cache_stale(existing) || discovery_in_flight.load(Ordering::Acquire) {
+            let mut out = existing.clone();
+            if disable_ipv6 {
+                out.ipv6_candidates.clear();
+            }
+            return out;
+        }
+    }
+    refresh_discovered_candidates(config, network_config, cache, controller_stun_addr, false).await
+}
+
 async fn refresh_discovered_candidates(
     config: &AgentConfig,
     network_config: &Arc<RwLock<NetworkConfig>>,
     cache: &Arc<RwLock<Option<DiscoveredCandidates>>>,
+    controller_stun_addr: &Arc<RwLock<Option<String>>>,
     force_refresh: bool,
 ) -> DiscoveredCandidates {
     let disable_ipv6 = config.disable_ipv6_discovery
         || network_config.read().await.transport_pref == TransportPreference::Ipv4Only;
     if !force_refresh {
         if let Some(existing) = cache.read().await.as_ref() {
-            if !existing.is_stale(CANDIDATE_CACHE_TTL) {
+            if !is_cache_stale(existing) {
                 let mut out = existing.clone();
                 if disable_ipv6 {
                     out.ipv6_candidates.clear();
@@ -1510,9 +2225,14 @@ async fn refresh_discovered_candidates(
             }
         }
     }
-    let fresh =
-        discovery::discover_candidates_with_options(&config.controller_url, &[], disable_ipv6)
-            .await;
+    let stun_addr = controller_stun_addr.read().await.clone();
+    let fresh = discovery::discover_candidates_with_controller_stun(
+        &config.controller_url,
+        &[],
+        disable_ipv6,
+        stun_addr.as_deref(),
+    )
+    .await;
     *cache.write().await = Some(fresh.clone());
     fresh
 }
@@ -1585,6 +2305,8 @@ fn build_ipv4_punch_config(
         keep_established_sockets: true,
         stop_on_established: true,
         establish_on_request: true,
+        learn_candidates: true,
+        predict_window: 16,
         dense_large_step_window: dense_window,
         target_all_remote_candidates: true,
         ..PunchConfig::default()
@@ -1599,14 +2321,14 @@ async fn run_ipv4_punch(
     remote_nat: i32,
     port_step: i32,
     dense_window: usize,
-) -> (Arc<UdpSocket>, SocketAddr) {
+) -> (Arc<UdpSocket>, SocketAddr, bool) {
     debug_assert!(
         !remote_candidates.is_empty(),
         "run_ipv4_punch requires non-empty remote_candidates"
     );
     let primary_target = remote_candidates[0];
     let Ok(local_addr) = socket.local_addr() else {
-        return (socket, primary_target);
+        return (socket, primary_target, false);
     };
 
     let mut engine = PunchEngine::new(build_ipv4_punch_config(
@@ -1626,17 +2348,17 @@ async fn run_ipv4_punch(
                 engine.detach_established_sockets().into_iter().next()
             {
                 info!(%punched_peer, reason = %res.reason, "PunchEngine established IPv4 pinhole");
-                return (punched_sock, punched_peer);
+                return (punched_sock, punched_peer, true);
             }
-            (socket, res.peer_addr.unwrap_or(primary_target))
+            (socket, res.peer_addr.unwrap_or(primary_target), true)
         }
         Ok(res) => {
             debug!(%primary_target, reason = %res.reason, "PunchEngine finished without confirmation; falling back to direct handshake");
-            (socket, primary_target)
+            (socket, primary_target, false)
         }
         Err(e) => {
             warn!(%primary_target, error = %e, "PunchEngine error; falling back to direct handshake");
-            (socket, primary_target)
+            (socket, primary_target, false)
         }
     }
 }
@@ -1662,18 +2384,28 @@ async fn is_ipv6_in_cooldown(cooldowns: &Ipv6Cooldowns, peer_id: &str) -> bool {
         .is_some_and(|&until| Instant::now() < until)
 }
 
-async fn abort_host_udp_for_gen(host_udp_sockets: &HostUdpSockets, session_gen: u64) {
-    let mut guard = host_udp_sockets.write().await;
-    let stale: Vec<(u64, u16)> = guard
-        .keys()
-        .copied()
-        .filter(|&(gen, _)| gen == session_gen)
-        .collect();
-    for key in stale {
-        if let Some((_, _, task)) = guard.remove(&key) {
-            task.abort();
+async fn abort_host_udp_for_gen(
+    host_udp_sockets: &HostUdpSockets,
+    pending_client_ports: &PendingClientPorts,
+    session_gen: u64,
+) {
+    {
+        let mut guard = host_udp_sockets.write().await;
+        let stale: Vec<(u64, u16)> = guard
+            .keys()
+            .copied()
+            .filter(|&(gen, _)| gen == session_gen)
+            .collect();
+        for key in stale {
+            if let Some(entry) = guard.remove(&key) {
+                entry.rx_task.abort();
+            }
         }
     }
+    pending_client_ports
+        .write()
+        .await
+        .retain(|&(gen, _), _| gen != session_gen);
 }
 
 async fn abort_forwarders_for_gen(
@@ -1703,14 +2435,9 @@ async fn abort_forwarders_for_gen(
     }
 }
 
-async fn evict_dead_sessions_inner(
-    sessions: &Arc<RwLock<HashMap<String, Arc<PeerSessionEntry>>>>,
-    host_udp_sockets: &HostUdpSockets,
-    guest_forwarders: &Arc<RwLock<HashMap<String, ActiveForwarder>>>,
-    guest_udp_clients: &GuestUdpClientState,
-) {
+async fn evict_dead_sessions_inner(ctx: &ReconcileCtx) -> bool {
     let dead: Vec<Arc<PeerSessionEntry>> = {
-        let mut guard = sessions.write().await;
+        let mut guard = ctx.sessions.write().await;
         let dead_ids: Vec<String> = guard
             .iter()
             .filter(|(_, entry)| !entry.is_alive())
@@ -1721,12 +2448,36 @@ async fn evict_dead_sessions_inner(
             .filter_map(|id| guard.remove(&id))
             .collect()
     };
+    if dead.is_empty() {
+        return false;
+    }
+    let mut any_v6_evicted = false;
     for entry in dead {
         info!(peer = %entry.peer_device_id, session_gen = entry.session_gen, "Evicted closed peer session");
         entry.abort_tasks();
-        abort_host_udp_for_gen(host_udp_sockets, entry.session_gen).await;
-        abort_forwarders_for_gen(guest_forwarders, guest_udp_clients, entry.session_gen).await;
+        abort_host_udp_for_gen(
+            &ctx.host_udp_sockets,
+            &ctx.pending_client_ports,
+            entry.session_gen,
+        )
+        .await;
+        abort_forwarders_for_gen(
+            &ctx.guest_forwarders,
+            &ctx.guest_udp_clients,
+            entry.session_gen,
+        )
+        .await;
+        ctx.peer_phases.write().await.remove(&entry.peer_device_id);
+        if entry.path_kind == LinkPathKind::DirectIpv6 {
+            any_v6_evicted = true;
+            ctx.ipv6_failed_until.write().await.insert(
+                entry.peer_device_id.clone(),
+                Instant::now() + IPV6_FAILURE_COOLDOWN,
+            );
+        }
     }
+    ctx.link_report_notify.notify_one();
+    any_v6_evicted
 }
 
 /// Deterministic rule index in `0..0xFFFD` derived from `rule_id` (FNV-1a hash),
@@ -1765,25 +2516,44 @@ pub fn assign_rule_indices(rules: &[PortMappingRule]) -> HashMap<String, u16> {
 
 async fn proxy_tunnel_to_tcp(mut tstream: TunnelTcpStream, target: &str) -> std::io::Result<()> {
     let tcp = TcpStream::connect(target).await?;
+    let _ = tcp.set_nodelay(true);
     let (mut tcp_rx, mut tcp_tx) = tcp.into_split();
     let mut buf = vec![0u8; 32 * 1024];
+    let mut local_eof = false;
+    let mut tunnel_eof = false;
 
-    loop {
+    while !(local_eof && tunnel_eof) {
         tokio::select! {
-            chunk = tstream.recv() => {
+            chunk = tstream.recv(), if !tunnel_eof => {
                 match chunk {
                     Some(data) if !data.is_empty() => {
-                        tcp_tx.write_all(&data).await?;
+                        if tcp_tx.write_all(&data).await.is_err() {
+                            local_eof = true;
+                            tunnel_eof = true;
+                        }
                     }
-                    _ => break,
+                    Some(_) => {}
+                    None => {
+                        tunnel_eof = true;
+                        let _ = tcp_tx.shutdown().await;
+                    }
                 }
             }
-            n = tcp_rx.read(&mut buf) => {
+            n = tcp_rx.read(&mut buf), if !local_eof => {
                 match n {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        local_eof = true;
+                        tstream.close().await;
+                    }
+                    Err(_) => {
+                        local_eof = true;
+                        tunnel_eof = true;
+                        tstream.close().await;
+                    }
                     Ok(n) => {
                         if tstream.send(&buf[..n]).await.is_err() {
-                            break;
+                            local_eof = true;
+                            tunnel_eof = true;
                         }
                     }
                 }
@@ -1803,6 +2573,7 @@ async fn run_guest_tcp_listener(
     let listener = TcpListener::bind(listen_addr).await?;
     loop {
         let (tcp, _) = listener.accept().await?;
+        let _ = tcp.set_nodelay(true);
         let sess = Arc::clone(&session);
         tokio::spawn(async move {
             let Ok(mut tstream) = sess.open_tcp(rule_idx).await else {
@@ -1810,24 +2581,40 @@ async fn run_guest_tcp_listener(
             };
             let (mut tcp_rx, mut tcp_tx) = tcp.into_split();
             let mut buf = vec![0u8; 32 * 1024];
-            loop {
+            let mut local_eof = false;
+            let mut tunnel_eof = false;
+            while !(local_eof && tunnel_eof) {
                 tokio::select! {
-                    chunk = tstream.recv() => {
+                    chunk = tstream.recv(), if !tunnel_eof => {
                         match chunk {
                             Some(data) if !data.is_empty() => {
                                 if tcp_tx.write_all(&data).await.is_err() {
-                                    break;
+                                    local_eof = true;
+                                    tunnel_eof = true;
                                 }
                             }
-                            _ => break,
+                            Some(_) => {}
+                            None => {
+                                tunnel_eof = true;
+                                let _ = tcp_tx.shutdown().await;
+                            }
                         }
                     }
-                    n = tcp_rx.read(&mut buf) => {
+                    n = tcp_rx.read(&mut buf), if !local_eof => {
                         match n {
-                            Ok(0) | Err(_) => break,
+                            Ok(0) => {
+                                local_eof = true;
+                                tstream.close().await;
+                            }
+                            Err(_) => {
+                                local_eof = true;
+                                tunnel_eof = true;
+                                tstream.close().await;
+                            }
                             Ok(n) => {
                                 if tstream.send(&buf[..n]).await.is_err() {
-                                    break;
+                                    local_eof = true;
+                                    tunnel_eof = true;
                                 }
                             }
                         }
@@ -1852,6 +2639,7 @@ async fn run_guest_udp_listener(
         .await
         .insert(channel_id, (Arc::clone(&socket), None));
     let mut buf = vec![0u8; 65_535];
+    let mut last_client_port: Option<u16> = None;
     loop {
         let (n, src_addr) = match socket.recv_from(&mut buf).await {
             Ok(pair) => pair,
@@ -1863,6 +2651,15 @@ async fn run_guest_udp_listener(
         };
         if let Some(entry) = udp_clients.write().await.get_mut(&channel_id) {
             entry.1 = Some(src_addr);
+        }
+        if last_client_port != Some(src_addr.port()) {
+            last_client_port = Some(src_addr.port());
+            let mut note = [0u8; 4];
+            note[0..2].copy_from_slice(&channel_id.to_be_bytes());
+            note[2..4].copy_from_slice(&src_addr.port().to_be_bytes());
+            let _ = session
+                .send_udp(UDP_CLIENT_PORT_NOTIFY_CHANNEL, &note)
+                .await;
         }
         if session.send_udp(channel_id, &buf[..n]).await.is_err() {
             break;
@@ -2091,6 +2888,7 @@ mod tests {
             &mgr.config,
             &mgr.network_config,
             &mgr.discovered_cache,
+            &mgr.controller_stun_addr,
             false,
         )
         .await;
@@ -2133,5 +2931,137 @@ mod tests {
         let punch_cfg = build_ipv4_punch_config(local, parsed.clone(), true, 1, 1, 1, 256);
         assert_eq!(punch_cfg.remote_candidates, vec![wan, lan]);
         assert!(punch_cfg.target_all_remote_candidates);
+        assert!(punch_cfg.learn_candidates);
+        assert_eq!(punch_cfg.predict_window, 16);
+    }
+
+    #[test]
+    fn lan_prioritization_path_classification_and_unknown_nat_fallback() {
+        let wan: SocketAddr = "203.0.113.5:30000".parse().unwrap();
+        let lan: SocketAddr = "192.168.1.50:55000".parse().unwrap();
+        let other_lan: SocketAddr = "10.0.0.9:45000".parse().unwrap();
+        let loopback: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::1]:40000".parse().unwrap();
+
+        // Same /24 subnet prioritizes matching LAN private IP first.
+        let (reordered, same_24) = prioritize_lan_candidates(
+            vec![wan, other_lan, lan],
+            &[],
+            Some("192.168.1.10".parse().unwrap()),
+        );
+        assert!(same_24);
+        assert_eq!(reordered, vec![lan, other_lan, wan]);
+
+        // Sharing public WAN IPv4 prioritizes private IP even without same /24.
+        let (reordered_wan, same_24_wan) = prioritize_lan_candidates(
+            vec![wan, other_lan],
+            &["203.0.113.5".parse().unwrap()],
+            Some("172.16.0.5".parse().unwrap()),
+        );
+        assert!(!same_24_wan);
+        assert_eq!(reordered_wan, vec![other_lan, wan]);
+
+        // Path classification.
+        assert_eq!(
+            classify_established_path_kind(lan, true),
+            LinkPathKind::DirectLan
+        );
+        assert_eq!(
+            classify_established_path_kind(v6, false),
+            LinkPathKind::DirectIpv6
+        );
+        assert_eq!(
+            classify_established_path_kind(wan, true),
+            LinkPathKind::PunchIpv4
+        );
+        assert_eq!(
+            classify_established_path_kind(wan, false),
+            LinkPathKind::DirectIpv4
+        );
+        assert_eq!(
+            classify_established_path_kind(loopback, false),
+            LinkPathKind::DirectIpv4
+        );
+
+        // NAT_UNCLASSIFIED conservatively maps to NAT_CONE for punch mode selection.
+        assert_eq!(effective_nat_for_punch("unknown"), NAT_CONE);
+        assert_eq!(effective_nat_for_punch("Cone"), NAT_CONE);
+    }
+
+    #[tokio::test]
+    async fn ipv4_only_switch_closes_v6_sessions_preserves_nat_cache_and_emits_phases() {
+        let cfg = AgentConfig {
+            device_id: "guest-1".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "https://controller.invalid".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+
+        *mgr.discovered_cache.write().await = Some(DiscoveredCandidates {
+            nat_type: "LinearSymmeric".to_string(),
+            port_step: 4,
+            ipv4_candidates: vec!["203.0.113.10:40000".to_string()],
+            ipv6_candidates: vec!["[2001:db8::1]:0".to_string()],
+            updated_at: Instant::now(),
+        });
+
+        // Register a mock IPv6 session and an in-progress phase for another peer.
+        let (a, b) = p2p_tunnel::in_memory_pair(
+            p2p_tunnel::FaultConfig::default(),
+            p2p_tunnel::FaultConfig::default(),
+        );
+        let tcfg = TunnelConfig {
+            psk: mgr.psk,
+            ..TunnelConfig::default()
+        };
+        let (r1, r2) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(a), tcfg.clone()),
+            TunnelSession::accept_responder(Arc::new(b), tcfg),
+        );
+        let (s1, rx1) = r1.unwrap();
+        let (peer1, _prx1) = r2.unwrap();
+        mgr.register_session(
+            "host-v6".to_string(),
+            s1,
+            rx1,
+            LinkPathKind::DirectIpv6,
+            "[2001:db8::2]:40000".to_string(),
+        )
+        .await;
+        mgr.set_peer_phase(
+            "host-v4",
+            "punching_ipv4",
+            LinkPathKind::PunchIpv4,
+            "198.51.100.2:41000",
+            "punching IPv4 (2 candidates)",
+            true,
+        )
+        .await;
+
+        let links_before = mgr.link_statuses().await;
+        assert_eq!(links_before.len(), 2);
+        assert_eq!(links_before[0].to_device_id, "host-v4");
+        assert_eq!(links_before[0].state, "punching_ipv4");
+        assert_eq!(links_before[0].attempt_count, 1);
+        assert_eq!(links_before[1].to_device_id, "host-v6");
+        assert_eq!(links_before[1].state, "connected");
+
+        // Switch to Ipv4Only: IPv6 session must close immediately, nat_type must stay LinearSymmeric.
+        mgr.apply_network_config(NetworkConfig {
+            transport_pref: TransportPreference::Ipv4Only,
+            ..NetworkConfig::default()
+        })
+        .await
+        .unwrap();
+
+        assert!(mgr.get_peer("host-v6").await.is_none());
+        let cached = mgr.discovered_cache.read().await.clone().unwrap();
+        assert_eq!(cached.nat_type, "LinearSymmeric");
+        assert_eq!(cached.port_step, 4);
+        assert!(cached.ipv6_candidates.is_empty());
+
+        peer1.close().await;
+        mgr.shutdown().await;
     }
 }

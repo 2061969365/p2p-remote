@@ -970,16 +970,81 @@ fn summarize_multi_stun_probe(
     }
 }
 
+const CONCURRENT_MULTI_STUN_GRACE: Duration = Duration::from_millis(150);
+
+fn is_ignorable_udp_recv_err(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::Interrupted
+            | std::io::ErrorKind::WouldBlock
+    ) || err.raw_os_error() == Some(10054)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_concurrent_attempt(
+    sock: &UdpSocket,
+    idx: usize,
+    target: SocketAddr,
+    attempt_no: usize,
+    mappings: &mut [StunServerMapping],
+    pending_txids: &mut HashMap<[u8; TXID_LEN], (usize, usize, Instant)>,
+    attempts_sent: &mut [usize],
+    last_sent_at: &mut [Option<tokio::time::Instant>],
+    send_failed: &mut [bool],
+) {
+    let (request, txid) = build_binding_request(None);
+    let sent_at = Instant::now();
+    attempts_sent[idx] = attempt_no;
+    last_sent_at[idx] = Some(tokio::time::Instant::now());
+    match sock.send_to(&request, target).await {
+        Ok(_) => {
+            pending_txids.insert(txid, (idx, attempt_no, sent_at));
+        }
+        Err(err) => {
+            let msg = format!("send: {err}");
+            let server_name = mappings[idx].server.clone();
+            mappings[idx].attempts.push(StunAttempt {
+                server: server_name,
+                attempt: attempt_no,
+                ok: false,
+                mapped: None,
+                elapsed_s: round_elapsed_s(sent_at.elapsed()),
+                error: Some(msg.clone()),
+            });
+            mappings[idx].error = Some(msg);
+            send_failed[idx] = true;
+        }
+    }
+}
+
 /// Probe all STUN servers concurrently on the same bound `UdpSocket` within `total_timeout`.
 ///
 /// Defaults to `DOMESTIC_STUN_SERVERS` when `servers` is empty.
-/// DNS resolution runs concurrently and all Binding Requests share a single receive loop
-/// demultiplexed by RFC 5389 transaction ID.
+/// DNS resolution runs concurrently with immediate per-server UDP sends inside a single
+/// `tokio::select!` loop (no DNS-all-before-send barrier), strictly matching `want_v6`.
 pub async fn probe_socket_multi_stun_concurrent(
     sock: &UdpSocket,
     servers: &[String],
     total_timeout: Duration,
     retries: usize,
+) -> MultiStunProbe {
+    probe_socket_multi_stun_concurrent_with_target(sock, servers, total_timeout, retries, None)
+        .await
+}
+
+/// Concurrent STUN probe with an optional `early_stop_distinct_ips` target:
+/// - `Some(1)`: returns immediately upon receiving the first valid STUN response.
+/// - `Some(k)` (`k >= 2`): starts a 150ms grace window once `k` distinct `(resolved_ip, port)`
+///   STUN endpoints have responded, then returns early with all collected mappings.
+pub async fn probe_socket_multi_stun_concurrent_with_target(
+    sock: &UdpSocket,
+    servers: &[String],
+    total_timeout: Duration,
+    retries: usize,
+    early_stop_distinct_ips: Option<usize>,
 ) -> MultiStunProbe {
     let started = Instant::now();
     let deadline = tokio::time::Instant::now() + total_timeout;
@@ -1001,167 +1066,227 @@ pub async fn probe_socket_multi_stun_concurrent(
         .collect();
 
     let mut resolve_set = JoinSet::new();
-    let mut normalized_ok = vec![false; server_list.len()];
+    let mut resolve_done = vec![false; server_list.len()];
+    let mut server_ports = vec![DEFAULT_STUN_PORT; server_list.len()];
     for (idx, raw) in server_list.iter().enumerate() {
         let (host, port) = match normalize_server(raw, DEFAULT_STUN_PORT) {
             Ok(pair) => pair,
             Err(err) => {
                 mappings[idx].error = Some(format!("normalize: {err}"));
+                resolve_done[idx] = true;
                 continue;
             }
         };
         let label = format_server(&host, port);
         mappings[idx].server = label;
-        normalized_ok[idx] = true;
+        server_ports[idx] = port;
         resolve_set.spawn(async move {
             let lookup_target = format_server(&host, port);
             let res = lookup_host(&lookup_target)
                 .await
                 .map_err(|e| format!("resolve: {e}"))
                 .and_then(|addrs| {
-                    let mut fallback = None;
-                    for addr in addrs {
-                        if addr.is_ipv6() == want_v6 {
-                            return Ok(addr);
-                        }
-                        if fallback.is_none() {
-                            fallback = Some(addr);
-                        }
-                    }
-                    fallback.ok_or_else(|| format!("resolve: no addresses for {lookup_target}"))
+                    // Strictly match socket IP family (no cross-family AAAA/A fallback).
+                    addrs
+                        .into_iter()
+                        .find(|addr| addr.is_ipv6() == want_v6)
+                        .ok_or_else(|| {
+                            let fam = if want_v6 { "IPv6" } else { "IPv4" };
+                            format!("resolve: no {fam} addresses for {lookup_target}")
+                        })
                 });
             (idx, res)
         });
     }
 
     let mut targets: Vec<Option<SocketAddr>> = vec![None; server_list.len()];
-    while let Ok(Some(joined)) = timeout_at(deadline, resolve_set.join_next()).await {
-        if let Ok((idx, res)) = joined {
-            match res {
-                Ok(addr) => {
-                    mappings[idx].resolved_ip = Some(addr.ip());
-                    targets[idx] = Some(addr);
+    let mut attempts_sent: Vec<usize> = vec![0; server_list.len()];
+    let mut last_sent_at: Vec<Option<tokio::time::Instant>> = vec![None; server_list.len()];
+    let mut send_failed: Vec<bool> = vec![false; server_list.len()];
+    let mut answered: Vec<bool> = vec![false; server_list.len()];
+    let mut pending_txids: HashMap<[u8; TXID_LEN], (usize, usize, Instant)> = HashMap::new();
+    let mut unique_responsive_endpoints: HashSet<(IpAddr, u16)> = HashSet::new();
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
+    let retry_interval = if retries > 1 {
+        (total_timeout / retries as u32).max(Duration::from_millis(50))
+    } else {
+        total_timeout
+    };
+
+    let mut buf = [0u8; 2048];
+    loop {
+        let now = tokio::time::Instant::now();
+        let effective_deadline = match grace_deadline {
+            Some(g) => g.min(deadline),
+            None => deadline,
+        };
+        if now >= effective_deadline {
+            break;
+        }
+
+        let all_resolved_done = resolve_set.is_empty()
+            && (0..server_list.len()).all(|idx| {
+                resolve_done[idx]
+                    && (targets[idx].is_none()
+                        || answered[idx]
+                        || send_failed[idx]
+                        || attempts_sent[idx] >= retries)
+            });
+        // If all servers have sent all retries and none are left resolving, we still wait
+        // up to effective_deadline for in-flight UDP replies unless every server already answered/failed.
+        let all_settled = resolve_set.is_empty()
+            && (0..server_list.len()).all(|idx| {
+                resolve_done[idx] && (targets[idx].is_none() || answered[idx] || send_failed[idx])
+            });
+        if all_settled {
+            break;
+        }
+
+        let next_retry_at = if retries > 1 && !all_resolved_done {
+            (0..server_list.len())
+                .filter_map(|idx| {
+                    if answered[idx]
+                        || send_failed[idx]
+                        || targets[idx].is_none()
+                        || attempts_sent[idx] == 0
+                        || attempts_sent[idx] >= retries
+                    {
+                        return None;
+                    }
+                    last_sent_at[idx].map(|t| t + retry_interval)
+                })
+                .min()
+        } else {
+            None
+        };
+
+        let wait_until = match next_retry_at {
+            Some(r) if r < effective_deadline => r,
+            _ => effective_deadline,
+        };
+
+        tokio::select! {
+            _ = tokio::time::sleep_until(wait_until) => {
+                let now = tokio::time::Instant::now();
+                if now >= effective_deadline {
+                    break;
                 }
-                Err(msg) => {
-                    mappings[idx].error = Some(msg);
+                if retries > 1 {
+                    for idx in 0..server_list.len() {
+                        if answered[idx] || send_failed[idx] || attempts_sent[idx] >= retries {
+                            continue;
+                        }
+                        let Some(target) = targets[idx] else {
+                            continue;
+                        };
+                        let due = last_sent_at[idx]
+                            .is_some_and(|t| now.saturating_duration_since(t) >= retry_interval);
+                        if due {
+                            let next_attempt = attempts_sent[idx] + 1;
+                            send_concurrent_attempt(
+                                sock,
+                                idx,
+                                target,
+                                next_attempt,
+                                &mut mappings,
+                                &mut pending_txids,
+                                &mut attempts_sent,
+                                &mut last_sent_at,
+                                &mut send_failed,
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            joined = resolve_set.join_next(), if !resolve_set.is_empty() => {
+                if let Some(Ok((idx, res))) = joined {
+                    resolve_done[idx] = true;
+                    match res {
+                        Ok(addr) => {
+                            mappings[idx].resolved_ip = Some(addr.ip());
+                            targets[idx] = Some(addr);
+                            send_concurrent_attempt(
+                                sock,
+                                idx,
+                                addr,
+                                1,
+                                &mut mappings,
+                                &mut pending_txids,
+                                &mut attempts_sent,
+                                &mut last_sent_at,
+                                &mut send_failed,
+                            )
+                            .await;
+                        }
+                        Err(msg) => {
+                            mappings[idx].error = Some(msg);
+                        }
+                    }
+                }
+            }
+            recv_res = sock.recv_from(&mut buf) => {
+                match recv_res {
+                    Ok((n, _from)) => {
+                        if n < HEADER_LEN {
+                            continue;
+                        }
+                        let Ok(txid) = <[u8; TXID_LEN]>::try_from(&buf[8..20]) else {
+                            continue;
+                        };
+                        let Some((idx, att_no, sent_at)) = pending_txids.get(&txid).copied() else {
+                            continue;
+                        };
+                        if answered[idx] {
+                            continue;
+                        }
+                        if let Ok(mapped) = parse_mapped_address(&buf[..n], Some(&txid)) {
+                            let elapsed = sent_at.elapsed();
+                            answered[idx] = true;
+                            mappings[idx].mapped = Some(mapped);
+                            mappings[idx].elapsed_s = round_elapsed_s(elapsed);
+                            mappings[idx].error = None;
+                            let server_name = mappings[idx].server.clone();
+                            mappings[idx].attempts.push(StunAttempt {
+                                server: server_name,
+                                attempt: att_no,
+                                ok: true,
+                                mapped: Some(mapped),
+                                elapsed_s: round_elapsed_s(elapsed),
+                                error: None,
+                            });
+
+                            if let Some(resolved_ip) = mappings[idx].resolved_ip {
+                                unique_responsive_endpoints.insert((resolved_ip, server_ports[idx]));
+                            }
+                            if let Some(target_count) = early_stop_distinct_ips {
+                                if target_count <= 1 && !unique_responsive_endpoints.is_empty() {
+                                    break;
+                                }
+                                if unique_responsive_endpoints.len() >= target_count
+                                    && grace_deadline.is_none()
+                                {
+                                    grace_deadline = Some(
+                                        (tokio::time::Instant::now() + CONCURRENT_MULTI_STUN_GRACE)
+                                            .min(deadline),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if is_ignorable_udp_recv_err(&err) => continue,
+                    Err(_) => break,
                 }
             }
         }
     }
     resolve_set.abort_all();
-    for (idx, target) in targets.iter().enumerate() {
-        if normalized_ok[idx] && target.is_none() && mappings[idx].error.is_none() {
+
+    for idx in 0..server_list.len() {
+        if !resolve_done[idx] && mappings[idx].error.is_none() {
             mappings[idx].error = Some("resolve: timed out".to_string());
-        }
-    }
-
-    let mut pending_txids: HashMap<[u8; TXID_LEN], (usize, usize, Instant)> = HashMap::new();
-    let mut answered: Vec<bool> = vec![false; server_list.len()];
-
-    let per_round_timeout = {
-        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if retries > 1 {
-            rem / retries as u32
-        } else {
-            rem
-        }
-    };
-
-    let mut buf = [0u8; 2048];
-    for attempt_no in 1..=retries {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        let mut remaining_count = 0usize;
-        for (idx, target_opt) in targets.iter().enumerate() {
-            if answered[idx] {
-                continue;
-            }
-            let Some(target) = *target_opt else {
-                continue;
-            };
-            let (request, txid) = build_binding_request(None);
-            let sent_at = Instant::now();
-            match sock.send_to(&request, target).await {
-                Ok(_) => {
-                    pending_txids.insert(txid, (idx, attempt_no, sent_at));
-                    remaining_count += 1;
-                }
-                Err(err) => {
-                    let msg = format!("send: {err}");
-                    let server_name = mappings[idx].server.clone();
-                    mappings[idx].attempts.push(StunAttempt {
-                        server: server_name,
-                        attempt: attempt_no,
-                        ok: false,
-                        mapped: None,
-                        elapsed_s: round_elapsed_s(sent_at.elapsed()),
-                        error: Some(msg.clone()),
-                    });
-                    mappings[idx].error = Some(msg);
-                }
-            }
-        }
-        if remaining_count == 0 {
-            break;
-        }
-
-        let round_deadline = (tokio::time::Instant::now() + per_round_timeout).min(deadline);
-        while remaining_count > 0 {
-            match timeout_at(round_deadline, sock.recv_from(&mut buf)).await {
-                Err(_) => break,
-                Ok(Err(err)) => {
-                    if matches!(
-                        err.kind(),
-                        std::io::ErrorKind::ConnectionReset
-                            | std::io::ErrorKind::ConnectionRefused
-                            | std::io::ErrorKind::ConnectionAborted
-                            | std::io::ErrorKind::Interrupted
-                            | std::io::ErrorKind::WouldBlock
-                    ) || err.raw_os_error() == Some(10054)
-                    {
-                        continue;
-                    }
-                    break;
-                }
-                Ok(Ok((n, _from))) => {
-                    if n < HEADER_LEN {
-                        continue;
-                    }
-                    let Ok(txid) = <[u8; TXID_LEN]>::try_from(&buf[8..20]) else {
-                        continue;
-                    };
-                    let Some((idx, att_no, sent_at)) = pending_txids.get(&txid).copied() else {
-                        continue;
-                    };
-                    if answered[idx] {
-                        continue;
-                    }
-                    if let Ok(mapped) = parse_mapped_address(&buf[..n], Some(&txid)) {
-                        let elapsed = sent_at.elapsed();
-                        answered[idx] = true;
-                        remaining_count = remaining_count.saturating_sub(1);
-                        mappings[idx].mapped = Some(mapped);
-                        mappings[idx].elapsed_s = round_elapsed_s(elapsed);
-                        mappings[idx].error = None;
-                        let server_name = mappings[idx].server.clone();
-                        mappings[idx].attempts.push(StunAttempt {
-                            server: server_name,
-                            attempt: att_no,
-                            ok: true,
-                            mapped: Some(mapped),
-                            elapsed_s: round_elapsed_s(elapsed),
-                            error: None,
-                        });
-                    }
-                }
-            }
-        }
-    }
-
-    for (idx, target_opt) in targets.iter().enumerate() {
-        if target_opt.is_some() && !answered[idx] && mappings[idx].error.is_none() {
+        } else if targets[idx].is_some() && !answered[idx] && mappings[idx].error.is_none() {
             mappings[idx].error =
                 Some(format!("timeout after {:.3}s", total_timeout.as_secs_f64()));
         }
@@ -1178,7 +1303,9 @@ pub async fn discover_mapped_concurrent(
     total_timeout: Duration,
 ) -> StunResult {
     let started = Instant::now();
-    let probe = probe_socket_multi_stun_concurrent(sock, servers, total_timeout, 1).await;
+    let probe =
+        probe_socket_multi_stun_concurrent_with_target(sock, servers, total_timeout, 1, Some(1))
+            .await;
     let errors = probe
         .mappings
         .iter()
@@ -1201,7 +1328,8 @@ pub async fn discover_mapped_concurrent(
 /// Concurrent variant of `probe_nat_behavior` optimized for real-world/domestic STUN networks.
 ///
 /// - Defaults to `DOMESTIC_STUN_SERVERS` when `servers` is empty.
-/// - Probes STUN servers concurrently within `total_timeout`.
+/// - Probes STUN servers concurrently within `total_timeout`, stopping early once 2 distinct
+///   responsive STUN endpoints have answered (plus a 150ms grace window for a 3rd).
 /// - When fewer than 2 distinct STUN endpoints respond on the same socket (port delta
 ///   unmeasurable), classifies as `NAT_CONE` fallback (capable of Mode 1/2 punch) instead
 ///   of `NAT_RANDOM_SYMMETRIC` or `NAT_UNCLASSIFIED`.
@@ -1242,7 +1370,14 @@ pub async fn probe_nat_behavior_concurrent(
         let full_multi = probe_mode == "multi-all" || idx == 0;
         join_set.spawn(async move {
             let probe = if full_multi {
-                probe_socket_multi_stun_concurrent(&sock, &list, total_timeout, retries).await
+                probe_socket_multi_stun_concurrent_with_target(
+                    &sock,
+                    &list,
+                    total_timeout,
+                    retries,
+                    Some(2),
+                )
+                .await
             } else {
                 let res = discover_mapped_concurrent(&sock, &list, total_timeout).await;
                 let bind = sock.local_addr().ok();
@@ -1465,5 +1600,77 @@ mod concurrent_tests {
 
         assert_eq!(summary.inferred_nat_type, NAT_CONE);
         assert_eq!(summary.classification_reason, "single_stun_cone_fallback");
+    }
+
+    #[tokio::test]
+    async fn discover_mapped_concurrent_early_stops_on_first_response() {
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bh_addr = blackhole.local_addr().unwrap();
+        let bh_str = format_server(&bh_addr.ip().to_string(), bh_addr.port());
+        let s1 = mock_stun(Ipv4Addr::new(198, 51, 100, 42), 54321).await;
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let start = Instant::now();
+        let res = discover_mapped_concurrent(&sock, &[bh_str, s1], Duration::from_secs(3)).await;
+        assert!(res.ok());
+        assert_eq!(res.mapped, Some("198.51.100.42:54321".parse().unwrap()));
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "discover_mapped_concurrent should stop on first valid response, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_nat_behavior_concurrent_early_stops_on_two_responses() {
+        let blackhole = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bh_addr = blackhole.local_addr().unwrap();
+        let bh_str = format_server(&bh_addr.ip().to_string(), bh_addr.port());
+        let s1 = mock_stun(Ipv4Addr::new(198, 51, 100, 10), 45000).await;
+        let s2 = mock_stun(Ipv4Addr::new(198, 51, 100, 10), 45000).await;
+
+        let sock0 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+
+        let start = Instant::now();
+        let summary = probe_nat_behavior_concurrent(
+            &[sock0, sock1],
+            &[bh_str, s1, s2],
+            Duration::from_secs(3),
+            1,
+            "multi-first",
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(summary.inferred_nat_type, NAT_CONE);
+        assert!(
+            start.elapsed() < Duration::from_millis(800),
+            "probe_nat_behavior_concurrent should early-stop after 2 responses + grace, took {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_probe_strictly_filters_address_family() {
+        // IPv4 socket given only an IPv6 literal STUN server must fail family filtering
+        // instead of falling back cross-family to ::1.
+        let v6_sock = UdpSocket::bind("[::1]:0").await;
+        let Ok(v6_server) = v6_sock else {
+            return; // Skip if IPv6 loopback is unavailable on test host.
+        };
+        let v6_addr = v6_server.local_addr().unwrap();
+        let v6_str = format_server(&v6_addr.ip().to_string(), v6_addr.port());
+
+        let v4_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let probe =
+            probe_socket_multi_stun_concurrent(&v4_sock, &[v6_str], Duration::from_millis(300), 1)
+                .await;
+        assert!(probe.primary_mapped.is_none());
+        let err = probe.mappings[0].error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("no IPv4 addresses"),
+            "expected strict IPv4 family rejection, got {err:?}"
+        );
     }
 }

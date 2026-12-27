@@ -7,6 +7,9 @@
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
+  <div class="global-progress-bar" id="globalProgressBar" aria-hidden="true">
+    <div class="global-progress-indeterminate"></div>
+  </div>
   <div class="app-shell">
     <!-- Single-row D1 Top Bar -->
     <header class="topbar">
@@ -79,9 +82,18 @@
             <div class="stage-header">
               <div class="stage-host-info">
                 <h1 class="stage-host-title" id="stageHostTitle">未选择设备</h1>
+                <span class="nat-pill is-offline" id="stageHostNatBadge" hidden>NAT 探测中…</span>
                 <span class="stage-host-spec" id="stageHostSpec">接入节点后即可管理串流、文件与电源</span>
               </div>
               <div class="stage-header-actions">
+                <button type="button" class="ghost-icon-btn" id="btnReconnectHost" title="重新探测 / 重连" aria-label="重新探测 / 重连" hidden>
+                  <svg class="icon icon-sm" viewBox="0 0 24 24">
+                    <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
+                    <path d="M3 3v5h5" />
+                    <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
+                    <path d="M16 16h5v5" />
+                  </svg>
+                </button>
                 <button type="button" class="ghost-icon-btn" id="btnToggleHostDetails" title="节点详情" aria-label="节点详情" hidden>
                   <svg class="icon icon-sm" viewBox="0 0 24 24">
                     <circle cx="12" cy="12" r="3" />
@@ -239,6 +251,7 @@
             </div>
             <div class="btn-group">
               <span class="pill pill-info tabular" id="homeSummaryBadge">0 在线 · 0 隧道</span>
+              <button type="button" class="btn btn-sm" id="btnReconnectAll">重新探测 / 重连</button>
               <button type="button" class="btn btn-sm" data-nav="network">组网与映射</button>
             </div>
           </div>
@@ -253,10 +266,11 @@
                   <th>丢包</th>
                   <th>重传</th>
                   <th>FEC 发送 / 恢复</th>
+                  <th>操作</th>
                 </tr>
               </thead>
               <tbody id="homeLinksBody">
-                <tr><td colspan="7" class="empty-state">暂无活跃直连链路</td></tr>
+                <tr><td colspan="8" class="empty-state">暂无活跃直连链路</td></tr>
               </tbody>
             </table>
           </div>
@@ -389,7 +403,10 @@
               <h2 class="card-title">链路状态</h2>
               <p class="card-subtitle">实时直连质量指标：状态、路径、RTT、丢包、重传与 UDP FEC 恢复统计</p>
             </div>
-            <button type="button" class="btn btn-sm" id="btnRefreshLinks">刷新链路</button>
+            <div class="btn-group">
+              <button type="button" class="btn btn-sm" id="btnReconnectNetworkLinks">重新探测 / 重连</button>
+              <button type="button" class="btn btn-sm" id="btnRefreshLinks">刷新链路</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>
@@ -402,10 +419,11 @@
                   <th>丢包</th>
                   <th>重传</th>
                   <th>FEC 发送 / 恢复</th>
+                  <th>操作</th>
                 </tr>
               </thead>
               <tbody id="networkLinksBody">
-                <tr><td colspan="7" class="empty-state">暂无直连链路数据</td></tr>
+                <tr><td colspan="8" class="empty-state">暂无直连链路数据</td></tr>
               </tbody>
             </table>
           </div>

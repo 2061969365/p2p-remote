@@ -15,12 +15,16 @@ import {
   buildNetworkPayload,
   findActiveRoot,
   formatBytes,
+  formatLinkPhase,
+  formatNatBadge,
   formatRtt,
   formatSpeed,
+  isLocalAgentUnreachable,
   isRootActive,
   isSafeHttpUrl,
   joinRemotePath,
   parentRemotePath,
+  shouldAutoFallbackToProxy,
   splitBreadcrumbs,
   unwrapNetworkResponse,
   validateMappingAddr,
@@ -31,9 +35,9 @@ import { encodeQrMatrix, renderQrSvg } from "../dist/qr.js";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DIST_DIR = resolve(__dirname, "../dist");
 
-test("buildSunshinePreset returns exactly 7 matching TCP/UDP rules", () => {
+test("buildSunshinePreset returns 9 matching TCP/UDP rules with source_device_id-scoped IDs", () => {
   const rules = buildSunshinePreset("laptop-01", "desktop-01");
-  assert.equal(rules.length, 7);
+  assert.equal(rules.length, 9);
 
   const summary = rules.map((r) => `${r.proto}:${r.listen_addr.split(":")[1]}`);
   assert.deepEqual(summary, [
@@ -44,13 +48,19 @@ test("buildSunshinePreset returns exactly 7 matching TCP/UDP rules", () => {
     "udp:47998",
     "udp:47999",
     "udp:48000",
+    "udp:48002",
+    "udp:48010",
   ]);
   for (const r of rules) {
     assert.equal(r.preset, "sunshine");
     assert.equal(r.source_device_id, "laptop-01");
     assert.equal(r.target_device_id, "desktop-01");
     assert.equal(r.enabled, true);
+    assert.ok(r.id.startsWith("sunshine-laptop-01-"), `Expected source-scoped ID, got ${r.id}`);
   }
+
+  const otherSource = buildSunshinePreset("phone-02", "desktop-01");
+  assert.notEqual(rules[0].id, otherSource[0].id);
 });
 
 test("buildSshPreset and buildRdpPreset generate valid TCP forwarding rules", () => {
@@ -82,7 +92,7 @@ test("buildNetworkPayload strictly enforces allow_relay: false and defaults", ()
   assert.equal(payload.transport_pref, "ipv6_first");
   assert.equal(payload.members.length, 1);
   assert.deepEqual(payload.members[0].shared_routes, ["192.168.1.0/24"]);
-  assert.equal(payload.port_mappings.length, 7);
+  assert.equal(payload.port_mappings.length, 9);
 });
 
 test("formatBytes, formatSpeed, and formatRtt format values accurately", () => {
@@ -377,7 +387,7 @@ test("unwrapNetworkResponse unwraps { config, pushed_to } and preserves members 
   assert.equal(payload.udp_fec_k, 6);
   assert.equal(payload.members.length, 1);
   assert.equal(payload.members[0].device_id, "dev-a");
-  assert.equal(payload.port_mappings.length, 7);
+  assert.equal(payload.port_mappings.length, 9);
   assert.deepEqual(unwrapNetworkResponse(inner), inner);
   assert.equal(unwrapNetworkResponse(null), null);
 });
@@ -683,4 +693,124 @@ test("D1 dual-channel file proxy UI controls are present", async () => {
   assert.ok(app.includes("去「组网与映射」开启应急文件代理"));
   assert.ok(app.includes("本机直连 · 零中继"));
   assert.ok(app.includes("应急文件代理 · 经控制中心 · 支持 IDM"));
+});
+
+test("formatNatBadge maps raw NAT strings including legacy typos into crisp Chinese pills", () => {
+  assert.equal(formatNatBadge("none", true).label, "公网直连");
+  assert.equal(formatNatBadge("none", true).tone, "online");
+
+  assert.equal(formatNatBadge("Cone", true).label, "Cone NAT");
+  assert.equal(formatNatBadge("full_cone", true).label, "Cone NAT");
+  assert.equal(formatNatBadge("Cone", true).tone, "info");
+
+  assert.equal(formatNatBadge("LinearSymmeric", true).label, "线性对称 NAT");
+  assert.equal(formatNatBadge("linear_symmetric", true).label, "线性对称 NAT");
+  assert.equal(formatNatBadge("LinearSymmeric", true).tone, "warn");
+
+  assert.equal(formatNatBadge("RandomSymmeric", true).label, "随机对称 NAT");
+  assert.equal(formatNatBadge("symmetric", true).label, "随机对称 NAT");
+  assert.equal(formatNatBadge("RandomSymmeric", true).tone, "warn");
+
+  assert.equal(formatNatBadge("", true).label, "NAT 探测中…");
+  assert.equal(formatNatBadge("unclassified", true).label, "NAT 探测中…");
+  assert.equal(formatNatBadge("unknown", false).tone, "offline");
+});
+
+test("formatLinkPhase maps all connection & punching phases and gates RTT on connected", () => {
+  const lan = formatLinkPhase({ state: "connected", path_kind: "direct_lan", rtt_ms: 0.8 });
+  assert.equal(lan.label, "局域网直连");
+  assert.equal(lan.connected, true);
+
+  const v6 = formatLinkPhase({ state: "connected", path_kind: "direct_ipv6", rtt_ms: 12 });
+  assert.equal(v6.label, "IPv6 直连");
+  assert.equal(v6.connected, true);
+
+  const punchV4 = formatLinkPhase({ state: "connected", path_kind: "punch_ipv4", rtt_ms: 25 });
+  assert.equal(punchV4.label, "IPv4 打洞直连");
+  assert.equal(punchV4.connected, true);
+
+  const directV4 = formatLinkPhase({ state: "connected", path_kind: "direct_ipv4", rtt_ms: 18 });
+  assert.equal(directV4.label, "IPv4 直连");
+  assert.equal(directV4.connected, true);
+
+  assert.equal(formatLinkPhase({ state: "probing" }).label, "NAT/路径探测中");
+  assert.equal(formatLinkPhase({ state: "discovering" }).label, "NAT/路径探测中");
+  assert.equal(formatLinkPhase({ state: "punching_ipv6" }).label, "IPv6 探测中");
+  assert.equal(formatLinkPhase({ state: "punching_ipv4" }).label, "IPv4 打洞中");
+  assert.equal(formatLinkPhase({ state: "punching" }).label, "IPv4 打洞中");
+  assert.equal(formatLinkPhase({ state: "handshaking" }).label, "加密握手中");
+
+  const failed = formatLinkPhase({ state: "failed", rtt_ms: 42, phase_detail: "punch timeout" });
+  assert.equal(failed.label, "打洞失败");
+  assert.equal(failed.connected, false);
+  assert.equal(failed.detail, "punch timeout");
+
+  const disc = formatLinkPhase({ state: "disconnected", rtt_ms: 15 });
+  assert.equal(disc.label, "已断开");
+  assert.equal(disc.connected, false);
+});
+
+test("ConsoleApi eventsUrl and triggerReconnect hit expected endpoints", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+
+  try {
+    const api = new ConsoleApi({ baseUrl: "http://controller.example" });
+    api.setToken("tok+123");
+
+    assert.equal(api.eventsUrl(), "http://controller.example/api/v1/events?token=tok%2B123");
+    const relApi = new ConsoleApi({ baseUrl: "" });
+    relApi.setToken("abc");
+    assert.equal(relApi.eventsUrl(), "/api/v1/events?token=abc");
+
+    await api.triggerReconnect("win-01");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "http://controller.example/api/v1/devices/win-01/reconnect");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(new Headers(calls[0].init.headers).get("Authorization"), "Bearer tok+123");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("shouldAutoFallbackToProxy handles network errors and HTTP 502 when allow_file_proxy is true", () => {
+  assert.equal(shouldAutoFallbackToProxy(new TypeError("Failed to fetch"), true), true);
+  assert.equal(shouldAutoFallbackToProxy({ status: 502, message: "Bad Gateway" }, true), true);
+  assert.equal(shouldAutoFallbackToProxy({ status: 502, message: "Bad Gateway" }, false), false);
+  assert.equal(shouldAutoFallbackToProxy({ status: 404, message: "Not Found" }, true), false);
+  assert.equal(shouldAutoFallbackToProxy({ status: 401, message: "Unauthorized" }, true), false);
+  assert.equal(isLocalAgentUnreachable({ status: 502 }), false);
+  assert.equal(isLocalAgentUnreachable(new TypeError("network error")), true);
+});
+
+test("Console UI includes 127.0.0.1:47989 endpoint, SSE/polling, progress UI, and 502/capability guards", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  assert.ok(app.includes("127.0.0.1:47989"), "Moonlight copy address must be 127.0.0.1:47989");
+  assert.equal(app.includes("127.0.0.1:47984"), false, "Legacy 127.0.0.1:47984 copy address must be removed");
+
+  assert.ok(app.includes("new EventSource(api.eventsUrl())"));
+  assert.ok(app.includes("refreshLiveState"));
+  assert.ok(app.includes("state.networkDirty"));
+  assert.ok(app.includes("visibilitychange"));
+  assert.ok(app.includes("2000"));
+  assert.ok(app.includes("10000"));
+
+  assert.ok(html.includes('id="globalProgressBar"'));
+  assert.ok(html.includes('id="btnReconnectAll"'));
+  assert.ok(css.includes(".btn-spinner"));
+  assert.ok(app.includes("withButtonLoading"));
+  assert.ok(app.includes("state.fileLoading"));
+  assert.ok(app.includes("Number(err?.status) === 502"));
+  assert.ok(app.includes("shouldAutoFallbackToProxy"));
+  assert.ok(app.includes("[未开启文件共享]"));
 });

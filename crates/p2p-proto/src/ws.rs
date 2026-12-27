@@ -50,10 +50,13 @@ pub enum ControllerToAgent {
         protocol_version: u32,
         device_id: String,
         config: NetworkConfig,
+        #[serde(default)]
+        stun_addr: Option<String>,
     },
     ConfigPush {
         config: NetworkConfig,
     },
+    ReconcileNow,
     PeerCandidates {
         from_device_id: String,
         session_id: String,

@@ -5,7 +5,7 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt, StreamExt};
-use p2p_proto::{AgentToController, ControllerToAgent, PROTOCOL_VERSION};
+use p2p_proto::{AgentToController, ControllerToAgent, DeviceInfo, PROTOCOL_VERSION};
 use serde::Deserialize;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, info, warn};
@@ -13,8 +13,19 @@ use tracing::{debug, info, warn};
 use crate::auth::is_authorized;
 use crate::state::{unix_now, AgentSender, AppState, FileProxyReply};
 
-const WS_PING_INTERVAL: Duration = Duration::from_secs(25);
-const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+
+fn device_snapshot_changed(prev: Option<&DeviceInfo>, current: &DeviceInfo) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    let mut a = prev.clone();
+    let mut b = current.clone();
+    a.last_seen_unix = 0;
+    b.last_seen_unix = 0;
+    a != b
+}
 
 #[derive(Debug, Default, Deserialize)]
 pub struct WsAuthQuery {
@@ -82,6 +93,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
     });
 
     let mut device_id: Option<String> = None;
+    let mut last_device_snapshot: Option<DeviceInfo> = None;
 
     loop {
         let frame = match tokio::time::timeout(WS_IDLE_TIMEOUT, ws_rx.next()).await {
@@ -164,12 +176,16 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 state.register_agent(id.clone(), conn_id, tx.clone()).await;
 
                 let config = state.cached_network_config().await;
+                let stun_addr = state.stun_public_addr.clone();
+                last_device_snapshot = Some(device);
+                state.emit_event("devices");
 
                 info!(device_id = %id, conn_id, "agent registered");
                 let _ = tx.try_send(ControllerToAgent::Welcome {
                     protocol_version: PROTOCOL_VERSION,
                     device_id: id,
                     config,
+                    stun_addr,
                 });
             }
 
@@ -198,6 +214,10 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 device.last_seen_unix = unix_now();
                 if let Err(err) = state.store.upsert_device(&device) {
                     warn!(device_id = %id, error = %err, "failed to update device heartbeat");
+                }
+                if device_snapshot_changed(last_device_snapshot.as_ref(), &device) {
+                    last_device_snapshot = Some(device);
+                    state.emit_event("devices");
                 }
             }
 
@@ -234,7 +254,9 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                     )
                     .await;
 
-                if !delivered {
+                if delivered {
+                    state.emit_event("punch");
+                } else {
                     let _ = tx.try_send(ControllerToAgent::Error {
                         code: "peer_offline".to_string(),
                         message: format!("target device '{to_device_id}' is offline"),
@@ -274,7 +296,9 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                     )
                     .await;
 
-                if !delivered {
+                if delivered {
+                    state.emit_event("punch");
+                } else {
                     let _ = tx.try_send(ControllerToAgent::Error {
                         code: "peer_offline".to_string(),
                         message: format!("target device '{to_device_id}' is offline"),
@@ -301,6 +325,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                     continue;
                 }
                 state.replace_links_for_device(registered_id, links).await;
+                state.emit_event("links");
             }
 
             AgentToController::FileProxyResponse {
@@ -331,6 +356,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
             if let Err(err) = state.store.set_device_online(&id, false) {
                 warn!(device_id = %id, error = %err, "failed to mark device offline");
             }
+            state.emit_event("devices");
             info!(device_id = %id, conn_id, "agent disconnected");
         }
     }

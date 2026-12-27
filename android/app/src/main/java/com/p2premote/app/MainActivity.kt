@@ -1,9 +1,11 @@
 package com.p2premote.app
 
+import android.Manifest
 import android.app.Activity
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -11,7 +13,9 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -61,6 +65,7 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Lan
@@ -68,6 +73,7 @@ import androidx.compose.material.icons.rounded.LaptopMac
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
@@ -107,6 +113,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -132,6 +139,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -139,6 +150,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONObject
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -181,13 +193,6 @@ private val D1ColorScheme = lightColorScheme(
 
 private val TnumStyle = TextStyle(fontFeatureSettings = "tnum")
 
-private data class QuickPath(
-    val label: String,
-    val subtitle: String,
-    val path: String,
-    val icon: ImageVector
-)
-
 private data class TransferRecord(
     val id: String,
     val hostId: String,
@@ -198,6 +203,45 @@ private data class TransferRecord(
     val detail: String,
     val progressPct: Int? = null,
     val speedText: String = ""
+)
+
+private enum class BadgeTone {
+    GREEN,
+    AMBER,
+    BLUE_MUTED,
+    MUTED
+}
+
+private data class HostLinkBadge(
+    val label: String,
+    val isConnected: Boolean,
+    val isPunching: Boolean,
+    val phaseDetail: String = "",
+    val attemptCount: Int = 0,
+    val rttMs: Double? = null,
+    val pathKind: String = "",
+    val tone: BadgeTone
+)
+
+private data class MoonlightClientInfo(
+    val packageName: String,
+    val appLabel: String
+)
+
+private data class PathCrumb(
+    val label: String,
+    val path: String
+)
+
+private val KNOWN_MOONLIGHT_PACKAGES = listOf(
+    "com.limelight",
+    "com.limelight.noir",
+    "com.limelight.artemis",
+    "com.limelight.root",
+    "com.limelight.debug",
+    "com.limelight.wang",
+    "com.limelight.zwm",
+    "com.moonlight_stream.moonlight"
 )
 
 class MainActivity : ComponentActivity() {
@@ -269,10 +313,16 @@ private fun P2pRemoteApp(
     var qrBindError by remember { mutableStateOf<String?>(null) }
     var qrVerifyAttemptSeq by remember { mutableIntStateOf(0) }
     var isVerifyingQr by remember { mutableStateOf(false) }
+    var isSwitchingHost by remember { mutableStateOf(false) }
+    var isReconnecting by remember { mutableStateOf(false) }
+    var isRefreshingMetrics by remember { mutableStateOf(false) }
+    var hasAllFilesPermission by remember { mutableStateOf(hasAllFilesAccess(context)) }
+    var sharedRoots by remember { mutableStateOf(computeAndroidFsAllowedRoots(context)) }
     val networkWriteMutex = remember { Mutex() }
 
     val selfDeviceId = remember { bindStore.deviceId }
     val clipboard = LocalClipboardManager.current
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val hostDevices = remember(devices, selfDeviceId) {
         devices.filterNot { it.deviceId == selfDeviceId && it.os.equals("android", ignoreCase = true) }
@@ -352,6 +402,8 @@ private fun P2pRemoteApp(
         }
         val resolvedPsk = if (isControllerMode) "" else pskB64.trim()
         val useFec = fecOverride ?: enableFec
+        val allowedRoots = computeAndroidFsAllowedRoots(context)
+        sharedRoots = allowedRoots
         val cfg = P2pConfig(
             pskB64 = resolvedPsk,
             peerAddr = resolvedPeer,
@@ -362,7 +414,9 @@ private fun P2pRemoteApp(
             forwards = P2pPresets.sunshineMoonlight().map { it.toForwardSpec() },
             udpFecK = if (useFec) 4 else 0,
             allowRelay = false,
-            enableTun = enableVpnMode
+            enableTun = enableVpnMode,
+            fsEnabled = true,
+            fsAllowedRoots = allowedRoots
         )
         val intent = Intent(context, P2pForegroundService::class.java).apply {
             action = P2pForegroundService.ACTION_START
@@ -522,27 +576,40 @@ private fun P2pRemoteApp(
         sunshineReachable = false
     }
 
-    val openMoonlightApp: (String) -> Unit = { hostName ->
-        val launch = context.packageManager.getLaunchIntentForPackage("com.limelight")
+    val openMoonlightApp: (String) -> Unit = { _ ->
+        val detected = detectInstalledMoonlightApps(context)
+        val targetClient = detected.firstOrNull()
+        val launch = targetClient?.let { context.packageManager.getLaunchIntentForPackage(it.packageName) }
         if (launch != null) {
             context.startActivity(launch)
         } else {
-            bannerMessage = "未检测到 Moonlight (com.limelight)，请先安装后再添加 127.0.0.1" to true
+            bannerMessage = "未检测到 Moonlight / Artemis，请先安装后再手动添加 127.0.0.1:47989" to true
         }
     }
 
-    val launchMoonlightForHost: (DeviceItem) -> Unit = { host ->
-        scope.launch {
-            activeHostId = host.deviceId
-            bindStore.activeHostId = host.deviceId
-            val isControllerMode = controllerUrl.isNotBlank() && masterToken.isNotBlank()
+    val ensureSunshineProvisioned: suspend (DeviceItem, Boolean) -> Unit = { host, announce ->
+        activeHostId = host.deviceId
+        bindStore.activeHostId = host.deviceId
+        val isControllerMode = controllerUrl.isNotBlank() && masterToken.isNotBlank()
+        val currentRulesForHost = networkConfig.portMappings.filter { rule ->
+            rule.enabled &&
+                rule.sourceDeviceId == selfDeviceId &&
+                rule.targetDeviceId == host.deviceId &&
+                (rule.preset.equals("sunshine", ignoreCase = true) ||
+                    rule.id.startsWith("sunshine-", ignoreCase = true))
+        }
+        val needsProvision = currentRulesForHost.size < 9 ||
+            BindUriParser.activeSunshineTarget(networkConfig, selfDeviceId) != host.deviceId
 
+        if (needsProvision) {
             if (isControllerMode) {
                 val saveRes = mutateAndSaveNetwork(controllerUrl, masterToken) { fresh ->
                     BindUriParser.switchSunshineTarget(fresh, selfDeviceId, host.deviceId)
                 }
                 saveRes.onSuccess { (_, pushed) ->
-                    bannerMessage = "已将 Sunshine 目标切换至 ${host.name} (已推送至 $pushed 台设备)" to false
+                    if (announce) {
+                        bannerMessage = "已为 ${host.name} 下发 9 端口 Sunshine 规则 (已推送至 $pushed 台设备)" to false
+                    }
                 }.onFailure { err ->
                     networkConfig = BindUriParser.switchSunshineTarget(networkConfig, selfDeviceId, host.deviceId)
                     bannerMessage = "已本地切换目标，推送失败: ${err.message}" to true
@@ -550,17 +617,70 @@ private fun P2pRemoteApp(
             } else {
                 networkConfig = BindUriParser.switchSunshineTarget(networkConfig, selfDeviceId, host.deviceId)
             }
-
-            // Only start the engine if it isn't running (or in standalone direct mode).
-            // In controller-managed mode, PUT /api/v1/network updates port mappings without
-            // tearing down unrelated peer tunnels.
-            if (!P2pForegroundService.isEngineActive() || !isControllerMode) {
-                autoStartKey = "$controllerUrl|${host.deviceId}"
-                startTunnel(host.preferredPeerAddr, host.deviceId, null)
-            }
-
-            moonlightGuideHost = host
         }
+
+        if (!P2pForegroundService.isEngineActive() || !isControllerMode) {
+            autoStartKey = "$controllerUrl|${host.deviceId}"
+            startTunnel(host.preferredPeerAddr, host.deviceId, null)
+        }
+    }
+
+    val launchMoonlightForHost: (DeviceItem) -> Unit = { host ->
+        scope.launch {
+            isSwitchingHost = true
+            try {
+                ensureSunshineProvisioned(host, true)
+                moonlightGuideHost = host
+            } finally {
+                isSwitchingHost = false
+            }
+        }
+    }
+
+    val triggerReconnectForHost: (String) -> Unit = { targetId ->
+        scope.launch {
+            isReconnecting = true
+            try {
+                val url = controllerUrl.trim()
+                val tok = masterToken.trim()
+                if (url.isNotBlank() && tok.isNotBlank() && targetId.isNotBlank()) {
+                    ControllerClient.triggerReconnect(url, tok, targetId)
+                        .onFailure { err ->
+                            bannerMessage = "触发远端重连通知失败: ${err.message}" to true
+                        }
+                }
+                if (P2pForegroundService.isEngineActive()) {
+                    withContext(Dispatchers.IO) {
+                        P2pForegroundService.withActiveHandle { h -> P2pNative.nativeReconnect(h) }
+                        P2pForegroundService.refreshStatus()
+                    }
+                } else {
+                    val hostObj = hostDevices.firstOrNull { it.deviceId == targetId }
+                    autoStartKey = "$controllerUrl|$targetId"
+                    startTunnel(hostObj?.preferredPeerAddr, targetId, null)
+                }
+                bannerMessage = "已触发立即重连与打洞探测" to false
+            } finally {
+                isReconnecting = false
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                val nowGranted = hasAllFilesAccess(context)
+                val nowRoots = computeAndroidFsAllowedRoots(context)
+                val changed = nowGranted != hasAllFilesPermission || nowRoots != sharedRoots
+                hasAllFilesPermission = nowGranted
+                sharedRoots = nowRoots
+                if (changed && P2pForegroundService.isEngineActive()) {
+                    startTunnel(null, activeHostId, null)
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(Unit) {
@@ -696,23 +816,41 @@ private fun P2pRemoteApp(
                 if (detailHost != null) {
                     HostDetailScreen(
                         host = detailHost,
-                        link = findLinkForDevice(links, detailHost.deviceId),
+                        selfDeviceId = selfDeviceId,
+                        controllerLink = findSelfControllerLink(links, selfDeviceId, detailHost.deviceId),
                         networkConfig = networkConfig,
                         status = status,
                         sunshineReachable = sunshineReachable,
                         isProbingSunshine = isProbingSunshine,
+                        isSwitchingHost = isSwitchingHost,
+                        isReconnecting = isReconnecting,
                         isActiveSunshine = detailHost.deviceId == activeSunshineTargetId || detailHost.deviceId == activeHostId,
                         onBack = { showHostDetailId = null },
+                        onEnsureSunshineProvisioned = {
+                            if (detailHost.online) {
+                                scope.launch {
+                                    ensureSunshineProvisioned(detailHost, false)
+                                }
+                            }
+                        },
                         onLaunchMoonlight = { launchMoonlightForHost(detailHost) },
-                        onOpenMoonlightOnly = { openMoonlightApp(detailHost.name) },
+                        onOpenMoonlightOnly = {
+                            scope.launch {
+                                isSwitchingHost = true
+                                try {
+                                    ensureSunshineProvisioned(detailHost, false)
+                                    openMoonlightApp(detailHost.name)
+                                } finally {
+                                    isSwitchingHost = false
+                                }
+                            }
+                        },
                         onCopyLocalAddress = {
-                            clipboard.setText(AnnotatedString("127.0.0.1"))
-                            bannerMessage = "已复制 127.0.0.1，请在 Moonlight 点「+」手动添加" to false
+                            clipboard.setText(AnnotatedString("127.0.0.1:47989"))
+                            bannerMessage = "已复制 127.0.0.1:47989，请在 Moonlight 点「+」手动添加" to false
                         },
                         onRetryDirect = {
-                            autoStartKey = "$controllerUrl|${detailHost.deviceId}"
-                            startTunnel(detailHost.preferredPeerAddr, detailHost.deviceId, null)
-                            bannerMessage = "正在重试与 ${detailHost.name} 的直连打洞..." to false
+                            triggerReconnectForHost(detailHost.deviceId)
                         },
                         onProbeSunshine = probeSunshine,
                         onOpenFiles = {
@@ -729,6 +867,8 @@ private fun P2pRemoteApp(
                         0 -> DevicesTab(
                             hosts = hostDevices,
                             links = links,
+                            status = status,
+                            selfDeviceId = selfDeviceId,
                             isBound = bindStore.isBound(),
                             isBoundVerified = isBoundVerified,
                             isSyncing = isSyncing,
@@ -785,7 +925,6 @@ private fun P2pRemoteApp(
                             isBoundVerified = isBoundVerified,
                             deviceId = selfDeviceId,
                             status = status,
-                            links = links,
                             enableVpnMode = enableVpnMode,
                             onToggleVpnMode = { checked ->
                                 if (checked) {
@@ -831,6 +970,11 @@ private fun P2pRemoteApp(
                             },
                             allowFileProxy = networkConfig.allowFileProxy,
                             onToggleFileProxy = { checked -> updateFileProxyEnabled(checked) {} },
+                            hasAllFilesPermission = hasAllFilesPermission,
+                            sharedRoots = sharedRoots,
+                            onOpenStoragePermissionSettings = { openAllFilesAccessSettings(context) },
+                            isRefreshingMetrics = isRefreshingMetrics,
+                            isReconnecting = isReconnecting,
                             onScanBind = {
                                 qrBindError = null
                                 showQrScanner = true
@@ -852,13 +996,21 @@ private fun P2pRemoteApp(
                             },
                             onConnectTunnel = { startTunnel(null, activeHostId, null) },
                             onStopTunnel = stopTunnel,
+                            onTriggerReconnect = { triggerReconnectForHost(activeHostId.ifBlank { selfDeviceId }) },
                             onRefreshMetrics = {
-                                scope.launch(Dispatchers.IO) {
-                                    P2pForegroundService.refreshStatus()
-                                }
-                                syncFromController()
-                                if (activeHostId.isNotBlank() && status.isPeerConnected(activeHostId)) {
-                                    probeSunshine()
+                                scope.launch {
+                                    isRefreshingMetrics = true
+                                    try {
+                                        withContext(Dispatchers.IO) {
+                                            P2pForegroundService.refreshStatus()
+                                        }
+                                        syncFromController()
+                                        if (activeHostId.isNotBlank() && status.isPeerConnected(activeHostId)) {
+                                            probeSunshine()
+                                        }
+                                    } finally {
+                                        isRefreshingMetrics = false
+                                    }
                                 }
                             }
                         )
@@ -869,13 +1021,15 @@ private fun P2pRemoteApp(
     }
 
     moonlightGuideHost?.let { target ->
+        val detectedClients = remember(target.deviceId) { detectInstalledMoonlightApps(context) }
         MoonlightAddressDialog(
             hostName = target.name.ifBlank { target.deviceId },
             isDirectConnected = status.isPeerConnected(target.deviceId),
             sunshineReachable = sunshineReachable,
+            detectedClient = detectedClients.firstOrNull(),
             onCopyAddress = {
-                clipboard.setText(AnnotatedString("127.0.0.1"))
-                bannerMessage = "已复制 127.0.0.1，请在 Moonlight 点右上角「+」手动添加" to false
+                clipboard.setText(AnnotatedString("127.0.0.1:47989"))
+                bannerMessage = "已复制 127.0.0.1:47989，请在 Moonlight 点右上角「+」手动添加" to false
             },
             onOpenMoonlight = {
                 moonlightGuideHost = null
@@ -960,6 +1114,8 @@ private fun StatusBanner(
 private fun DevicesTab(
     hosts: List<DeviceItem>,
     links: List<LinkItem>,
+    status: P2pStatus,
+    selfDeviceId: String,
     isBound: Boolean,
     isBoundVerified: Boolean,
     isSyncing: Boolean,
@@ -1015,7 +1171,7 @@ private fun DevicesTab(
                 }
             }
             if (isBound) {
-                IconButton(onClick = onRefresh) {
+                IconButton(onClick = onRefresh, enabled = !isSyncing) {
                     if (isSyncing) {
                         CircularProgressIndicator(
                             modifier = Modifier.size(18.dp),
@@ -1129,7 +1285,8 @@ private fun DevicesTab(
                     items(onlineHosts, key = { it.deviceId }) { host ->
                         HostCard(
                             host = host,
-                            link = findLinkForDevice(links, host.deviceId),
+                            statusLink = findSelfStatusLink(status, host.deviceId),
+                            controllerLink = findSelfControllerLink(links, selfDeviceId, host.deviceId),
                             isActiveSunshine = host.deviceId == activeSunshineHostId,
                             onClick = { onSelectHost(host) }
                         )
@@ -1167,7 +1324,8 @@ private fun DevicesTab(
                         items(offlineHosts, key = { it.deviceId }) { host ->
                             HostCard(
                                 host = host,
-                                link = findLinkForDevice(links, host.deviceId),
+                                statusLink = findSelfStatusLink(status, host.deviceId),
+                                controllerLink = findSelfControllerLink(links, selfDeviceId, host.deviceId),
                                 isActiveSunshine = host.deviceId == activeSunshineHostId,
                                 onClick = { onSelectHost(host) }
                             )
@@ -1272,18 +1430,24 @@ private fun UnboundWelcomeCard(
 @Composable
 private fun HostCard(
     host: DeviceItem,
-    link: LinkItem?,
+    statusLink: StatusLink?,
+    controllerLink: LinkItem?,
     isActiveSunshine: Boolean,
     onClick: () -> Unit
 ) {
-    val pathLabel = when {
-        !host.online -> "离线"
-        link != null && link.isIpv6 -> "IPv6"
-        link != null -> "IPv4"
-        host.bestIpv6 != null -> "IPv6"
-        else -> "IPv4"
+    val badge = resolveHostLinkDisplay(host.online, statusLink, controllerLink)
+    val badgeBg = when (badge.tone) {
+        BadgeTone.GREEN -> D1GreenSoft
+        BadgeTone.AMBER -> D1AmberSoft
+        BadgeTone.BLUE_MUTED -> D1CobaltSoft
+        BadgeTone.MUTED -> Color(0xFFF1F5F9)
     }
-    val rttLabel = link?.rttMs?.takeIf { it > 0.0 }?.let { String.format(Locale.US, "%.0f ms", it) }
+    val badgeFg = when (badge.tone) {
+        BadgeTone.GREEN -> D1Green
+        BadgeTone.AMBER -> D1Amber
+        BadgeTone.BLUE_MUTED -> D1Cobalt
+        BadgeTone.MUTED -> D1InkMuted
+    }
 
     D1SurfaceCard(
         modifier = Modifier
@@ -1352,30 +1516,51 @@ private fun HostCard(
                         }
                     }
                 }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = badgeBg
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(if (host.online) D1Green else D1InkMuted)
-                    )
-                    Text(
-                        text = if (host.online) "在线 · $pathLabel" else "离线",
-                        fontSize = 12.sp,
-                        color = if (host.online) D1Green else D1InkMuted,
-                        fontWeight = FontWeight.Medium
-                    )
-                    if (host.online && rttLabel != null) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (badge.isPunching) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(10.dp),
+                                strokeWidth = 1.5.dp,
+                                color = badgeFg
+                            )
+                        } else {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(badgeFg)
+                            )
+                        }
                         Text(
-                            text = "· $rttLabel",
-                            fontSize = 12.sp,
-                            color = D1InkSecondary,
-                            style = TnumStyle
+                            text = badge.label,
+                            fontSize = 11.sp,
+                            color = badgeFg,
+                            fontWeight = FontWeight.SemiBold,
+                            style = TnumStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                }
+                if (badge.isPunching && (badge.phaseDetail.isNotBlank() || badge.attemptCount > 0)) {
+                    val attemptText = if (badge.attemptCount > 0) "第 ${badge.attemptCount} 次" else ""
+                    val detailLine = listOf(attemptText, badge.phaseDetail).filter { it.isNotBlank() }.joinToString(" · ")
+                    Text(
+                        text = detailLine,
+                        fontSize = 11.sp,
+                        color = D1Amber,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TnumStyle
+                    )
                 }
                 Text(
                     text = host.os.replaceFirstChar { it.uppercase() } +
@@ -1404,13 +1589,17 @@ private fun HostCard(
 @Composable
 private fun HostDetailScreen(
     host: DeviceItem,
-    link: LinkItem?,
+    selfDeviceId: String,
+    controllerLink: LinkItem?,
     networkConfig: NetworkConfig,
     status: P2pStatus,
     sunshineReachable: Boolean?,
     isProbingSunshine: Boolean,
+    isSwitchingHost: Boolean,
+    isReconnecting: Boolean,
     isActiveSunshine: Boolean,
     onBack: () -> Unit,
+    onEnsureSunshineProvisioned: () -> Unit,
     onLaunchMoonlight: () -> Unit,
     onOpenMoonlightOnly: () -> Unit,
     onCopyLocalAddress: () -> Unit,
@@ -1419,23 +1608,39 @@ private fun HostDetailScreen(
     onOpenFiles: () -> Unit,
     onPowerFeedback: (String, Boolean) -> Unit
 ) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     var showPortsDialog by remember { mutableStateOf(false) }
     var pendingPowerAction by remember { mutableStateOf<String?>(null) }
+    var detectedMoonlights by remember { mutableStateOf(detectInstalledMoonlightApps(context)) }
 
-    val isDirectConnected = status.isPeerConnected(host.deviceId)
-    val pathLabel = when {
-        link != null && link.isIpv6 -> "IPv6 直连"
-        link != null -> "IPv4 直连"
-        host.bestIpv6 != null -> "IPv6 候选"
-        else -> "IPv4 候选"
+    LaunchedEffect(host.deviceId) {
+        detectedMoonlights = detectInstalledMoonlightApps(context)
+        onEnsureSunshineProvisioned()
     }
-    val rttText = status.stats?.rttMs?.let { String.format(Locale.US, "%.1f ms", it) }
-        ?: link?.rttMs?.takeIf { it > 0.0 }?.let { String.format(Locale.US, "%.1f ms", it) }
-        ?: "-- ms"
-    val hostRules = remember(networkConfig, host.deviceId) {
-        networkConfig.portMappings.filter { it.targetDeviceId == host.deviceId && it.enabled }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                detectedMoonlights = detectInstalledMoonlightApps(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
+
+    val statusLink = findSelfStatusLink(status, host.deviceId)
+    val badge = resolveHostLinkDisplay(host.online, statusLink, controllerLink)
+    val isDirectConnected = badge.isConnected
+    val hostRules = remember(networkConfig, host.deviceId, selfDeviceId) {
+        networkConfig.portMappings.filter {
+            it.targetDeviceId == host.deviceId &&
+                it.enabled &&
+                (it.sourceDeviceId == selfDeviceId || it.sourceDeviceId.isBlank())
+        }
+    }
+    val primaryClient = detectedMoonlights.firstOrNull()
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Detail Top Bar
@@ -1525,14 +1730,28 @@ private fun HostDetailScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (host.online) Color(0xFF4ADE80) else Color(0xFFCBD5E1))
-                            )
+                            if (badge.isPunching) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(10.dp),
+                                    strokeWidth = 1.5.dp,
+                                    color = Color(0xFFFBBF24)
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                badge.isConnected -> Color(0xFF4ADE80)
+                                                host.online -> Color(0xFF93C5FD)
+                                                else -> Color(0xFFCBD5E1)
+                                            }
+                                        )
+                                )
+                            }
                             Text(
-                                text = if (host.online) "在线 · $pathLabel · $rttText" else "主机离线",
+                                text = badge.label,
                                 color = Color.White,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.Medium,
@@ -1545,6 +1764,12 @@ private fun HostDetailScreen(
 
             // Direct Tunnel Status & Sunshine Probe Card
             item {
+                val statusAccent = when (badge.tone) {
+                    BadgeTone.GREEN -> D1Green
+                    BadgeTone.AMBER -> D1Amber
+                    BadgeTone.BLUE_MUTED -> D1Cobalt
+                    BadgeTone.MUTED -> D1InkMuted
+                }
                 D1SurfaceCard {
                     Column(
                         modifier = Modifier.padding(14.dp),
@@ -1555,33 +1780,75 @@ private fun HostDetailScreen(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(8.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isDirectConnected) D1Green else D1Amber)
-                            )
-                            Text(
-                                text = if (isDirectConnected) "● 直连已建立" else "正在自动打洞连接...",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = if (isDirectConnected) D1Green else D1Amber,
-                                modifier = Modifier.weight(1f)
-                            )
+                            if (badge.isPunching) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = D1Amber
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(statusAccent)
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = badge.label,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = statusAccent,
+                                    style = TnumStyle
+                                )
+                                if (badge.isPunching && (badge.phaseDetail.isNotBlank() || badge.attemptCount > 0)) {
+                                    val attemptText = if (badge.attemptCount > 0) "第 ${badge.attemptCount} 次探测" else ""
+                                    val sub = listOf(attemptText, badge.phaseDetail).filter { it.isNotBlank() }.joinToString(" · ")
+                                    Text(
+                                        text = sub,
+                                        fontSize = 11.sp,
+                                        color = D1InkSecondary,
+                                        style = TnumStyle
+                                    )
+                                }
+                            }
                             if (!isDirectConnected) {
                                 OutlinedButton(
                                     onClick = onRetryDirect,
+                                    enabled = !isReconnecting && host.online,
                                     shape = RoundedCornerShape(10.dp),
                                     border = BorderStroke(1.dp, D1Border),
                                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
-                                    Text("重试直连", fontSize = 11.sp, color = D1Cobalt)
+                                    if (isReconnecting) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(12.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = D1Cobalt
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                    }
+                                    Text(
+                                        text = if (isReconnecting) "重连中..." else "立即重连",
+                                        fontSize = 11.sp,
+                                        color = D1Cobalt
+                                    )
                                 }
                             } else {
                                 TextButton(
                                     onClick = onProbeSunshine,
+                                    enabled = !isProbingSunshine,
                                     contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
+                                    if (isProbingSunshine) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(12.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = D1Cobalt
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                    }
                                     Text(
                                         text = if (isProbingSunshine) "探测中..." else "重新探测",
                                         fontSize = 11.sp,
@@ -1667,8 +1934,8 @@ private fun HostDetailScreen(
                                     fontWeight = FontWeight.Medium
                                 )
                                 Text(
-                                    text = "127.0.0.1",
-                                    fontSize = 22.sp,
+                                    text = "127.0.0.1:47989",
+                                    fontSize = 20.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = D1InkPrimary,
                                     fontFamily = FontFamily.Monospace,
@@ -1685,6 +1952,41 @@ private fun HostDetailScreen(
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (primaryClient != null) D1GreenSoft else D1AmberSoft,
+                            border = BorderStroke(
+                                1.dp,
+                                if (primaryClient != null) Color(0xFFBBF7D0) else Color(0xFFFDE68A)
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (primaryClient != null) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                                    contentDescription = null,
+                                    tint = if (primaryClient != null) D1Green else D1Amber,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = if (primaryClient != null) {
+                                        val extra = if (detectedMoonlights.size > 1) " 等 ${detectedMoonlights.size} 个客户端" else ""
+                                        "已检测到客户端: ${primaryClient.appLabel} (${primaryClient.packageName})$extra"
+                                    } else {
+                                        "未检测到 Moonlight / Artemis，请先安装串流客户端"
+                                    },
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = if (primaryClient != null) D1Green else D1Amber,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -1705,25 +2007,38 @@ private fun HostDetailScreen(
                                     modifier = Modifier.size(16.dp)
                                 )
                                 Spacer(Modifier.width(6.dp))
-                                Text("复制 127.0.0.1", fontSize = 12.sp, color = D1InkPrimary, fontWeight = FontWeight.SemiBold)
+                                Text("复制 127.0.0.1:47989", fontSize = 11.sp, color = D1InkPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             }
                             Button(
                                 onClick = onOpenMoonlightOnly,
+                                enabled = !isSwitchingHost,
                                 modifier = Modifier.weight(1f),
                                 shape = RoundedCornerShape(12.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.PlayArrow,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
+                                if (isSwitchingHost) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = Color.White
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Rounded.PlayArrow,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
                                 Spacer(Modifier.width(4.dp))
-                                Text("打开 Moonlight", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    text = if (isSwitchingHost) "准备中..." else "打开 Moonlight",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
                             }
                         }
                         Text(
-                            text = "在 Moonlight 点右上角「+」手动添加 127.0.0.1（自动发现不支持本机回环地址），首次配对需在电脑 Sunshine 输入 4 位 PIN",
+                            text = "在 Moonlight 点右上角「+」手动添加 127.0.0.1:47989（自动发现不支持本机回环地址），首次配对需在电脑 Sunshine 输入 4 位 PIN",
                             fontSize = 11.sp,
                             color = D1InkSecondary,
                             lineHeight = 16.sp
@@ -1736,7 +2051,7 @@ private fun HostDetailScreen(
             item {
                 Button(
                     onClick = onLaunchMoonlight,
-                    enabled = host.online,
+                    enabled = host.online && !isSwitchingHost,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(52.dp),
@@ -1746,14 +2061,26 @@ private fun HostDetailScreen(
                         disabledContainerColor = Color(0xFFCBD5E1)
                     )
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(22.dp)
-                    )
+                    if (isSwitchingHost) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = Color.White
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.PlayArrow,
+                            contentDescription = null,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = if (isActiveSunshine) "启动 Moonlight" else "切换并启动 Moonlight",
+                        text = when {
+                            isSwitchingHost -> "正在配置 9 端口 Sunshine 规则..."
+                            isActiveSunshine -> "启动 Moonlight"
+                            else -> "切换并启动 Moonlight"
+                        },
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -1835,7 +2162,7 @@ private fun HostDetailScreen(
             text = {
                 if (hostRules.isEmpty()) {
                     Text(
-                        "当前没有指向该主机的自定义规则。点击「启动 Moonlight」会自动下发 7 条 Sunshine 预设规则。",
+                        "当前没有指向该主机的自定义规则。点击「启动 Moonlight」会自动下发 9 条 Sunshine 预设规则。",
                         color = D1InkSecondary,
                         fontSize = 13.sp
                     )
@@ -1976,7 +2303,7 @@ private fun QuickToolButton(
 }
 
 // ============================================================
-// Tab 2 — 传输 (文件传输 · 直连 + 应急文件代理双通道)
+// Tab 2 — 传输 (文件传输 · 双页文件管理器 + 直连/应急代理双通道)
 // ============================================================
 @Composable
 private fun TransferTab(
@@ -2016,91 +2343,59 @@ private fun TransferTab(
         }
     }
 
-    var currentPath by remember(activeHost?.deviceId) {
-        mutableStateOf(if (isWindowsHost) "C:\\" else "/")
-    }
+    var browsingPath by remember(activeHost?.deviceId) { mutableStateOf<String?>(null) }
     var entries by remember(activeHost?.deviceId, activeChannel) { mutableStateOf<List<FileEntry>>(emptyList()) }
-    var proxyShortcuts by remember(activeHost?.deviceId) { mutableStateOf<List<ShortcutEntry>>(emptyList()) }
-    var proxyRoots by remember(activeHost?.deviceId) { mutableStateOf<List<String>>(emptyList()) }
-    var browserMessage by remember(activeHost?.deviceId, activeChannel) {
-        mutableStateOf("选择常用路径或点击刷新浏览文件")
-    }
+    var diskRoots by remember(activeHost?.deviceId, activeChannel) { mutableStateOf<List<String>>(emptyList()) }
+    var shortcuts by remember(activeHost?.deviceId, activeChannel) { mutableStateOf<List<ShortcutEntry>>(emptyList()) }
+    var isLoadingRoots by remember(activeHost?.deviceId, activeChannel) { mutableStateOf(false) }
+    var isLoadingDir by remember(activeHost?.deviceId, activeChannel) { mutableStateOf(false) }
+    var isMutatingFs by remember(activeHost?.deviceId) { mutableStateOf(false) }
+    var rootsError by remember(activeHost?.deviceId, activeChannel) { mutableStateOf<String?>(null) }
+    var browserError by remember(activeHost?.deviceId, activeChannel) { mutableStateOf<String?>(null) }
+    var browserMessage by remember(activeHost?.deviceId, activeChannel) { mutableStateOf("") }
     var showPullDialog by remember { mutableStateOf(false) }
     var showMkdirDialog by remember { mutableStateOf(false) }
     var pendingDeleteEntry by remember { mutableStateOf<FileEntry?>(null) }
 
-    val quickPaths = remember(isWindowsHost, activeChannel, proxyShortcuts, proxyRoots) {
-        if (activeChannel == "proxy" && (proxyShortcuts.isNotEmpty() || proxyRoots.isNotEmpty())) {
-            val fromRoots = proxyRoots.map { root ->
-                QuickPath(
-                    label = if (root == "/") "根目录 (/)" else "盘符 ($root)",
-                    subtitle = root,
-                    path = root,
-                    icon = Icons.Rounded.Storage
-                )
-            }
-            val fromShortcuts = proxyShortcuts.map { sc ->
-                val icon = when (sc.kind.lowercase(Locale.US)) {
-                    "downloads" -> Icons.Rounded.Download
-                    "desktop" -> Icons.Rounded.DesktopWindows
-                    "documents" -> Icons.Rounded.Description
-                    "pictures" -> Icons.Rounded.Image
-                    "tmp" -> Icons.Rounded.FolderOpen
-                    else -> Icons.Rounded.Folder
-                }
-                QuickPath(
-                    label = sc.label.ifBlank { sc.path },
-                    subtitle = sc.path,
-                    path = sc.path,
-                    icon = icon
-                )
-            }
-            fromRoots + fromShortcuts
-        } else if (isWindowsHost) {
-            listOf(
-                QuickPath("系统盘 (C:)", "C:\\", "C:\\", Icons.Rounded.Storage),
-                QuickPath("固态游戏 (G:)", "G:\\", "G:\\", Icons.Rounded.Storage),
-                QuickPath("下载目录", "Downloads", "C:\\Users\\Public\\Downloads", Icons.Rounded.Download),
-                QuickPath("桌面", "Desktop", "C:\\Users\\Public\\Desktop", Icons.Rounded.DesktopWindows),
-                QuickPath("文档", "Documents", "C:\\Users\\Public\\Documents", Icons.Rounded.Description),
-                QuickPath("图片", "Pictures", "C:\\Users\\Public\\Pictures", Icons.Rounded.Image)
-            )
-        } else {
-            listOf(
-                QuickPath("根目录 (/)", "Root", "/", Icons.Rounded.Storage),
-                QuickPath("临时目录 (/tmp)", "Temp", "/tmp", Icons.Rounded.FolderOpen),
-                QuickPath("用户主目录 (/home)", "Home", "/home", Icons.Rounded.Folder),
-                QuickPath("系统数据 (/var)", "Var", "/var", Icons.Rounded.Description)
-            )
-        }
+    val defaultUploadBasePath = remember(browsingPath, shortcuts, diskRoots, isWindowsHost) {
+        browsingPath
+            ?: shortcuts.firstOrNull { it.kind.equals("downloads", ignoreCase = true) }?.path
+            ?: shortcuts.firstOrNull()?.path
+            ?: diskRoots.firstOrNull()
+            ?: if (isWindowsHost) "C:\\" else "/"
     }
 
-    val loadDir: (String) -> Unit = { path ->
-        if (activeChannel == "proxy") {
-            val hostId = activeHost?.deviceId.orEmpty()
-            if (hostId.isBlank()) {
-                browserMessage = "请先选择目标主机"
-            } else {
-                scope.launch {
-                    browserMessage = "通过应急代理读取目录中..."
-                    val res = ControllerClient.proxyFsList(controllerUrl, masterToken, hostId, path)
-                    res.onSuccess { list ->
-                        entries = list.sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
-                        currentPath = path
-                        browserMessage = "共 ${list.size} 项（应急代理）"
-                    }.onFailure { err ->
-                        browserMessage = "读取失败: ${err.message}"
-                        onNotify("应急代理读取失败: ${err.message}", true)
-                    }
+    val openFolder: (String) -> Unit = { path ->
+        val hostId = activeHost?.deviceId.orEmpty()
+        if (hostId.isBlank()) {
+            onNotify("请先选择目标主机", true)
+        } else if (activeChannel == "proxy") {
+            browsingPath = path
+            scope.launch {
+                isLoadingDir = true
+                browserError = null
+                browserMessage = "通过应急代理读取目录中..."
+                val res = ControllerClient.proxyFsList(controllerUrl, masterToken, hostId, path)
+                res.onSuccess { list ->
+                    entries = list.sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
+                    browserMessage = "共 ${list.size} 项（应急代理）"
+                }.onFailure { err ->
+                    entries = emptyList()
+                    browserError = err.message ?: "读取失败"
+                    browserMessage = "读取失败: ${err.message}"
+                    onNotify("应急代理读取失败: ${err.message}", true)
                 }
+                isLoadingDir = false
             }
         } else if (activeChannel == "direct") {
-            val hostId = activeHost?.deviceId.orEmpty()
-            if (hostId.isBlank() || !P2pForegroundService.isEngineActive()) {
-                browserMessage = "尚未建立直连隧道"
+            if (!P2pForegroundService.isEngineActive() || !isDirectConnected) {
+                browserError = "尚未与该主机建立直连隧道"
                 onNotify("尚未连接直连隧道", true)
             } else {
+                browsingPath = path
                 scope.launch {
+                    isLoadingDir = true
+                    browserError = null
                     browserMessage = "读取目录中..."
                     val raw = withContext(Dispatchers.IO) {
                         P2pForegroundService.withActiveHandle { h ->
@@ -2108,57 +2403,138 @@ private fun TransferTab(
                         }
                     }
                     if (raw == null) {
+                        entries = emptyList()
+                        browserError = "直连隧道已断开"
                         browserMessage = "直连隧道已断开"
                         onNotify("直连隧道已断开", true)
                     } else {
-                        runCatching {
-                            val list = P2pJsonParser.parseFileList(raw)
-                            entries = list.sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
-                            currentPath = path
-                            browserMessage = "共 ${list.size} 项"
-                        }.onFailure {
-                            browserMessage = "读取失败: $raw"
+                        val nativeErr = parseNativeError(raw)
+                        if (nativeErr != null) {
+                            entries = emptyList()
+                            browserError = nativeErr
+                            browserMessage = "读取失败: $nativeErr"
+                        } else {
+                            runCatching {
+                                val list = P2pJsonParser.parseFileList(raw)
+                                entries = list.sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
+                                browserMessage = "共 ${list.size} 项（直连）"
+                            }.onFailure { err ->
+                                entries = emptyList()
+                                browserError = err.message ?: "解析目录失败"
+                                browserMessage = "读取失败: ${err.message}"
+                            }
                         }
                     }
+                    isLoadingDir = false
                 }
             }
         } else {
-            browserMessage = "尚未建立直连隧道，可开启应急文件代理"
+            onNotify("尚未建立直连隧道，请先开启应急文件代理", true)
         }
     }
 
-    val loadProxyShortcuts: () -> Unit = {
+    val loadRootsAndShortcuts: () -> Unit = {
         val hostId = activeHost?.deviceId.orEmpty()
-        if (activeChannel == "proxy" && hostId.isNotBlank()) {
-            scope.launch {
-                browserMessage = "正在加载远端快捷路径..."
-                val res = ControllerClient.proxyFsShortcuts(controllerUrl, masterToken, hostId)
-                res.onSuccess { sc ->
-                    proxyRoots = sc.roots
-                    proxyShortcuts = sc.shortcuts
-                    val initialDir = sc.shortcuts.firstOrNull { it.kind == "downloads" }?.path
-                        ?: sc.shortcuts.firstOrNull()?.path
-                        ?: sc.roots.firstOrNull()
-                        ?: currentPath
-                    loadDir(initialDir)
-                }.onFailure { err ->
-                    browserMessage = "快捷路径加载失败: ${err.message}"
+        if (hostId.isNotBlank()) {
+            when (activeChannel) {
+                "proxy" -> {
+                    scope.launch {
+                        isLoadingRoots = true
+                        rootsError = null
+                        val rootsRes = ControllerClient.proxyFsRoots(controllerUrl, masterToken, hostId)
+                        val scRes = ControllerClient.proxyFsShortcuts(controllerUrl, masterToken, hostId)
+                        val combinedRoots = (rootsRes.getOrNull().orEmpty() + scRes.getOrNull()?.roots.orEmpty())
+                            .map { it.trim() }
+                            .filter { it.isNotEmpty() }
+                            .distinct()
+                        diskRoots = combinedRoots
+                        shortcuts = scRes.getOrNull()?.shortcuts.orEmpty()
+                        if (combinedRoots.isEmpty() && scRes.isFailure && rootsRes.isFailure) {
+                            rootsError = scRes.exceptionOrNull()?.message
+                                ?: rootsRes.exceptionOrNull()?.message
+                                ?: "加载远端磁盘失败"
+                        }
+                        isLoadingRoots = false
+                    }
+                }
+                "direct" -> {
+                    if (isDirectConnected && P2pForegroundService.isEngineActive()) {
+                        scope.launch {
+                            isLoadingRoots = true
+                            rootsError = null
+                            val (roots, discoveredShortcuts, errMsg) = withContext(Dispatchers.IO) {
+                                val raw = P2pForegroundService.withActiveHandle { h ->
+                                    P2pNative.nativeFsListPeer(h, hostId, "")
+                                }
+                                if (raw == null) {
+                                    Triple(emptyList<String>(), emptyList<ShortcutEntry>(), "直连隧道未就绪")
+                                } else {
+                                    val nativeErr = parseNativeError(raw)
+                                    if (nativeErr != null) {
+                                        Triple(emptyList<String>(), emptyList<ShortcutEntry>(), nativeErr)
+                                    } else {
+                                        val parsedRoots = runCatching {
+                                            P2pJsonParser.parseFileList(raw)
+                                                .mapNotNull { it.path.ifBlank { it.name }.trim().takeIf(String::isNotEmpty) }
+                                                .distinct()
+                                        }.getOrElse {
+                                            return@withContext Triple(
+                                                emptyList<String>(),
+                                                emptyList<ShortcutEntry>(),
+                                                it.message ?: "解析磁盘根目录失败"
+                                            )
+                                        }
+                                        val foundShortcuts = P2pForegroundService.withActiveHandle { h ->
+                                            discoverDirectShortcuts(h, hostId, parsedRoots)
+                                        }.orEmpty()
+                                        Triple(parsedRoots, foundShortcuts, null)
+                                    }
+                                }
+                            }
+                            diskRoots = roots
+                            shortcuts = discoveredShortcuts
+                            rootsError = errMsg
+                            isLoadingRoots = false
+                        }
+                    } else {
+                        diskRoots = emptyList()
+                        shortcuts = emptyList()
+                        rootsError = null
+                        isLoadingRoots = false
+                    }
+                }
+                else -> {
+                    diskRoots = emptyList()
+                    shortcuts = emptyList()
+                    rootsError = null
+                    isLoadingRoots = false
                 }
             }
         }
     }
 
-    LaunchedEffect(activeHost?.deviceId, activeChannel, networkConfig.allowFileProxy) {
-        if (activeChannel == "proxy" && activeHost != null) {
-            loadProxyShortcuts()
+    LaunchedEffect(activeHost?.deviceId, activeChannel, isDirectConnected, networkConfig.allowFileProxy) {
+        loadRootsAndShortcuts()
+    }
+
+    BackHandler(enabled = browsingPath != null) {
+        val current = browsingPath ?: return@BackHandler
+        if (isTopLevelRoot(current, diskRoots, isWindowsHost)) {
+            browsingPath = null
+            entries = emptyList()
+            browserError = null
+        } else {
+            openFolder(parentPath(current, isPathWindows(current, isWindowsHost)))
         }
     }
 
     val uploadUri: (Uri) -> Unit = { uri ->
         val hostId = activeHost?.deviceId.orEmpty()
         val fileName = queryDisplayName(context, uri) ?: "upload_${System.currentTimeMillis()}"
-        val remoteSep = if (isWindowsHost) "\\" else "/"
-        val remotePath = currentPath.trimEnd('/', '\\') + remoteSep + fileName
+        val targetFolder = browsingPath ?: defaultUploadBasePath
+        val pathUsesWindows = isPathWindows(targetFolder, isWindowsHost)
+        val remoteSep = if (pathUsesWindows) "\\" else "/"
+        val remotePath = targetFolder.trimEnd('/', '\\') + remoteSep + fileName
 
         if (activeChannel == "proxy") {
             if (hostId.isBlank()) {
@@ -2175,7 +2551,7 @@ private fun TransferTab(
                             fileName = fileName,
                             direction = "up",
                             status = "传输中",
-                            detail = "应急代理 · $currentPath",
+                            detail = "应急代理 · $targetFolder",
                             progressPct = 0,
                             speedText = ""
                         )
@@ -2210,7 +2586,7 @@ private fun TransferTab(
                         val note = if (sha.isNotBlank()) "SHA256 ${sha.take(10)}…" else "应急代理完成"
                         onUpdateTransfer(recId, "已完成", note, 100, "")
                         onNotify("已通过应急代理上传 $fileName", false)
-                        loadDir(currentPath)
+                        if (browsingPath != null) openFolder(targetFolder)
                     }.onFailure { err ->
                         onUpdateTransfer(recId, "失败", err.message ?: "上传失败", null, "")
                         onNotify("应急代理上传失败: ${err.message}", true)
@@ -2231,7 +2607,7 @@ private fun TransferTab(
                             fileName = fileName,
                             direction = "up",
                             status = "传输中",
-                            detail = currentPath
+                            detail = targetFolder
                         )
                     )
                     val cacheFile = File(context.cacheDir, "p2p_up_${UUID.randomUUID()}_$fileName")
@@ -2252,6 +2628,7 @@ private fun TransferTab(
                         if (tr.ok) {
                             onUpdateTransfer(recId, "已完成", "SHA256 ${tr.sha256.take(10)}…", 100, "")
                             onNotify("已上传 $fileName 至 $hostDisplayName", false)
+                            if (browsingPath != null) openFolder(targetFolder)
                         } else {
                             val errText = tr.error ?: "code=${tr.errorCode}"
                             onUpdateTransfer(recId, "失败", errText, null, "")
@@ -2345,23 +2722,27 @@ private fun TransferTab(
                             detail = remotePath
                         )
                     )
-                    val outDir = File(
-                        context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir,
-                        "P2PRemote"
-                    ).apply { mkdirs() }
-                    val localFile = File(outDir, fileName)
+                    val tempFile = File(context.cacheDir, "p2p_direct_dl_${UUID.randomUUID()}_$fileName")
                     val res = withContext(Dispatchers.IO) {
                         runCatching {
                             val raw = P2pForegroundService.withActiveHandle { h ->
-                                P2pNative.nativeFsDownloadPeer(h, hostId, remotePath, localFile.absolutePath)
+                                P2pNative.nativeFsDownloadPeer(h, hostId, remotePath, tempFile.absolutePath)
                             } ?: error("直连隧道已断开")
-                            P2pJsonParser.parseTransfer(raw)
+                            val tr = P2pJsonParser.parseTransfer(raw)
+                            if (tr.ok && tempFile.exists()) {
+                                val savedLabel = saveFileToDownloads(context, tempFile, fileName)
+                                Triple(tr, savedLabel, tempFile.length())
+                            } else {
+                                Triple(tr, "", 0L)
+                            }
+                        }.also {
+                            runCatching { tempFile.delete() }
                         }
                     }
-                    res.onSuccess { tr ->
+                    res.onSuccess { (tr, savedLabel, sizeBytes) ->
                         if (tr.ok) {
-                            onUpdateTransfer(recId, "已完成", "SHA256 ${tr.sha256.take(10)}…", 100, "")
-                            onNotify("已拉取 $fileName 至 Downloads/P2PRemote", false)
+                            onUpdateTransfer(recId, "已完成", "${formatBytes(sizeBytes)} · $savedLabel", 100, "")
+                            onNotify("已拉取 $fileName 至 $savedLabel", false)
                         } else {
                             val errText = tr.error ?: "code=${tr.errorCode}"
                             onUpdateTransfer(recId, "失败", errText, null, "")
@@ -2385,208 +2766,134 @@ private fun TransferTab(
         uri?.let(uploadUri)
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        // Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 18.dp, end = 8.dp, top = 16.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("文件传输", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = D1InkPrimary)
-                Text(
-                    text = "隧道: ${status.state} · 当前目标: $hostDisplayName",
-                    fontSize = 12.sp,
-                    color = D1InkSecondary
-                )
-            }
-            IconButton(
-                onClick = {
-                    if (activeChannel == "proxy") loadProxyShortcuts() else loadDir(currentPath)
-                }
+    val activeBrowsePath = browsingPath
+    if (activeBrowsePath == null) {
+        // ========================================================
+        // Page 1: File Manager Home View
+        // ========================================================
+        Column(modifier = Modifier.fillMaxSize()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 18.dp, end = 8.dp, top = 16.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = D1InkSecondary)
-            }
-        }
-
-        // 3-pill Channel Switcher: 自动 / 直连 / 应急代理
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            val modes = listOf(
-                "auto" to "自动",
-                "direct" to "直连",
-                "proxy" to "应急代理"
-            )
-            modes.forEach { (key, label) ->
-                val selected = channelMode == key
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = when {
-                        selected && key == "proxy" -> D1Amber
-                        selected -> D1Cobalt
-                        else -> D1Card
-                    },
-                    border = if (selected) null else BorderStroke(1.dp, D1Border),
-                    modifier = Modifier.clickable { channelMode = key }
-                ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("文件传输", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = D1InkPrimary)
                     Text(
-                        text = label,
-                        color = if (selected) Color.White else D1InkPrimary,
+                        text = when (activeChannel) {
+                            "direct" -> if (isDirectConnected) "直连已通 · 当前目标: $hostDisplayName" else "直连未就绪 · 当前目标: $hostDisplayName"
+                            "proxy" -> "应急代理 · 当前目标: $hostDisplayName"
+                            else -> "未直连 · 当前目标: $hostDisplayName"
+                        },
                         fontSize = 12.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        color = D1InkSecondary
                     )
                 }
-            }
-            Spacer(Modifier.weight(1f))
-            if (activeChannel == "proxy") {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = D1AmberSoft,
-                    border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                IconButton(
+                    onClick = loadRootsAndShortcuts,
+                    enabled = !isLoadingRoots
                 ) {
-                    Text(
-                        text = "应急文件代理（经控制中心）",
-                        color = D1Amber,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                    if (isLoadingRoots) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = D1Cobalt
+                        )
+                    } else {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = D1InkSecondary)
+                    }
                 }
             }
-        }
 
-        // Multi-host selector pills
-        if (selectableHosts.isNotEmpty()) {
-            LazyRow(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            // 3-pill Channel Switcher: 自动 / 直连 / 应急代理
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                items(selectableHosts, key = { it.deviceId }) { host ->
-                    val selected = host.deviceId == activeHost?.deviceId
+                val modes = listOf(
+                    "auto" to "自动",
+                    "direct" to "直连",
+                    "proxy" to "应急代理"
+                )
+                modes.forEach { (key, label) ->
+                    val selected = channelMode == key
                     Surface(
                         shape = RoundedCornerShape(999.dp),
-                        color = if (selected) D1Cobalt else D1Card,
+                        color = when {
+                            selected && key == "proxy" -> D1Amber
+                            selected -> D1Cobalt
+                            else -> D1Card
+                        },
                         border = if (selected) null else BorderStroke(1.dp, D1Border),
-                        modifier = Modifier.clickable { onSelectHost(host.deviceId) }
+                        modifier = Modifier.clickable { channelMode = key }
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        when {
-                                            selected -> Color.White
-                                            host.online -> D1Green
-                                            else -> D1InkMuted
-                                        }
-                                    )
-                            )
-                            Text(
-                                text = host.name.ifBlank { host.deviceId },
-                                color = if (selected) Color.White else D1InkPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-                            )
-                        }
+                        Text(
+                            text = label,
+                            color = if (selected) Color.White else D1InkPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                if (activeChannel == "proxy") {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = D1AmberSoft,
+                        border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                    ) {
+                        Text(
+                            text = "应急文件代理（经控制中心）",
+                            color = D1Amber,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                     }
                 }
             }
-        }
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (activeChannel == "none" || activeChannel == "proxy_disabled") {
-                item {
-                    D1SurfaceCard {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(18.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+            // Multi-host selector pills
+            if (selectableHosts.isNotEmpty()) {
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(selectableHosts, key = { it.deviceId }) { host ->
+                        val selected = host.deviceId == activeHost?.deviceId
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (selected) D1Cobalt else D1Card,
+                            border = if (selected) null else BorderStroke(1.dp, D1Border),
+                            modifier = Modifier.clickable { onSelectHost(host.deviceId) }
                         ) {
                             Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = D1AmberSoft,
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.WarningAmber,
-                                            contentDescription = null,
-                                            tint = D1Amber,
-                                            modifier = Modifier.size(18.dp)
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            when {
+                                                selected -> Color.White
+                                                host.online -> D1Green
+                                                else -> D1InkMuted
+                                            }
                                         )
-                                    }
-                                }
-                                Text(
-                                    text = "尚未建立直连隧道",
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = D1InkPrimary
-                                )
-                            }
-                            Text(
-                                text = "当前未与「$hostDisplayName」建立 P2P 直连隧道。你可以一键开启应急文件代理（经控制中心内存流转发，不落盘，默认关闭），立即浏览与传文件。",
-                                fontSize = 12.sp,
-                                color = D1InkSecondary,
-                                lineHeight = 18.sp
-                            )
-                            Button(
-                                onClick = {
-                                    onEnableFileProxy {
-                                        loadProxyShortcuts()
-                                    }
-                                },
-                                enabled = hasController,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = D1Amber)
-                            ) {
-                                Text("开启应急文件代理", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                }
-            } else if (activeChannel == "direct" && !isDirectConnected) {
-                item {
-                    D1SurfaceCard {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(Icons.Rounded.Lan, contentDescription = null, tint = D1Amber, modifier = Modifier.size(20.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "直连隧道尚未建立",
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = D1InkPrimary
                                 )
                                 Text(
-                                    text = "请等待自动打洞完成，或切换至「自动 / 应急代理」通道。",
-                                    fontSize = 11.sp,
-                                    color = D1InkSecondary
+                                    text = host.name.ifBlank { host.deviceId },
+                                    color = if (selected) Color.White else D1InkPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
                                 )
                             }
                         }
@@ -2594,350 +2901,839 @@ private fun TransferTab(
                 }
             }
 
-            // 3 Circular D1 Cobalt Quick Actions
-            item {
-                D1SurfaceCard {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 16.dp, horizontal = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        CircularCobaltAction(
-                            icon = Icons.Rounded.PhotoLibrary,
-                            label = "传照片视频",
-                            onClick = { mediaPicker.launch(arrayOf("image/*", "video/*")) }
-                        )
-                        CircularCobaltAction(
-                            icon = Icons.Rounded.UploadFile,
-                            label = "传文件",
-                            onClick = { filePicker.launch(arrayOf("*/*")) }
-                        )
-                        CircularCobaltAction(
-                            icon = Icons.Rounded.Download,
-                            label = "拉取文件",
-                            onClick = { showPullDialog = true }
-                        )
-                    }
-                }
-            }
-
-            // 常用路径与盘符 grouped card
-            item {
-                Text(
-                    text = if (activeChannel == "proxy") "远端盘符与快捷路径" else "常用路径与盘符",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = D1InkSecondary,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-            }
-            item {
-                D1SurfaceCard {
-                    Column {
-                        quickPaths.forEachIndexed { idx, qp ->
-                            Row(
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (activeChannel == "none" || activeChannel == "proxy_disabled") {
+                    item {
+                        D1SurfaceCard {
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { loadDir(qp.path) }
-                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    .padding(18.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = D1CobaltSoft,
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = qp.icon,
-                                            contentDescription = null,
-                                            tint = D1Cobalt,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                    }
-                                }
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = qp.label,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = D1InkPrimary
-                                    )
-                                    Text(
-                                        text = qp.path,
-                                        fontSize = 11.sp,
-                                        color = D1InkMuted,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Icon(
-                                    imageVector = Icons.Rounded.ChevronRight,
-                                    contentDescription = null,
-                                    tint = D1InkMuted
-                                )
-                            }
-                            if (idx < quickPaths.lastIndex) {
-                                HorizontalDivider(
-                                    color = D1Border,
-                                    thickness = 0.5.dp,
-                                    modifier = Modifier.padding(start = 60.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Interactive Remote File Browser
-            item {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "远端目录",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = D1InkSecondary,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Text(
-                        text = browserMessage,
-                        fontSize = 11.sp,
-                        color = D1InkMuted,
-                        style = TnumStyle
-                    )
-                }
-            }
-            item {
-                D1SurfaceCard {
-                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            OutlinedTextField(
-                                value = currentPath,
-                                onValueChange = { currentPath = it },
-                                singleLine = true,
-                                modifier = Modifier.weight(1f),
-                                textStyle = TextStyle(fontSize = 13.sp, color = D1InkPrimary),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedBorderColor = D1Cobalt,
-                                    unfocusedBorderColor = D1Border
-                                )
-                            )
-                            IconButton(onClick = { loadDir(parentPath(currentPath, isWindowsHost)) }) {
-                                Icon(
-                                    imageVector = Icons.Rounded.SubdirectoryArrowLeft,
-                                    contentDescription = "上一级",
-                                    tint = D1InkSecondary
-                                )
-                            }
-                            if (activeChannel == "proxy") {
-                                IconButton(onClick = { showMkdirDialog = true }) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CreateNewFolder,
-                                        contentDescription = "新建文件夹",
-                                        tint = D1Cobalt
-                                    )
-                                }
-                            }
-                            Button(
-                                onClick = { loadDir(currentPath) },
-                                shape = RoundedCornerShape(10.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp)
-                            ) {
-                                Text("打开", fontSize = 12.sp)
-                            }
-                        }
-
-                        if (entries.isEmpty()) {
-                            Text(
-                                text = "点击上方快捷盘符或「打开」加载目录内容",
-                                fontSize = 12.sp,
-                                color = D1InkMuted,
-                                modifier = Modifier.padding(vertical = 8.dp)
-                            )
-                        } else {
-                            entries.forEachIndexed { idx, entry ->
                                 Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            if (entry.isDir) {
-                                                loadDir(entry.path)
-                                            } else {
-                                                pullRemoteFile(entry.path)
-                                            }
-                                        }
-                                        .padding(horizontal = 6.dp, vertical = 9.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Icon(
-                                        imageVector = if (entry.isDir) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
-                                        contentDescription = null,
-                                        tint = if (entry.isDir) D1Cobalt else D1InkSecondary,
-                                        modifier = Modifier.size(20.dp)
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = D1AmberSoft,
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.WarningAmber,
+                                                contentDescription = null,
+                                                tint = D1Amber,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = "尚未建立直连隧道",
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = D1InkPrimary
+                                    )
+                                }
+                                Text(
+                                    text = "当前未与「$hostDisplayName」建立 P2P 直连隧道。你可以一键开启应急文件代理（经控制中心内存流转发，不落盘，默认关闭），立即浏览与传文件。",
+                                    fontSize = 12.sp,
+                                    color = D1InkSecondary,
+                                    lineHeight = 18.sp
+                                )
+                                Button(
+                                    onClick = {
+                                        onEnableFileProxy {
+                                            loadRootsAndShortcuts()
+                                        }
+                                    },
+                                    enabled = hasController,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(12.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = D1Amber)
+                                ) {
+                                    Text("开启应急文件代理", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                } else if (activeChannel == "direct" && !isDirectConnected) {
+                    item {
+                        D1SurfaceCard {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(Icons.Rounded.Lan, contentDescription = null, tint = D1Amber, modifier = Modifier.size(20.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "直连隧道尚未建立",
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = D1InkPrimary
                                     )
                                     Text(
-                                        text = entry.name,
-                                        fontSize = 13.sp,
-                                        color = D1InkPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
+                                        text = "请等待自动打洞完成，或切换至「自动 / 应急代理」通道。",
+                                        fontSize = 11.sp,
+                                        color = D1InkSecondary
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3 Circular D1 Cobalt Quick Actions
+                item {
+                    D1SurfaceCard {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp, horizontal = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            CircularCobaltAction(
+                                icon = Icons.Rounded.PhotoLibrary,
+                                label = "传照片视频",
+                                onClick = { mediaPicker.launch(arrayOf("image/*", "video/*")) }
+                            )
+                            CircularCobaltAction(
+                                icon = Icons.Rounded.UploadFile,
+                                label = "传文件",
+                                onClick = { filePicker.launch(arrayOf("*/*")) }
+                            )
+                            CircularCobaltAction(
+                                icon = Icons.Rounded.Download,
+                                label = "拉取文件",
+                                onClick = { showPullDialog = true }
+                            )
+                        }
+                    }
+                }
+
+                // 全部磁盘 / 根目录 (dynamically loaded real roots in BOTH direct & proxy modes)
+                item {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "全部磁盘 / 根目录",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = D1InkSecondary,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (isLoadingRoots) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = D1Cobalt
+                            )
+                        } else if (diskRoots.isNotEmpty()) {
+                            Text(
+                                text = "${diskRoots.size} 个",
+                                fontSize = 11.sp,
+                                color = D1InkMuted,
+                                style = TnumStyle
+                            )
+                        }
+                    }
+                }
+                item {
+                    D1SurfaceCard {
+                        when {
+                            isLoadingRoots && diskRoots.isEmpty() -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = D1Cobalt
+                                    )
+                                    Text(
+                                        text = "正在探测远端全部磁盘与根目录...",
+                                        fontSize = 12.sp,
+                                        color = D1InkSecondary
+                                    )
+                                }
+                            }
+                            rootsError != null && diskRoots.isEmpty() -> {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = D1Amber, modifier = Modifier.size(18.dp))
+                                    Text(
+                                        text = rootsError ?: "加载磁盘列表失败",
+                                        fontSize = 12.sp,
+                                        color = D1InkSecondary,
                                         modifier = Modifier.weight(1f)
                                     )
-                                    Text(
-                                        text = if (entry.isDir) "目录" else formatBytes(entry.size),
-                                        fontSize = 11.sp,
-                                        color = D1InkMuted,
-                                        style = TnumStyle
+                                    TextButton(onClick = loadRootsAndShortcuts) {
+                                        Text("重试", fontSize = 12.sp, color = D1Cobalt)
+                                    }
+                                }
+                            }
+                            diskRoots.isEmpty() -> {
+                                Text(
+                                    text = if (activeChannel == "direct" && !isDirectConnected) {
+                                        "等待直连隧道建立后自动读取远端磁盘"
+                                    } else {
+                                        "暂无可用磁盘根目录，可点击右上角刷新重试"
+                                    },
+                                    fontSize = 12.sp,
+                                    color = D1InkMuted,
+                                    modifier = Modifier.padding(16.dp)
+                                )
+                            }
+                            else -> {
+                                Column {
+                                    diskRoots.forEachIndexed { idx, root ->
+                                        val rootLabel = when {
+                                            root == "/" -> "根目录 (/)"
+                                            root == "/storage/emulated/0" -> "手机存储 ($root)"
+                                            root.length in 2..3 && root[1] == ':' -> "本地磁盘 (${root.trimEnd('\\')})"
+                                            else -> "根目录 ($root)"
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { openFolder(root) }
+                                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        ) {
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = D1CobaltSoft,
+                                                modifier = Modifier.size(34.dp)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Storage,
+                                                        contentDescription = null,
+                                                        tint = D1Cobalt,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                }
+                                            }
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = rootLabel,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = D1InkPrimary
+                                                )
+                                                Text(
+                                                    text = root,
+                                                    fontSize = 11.sp,
+                                                    color = D1InkMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            Icon(
+                                                imageVector = Icons.Rounded.ChevronRight,
+                                                contentDescription = null,
+                                                tint = D1InkMuted
+                                            )
+                                        }
+                                        if (idx < diskRoots.lastIndex) {
+                                            HorizontalDivider(
+                                                color = D1Border,
+                                                thickness = 0.5.dp,
+                                                modifier = Modifier.padding(start = 60.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 常用快捷目录 (dynamically discovered in BOTH direct & proxy modes)
+                item {
+                    Text(
+                        text = "常用快捷目录",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = D1InkSecondary,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                }
+                item {
+                    D1SurfaceCard {
+                        if (shortcuts.isEmpty()) {
+                            Text(
+                                text = if (isLoadingRoots) "正在探测常用快捷目录..." else "暂无快捷目录，请从上方「全部磁盘 / 根目录」进入浏览",
+                                fontSize = 12.sp,
+                                color = D1InkMuted,
+                                modifier = Modifier.padding(16.dp)
+                            )
+                        } else {
+                            Column {
+                                shortcuts.forEachIndexed { idx, sc ->
+                                    val icon = when (sc.kind.lowercase(Locale.US)) {
+                                        "downloads" -> Icons.Rounded.Download
+                                        "desktop" -> Icons.Rounded.DesktopWindows
+                                        "documents" -> Icons.Rounded.Description
+                                        "pictures" -> Icons.Rounded.Image
+                                        "tmp" -> Icons.Rounded.FolderOpen
+                                        else -> Icons.Rounded.Folder
+                                    }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { openFolder(sc.path) }
+                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = D1CobaltSoft,
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = icon,
+                                                    contentDescription = null,
+                                                    tint = D1Cobalt,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = sc.label.ifBlank { sc.path },
+                                                fontSize = 14.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                color = D1InkPrimary
+                                            )
+                                            Text(
+                                                text = sc.path,
+                                                fontSize = 11.sp,
+                                                color = D1InkMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.Rounded.ChevronRight,
+                                            contentDescription = null,
+                                            tint = D1InkMuted
+                                        )
+                                    }
+                                    if (idx < shortcuts.lastIndex) {
+                                        HorizontalDivider(
+                                            color = D1Border,
+                                            thickness = 0.5.dp,
+                                            modifier = Modifier.padding(start = 60.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Recent transfers tagged by host name with live % & MB/s progress
+                item {
+                    Text(
+                        text = "传输中 & 最近接收",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = D1InkSecondary,
+                        modifier = Modifier.padding(horizontal = 4.dp)
+                    )
+                }
+                if (transfers.isEmpty()) {
+                    item {
+                        D1SurfaceCard {
+                            Text(
+                                text = "暂无传输记录，发送或拉取文件后会在这里显示进度与校验结果。",
+                                fontSize = 12.sp,
+                                color = D1InkMuted,
+                                modifier = Modifier.padding(16.dp)
+                            )
+                        }
+                    }
+                } else {
+                    items(transfers, key = { it.id }) { rec ->
+                        D1SurfaceCard {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (rec.direction == "up") D1CobaltSoft else D1GreenSoft,
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = if (rec.direction == "up") Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
+                                                contentDescription = null,
+                                                tint = if (rec.direction == "up") D1Cobalt else D1Green,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            text = rec.fileName,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = D1InkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Surface(shape = RoundedCornerShape(5.dp), color = Color(0xFFF1F5F9)) {
+                                                Text(
+                                                    text = rec.hostName,
+                                                    fontSize = 10.sp,
+                                                    color = D1InkSecondary,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = rec.detail,
+                                                fontSize = 11.sp,
+                                                color = D1InkMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                style = TnumStyle
+                                            )
+                                        }
+                                    }
+                                    Column(horizontalAlignment = Alignment.End) {
+                                        Text(
+                                            text = if (rec.status == "传输中" && rec.progressPct != null) {
+                                                "${rec.progressPct}%"
+                                            } else {
+                                                rec.status
+                                            },
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = TnumStyle,
+                                            color = when (rec.status) {
+                                                "已完成" -> D1Green
+                                                "失败" -> D1Danger
+                                                else -> D1Cobalt
+                                            }
+                                        )
+                                        if (rec.speedText.isNotBlank() && rec.status == "传输中") {
+                                            Text(
+                                                text = rec.speedText,
+                                                fontSize = 10.sp,
+                                                color = D1InkMuted,
+                                                style = TnumStyle
+                                            )
+                                        }
+                                    }
+                                }
+                                if (rec.status == "传输中" && rec.progressPct != null) {
+                                    LinearProgressIndicator(
+                                        progress = { (rec.progressPct / 100f).coerceIn(0f, 1f) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(4.dp)
+                                            .clip(RoundedCornerShape(999.dp)),
+                                        color = D1Cobalt,
+                                        trackColor = D1CobaltSoft
                                     )
-                                    if (activeChannel == "proxy") {
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // ========================================================
+        // Page 2: Dedicated Full-Screen Folder Browser Page
+        // ========================================================
+        val pathIsWindows = isPathWindows(activeBrowsePath, isWindowsHost)
+        val crumbs = remember(activeBrowsePath, pathIsWindows) {
+            buildPathBreadcrumbs(activeBrowsePath, pathIsWindows)
+        }
+        val isRootLevel = isTopLevelRoot(activeBrowsePath, diskRoots, isWindowsHost)
+
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Top bar: 返回主页 + 上一级 + Folder Title + Refresh
+            Surface(color = D1Card, shadowElevation = 1.dp) {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        TextButton(
+                            onClick = {
+                                browsingPath = null
+                                entries = emptyList()
+                                browserError = null
+                            },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Home,
+                                contentDescription = "返回主页",
+                                tint = D1Cobalt,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text("返回主页", fontSize = 12.sp, color = D1Cobalt, fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                if (isRootLevel) {
+                                    browsingPath = null
+                                    entries = emptyList()
+                                    browserError = null
+                                } else {
+                                    openFolder(parentPath(activeBrowsePath, pathIsWindows))
+                                }
+                            },
+                            enabled = !isLoadingDir,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, D1Border),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SubdirectoryArrowLeft,
+                                contentDescription = "上一级",
+                                tint = D1InkPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text("上一级", fontSize = 12.sp, color = D1InkPrimary)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (activeChannel == "proxy") D1AmberSoft else D1CobaltSoft
+                        ) {
+                            Text(
+                                text = if (activeChannel == "proxy") "应急代理" else "直连",
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (activeChannel == "proxy") D1Amber else D1Cobalt,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { openFolder(activeBrowsePath) },
+                            enabled = !isLoadingDir && !isMutatingFs
+                        ) {
+                            if (isLoadingDir) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = D1Cobalt
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Refresh, contentDescription = "刷新", tint = D1InkSecondary)
+                            }
+                        }
+                    }
+
+                    // Interactive Breadcrumb Chips
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = D1Canvas,
+                                border = BorderStroke(0.75.dp, D1Border),
+                                modifier = Modifier.clickable {
+                                    browsingPath = null
+                                    entries = emptyList()
+                                    browserError = null
+                                }
+                            ) {
+                                Text(
+                                    text = hostDisplayName,
+                                    fontSize = 11.sp,
+                                    color = D1InkSecondary,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        items(crumbs.size) { idx ->
+                            val crumb = crumbs[idx]
+                            val isLast = idx == crumbs.lastIndex
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronRight,
+                                    contentDescription = null,
+                                    tint = D1InkMuted,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (isLast) D1CobaltSoft else D1Canvas,
+                                    border = BorderStroke(0.75.dp, if (isLast) Color(0xFFBFDBFE) else D1Border),
+                                    modifier = Modifier.clickable(enabled = !isLast && !isLoadingDir) {
+                                        openFolder(crumb.path)
+                                    }
+                                ) {
+                                    Text(
+                                        text = crumb.label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (isLast) D1Cobalt else D1InkPrimary,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Action Bar: Upload-to-current-folder + New Folder + Item Count
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { filePicker.launch(arrayOf("*/*")) },
+                            enabled = !isMutatingFs && (activeChannel == "proxy" || (activeChannel == "direct" && isDirectConnected)),
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Rounded.UploadFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("上传到此目录", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        OutlinedButton(
+                            onClick = { showMkdirDialog = true },
+                            enabled = !isMutatingFs && (activeChannel == "proxy" || (activeChannel == "direct" && isDirectConnected)),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, D1Border),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Rounded.CreateNewFolder, contentDescription = null, tint = D1Cobalt, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(5.dp))
+                            Text("新建文件夹", fontSize = 12.sp, color = D1InkPrimary)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (browserMessage.isNotBlank()) {
+                            Text(
+                                text = browserMessage,
+                                fontSize = 11.sp,
+                                color = D1InkMuted,
+                                style = TnumStyle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (isLoadingDir || isMutatingFs) {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(3.dp),
+                            color = D1Cobalt,
+                            trackColor = D1CobaltSoft
+                        )
+                    } else {
+                        HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+                    }
+                }
+            }
+
+            // Directory Entries List
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (browserError != null) {
+                    item {
+                        D1SurfaceCard {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(14.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = D1Danger, modifier = Modifier.size(20.dp))
+                                Text(
+                                    text = browserError ?: "读取目录失败",
+                                    fontSize = 12.sp,
+                                    color = D1Danger,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { openFolder(activeBrowsePath) }) {
+                                    Text("重试", fontSize = 12.sp, color = D1Cobalt)
+                                }
+                            }
+                        }
+                    }
+                } else if (!isLoadingDir && entries.isEmpty()) {
+                    item {
+                        D1SurfaceCard {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(24.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.FolderOpen,
+                                    contentDescription = null,
+                                    tint = D1InkMuted,
+                                    modifier = Modifier.size(36.dp)
+                                )
+                                Text(
+                                    text = "此文件夹为空",
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = D1InkSecondary
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedButton(
+                                        onClick = { filePicker.launch(arrayOf("*/*")) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, D1Border)
+                                    ) {
+                                        Text("上传文件", fontSize = 12.sp, color = D1Cobalt)
+                                    }
+                                    OutlinedButton(
+                                        onClick = { showMkdirDialog = true },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, D1Border)
+                                    ) {
+                                        Text("新建文件夹", fontSize = 12.sp, color = D1InkPrimary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    item {
+                        D1SurfaceCard {
+                            Column {
+                                entries.forEachIndexed { idx, entry ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable(enabled = !isLoadingDir && !isMutatingFs) {
+                                                if (entry.isDir) {
+                                                    openFolder(entry.path)
+                                                } else {
+                                                    pullRemoteFile(entry.path)
+                                                }
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Surface(
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (entry.isDir) D1CobaltSoft else D1Canvas,
+                                            modifier = Modifier.size(34.dp)
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center) {
+                                                Icon(
+                                                    imageVector = if (entry.isDir) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
+                                                    contentDescription = null,
+                                                    tint = if (entry.isDir) D1Cobalt else D1InkSecondary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = entry.name,
+                                                fontSize = 13.sp,
+                                                fontWeight = if (entry.isDir) FontWeight.Medium else FontWeight.Normal,
+                                                color = D1InkPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = if (entry.isDir) "文件夹" else formatBytes(entry.size),
+                                                fontSize = 11.sp,
+                                                color = D1InkMuted,
+                                                style = TnumStyle
+                                            )
+                                        }
+                                        if (!entry.isDir) {
+                                            IconButton(
+                                                onClick = { pullRemoteFile(entry.path) },
+                                                enabled = !isMutatingFs,
+                                                modifier = Modifier.size(30.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Download,
+                                                    contentDescription = "下载",
+                                                    tint = D1Cobalt,
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                            }
+                                        }
                                         IconButton(
                                             onClick = { pendingDeleteEntry = entry },
-                                            modifier = Modifier.size(28.dp)
+                                            enabled = !isMutatingFs,
+                                            modifier = Modifier.size(30.dp)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Rounded.DeleteOutline,
                                                 contentDescription = "删除",
                                                 tint = D1InkMuted,
-                                                modifier = Modifier.size(16.dp)
+                                                modifier = Modifier.size(17.dp)
                                             )
                                         }
                                     }
-                                }
-                                if (idx < entries.lastIndex) {
-                                    HorizontalDivider(color = D1Border, thickness = 0.5.dp)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Recent transfers tagged by host name with live % & MB/s progress
-            item {
-                Text(
-                    text = "传输中 & 最近接收",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = D1InkSecondary,
-                    modifier = Modifier.padding(horizontal = 4.dp)
-                )
-            }
-            if (transfers.isEmpty()) {
-                item {
-                    D1SurfaceCard {
-                        Text(
-                            text = "暂无传输记录，发送或拉取文件后会在这里显示进度与校验结果。",
-                            fontSize = 12.sp,
-                            color = D1InkMuted,
-                            modifier = Modifier.padding(16.dp)
-                        )
-                    }
-                }
-            } else {
-                items(transfers, key = { it.id }) { rec ->
-                    D1SurfaceCard {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = if (rec.direction == "up") D1CobaltSoft else D1GreenSoft,
-                                    modifier = Modifier.size(34.dp)
-                                ) {
-                                    Box(contentAlignment = Alignment.Center) {
-                                        Icon(
-                                            imageVector = if (rec.direction == "up") Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
-                                            contentDescription = null,
-                                            tint = if (rec.direction == "up") D1Cobalt else D1Green,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                    if (idx < entries.lastIndex) {
+                                        HorizontalDivider(color = D1Border, thickness = 0.5.dp)
                                     }
                                 }
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(
-                                        text = rec.fileName,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        color = D1InkPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Surface(shape = RoundedCornerShape(5.dp), color = Color(0xFFF1F5F9)) {
-                                            Text(
-                                                text = rec.hostName,
-                                                fontSize = 10.sp,
-                                                color = D1InkSecondary,
-                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                                            )
-                                        }
-                                        Text(
-                                            text = rec.detail,
-                                            fontSize = 11.sp,
-                                            color = D1InkMuted,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                            style = TnumStyle
-                                        )
-                                    }
-                                }
-                                Column(horizontalAlignment = Alignment.End) {
-                                    Text(
-                                        text = if (rec.status == "传输中" && rec.progressPct != null) {
-                                            "${rec.progressPct}%"
-                                        } else {
-                                            rec.status
-                                        },
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        style = TnumStyle,
-                                        color = when (rec.status) {
-                                            "已完成" -> D1Green
-                                            "失败" -> D1Danger
-                                            else -> D1Cobalt
-                                        }
-                                    )
-                                    if (rec.speedText.isNotBlank() && rec.status == "传输中") {
-                                        Text(
-                                            text = rec.speedText,
-                                            fontSize = 10.sp,
-                                            color = D1InkMuted,
-                                            style = TnumStyle
-                                        )
-                                    }
-                                }
-                            }
-                            if (rec.status == "传输中" && rec.progressPct != null) {
-                                LinearProgressIndicator(
-                                    progress = { (rec.progressPct / 100f).coerceIn(0f, 1f) },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .height(4.dp)
-                                        .clip(RoundedCornerShape(999.dp)),
-                                    color = D1Cobalt,
-                                    trackColor = D1CobaltSoft
-                                )
                             }
                         }
                     }
@@ -2947,7 +3743,7 @@ private fun TransferTab(
     }
 
     if (showPullDialog) {
-        var remoteInput by remember { mutableStateOf(currentPath) }
+        var remoteInput by remember(defaultUploadBasePath) { mutableStateOf(defaultUploadBasePath) }
         AlertDialog(
             onDismissRequest = { showPullDialog = false },
             containerColor = D1Card,
@@ -3001,18 +3797,40 @@ private fun TransferTab(
                         val name = folderName.trim()
                         showMkdirDialog = false
                         val hostId = activeHost?.deviceId.orEmpty()
+                        val targetDir = browsingPath ?: defaultUploadBasePath
                         if (name.isNotBlank() && hostId.isNotBlank()) {
-                            val sep = if (isWindowsHost) "\\" else "/"
-                            val fullPath = currentPath.trimEnd('/', '\\') + sep + name
+                            val sep = if (isPathWindows(targetDir, isWindowsHost)) "\\" else "/"
+                            val fullPath = targetDir.trimEnd('/', '\\') + sep + name
                             scope.launch {
-                                ControllerClient.proxyFsMkdir(controllerUrl, masterToken, hostId, fullPath)
-                                    .onSuccess {
-                                        onNotify("已创建文件夹 $name", false)
-                                        loadDir(currentPath)
+                                isMutatingFs = true
+                                try {
+                                    if (activeChannel == "proxy") {
+                                        ControllerClient.proxyFsMkdir(controllerUrl, masterToken, hostId, fullPath)
+                                            .onSuccess {
+                                                onNotify("已创建文件夹 $name", false)
+                                                if (browsingPath != null) openFolder(targetDir)
+                                            }
+                                            .onFailure { err ->
+                                                onNotify("创建失败: ${err.message}", true)
+                                            }
+                                    } else if (activeChannel == "direct" && P2pForegroundService.isEngineActive()) {
+                                        val code = withContext(Dispatchers.IO) {
+                                            P2pForegroundService.withActiveHandle { h ->
+                                                P2pNative.nativeFsMkdirPeer(h, hostId, fullPath)
+                                            } ?: P2pNative.ERR_NOT_STARTED
+                                        }
+                                        if (code == P2pNative.ERR_OK) {
+                                            onNotify("已创建文件夹 $name", false)
+                                            if (browsingPath != null) openFolder(targetDir)
+                                        } else {
+                                            onNotify("创建失败 (code=$code)", true)
+                                        }
+                                    } else {
+                                        onNotify("当前通道不可用，无法创建文件夹", true)
                                     }
-                                    .onFailure { err ->
-                                        onNotify("创建失败: ${err.message}", true)
-                                    }
+                                } finally {
+                                    isMutatingFs = false
+                                }
                             }
                         }
                     },
@@ -3046,19 +3864,41 @@ private fun TransferTab(
                     onClick = {
                         pendingDeleteEntry = null
                         val hostId = activeHost?.deviceId.orEmpty()
+                        val targetDir = browsingPath
                         if (hostId.isNotBlank()) {
                             scope.launch {
-                                ControllerClient.proxyFsDelete(
-                                    controllerUrl = controllerUrl,
-                                    token = masterToken,
-                                    deviceId = hostId,
-                                    path = entry.path,
-                                    recursive = entry.isDir
-                                ).onSuccess {
-                                    onNotify("已删除 ${entry.name}", false)
-                                    loadDir(currentPath)
-                                }.onFailure { err ->
-                                    onNotify("删除失败: ${err.message}", true)
+                                isMutatingFs = true
+                                try {
+                                    if (activeChannel == "proxy") {
+                                        ControllerClient.proxyFsDelete(
+                                            controllerUrl = controllerUrl,
+                                            token = masterToken,
+                                            deviceId = hostId,
+                                            path = entry.path,
+                                            recursive = entry.isDir
+                                        ).onSuccess {
+                                            onNotify("已删除 ${entry.name}", false)
+                                            if (targetDir != null) openFolder(targetDir)
+                                        }.onFailure { err ->
+                                            onNotify("删除失败: ${err.message}", true)
+                                        }
+                                    } else if (activeChannel == "direct" && P2pForegroundService.isEngineActive()) {
+                                        val code = withContext(Dispatchers.IO) {
+                                            P2pForegroundService.withActiveHandle { h ->
+                                                P2pNative.nativeFsDeletePeer(h, hostId, entry.path, entry.isDir)
+                                            } ?: P2pNative.ERR_NOT_STARTED
+                                        }
+                                        if (code == P2pNative.ERR_OK) {
+                                            onNotify("已删除 ${entry.name}", false)
+                                            if (targetDir != null) openFolder(targetDir)
+                                        } else {
+                                            onNotify("删除失败 (code=$code)", true)
+                                        }
+                                    } else {
+                                        onNotify("当前通道不可用，无法删除", true)
+                                    }
+                                } finally {
+                                    isMutatingFs = false
                                 }
                             }
                         }
@@ -3119,36 +3959,59 @@ private fun ProfileTab(
     isBoundVerified: Boolean,
     deviceId: String,
     status: P2pStatus,
-    links: List<LinkItem>,
     enableVpnMode: Boolean,
     onToggleVpnMode: (Boolean) -> Unit,
     enableFec: Boolean,
     onToggleFec: (Boolean) -> Unit,
     allowFileProxy: Boolean,
     onToggleFileProxy: (Boolean) -> Unit,
+    hasAllFilesPermission: Boolean,
+    sharedRoots: List<String>,
+    onOpenStoragePermissionSettings: () -> Unit,
+    isRefreshingMetrics: Boolean,
+    isReconnecting: Boolean,
     onScanBind: () -> Unit,
     onManualBind: () -> Unit,
     onDisconnectBind: () -> Unit,
     onConnectTunnel: () -> Unit,
     onStopTunnel: () -> Unit,
+    onTriggerReconnect: () -> Unit,
     onRefreshMetrics: () -> Unit
 ) {
     val isBound = controllerUrl.isNotBlank() && hasToken
-    val activeLink = links.firstOrNull { it.isConnected } ?: links.firstOrNull()
-    val peerAddrSnapshot = status.peerAddr
-    val pathText = when {
-        peerAddrSnapshot != null && peerAddrSnapshot.count { it == ':' } > 1 -> "IPv6 直连"
-        peerAddrSnapshot != null -> "IPv4 直连"
-        activeLink?.isIpv6 == true -> "IPv6 直连"
-        activeLink != null -> "IPv4 直连"
-        else -> "-"
+    val primaryStatusLink = status.links.firstOrNull { it.isConnected }
+        ?: status.links.firstOrNull { it.isPunching }
+        ?: status.links.firstOrNull()
+    val primaryBadge = if (primaryStatusLink != null) {
+        resolveHostLinkDisplay(hostOnline = true, statusLink = primaryStatusLink, controllerLink = null)
+    } else {
+        null
     }
-    val rttDisplay = status.stats?.rttMs?.let { String.format(Locale.US, "%.1f ms", it) }
-        ?: activeLink?.rttMs?.takeIf { it > 0.0 }?.let { String.format(Locale.US, "%.1f ms", it) }
-        ?: "-"
-    val lossDisplay = activeLink?.lossPct?.let { String.format(Locale.US, "%.2f%%", it) } ?: "0.00%"
-    val fecRecovered = status.stats?.udpFecRecovered ?: activeLink?.udpFecRecovered ?: 0L
-    val fecSent = status.stats?.udpFecSent ?: activeLink?.udpFecSent ?: 0L
+    val pathText = when {
+        primaryStatusLink != null && primaryStatusLink.isConnected -> when (primaryStatusLink.pathKind.lowercase(Locale.US)) {
+            "direct_lan" -> "局域网直连"
+            "direct_ipv6" -> "IPv6 直连"
+            "punch_ipv4" -> "IPv4 打洞直连"
+            "direct_ipv4" -> "IPv4 直连"
+            else -> "直连已建立"
+        }
+        primaryStatusLink != null && primaryStatusLink.isPunching -> primaryBadge?.label ?: "正在打洞中…"
+        status.peerAddr != null && status.peerAddr.count { it == ':' } > 1 -> "IPv6 直连"
+        status.peerAddr != null -> "IPv4 直连"
+        else -> "未直连"
+    }
+    val rttDisplay = when {
+        primaryStatusLink != null && primaryStatusLink.isPunching -> "--"
+        primaryStatusLink != null && primaryStatusLink.isConnected ->
+            primaryStatusLink.rttMs?.takeIf { it > 0.0 && it.isFinite() }?.let { String.format(Locale.US, "%.1f ms", it) }
+                ?: status.stats?.rttMs?.takeIf { it > 0.0 && it.isFinite() }?.let { String.format(Locale.US, "%.1f ms", it) }
+                ?: "--"
+        else -> status.stats?.rttMs?.takeIf { it > 0.0 && it.isFinite() }?.let { String.format(Locale.US, "%.1f ms", it) } ?: "--"
+    }
+    val rtoDisplay = status.stats?.currentRtoMs?.takeIf { it > 0.0 && it.isFinite() }
+        ?.let { String.format(Locale.US, "%.0f ms", it) } ?: "--"
+    val fecRecovered = status.stats?.udpFecRecovered ?: 0L
+    val fecSent = status.stats?.udpFecSent ?: 0L
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -3242,6 +4105,98 @@ private fun ProfileTab(
                         ) {
                             Text("解除绑定", color = D1Danger, fontSize = 12.sp)
                         }
+                    }
+                }
+            }
+        }
+
+        // Mobile File Sharing Card (for Web / Desktop Download)
+        item {
+            D1SurfaceCard {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (hasAllFilesPermission) D1GreenSoft else D1AmberSoft,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.PhoneAndroid,
+                                    contentDescription = null,
+                                    tint = if (hasAllFilesPermission) D1Green else D1Amber,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "手机文件共享（供网页/电脑下载）",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = D1InkPrimary
+                            )
+                            Text(
+                                text = if (hasAllFilesPermission) {
+                                    "已授予全部文件访问权限，网页/电脑端可直接浏览手机存储"
+                                } else {
+                                    "未授予全部文件访问权限，当前仅共享应用专属目录"
+                                },
+                                fontSize = 12.sp,
+                                color = if (hasAllFilesPermission) D1Green else D1Amber
+                            )
+                        }
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = D1Canvas,
+                        border = BorderStroke(0.5.dp, D1Border),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(
+                                text = "当前开放目录 (${sharedRoots.size})",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = D1InkSecondary
+                            )
+                            sharedRoots.forEach { root ->
+                                Text(
+                                    text = "• $root",
+                                    fontSize = 11.sp,
+                                    color = D1InkPrimary,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onOpenStoragePermissionSettings,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, if (hasAllFilesPermission) D1Border else D1Cobalt)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FolderOpen,
+                            contentDescription = null,
+                            tint = if (hasAllFilesPermission) D1InkSecondary else D1Cobalt,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (hasAllFilesPermission) "管理全部文件访问权限" else "去系统设置开启全部文件访问权限",
+                            fontSize = 13.sp,
+                            color = if (hasAllFilesPermission) D1InkPrimary else D1Cobalt,
+                            fontWeight = FontWeight.SemiBold
+                        )
                     }
                 }
             }
@@ -3345,7 +4300,7 @@ private fun ProfileTab(
             }
         }
 
-        // Live Direct-Link Metrics Card
+        // Live Direct-Link Metrics Card (reads ONLY from status & status.links)
         item {
             D1SurfaceCard {
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -3360,10 +4315,19 @@ private fun ProfileTab(
                             modifier = Modifier.weight(1f)
                         )
                         Text(
-                            text = status.state,
+                            text = when {
+                                status.links.any { it.isConnected } -> "已直连"
+                                status.links.any { it.isPunching } -> "打洞中"
+                                status.controllerConnected -> "信令在线"
+                                else -> status.state
+                            },
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = if (status.state == "connected") D1Green else D1InkMuted
+                            color = when {
+                                status.links.any { it.isConnected } -> D1Green
+                                status.links.any { it.isPunching } -> D1Amber
+                                else -> D1InkMuted
+                            }
                         )
                     }
 
@@ -3374,23 +4338,102 @@ private fun ProfileTab(
                     ) {
                         MetricTile("路径", pathText, Modifier.weight(1f))
                         MetricTile("RTT", rttDisplay, Modifier.weight(1f))
-                        MetricTile("丢包", lossDisplay, Modifier.weight(1f))
+                        MetricTile("RTO", rtoDisplay, Modifier.weight(1f))
                     }
+
+                    // Per-peer live tunnel status from status.links ONLY
+                    if (status.links.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = D1Canvas,
+                            border = BorderStroke(0.5.dp, D1Border),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "本机直连隧道 (${status.links.size})",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = D1InkSecondary
+                                )
+                                status.links.forEach { sLink ->
+                                    val sBadge = resolveHostLinkDisplay(
+                                        hostOnline = true,
+                                        statusLink = sLink,
+                                        controllerLink = null
+                                    )
+                                    val badgeColor = when (sBadge.tone) {
+                                        BadgeTone.GREEN -> D1Green
+                                        BadgeTone.AMBER -> D1Amber
+                                        else -> D1InkSecondary
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        if (sBadge.isPunching) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(10.dp),
+                                                strokeWidth = 1.5.dp,
+                                                color = D1Amber
+                                            )
+                                        } else {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .clip(CircleShape)
+                                                    .background(badgeColor)
+                                            )
+                                        }
+                                        Text(
+                                            text = sLink.peerDeviceId.ifBlank { "对端" },
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = D1InkPrimary,
+                                            modifier = Modifier.weight(1f),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = sBadge.label,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = badgeColor,
+                                            style = TnumStyle
+                                        )
+                                    }
+                                    if (sBadge.isPunching && sBadge.phaseDetail.isNotBlank()) {
+                                        Text(
+                                            text = sBadge.phaseDetail,
+                                            fontSize = 10.sp,
+                                            color = D1Amber,
+                                            style = TnumStyle
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     MetricRow("信令通道", if (status.controllerConnected) "已连接" else "未连接")
                     MetricRow(
                         "已直连对端",
                         if (status.connectedPeers.isEmpty()) "暂无" else status.connectedPeers.joinToString(", ")
                     )
                     MetricRow("FEC 纠错", "k=${if (enableFec) 4 else 0} · 已发 $fecSent / 恢复 $fecRecovered")
-                    MetricRow("重传次数", "${status.stats?.retransmits ?: activeLink?.retransmits ?: 0}")
-                    MetricRow("远端直连", status.peerAddr ?: activeLink?.peerEndpoint ?: "-")
-                    MetricRow("本地端点", status.localAddr ?: "-")
+                    MetricRow("重传次数", "${status.stats?.retransmits ?: 0}")
+                    MetricRow("远端直连", primaryStatusLink?.peerAddr ?: status.peerAddr ?: "-")
+                    MetricRow("本地端点", primaryStatusLink?.localAddr ?: status.localAddr ?: "-")
                     MetricRow("内核版本", status.version.ifBlank { "-" })
                     status.lastError?.let { err ->
                         Text("错误: $err", color = D1Danger, fontSize = 12.sp)
                     }
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
                             onClick = if (status.state == "connected") onStopTunnel else onConnectTunnel,
                             modifier = Modifier.weight(1f),
@@ -3399,17 +4442,45 @@ private fun ProfileTab(
                                 containerColor = if (status.state == "connected") D1Danger else D1Cobalt
                             )
                         ) {
-                            Text(if (status.state == "connected") "断开隧道" else "启动隧道", fontSize = 13.sp)
+                            Text(if (status.state == "connected") "断开" else "启动", fontSize = 12.sp)
                         }
                         OutlinedButton(
-                            onClick = onRefreshMetrics,
+                            onClick = onTriggerReconnect,
+                            enabled = !isReconnecting,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                             border = BorderStroke(1.dp, D1Border)
                         ) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp), tint = D1InkSecondary)
+                            if (isReconnecting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = D1Cobalt
+                                )
+                            } else {
+                                Icon(Icons.Rounded.RestartAlt, contentDescription = null, modifier = Modifier.size(15.dp), tint = D1Cobalt)
+                            }
                             Spacer(Modifier.width(4.dp))
-                            Text("刷新指标", fontSize = 13.sp, color = D1InkPrimary)
+                            Text(if (isReconnecting) "重连中" else "立即重连", fontSize = 12.sp, color = D1Cobalt)
+                        }
+                        OutlinedButton(
+                            onClick = onRefreshMetrics,
+                            enabled = !isRefreshingMetrics,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, D1Border)
+                        ) {
+                            if (isRefreshingMetrics) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                    color = D1Cobalt
+                                )
+                            } else {
+                                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp), tint = D1InkSecondary)
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (isRefreshingMetrics) "刷新中" else "刷新", fontSize = 12.sp, color = D1InkPrimary)
                         }
                     }
                 }
@@ -3454,6 +4525,7 @@ private fun MoonlightAddressDialog(
     hostName: String,
     isDirectConnected: Boolean,
     sunshineReachable: Boolean?,
+    detectedClient: MoonlightClientInfo?,
     onCopyAddress: () -> Unit,
     onOpenMoonlight: () -> Unit,
     onDismiss: () -> Unit
@@ -3482,8 +4554,8 @@ private fun MoonlightAddressDialog(
                     ) {
                         Text("在 Moonlight 手动添加地址", fontSize = 11.sp, color = D1Cobalt)
                         Text(
-                            text = "127.0.0.1",
-                            fontSize = 26.sp,
+                            text = "127.0.0.1:47989",
+                            fontSize = 24.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
                             color = D1InkPrimary,
@@ -3492,16 +4564,26 @@ private fun MoonlightAddressDialog(
                     }
                 }
                 Text(
+                    text = if (detectedClient != null) {
+                        "已检测到客户端：${detectedClient.appLabel} (${detectedClient.packageName})"
+                    } else {
+                        "未检测到 Moonlight / Artemis，请先安装后再打开"
+                    },
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = if (detectedClient != null) D1Green else D1Amber
+                )
+                Text(
                     text = when {
                         isDirectConnected && sunshineReachable == true -> "✓ 已检测到 Sunshine（127.0.0.1:47989 可达），可直接添加并配对。"
                         isDirectConnected -> "直连隧道已建立，正在等待或探测 127.0.0.1:47989。"
-                        else -> "正在自动打洞建立直连隧道，你可以先复制 127.0.0.1 并打开 Moonlight。"
+                        else -> "正在自动打洞建立直连隧道，你可以先复制 127.0.0.1:47989 并打开 Moonlight。"
                     },
                     fontSize = 12.sp,
                     color = if (isDirectConnected && sunshineReachable == true) D1Green else D1InkSecondary
                 )
                 Text(
-                    text = "提示：在 Moonlight 点右上角「+」手动输入 127.0.0.1（自动发现不支持本机回环地址），首次配对需在电脑 Sunshine 输入 4 位 PIN。",
+                    text = "提示：在 Moonlight 点右上角「+」手动输入 127.0.0.1:47989（自动发现不支持本机回环地址），首次配对需在电脑 Sunshine 输入 4 位 PIN。",
                     fontSize = 11.sp,
                     color = D1InkMuted,
                     lineHeight = 16.sp
@@ -3691,8 +4773,391 @@ private fun osIcon(os: String): ImageVector {
     }
 }
 
-private fun findLinkForDevice(links: List<LinkItem>, deviceId: String): LinkItem? {
-    return links.firstOrNull { it.toDeviceId == deviceId || it.fromDeviceId == deviceId }
+private fun findSelfStatusLink(status: P2pStatus, hostId: String): StatusLink? {
+    if (hostId.isBlank()) return null
+    return status.links.firstOrNull { it.peerDeviceId == hostId }
+}
+
+private fun findSelfControllerLink(
+    links: List<LinkItem>,
+    selfDeviceId: String,
+    hostId: String
+): LinkItem? {
+    if (selfDeviceId.isBlank() || hostId.isBlank()) return null
+    return links.firstOrNull {
+        (it.fromDeviceId == selfDeviceId && it.toDeviceId == hostId) ||
+            (it.fromDeviceId == hostId && it.toDeviceId == selfDeviceId)
+    }
+}
+
+private fun resolveHostLinkDisplay(
+    hostOnline: Boolean,
+    statusLink: StatusLink?,
+    controllerLink: LinkItem?
+): HostLinkBadge {
+    if (!hostOnline) {
+        return HostLinkBadge(
+            label = "离线",
+            isConnected = false,
+            isPunching = false,
+            tone = BadgeTone.MUTED
+        )
+    }
+
+    if (statusLink != null && statusLink.isConnected) {
+        val rtt = statusLink.rttMs?.takeIf { it > 0.0 && it.isFinite() }
+            ?: controllerLink?.rttMs?.takeIf { it > 0.0 && it.isFinite() }
+        val rttSuffix = rtt?.let { String.format(Locale.US, " · %.0f ms", it) } ?: ""
+        val pk = statusLink.pathKind.lowercase(Locale.US)
+        val label = when (pk) {
+            "direct_lan" -> "局域网直连$rttSuffix"
+            "direct_ipv6" -> "IPv6 直连$rttSuffix"
+            "punch_ipv4" -> "IPv4 打洞直连$rttSuffix"
+            "direct_ipv4" -> "IPv4 直连$rttSuffix"
+            else -> "直连已建立$rttSuffix"
+        }
+        return HostLinkBadge(
+            label = label,
+            isConnected = true,
+            isPunching = false,
+            rttMs = rtt,
+            pathKind = statusLink.pathKind,
+            tone = BadgeTone.GREEN
+        )
+    }
+
+    if (statusLink == null && controllerLink != null && controllerLink.isConnected) {
+        val rtt = controllerLink.rttMs.takeIf { it > 0.0 && it.isFinite() }
+        val rttSuffix = rtt?.let { String.format(Locale.US, " · %.0f ms", it) } ?: ""
+        val pk = controllerLink.pathKind.lowercase(Locale.US)
+        val label = when (pk) {
+            "direct_lan" -> "局域网直连$rttSuffix"
+            "direct_ipv6" -> "IPv6 直连$rttSuffix"
+            "punch_ipv4" -> "IPv4 打洞直连$rttSuffix"
+            "direct_ipv4" -> "IPv4 直连$rttSuffix"
+            else -> "直连已建立$rttSuffix"
+        }
+        return HostLinkBadge(
+            label = label,
+            isConnected = true,
+            isPunching = false,
+            rttMs = rtt,
+            pathKind = controllerLink.pathKind,
+            tone = BadgeTone.GREEN
+        )
+    }
+
+    val controllerPunching = controllerLink != null && controllerLink.isPunching
+    if ((statusLink != null && statusLink.isPunching) || controllerPunching) {
+        val rawState = (statusLink?.state ?: controllerLink?.state ?: "").lowercase(Locale.US)
+        val statusDetail = statusLink?.phaseDetail
+        val ctrlDetail = controllerLink?.phaseDetail
+        val detail = when {
+            !statusDetail.isNullOrBlank() -> statusDetail
+            !ctrlDetail.isNullOrBlank() -> ctrlDetail
+            else -> ""
+        }
+        val attempts = statusLink?.attemptCount ?: controllerLink?.attemptCount ?: 0
+        val pk = (statusLink?.pathKind ?: controllerLink?.pathKind ?: "").lowercase(Locale.US)
+        val label = when {
+            rawState == "punching_ipv6" || pk.contains("ipv6") || detail.contains("ipv6", ignoreCase = true) || detail.contains("v6", ignoreCase = true) ->
+                "IPv6 探测中…"
+            rawState == "punching_ipv4" || pk.contains("ipv4") || detail.contains("ipv4", ignoreCase = true) || detail.contains("punch", ignoreCase = true) ->
+                "IPv4 打洞中…"
+            else -> "正在打洞中…"
+        }
+        return HostLinkBadge(
+            label = label,
+            isConnected = false,
+            isPunching = true,
+            phaseDetail = detail,
+            attemptCount = attempts,
+            rttMs = null,
+            pathKind = statusLink?.pathKind ?: controllerLink?.pathKind ?: "",
+            tone = BadgeTone.AMBER
+        )
+    }
+
+    return HostLinkBadge(
+        label = "仅控制中心在线（未直连）",
+        isConnected = false,
+        isPunching = false,
+        tone = BadgeTone.BLUE_MUTED
+    )
+}
+
+private fun detectInstalledMoonlightApps(context: Context): List<MoonlightClientInfo> {
+    val pm = context.packageManager
+    val found = LinkedHashMap<String, MoonlightClientInfo>()
+
+    fun tryAddPackage(pkg: String, labelOverride: String? = null) {
+        if (pkg.isBlank() || found.containsKey(pkg)) return
+        val launch = runCatching { pm.getLaunchIntentForPackage(pkg) }.getOrNull()
+        val appInfo = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.getApplicationInfo(pkg, PackageManager.ApplicationInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.getApplicationInfo(pkg, 0)
+            }
+        }.getOrNull()
+        if (launch != null || appInfo != null) {
+            val label = labelOverride?.takeIf { it.isNotBlank() }
+                ?: appInfo?.let { runCatching { pm.getApplicationLabel(it).toString() }.getOrNull() }
+                ?: pkg
+            found[pkg] = MoonlightClientInfo(packageName = pkg, appLabel = label)
+        }
+    }
+
+    KNOWN_MOONLIGHT_PACKAGES.forEach { pkg -> tryAddPackage(pkg) }
+
+    val mainIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+    val resolveInfos = runCatching {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.queryIntentActivities(mainIntent, PackageManager.ResolveInfoFlags.of(0L))
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(mainIntent, 0)
+        }
+    }.getOrDefault(emptyList())
+
+    for (ri in resolveInfos) {
+        val pkg = ri.activityInfo?.packageName ?: continue
+        val lower = pkg.lowercase(Locale.US)
+        if (lower.contains("limelight") || lower.contains("moonlight") || lower.contains("artemis")) {
+            val label = runCatching { ri.loadLabel(pm).toString() }.getOrNull()
+            tryAddPackage(pkg, label)
+        }
+    }
+
+    return found.values.toList()
+}
+
+private fun hasAllFilesAccess(context: Context): Boolean {
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        Environment.isExternalStorageManager()
+    } else {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
+    }
+}
+
+private fun openAllFilesAccessSettings(context: Context) {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        val pkgIntent = Intent(
+            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+            Uri.parse("package:${context.packageName}")
+        )
+        if (runCatching { context.startActivity(pkgIntent) }.isSuccess) return
+        val allIntent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+        if (runCatching { context.startActivity(allIntent) }.isSuccess) return
+    }
+    val detailsIntent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.parse("package:${context.packageName}")
+    )
+    runCatching { context.startActivity(detailsIntent) }
+}
+
+private fun computeAndroidFsAllowedRoots(context: Context): List<String> {
+    val roots = ArrayList<String>(2)
+    if (hasAllFilesAccess(context)) {
+        roots.add("/storage/emulated/0")
+    }
+    val extAppDir = context.getExternalFilesDir(null)?.absolutePath?.takeIf { it.isNotBlank() }
+    if (extAppDir != null) {
+        roots.add(extAppDir)
+    } else {
+        roots.add(context.filesDir.absolutePath)
+    }
+    return roots.distinct()
+}
+
+private fun isPathWindows(path: String, defaultIsWindows: Boolean): Boolean {
+    val trimmed = path.trim()
+    if (trimmed.startsWith("/")) return false
+    if (trimmed.contains('\\')) return true
+    if (trimmed.length >= 2 && trimmed[1] == ':' && trimmed[0].isLetter()) return true
+    return defaultIsWindows
+}
+
+private fun normalizeFsPath(path: String): String {
+    val trimmed = path.trim()
+    return if (trimmed == "/" || (trimmed.length == 3 && trimmed[1] == ':' && trimmed[2] == '\\')) {
+        trimmed
+    } else {
+        trimmed.trimEnd('/', '\\')
+    }
+}
+
+private fun isTopLevelRoot(path: String, diskRoots: List<String>, defaultIsWindows: Boolean): Boolean {
+    val norm = normalizeFsPath(path)
+    if (norm.isEmpty() || norm == "/") return true
+    if (norm.length in 2..3 && norm[1] == ':') return true
+    if (diskRoots.any { normalizeFsPath(it).equals(norm, ignoreCase = true) }) {
+        val parent = parentPath(path, isPathWindows(path, defaultIsWindows))
+        val parentNorm = normalizeFsPath(parent)
+        val hasAncestorRoot = diskRoots.any { r ->
+            val rNorm = normalizeFsPath(r)
+            !rNorm.equals(norm, ignoreCase = true) &&
+                (parentNorm.equals(rNorm, ignoreCase = true) || parentNorm.startsWith("$rNorm/", ignoreCase = true) || parentNorm.startsWith("$rNorm\\", ignoreCase = true))
+        }
+        return !hasAncestorRoot
+    }
+    return false
+}
+
+private fun buildPathBreadcrumbs(path: String, isWindows: Boolean): List<PathCrumb> {
+    val trimmed = path.trim()
+    if (trimmed.isEmpty()) return emptyList()
+    return if (isWindows) {
+        val normalized = trimmed.replace('/', '\\')
+        if (normalized.length >= 2 && normalized[1] == ':') {
+            val drive = normalized.substring(0, 2)
+            val rootPath = "$drive\\"
+            val rest = normalized.substring(2).trim('\\')
+            val crumbs = mutableListOf(PathCrumb(drive, rootPath))
+            if (rest.isNotEmpty()) {
+                var acc = drive
+                for (part in rest.split('\\').filter { it.isNotEmpty() }) {
+                    acc = "$acc\\$part"
+                    crumbs.add(PathCrumb(part, acc))
+                }
+            }
+            crumbs
+        } else {
+            val parts = normalized.split('\\').filter { it.isNotEmpty() }
+            val crumbs = mutableListOf<PathCrumb>()
+            var acc = ""
+            for (part in parts) {
+                acc = if (acc.isEmpty()) part else "$acc\\$part"
+                crumbs.add(PathCrumb(part, acc))
+            }
+            crumbs
+        }
+    } else {
+        val normalized = trimmed.replace('\\', '/')
+        val parts = normalized.split('/').filter { it.isNotEmpty() }
+        val crumbs = mutableListOf(PathCrumb("/", "/"))
+        var acc = ""
+        for (part in parts) {
+            acc = "$acc/$part"
+            crumbs.add(PathCrumb(part, acc))
+        }
+        crumbs
+    }
+}
+
+private fun parseNativeError(raw: String): String? {
+    val trimmed = raw.trim()
+    if (!trimmed.startsWith("{")) return null
+    return runCatching {
+        val obj = JSONObject(trimmed)
+        val err = obj.optString("error", "")
+        if (err.isNotBlank()) err else "错误码 ${obj.optInt("error_code", -1)}"
+    }.getOrNull()
+}
+
+private fun discoverDirectShortcuts(
+    handle: Long,
+    hostId: String,
+    roots: List<String>
+): List<ShortcutEntry> {
+    val shortcuts = ArrayList<ShortcutEntry>()
+    val seen = HashSet<String>()
+
+    fun addUnique(label: String, path: String, kind: String) {
+        val key = path.trimEnd('/', '\\').lowercase(Locale.US)
+        if (key.isNotEmpty() && seen.add(key)) {
+            shortcuts.add(ShortcutEntry(label = label, path = path, kind = kind))
+        }
+    }
+
+    fun listEntries(path: String): List<FileEntry> {
+        val raw = runCatching { P2pNative.nativeFsListPeer(handle, hostId, path) }.getOrNull() ?: return emptyList()
+        if (parseNativeError(raw) != null) return emptyList()
+        return runCatching { P2pJsonParser.parseFileList(raw) }.getOrDefault(emptyList())
+    }
+
+    val winRoot = roots.firstOrNull {
+        it.length >= 2 && it[0].equals('C', ignoreCase = true) && it[1] == ':'
+    } ?: roots.firstOrNull { it.length >= 2 && it[1] == ':' }
+
+    if (winRoot != null) {
+        val drivePrefix = winRoot.trimEnd('\\', '/')
+        val usersEntries = listEntries("$drivePrefix\\Users")
+            .filter {
+                it.isDir && it.name.lowercase(Locale.US) !in setOf(
+                    "public", "default", "default user", "all users", "desktop.ini"
+                )
+            }
+            .sortedBy { it.name.equals("administrator", ignoreCase = true) }
+
+        val targetDirs = listOf(
+            "Downloads" to ("下载" to "downloads"),
+            "Desktop" to ("桌面" to "desktop"),
+            "Documents" to ("文档" to "documents"),
+            "Pictures" to ("图片" to "pictures")
+        )
+        for (user in usersEntries.take(4)) {
+            val subEntries = listEntries(user.path).filter { it.isDir }
+            if (subEntries.isNotEmpty()) {
+                addUnique("用户主目录 (${user.name})", user.path, "home")
+                for ((dirName, meta) in targetDirs) {
+                    val match = subEntries.firstOrNull { it.name.equals(dirName, ignoreCase = true) }
+                    if (match != null) {
+                        addUnique(meta.first, match.path, meta.second)
+                    }
+                }
+                break
+            }
+        }
+    }
+
+    if (roots.any { it == "/" }) {
+        val homeUsers = listEntries("/home").filter { it.isDir && !it.name.startsWith(".") && it.name != "lost+found" }
+        val targetDirs = listOf(
+            "Downloads" to ("下载" to "downloads"),
+            "Desktop" to ("桌面" to "desktop"),
+            "Documents" to ("文档" to "documents"),
+            "Pictures" to ("图片" to "pictures")
+        )
+        for (user in homeUsers.take(4)) {
+            val subEntries = listEntries(user.path).filter { it.isDir }
+            addUnique("用户主目录 (${user.name})", user.path, "home")
+            for ((dirName, meta) in targetDirs) {
+                val match = subEntries.firstOrNull { it.name.equals(dirName, ignoreCase = true) }
+                if (match != null) {
+                    addUnique(meta.first, match.path, meta.second)
+                }
+            }
+            if (subEntries.isNotEmpty()) break
+        }
+        val tmpEntries = listEntries("/tmp")
+        if (tmpEntries.isNotEmpty() || roots.any { it == "/" }) {
+            addUnique("临时目录 (/tmp)", "/tmp", "tmp")
+        }
+    }
+
+    val androidStorage = roots.firstOrNull { it == "/storage/emulated/0" }
+    if (androidStorage != null) {
+        val sub = listEntries(androidStorage).filter { it.isDir }
+        listOf(
+            "Download" to ("下载" to "downloads"),
+            "DCIM" to ("相册 (DCIM)" to "pictures"),
+            "Pictures" to ("图片" to "pictures"),
+            "Documents" to ("文档" to "documents")
+        ).forEach { (name, meta) ->
+            val match = sub.firstOrNull { it.name.equals(name, ignoreCase = true) }
+            if (match != null) {
+                addUnique(meta.first, match.path, meta.second)
+            }
+        }
+    }
+
+    return shortcuts
 }
 
 private fun parentPath(path: String, isWindows: Boolean): String {

@@ -393,6 +393,8 @@ mod tests {
             udp_fec_sent: 4,
             udp_fec_recovered: 0,
             updated_at_unix: 1_700_000_000,
+            phase_detail: String::new(),
+            attempt_count: 0,
         }
     }
 

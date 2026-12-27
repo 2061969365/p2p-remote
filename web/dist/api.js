@@ -20,10 +20,13 @@ export const TRANSPORT_PREFS = Object.freeze({
 });
 
 /**
- * Generates the 7 Sunshine/Moonlight streaming preset port mapping rules:
- * TCP 47984, 47989, 47990, 48010 and UDP 47998, 47999, 48000.
+ * Generates the 9 Sunshine/Moonlight streaming preset port mapping rules:
+ * TCP 47984, 47989, 47990, 48010 and UDP 47998, 47999, 48000, 48002, 48010.
  */
 export function buildSunshinePreset(sourceDeviceId = "", targetDeviceId = "") {
+  const src = String(sourceDeviceId || "").trim();
+  const dst = String(targetDeviceId || "").trim();
+  const idPrefix = src ? `sunshine-${src}` : "sunshine";
   const entries = [
     ["tcp", 47984, "Sunshine HTTPS"],
     ["tcp", 47989, "Sunshine HTTP"],
@@ -32,14 +35,16 @@ export function buildSunshinePreset(sourceDeviceId = "", targetDeviceId = "") {
     ["udp", 47998, "Sunshine Video"],
     ["udp", 47999, "Sunshine Control"],
     ["udp", 48000, "Sunshine Audio"],
+    ["udp", 48002, "Sunshine Mic"],
+    ["udp", 48010, "Sunshine RTSP (UDP)"],
   ];
 
   return entries.map(([proto, port, label]) => ({
-    id: `sunshine-${proto}-${port}`,
+    id: `${idPrefix}-${proto}-${port}`,
     name: label,
     preset: "sunshine",
-    source_device_id: String(sourceDeviceId || ""),
-    target_device_id: String(targetDeviceId || ""),
+    source_device_id: src,
+    target_device_id: dst,
     proto,
     listen_addr: `127.0.0.1:${port}`,
     target_addr: `127.0.0.1:${port}`,
@@ -307,6 +312,213 @@ export function formatRtt(rttMs) {
   return `${n.toFixed(n < 10 ? 1 : 0)} ms`;
 }
 
+/**
+ * Maps raw NAT strings (including legacy "LinearSymmeric" / "RandomSymmeric" typos)
+ * into crisp Chinese labels and visual tones.
+ */
+export function formatNatBadge(natType, online = true) {
+  const raw = String(natType ?? "").trim();
+  const key = raw.toLowerCase();
+  const isOffline = online === false;
+
+  if (key === "none" || key === "open" || key === "public") {
+    return { label: "公网直连", tone: isOffline ? "offline" : "online", raw };
+  }
+  if (key === "cone" || key === "full_cone" || key === "restricted_cone" || key === "port_restricted") {
+    return { label: "Cone NAT", tone: isOffline ? "offline" : "info", raw };
+  }
+  if (
+    key === "linearsymmeric" ||
+    key === "linearsymmetric" ||
+    key === "linear_symmetric" ||
+    key === "symmetric_linear"
+  ) {
+    return { label: "线性对称 NAT", tone: isOffline ? "offline" : "warn", raw };
+  }
+  if (
+    key === "randomsymmeric" ||
+    key === "randomsymmetric" ||
+    key === "random_symmetric" ||
+    key === "symmetric_random" ||
+    key === "symmetric"
+  ) {
+    return { label: "随机对称 NAT", tone: isOffline ? "offline" : "warn", raw };
+  }
+  if (isOffline) {
+    return { label: "未探测", tone: "offline", raw };
+  }
+  return { label: "NAT 探测中…", tone: "warn", raw };
+}
+
+/**
+ * Maps a LinkStatus object into a unified phase/mode descriptor.
+ * Disconnected/failed states always have connected=false so stale RTT is never shown.
+ */
+export function formatLinkPhase(link) {
+  if (!link || typeof link !== "object") {
+    return {
+      label: "未连接",
+      stateLabel: "未连接",
+      pathLabel: "—",
+      tone: "offline",
+      connected: false,
+      isFailed: false,
+      isActive: false,
+      detail: "",
+    };
+  }
+  const st = String(link.state || "").trim().toLowerCase();
+  const phase = String(link.phase || st).trim().toLowerCase();
+  const pathKind = String(link.path_kind || "").trim().toLowerCase();
+  const detail = String(link.phase_detail || "").trim();
+
+  if (st === "connected") {
+    if (pathKind === "direct_lan") {
+      return {
+        label: "局域网直连",
+        stateLabel: "已连接",
+        pathLabel: "局域网直连",
+        tone: "online",
+        connected: true,
+        isFailed: false,
+        isActive: true,
+        detail,
+      };
+    }
+    if (pathKind === "direct_ipv6") {
+      return {
+        label: "IPv6 直连",
+        stateLabel: "已连接",
+        pathLabel: "IPv6 直连",
+        tone: "online",
+        connected: true,
+        isFailed: false,
+        isActive: true,
+        detail,
+      };
+    }
+    if (pathKind === "punch_ipv4") {
+      return {
+        label: "IPv4 打洞直连",
+        stateLabel: "已连接",
+        pathLabel: "IPv4 打洞直连",
+        tone: "info",
+        connected: true,
+        isFailed: false,
+        isActive: true,
+        detail,
+      };
+    }
+    return {
+      label: "IPv4 直连",
+      stateLabel: "已连接",
+      pathLabel: "IPv4 直连",
+      tone: "info",
+      connected: true,
+      isFailed: false,
+      isActive: true,
+      detail,
+    };
+  }
+
+  if (phase === "probing" || phase === "discovering" || st === "probing" || st === "discovering") {
+    return {
+      label: "NAT/路径探测中",
+      stateLabel: "NAT/路径探测中",
+      pathLabel: "探测中",
+      tone: "warn",
+      connected: false,
+      isFailed: false,
+      isActive: true,
+      detail,
+    };
+  }
+  if (phase === "punching_ipv6" || st === "punching_ipv6") {
+    return {
+      label: "IPv6 探测中",
+      stateLabel: "IPv6 探测中",
+      pathLabel: "IPv6 探测中",
+      tone: "warn",
+      connected: false,
+      isFailed: false,
+      isActive: true,
+      detail,
+    };
+  }
+  if (phase === "punching_ipv4" || phase === "punching" || st === "punching_ipv4" || st === "punching") {
+    return {
+      label: "IPv4 打洞中",
+      stateLabel: "IPv4 打洞中",
+      pathLabel: "IPv4 打洞中",
+      tone: "warn",
+      connected: false,
+      isFailed: false,
+      isActive: true,
+      detail,
+    };
+  }
+  if (phase === "handshaking" || st === "handshaking" || st === "connecting") {
+    return {
+      label: "加密握手中",
+      stateLabel: "加密握手中",
+      pathLabel: "握手中",
+      tone: "warn",
+      connected: false,
+      isFailed: false,
+      isActive: true,
+      detail,
+    };
+  }
+  if (st === "failed" || st === "error" || phase === "failed") {
+    return {
+      label: "打洞失败",
+      stateLabel: "打洞失败",
+      pathLabel: "—",
+      tone: "danger",
+      connected: false,
+      isFailed: true,
+      isActive: false,
+      detail,
+    };
+  }
+  if (st === "disconnected" || st === "closed" || st === "offline" || phase === "disconnected") {
+    return {
+      label: "已断开",
+      stateLabel: "已断开",
+      pathLabel: "—",
+      tone: "offline",
+      connected: false,
+      isFailed: false,
+      isActive: false,
+      detail,
+    };
+  }
+  return {
+    label: link.state || "未知",
+    stateLabel: link.state || "未知",
+    pathLabel: "—",
+    tone: "offline",
+    connected: false,
+    isFailed: false,
+    isActive: false,
+    detail,
+  };
+}
+
+export function isLocalAgentUnreachable(err) {
+  if (!err) return true;
+  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
+  if (err instanceof TypeError) return true;
+  const status = Number(err.status);
+  if (Number.isFinite(status) && status > 0) return false;
+  return true;
+}
+
+export function shouldAutoFallbackToProxy(err, allowFileProxy) {
+  if (!allowFileProxy) return false;
+  return isLocalAgentUnreachable(err) || Number(err?.status) === 502;
+}
+
 export function formatRelativeTime(unixSecs, nowSecs = Math.floor(Date.now() / 1000)) {
   const ts = Number(unixSecs);
   if (!Number.isFinite(ts) || ts <= 0) return "从未";
@@ -533,6 +745,21 @@ export class ConsoleApi {
     return this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}`, {
       method: "DELETE",
     });
+  }
+
+  triggerReconnect(deviceId) {
+    return this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}/reconnect`, {
+      method: "POST",
+    });
+  }
+
+  eventsUrl() {
+    const q = new URLSearchParams();
+    if (this.token) {
+      q.set("token", this.token);
+    }
+    const qs = q.toString();
+    return `${this.baseUrl}/api/v1/events${qs ? `?${qs}` : ""}`;
   }
 
   getLocalStatus(options = {}) {

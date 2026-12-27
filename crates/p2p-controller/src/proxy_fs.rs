@@ -15,7 +15,7 @@ use axum::Json;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::{stream, StreamExt};
-use p2p_proto::{RpcData, RpcOp};
+use p2p_proto::{FileEntry, RpcData, RpcOp};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -42,6 +42,15 @@ const USER_SHORTCUT_FOLDERS: &[(&str, &str, &str)] = &[
     ("Documents", "Documents", "documents"),
     ("Pictures", "Pictures", "pictures"),
     ("Videos", "Videos", "videos"),
+    ("Music", "Music", "music"),
+];
+
+const ANDROID_SHORTCUT_FOLDERS: &[(&str, &str, &str)] = &[
+    ("Download", "Download", "downloads"),
+    ("DCIM", "DCIM", "pictures"),
+    ("Pictures", "Pictures", "pictures"),
+    ("Documents", "Documents", "documents"),
+    ("Movies", "Movies", "videos"),
     ("Music", "Music", "music"),
 ];
 
@@ -426,6 +435,31 @@ async fn probe_dir_shortcut(
     }
 }
 
+fn match_shortcut_entries(
+    entries: &[FileEntry],
+    folders: &[(&str, &str, &'static str)],
+    case_insensitive: bool,
+) -> Vec<FsShortcut> {
+    let mut matched = Vec::new();
+    for (folder, label, kind) in folders {
+        if let Some(entry) = entries.iter().find(|e| {
+            e.is_dir
+                && if case_insensitive {
+                    e.name.eq_ignore_ascii_case(folder)
+                } else {
+                    e.name == *folder
+                }
+        }) {
+            matched.push(FsShortcut {
+                label: (*label).to_string(),
+                path: entry.path.clone(),
+                kind,
+            });
+        }
+    }
+    matched
+}
+
 async fn list_dir_home_shortcuts(
     state: &AppState,
     device: &str,
@@ -446,24 +480,11 @@ async fn list_dir_home_shortcuts(
         _ => return None,
     };
 
-    let mut matched = Vec::new();
-    for (folder, label, kind) in USER_SHORTCUT_FOLDERS {
-        if let Some(entry) = entries.iter().find(|e| {
-            e.is_dir
-                && if case_insensitive {
-                    e.name.eq_ignore_ascii_case(folder)
-                } else {
-                    e.name == *folder
-                }
-        }) {
-            matched.push(FsShortcut {
-                label: label.to_string(),
-                path: entry.path.clone(),
-                kind,
-            });
-        }
-    }
-    Some(matched)
+    Some(match_shortcut_entries(
+        &entries,
+        USER_SHORTCUT_FOLDERS,
+        case_insensitive,
+    ))
 }
 
 async fn prepare_download(
@@ -739,6 +760,37 @@ pub async fn proxy_fs_shortcuts(
             probe_dir_shortcut(&state, &q.device, "/tmp".to_string(), "tmp", "tmp").await
         {
             push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
+        }
+    }
+
+    if let Some(android_root) = roots
+        .iter()
+        .find(|r| r.as_str() == "/storage/emulated/0")
+        .or_else(|| roots.iter().find(|r| r.as_str() == "/sdcard"))
+    {
+        push_unique_shortcut(
+            &mut shortcuts,
+            &mut seen,
+            FsShortcut {
+                label: "Storage".to_string(),
+                path: android_root.clone(),
+                kind: "home",
+            },
+            false,
+        );
+        if let Ok(RpcData::DirEntries { entries }) = state
+            .send_file_proxy_request(
+                &q.device,
+                RpcOp::ListDir {
+                    path: android_root.clone(),
+                },
+                PROXY_OP_TIMEOUT,
+            )
+            .await
+        {
+            for sc in match_shortcut_entries(&entries, ANDROID_SHORTCUT_FOLDERS, true) {
+                push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
+            }
         }
     }
 
@@ -1489,5 +1541,80 @@ mod tests {
         let disp = build_content_disposition("/tmp/测试 file.bin");
         assert!(disp.starts_with("attachment; filename="));
         assert!(disp.contains("filename*=UTF-8''%E6%B5%8B%E8%AF%95%20file.bin"));
+    }
+
+    #[test]
+    fn android_shortcut_matching_emits_expected_folders() {
+        let entries = vec![
+            FileEntry {
+                name: "Download".to_string(),
+                path: "/storage/emulated/0/Download".to_string(),
+                is_dir: true,
+                size: 0,
+                modified_unix: 0,
+                readonly: false,
+            },
+            FileEntry {
+                name: "DCIM".to_string(),
+                path: "/storage/emulated/0/DCIM".to_string(),
+                is_dir: true,
+                size: 0,
+                modified_unix: 0,
+                readonly: false,
+            },
+            FileEntry {
+                name: "Pictures".to_string(),
+                path: "/storage/emulated/0/Pictures".to_string(),
+                is_dir: true,
+                size: 0,
+                modified_unix: 0,
+                readonly: false,
+            },
+            FileEntry {
+                name: "Documents".to_string(),
+                path: "/storage/emulated/0/Documents".to_string(),
+                is_dir: true,
+                size: 0,
+                modified_unix: 0,
+                readonly: false,
+            },
+            FileEntry {
+                name: "Movies".to_string(),
+                path: "/storage/emulated/0/Movies".to_string(),
+                is_dir: true,
+                size: 0,
+                modified_unix: 0,
+                readonly: false,
+            },
+            FileEntry {
+                name: "Music".to_string(),
+                path: "/storage/emulated/0/Music".to_string(),
+                is_dir: true,
+                size: 0,
+                modified_unix: 0,
+                readonly: false,
+            },
+            FileEntry {
+                name: "Android".to_string(),
+                path: "/storage/emulated/0/Android".to_string(),
+                is_dir: true,
+                size: 0,
+                modified_unix: 0,
+                readonly: false,
+            },
+        ];
+        let matched = match_shortcut_entries(&entries, ANDROID_SHORTCUT_FOLDERS, true);
+        let labels: Vec<&str> = matched.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Download",
+                "DCIM",
+                "Pictures",
+                "Documents",
+                "Movies",
+                "Music"
+            ]
+        );
     }
 }

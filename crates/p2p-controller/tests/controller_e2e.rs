@@ -54,10 +54,17 @@ async fn connect_and_register(handle: &ControllerHandle, dev: DeviceInfo) -> Age
         ControllerToAgent::Welcome {
             protocol_version,
             device_id,
+            stun_addr,
             ..
         } => {
             assert_eq!(protocol_version, PROTOCOL_VERSION);
             assert_eq!(device_id, dev.device_id);
+            if let Some(expected_stun) = handle.stun_addr {
+                assert_eq!(
+                    stun_addr.as_deref(),
+                    Some(expected_stun.to_string().as_str())
+                );
+            }
         }
         other => panic!("expected Welcome, got {other:?}"),
     }
@@ -376,6 +383,8 @@ async fn link_report_overview_install_and_releases() {
             udp_fec_sent: 40,
             udp_fec_recovered: 1,
             updated_at_unix: 0,
+            phase_detail: String::new(),
+            attempt_count: 1,
         }],
     };
     let report_b = AgentToController::LinkReport {
@@ -393,6 +402,8 @@ async fn link_report_overview_install_and_releases() {
             udp_fec_sent: 40,
             udp_fec_recovered: 0,
             updated_at_unix: 0,
+            phase_detail: String::new(),
+            attempt_count: 1,
         }],
     };
     ws_a.send(WsMessage::Text(serde_json::to_string(&report_a).unwrap()))
@@ -646,6 +657,8 @@ async fn ws_heartbeat_guards_disconnect_link_cleanup_and_avg_rtt() {
                 udp_fec_sent: 0,
                 udp_fec_recovered: 0,
                 updated_at_unix: 0,
+                phase_detail: String::new(),
+                attempt_count: 1,
             }],
         })
         .unwrap(),
@@ -668,6 +681,8 @@ async fn ws_heartbeat_guards_disconnect_link_cleanup_and_avg_rtt() {
                 udp_fec_sent: 0,
                 udp_fec_recovered: 0,
                 updated_at_unix: 0,
+                phase_detail: String::new(),
+                attempt_count: 1,
             }],
         })
         .unwrap(),
@@ -687,7 +702,7 @@ async fn ws_heartbeat_guards_disconnect_link_cleanup_and_avg_rtt() {
         .unwrap();
     assert!((overview["avg_rtt_ms"].as_f64().unwrap() - 24.0).abs() < 0.001);
 
-    // 4. Disconnecting dev-1 removes dev-1's outgoing links while keeping dev-2's outgoing links.
+    // 4. Disconnecting dev-1 removes both outgoing ('dev-1', _) and incoming (_, 'dev-1') links.
     ws_1.close(None).await.unwrap();
     drop(ws_1);
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -701,8 +716,7 @@ async fn ws_heartbeat_guards_disconnect_link_cleanup_and_avg_rtt() {
         .json()
         .await
         .unwrap();
-    assert_eq!(links.len(), 1);
-    assert_eq!(links[0].from_device_id, "dev-2");
+    assert!(links.is_empty());
 
     // 5. Non-relay put_network validation error returns ok: false with non-relay error code.
     let bad_net = NetworkConfig {
@@ -721,6 +735,101 @@ async fn ws_heartbeat_guards_disconnect_link_cleanup_and_avg_rtt() {
         assert_eq!(j["ok"], false);
         assert_ne!(j["error"], "relay_forbidden");
     }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn sse_events_and_reconnect_endpoint_e2e() {
+    let handle = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+    let client = reqwest::Client::new();
+    let base = handle.url();
+
+    // Unauthorized SSE -> 401.
+    let unauth = client
+        .get(format!("{base}/api/v1/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+
+    // Connect SSE with ?token= and verify immediate snapshot event + subsequent change event.
+    let mut sse_resp = client
+        .get(format!(
+            "{base}/api/v1/events?token={}",
+            handle.master_token
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+
+    let first_chunk = timeout(Duration::from_secs(2), sse_resp.chunk())
+        .await
+        .expect("sse snapshot timeout")
+        .expect("sse chunk ok")
+        .expect("sse bytes");
+    let first_text = String::from_utf8_lossy(&first_chunk);
+    assert!(
+        first_text.contains("event: snapshot"),
+        "expected snapshot event, got: {first_text}"
+    );
+
+    let mut ws_a =
+        connect_and_register(&handle, sample_device("dev-a", "Node A", DeviceOs::Linux)).await;
+    let mut ws_b =
+        connect_and_register(&handle, sample_device("dev-b", "Node B", DeviceOs::Windows)).await;
+
+    let second_chunk = timeout(Duration::from_secs(2), sse_resp.chunk())
+        .await
+        .expect("sse devices event timeout")
+        .expect("sse chunk ok")
+        .expect("sse bytes");
+    let second_text = String::from_utf8_lossy(&second_chunk);
+    assert!(
+        second_text.contains("\"kind\":\"devices\""),
+        "expected devices event, got: {second_text}"
+    );
+
+    // POST /api/v1/devices/dev-a/reconnect pushes ReconcileNow only to dev-a.
+    let rec_one: Value = client
+        .post(format!("{base}/api/v1/devices/dev-a/reconnect"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rec_one["ok"], true);
+    assert_eq!(rec_one["pushed_to"], 1);
+    assert_eq!(recv_c2a(&mut ws_a).await, ControllerToAgent::ReconcileNow);
+
+    // POST /api/v1/devices/all/reconnect pushes ReconcileNow to all online devices.
+    let rec_all: Value = client
+        .post(format!("{base}/api/v1/devices/all/reconnect"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rec_all["ok"], true);
+    assert_eq!(rec_all["pushed_to"], 2);
+    assert_eq!(recv_c2a(&mut ws_a).await, ControllerToAgent::ReconcileNow);
+    assert_eq!(recv_c2a(&mut ws_b).await, ControllerToAgent::ReconcileNow);
+
+    // Unknown device -> 404.
+    let rec_missing = client
+        .post(format!("{base}/api/v1/devices/no-such-dev/reconnect"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rec_missing.status(), 404);
 
     handle.shutdown().await;
 }

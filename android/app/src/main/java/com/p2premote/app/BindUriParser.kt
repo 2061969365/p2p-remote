@@ -94,8 +94,8 @@ object BindUriParser {
     }
 
     /**
-     * Exact 7 Sunshine/Moonlight streaming preset rules matching
-     * `crates/p2p-proto/src/types.rs::sunshine_preset_rules`.
+     * Exact 9 Sunshine/Moonlight streaming preset rules matching
+     * `crates/p2p-proto/src/types.rs::sunshine_preset_rules` and `P2pPresets.sunshineMoonlight()`.
      */
     fun sunshinePresetRules(sourceDeviceId: String, targetHostId: String): List<PortMappingRule> {
         val specs = listOf(
@@ -105,12 +105,14 @@ object BindUriParser {
             Triple("tcp", 48010, "Sunshine RTSP"),
             Triple("udp", 47998, "Sunshine Video"),
             Triple("udp", 47999, "Sunshine Control"),
-            Triple("udp", 48000, "Sunshine Audio")
+            Triple("udp", 48000, "Sunshine Audio"),
+            Triple("udp", 48002, "Sunshine Mic"),
+            Triple("udp", 48010, "Sunshine Video/Audio Alt")
         )
         return specs.map { (proto, port, label) ->
             val addr = "127.0.0.1:$port"
             PortMappingRule(
-                id = "sunshine-$proto-$port",
+                id = "sunshine-$sourceDeviceId-$proto-$port",
                 name = label,
                 preset = "sunshine",
                 sourceDeviceId = sourceDeviceId,
@@ -124,7 +126,7 @@ object BindUriParser {
     }
 
     /**
-     * Switches the 7 Sunshine preset rules for [sourceDeviceId] to point at [targetHostId],
+     * Switches the 9 Sunshine preset rules for [sourceDeviceId] to point at [targetHostId],
      * ensures both devices are registered in `members` so controller `reconcile_peers()`
      * initiates P2P punching immediately, preserves non-Sunshine rules (and other sources'
      * rules), and strictly enforces `allowRelay = false`.
@@ -166,15 +168,12 @@ object BindUriParser {
 
     /**
      * Returns the current target host device ID for Sunshine streaming from [sourceDeviceId],
-     * or `null` if no enabled Sunshine rule exists.
+     * or `null` if no enabled Sunshine rule exists for [sourceDeviceId].
      */
     fun activeSunshineTarget(config: NetworkConfig, sourceDeviceId: String): String? {
-        val scoped = config.portMappings.firstOrNull { rule ->
-            rule.enabled && isSunshineRule(rule) && rule.sourceDeviceId == sourceDeviceId && rule.targetDeviceId.isNotBlank()
-        }
-        if (scoped != null) return scoped.targetDeviceId
+        if (sourceDeviceId.isBlank()) return null
         return config.portMappings.firstOrNull { rule ->
-            rule.enabled && isSunshineRule(rule) && rule.targetDeviceId.isNotBlank()
+            rule.enabled && isSunshineRule(rule) && rule.sourceDeviceId == sourceDeviceId && rule.targetDeviceId.isNotBlank()
         }?.targetDeviceId
     }
 

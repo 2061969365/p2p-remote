@@ -12,12 +12,16 @@ import {
   findActiveRoot,
   formatBytes,
   formatDateTime,
+  formatLinkPhase,
+  formatNatBadge,
   formatRelativeTime,
   formatRtt,
   formatSpeed,
+  isLocalAgentUnreachable,
   isSafeHttpUrl,
   joinRemotePath,
   parentRemotePath,
+  shouldAutoFallbackToProxy,
   splitBreadcrumbs,
   unwrapNetworkResponse,
   validateMappingAddr,
@@ -27,8 +31,11 @@ import { renderQrSvg } from "./qr.js";
 
 const VALID_ROUTES = new Set(["home", "network", "files", "install"]);
 
-const SUNSHINE_PORTS = new Set([47984, 47989, 47990, 48010, 47998, 47999, 48000]);
+const SUNSHINE_PORTS = new Set([47984, 47989, 47990, 48010, 47998, 47999, 48000, 48002]);
 const LOCAL_AGENT_PROBE_COOLDOWN_MS = 30_000;
+const SSE_BACKOFF_MS = [1000, 2000, 5000];
+const POLL_FAST_MS = 2000;
+const POLL_SAFE_MS = 10000;
 
 const state = {
   route: "home",
@@ -58,6 +65,8 @@ const state = {
   fileShortcuts: [],
   filePath: "",
   fileEntries: [],
+  fileLoading: false,
+  fileLoadingText: "",
   fileRequestSeq: 0,
   transfers: [],
   transferSeq: 0,
@@ -71,6 +80,14 @@ const state = {
   promptCallback: null,
   promptValidator: null,
   unauthorizedHandled: false,
+  sseSource: null,
+  sseConnected: false,
+  sseRetryAttempt: 0,
+  sseReconnectTimer: null,
+  sseDebounceTimer: null,
+  pollTimer: null,
+  liveRefreshInFlight: false,
+  liveRefreshPending: false,
 };
 
 function emptyNetworkState() {
@@ -87,6 +104,8 @@ function emptyNetworkState() {
 function handleUnauthorized(message = "Master Token 未授权或已过期，请重新输入。") {
   if (state.unauthorizedHandled) return;
   state.unauthorizedHandled = true;
+  disconnectEventStream();
+  reschedulePolling();
   state.devices = [];
   state.links = [];
   state.selectedDeviceId = "";
@@ -105,8 +124,50 @@ const api = new ConsoleApi({
   },
 });
 
-// ---- DOM & SVG Helpers ----
+// ---- DOM, Busy Bar & SVG Helpers ----
 const $ = (id) => document.getElementById(id);
+
+let busyCount = 0;
+
+function beginBusy() {
+  busyCount += 1;
+  $("globalProgressBar")?.classList.add("is-active");
+}
+
+function endBusy() {
+  busyCount = Math.max(0, busyCount - 1);
+  if (busyCount === 0) {
+    $("globalProgressBar")?.classList.remove("is-active");
+  }
+}
+
+async function withButtonLoading(btn, busyText, fn) {
+  if (btn && btn.dataset.loading === "1") {
+    return undefined;
+  }
+  const origHtml = btn ? btn.innerHTML : "";
+  const origDisabled = btn ? btn.disabled : false;
+  if (btn) {
+    btn.dataset.loading = "1";
+    btn.disabled = true;
+    btn.classList.add("is-loading");
+    btn.innerHTML = busyText
+      ? `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(busyText)}</span>`
+      : `<span class="btn-spinner" aria-hidden="true"></span>`;
+  }
+  beginBusy();
+  try {
+    return await fn();
+  } finally {
+    endBusy();
+    if (btn) {
+      delete btn.dataset.loading;
+      btn.classList.remove("is-loading");
+      btn.innerHTML = origHtml;
+      btn.disabled = origDisabled;
+    }
+  }
+}
 
 function escapeHtml(val) {
   return String(val ?? "")
@@ -204,9 +265,16 @@ function devicePrimaryLink(deviceId) {
   );
   if (!related.length) return null;
   const rank = (l) => {
-    const isConnected = String(l.state || "").toLowerCase() === "connected" ? 2 : 0;
-    const isV6 = l.path_kind === "direct_ipv6" ? 1 : 0;
-    return isConnected + isV6;
+    const phase = formatLinkPhase(l);
+    const kind = String(l.path_kind || "").toLowerCase();
+    if (phase.connected) {
+      if (kind === "direct_lan") return 40;
+      if (kind === "direct_ipv6") return 30;
+      if (kind === "punch_ipv4") return 20;
+      return 15;
+    }
+    if (phase.isActive) return 10;
+    return 1;
   };
   return related.sort((a, b) => {
     const rd = rank(b) - rank(a);
@@ -336,21 +404,52 @@ function addPresetPair(builder) {
   return true;
 }
 
-function linkStateBadge(rawState) {
-  const key = String(rawState || "").trim().toLowerCase();
-  if (key === "connected") {
-    return `<span class="pill pill-online">已连接</span>`;
+function phaseTonePillClass(tone) {
+  if (tone === "online") return "pill-online";
+  if (tone === "info") return "pill-info";
+  if (tone === "warn") return "pill-warn";
+  if (tone === "danger") return "pill-danger";
+  return "pill-offline";
+}
+
+function updateTopbarConnStatus() {
+  if (!api.token || state.unauthorizedHandled) return;
+  const rankLink = (l) => {
+    const p = formatLinkPhase(l);
+    const kind = String(l.path_kind || "").toLowerCase();
+    if (p.connected) {
+      if (kind === "direct_lan") return 40;
+      if (kind === "direct_ipv6") return 30;
+      if (kind === "punch_ipv4") return 20;
+      return 15;
+    }
+    if (p.isActive) return 10;
+    if (p.isFailed) return 2;
+    return 1;
+  };
+  const best = state.links.length
+    ? [...state.links].sort((a, b) => rankLink(b) - rankLink(a))[0]
+    : null;
+  if (best) {
+    const phase = formatLinkPhase(best);
+    if (phase.connected) {
+      setConnStatus(`${phase.label} · 零中继`, "");
+      return;
+    }
+    if (phase.isActive) {
+      setConnStatus(phase.label, "is-warn");
+      return;
+    }
+    if (state.devices.some((d) => d.online)) {
+      setConnStatus("已连接", "");
+      return;
+    }
+    if (phase.isFailed) {
+      setConnStatus(phase.label, "is-danger");
+      return;
+    }
   }
-  if (key === "connecting" || key === "handshaking" || key === "probing") {
-    return `<span class="pill pill-warn">${key === "probing" ? "探测中" : "连接中"}</span>`;
-  }
-  if (key === "disconnected" || key === "closed" || key === "offline") {
-    return `<span class="pill pill-offline">已断开</span>`;
-  }
-  if (key === "failed" || key === "error") {
-    return `<span class="pill pill-danger">连接异常</span>`;
-  }
-  return `<span class="pill pill-offline">${escapeHtml(rawState || "未知")}</span>`;
+  setConnStatus("已连接", "");
 }
 
 function openModal(id) {
@@ -417,7 +516,185 @@ function navigate(rawRoute) {
   }
 }
 
-// ---- Data Loading ----
+// ---- Data Loading, SSE & Adaptive Polling ----
+function disconnectEventStream() {
+  if (state.sseReconnectTimer) {
+    clearTimeout(state.sseReconnectTimer);
+    state.sseReconnectTimer = null;
+  }
+  if (state.sseDebounceTimer) {
+    clearTimeout(state.sseDebounceTimer);
+    state.sseDebounceTimer = null;
+  }
+  if (state.sseSource) {
+    try {
+      state.sseSource.close();
+    } catch {
+      // Ignore close errors.
+    }
+    state.sseSource = null;
+  }
+  state.sseConnected = false;
+}
+
+function scheduleLiveRefresh(delayMs = 200) {
+  if (!api.token || state.unauthorizedHandled) return;
+  if (state.sseDebounceTimer) {
+    clearTimeout(state.sseDebounceTimer);
+  }
+  state.sseDebounceTimer = setTimeout(() => {
+    state.sseDebounceTimer = null;
+    refreshLiveState();
+  }, delayMs);
+}
+
+function reschedulePolling() {
+  if (state.pollTimer) {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  if (typeof document !== "undefined" && document.hidden) return;
+  if (!api.token || state.unauthorizedHandled) return;
+
+  const intervalMs = state.sseConnected ? POLL_SAFE_MS : POLL_FAST_MS;
+  state.pollTimer = setInterval(() => {
+    if (typeof document !== "undefined" && document.hidden) return;
+    if (!api.token || state.unauthorizedHandled) return;
+    refreshLiveState();
+  }, intervalMs);
+}
+
+function connectEventStream() {
+  if (typeof EventSource === "undefined") return;
+  if (!api.token || state.unauthorizedHandled) return;
+  if (typeof document !== "undefined" && document.hidden) return;
+
+  disconnectEventStream();
+
+  let es;
+  try {
+    es = new EventSource(api.eventsUrl());
+  } catch {
+    state.sseConnected = false;
+    reschedulePolling();
+    return;
+  }
+  state.sseSource = es;
+
+  es.onopen = () => {
+    if (state.sseSource !== es) return;
+    state.sseConnected = true;
+    state.sseRetryAttempt = 0;
+    reschedulePolling();
+  };
+
+  const onEvent = () => {
+    if (state.sseSource !== es) return;
+    scheduleLiveRefresh(200);
+  };
+  es.onmessage = onEvent;
+  for (const evtName of ["devices", "links", "network", "state", "update", "device_status", "link_status"]) {
+    es.addEventListener(evtName, onEvent);
+  }
+
+  es.onerror = () => {
+    if (state.sseSource !== es) return;
+    try {
+      es.close();
+    } catch {
+      // Ignore close errors.
+    }
+    state.sseSource = null;
+    state.sseConnected = false;
+    reschedulePolling();
+
+    if (!api.token || state.unauthorizedHandled) return;
+    if (typeof document !== "undefined" && document.hidden) return;
+
+    const backoff = SSE_BACKOFF_MS[Math.min(state.sseRetryAttempt, SSE_BACKOFF_MS.length - 1)];
+    state.sseRetryAttempt += 1;
+    state.sseReconnectTimer = setTimeout(() => {
+      state.sseReconnectTimer = null;
+      connectEventStream();
+    }, backoff);
+  };
+}
+
+async function refreshLiveState() {
+  if (!api.token || state.unauthorizedHandled) return;
+  if (state.liveRefreshInFlight) {
+    state.liveRefreshPending = true;
+    return;
+  }
+  state.liveRefreshInFlight = true;
+  try {
+    // Deliberately skip probeLocalAgentStatus() during background SSE/poll refreshes.
+    const [devRes, netRes, linkRes] = await Promise.allSettled([
+      api.getDevices(),
+      api.getNetwork(),
+      api.getLinks(),
+    ]);
+
+    const got401 = [devRes, netRes, linkRes].some(
+      (r) => r.status === "rejected" && r.reason?.status === 401,
+    );
+    if (got401) {
+      handleUnauthorized();
+      return;
+    }
+
+    if (devRes.status === "fulfilled") {
+      const rawDevices = Array.isArray(devRes.value)
+        ? devRes.value
+        : Array.isArray(devRes.value?.devices)
+          ? devRes.value.devices
+          : [];
+      state.devices = annotateSelfDevices(rawDevices);
+    }
+    // NEVER overwrite unsaved #network edits when state.networkDirty is true.
+    if (netRes.status === "fulfilled" && !state.networkDirty) {
+      const cfg = unwrapNetworkResponse(netRes.value);
+      if (cfg) {
+        state.network = buildNetworkPayload(cfg);
+        state.savedAllowFileProxy = Boolean(state.network.allow_file_proxy);
+      }
+    }
+    if (linkRes.status === "fulfilled") {
+      state.links = Array.isArray(linkRes.value)
+        ? linkRes.value
+        : Array.isArray(linkRes.value?.links)
+          ? linkRes.value.links
+          : [];
+    }
+
+    const anyOk = devRes.status === "fulfilled" || netRes.status === "fulfilled" || linkRes.status === "fulfilled";
+    if (anyOk) {
+      updateTopbarConnStatus();
+    } else if (!state.unauthorizedHandled) {
+      setConnStatus("控制中心不可达", "is-warn");
+    }
+
+    renderHome();
+    if (!state.networkDirty) {
+      renderNetwork();
+    } else {
+      renderLinksTable($("networkLinksBody"));
+    }
+    syncFileDeviceSelect();
+    updateFileChannelUi();
+  } catch (err) {
+    if (err.status === 401) {
+      handleUnauthorized();
+    }
+  } finally {
+    state.liveRefreshInFlight = false;
+    if (state.liveRefreshPending) {
+      state.liveRefreshPending = false;
+      scheduleLiveRefresh(150);
+    }
+  }
+}
+
 async function refreshAll({ confirmDiscard = false } = {}) {
   if (!api.token) {
     openTokenModal({ allowCancel: false });
@@ -429,6 +706,7 @@ async function refreshAll({ confirmDiscard = false } = {}) {
   }
 
   state.unauthorizedHandled = false;
+  beginBusy();
   try {
     const [devRes, netRes, linkRes] = await Promise.allSettled([
       api.getDevices(),
@@ -471,10 +749,7 @@ async function refreshAll({ confirmDiscard = false } = {}) {
 
     const anyOk = devRes.status === "fulfilled" || netRes.status === "fulfilled" || linkRes.status === "fulfilled";
     if (anyOk) {
-      const hasIpv6Direct = state.links.some(
-        (l) => l.path_kind === "direct_ipv6" && String(l.state || "").toLowerCase() === "connected",
-      );
-      setConnStatus(hasIpv6Direct ? "IPv6 直连 · 零中继" : "已连接", "");
+      updateTopbarConnStatus();
     } else if (!state.unauthorizedHandled) {
       setConnStatus("控制中心不可达", "is-warn");
     }
@@ -490,6 +765,8 @@ async function refreshAll({ confirmDiscard = false } = {}) {
       setConnStatus("不可达", "is-danger");
       toast(err.message || "加载状态失败", "error");
     }
+  } finally {
+    endBusy();
   }
 }
 
@@ -509,17 +786,41 @@ async function refreshLinks() {
   try {
     const res = await api.getLinks();
     state.links = Array.isArray(res) ? res : Array.isArray(res?.links) ? res.links : [];
-    const hasIpv6Direct = state.links.some(
-      (l) => l.path_kind === "direct_ipv6" && String(l.state || "").toLowerCase() === "connected",
-    );
-    if (api.token && !state.unauthorizedHandled) {
-      setConnStatus(hasIpv6Direct ? "IPv6 直连 · 零中继" : "已连接", "");
-    }
+    updateTopbarConnStatus();
     renderHome();
     renderLinksTable($("networkLinksBody"));
   } catch (err) {
     if (err.status !== 401) toast(err.message, "error");
   }
+}
+
+async function reconnectDevices(deviceIds, triggerBtn = null) {
+  const uniqueIds = Array.from(new Set((Array.isArray(deviceIds) ? deviceIds : [deviceIds]).filter(Boolean)));
+  if (!uniqueIds.length) {
+    toast("当前没有可重新探测的在线设备", "warn");
+    return;
+  }
+  const busyText = triggerBtn && !triggerBtn.classList.contains("ghost-icon-btn") ? "探测中…" : "";
+  await withButtonLoading(triggerBtn, busyText, async () => {
+    const results = await Promise.allSettled(uniqueIds.map((id) => api.triggerReconnect(id)));
+    const got401 = results.some((r) => r.status === "rejected" && r.reason?.status === 401);
+    if (got401) {
+      handleUnauthorized();
+      return;
+    }
+    const okCount = results.filter((r) => r.status === "fulfilled").length;
+    if (okCount > 0) {
+      toast(
+        uniqueIds.length === 1
+          ? `已触发「${deviceLabel(uniqueIds[0])}」重新探测 / 重连`
+          : `已向 ${okCount} 台设备下发重新探测 / 重连指令`,
+      );
+      scheduleLiveRefresh(350);
+    } else {
+      const firstErr = results.find((r) => r.status === "rejected")?.reason;
+      toast(`重新探测失败：${firstErr?.message || "未知错误"}`, "error");
+    }
+  });
 }
 
 // ---- Render: Unified Multi-Host Stage (#home) ----
@@ -538,21 +839,33 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
     const isActive = selectedDev && dev.device_id === selectedDev.device_id;
     const isSunshine = sunshineTargetId && dev.device_id === sunshineTargetId;
     const link = devicePrimaryLink(dev.device_id);
-    const pathText = link
-      ? link.path_kind === "direct_ipv6"
-        ? "IPv6"
-        : "IPv4"
-      : dev.is_self
-        ? "本机"
-        : dev.os || "在线";
+    const phase = link ? formatLinkPhase(link) : null;
+    const nat = formatNatBadge(dev.nat_type, dev.online);
+    const pathText = !dev.online
+      ? "离线"
+      : phase
+        ? phase.label
+        : dev.is_self
+          ? "本机"
+          : dev.os || "在线";
     const dotCls = !dev.online
       ? "offline"
-      : link && link.path_kind !== "direct_ipv6"
-        ? "ipv4"
+      : phase
+        ? phase.tone === "online"
+          ? ""
+          : phase.tone === "info"
+            ? "ipv4"
+            : phase.tone === "warn"
+              ? "warn"
+              : phase.tone === "danger"
+                ? "danger"
+                : "offline"
         : "";
     const subRight = dev.online
-      ? link
-        ? `<span class="device-rtt tabular">${escapeHtml(formatRtt(link.rtt_ms))}</span>`
+      ? link && phase
+        ? phase.connected
+          ? `<span class="device-rtt tabular">${escapeHtml(formatRtt(link.rtt_ms))}</span>`
+          : `<span>—</span>`
         : `<span>${dev.is_self ? "就绪" : "待直连"}</span>`
       : `<span class="tabular">${escapeHtml(formatRelativeTime(dev.last_seen_unix))}</span>`;
 
@@ -562,11 +875,11 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
         <span class="device-body">
           <span class="device-row-top">
             <span class="device-name">${escapeHtml(dev.name || dev.device_id)}</span>
-            ${isSunshine ? `<span class="sunshine-chip">串流</span>` : ""}
+            ${isSunshine ? `<span class="sunshine-chip">串流</span>` : `<span class="nat-pill is-${escapeHtml(nat.tone)}">${escapeHtml(nat.label)}</span>`}
           </span>
           <span class="device-sub">
             <span class="mini-dot ${dotCls}"></span>
-            <span>${dev.online ? escapeHtml(pathText) : "离线"}</span>
+            <span>${escapeHtml(pathText)}</span>
             <span>·</span>
             ${subRight}
           </span>
@@ -592,12 +905,13 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
     const shortId = selfDev.device_id.length > 18
       ? `${selfDev.device_id.slice(0, 10)}…${selfDev.device_id.slice(-4)}`
       : selfDev.device_id;
+    const selfNat = formatNatBadge(selfDev.nat_type, selfDev.online);
     footer.innerHTML = `
       <div class="rail-footer-head">
         <span>本机节点</span>
         <span class="rail-footer-tag">${selfDev.online ? "打洞就绪" : "本机"}</span>
       </div>
-      <div class="rail-footer-meta">${escapeHtml(selfDev.nat_type || "端到端加密")} · 仅直连</div>
+      <div class="rail-footer-meta"><span class="nat-pill is-${escapeHtml(selfNat.tone)}">${escapeHtml(selfNat.label)}</span> · 仅直连</div>
       <div class="rail-footer-id" title="${escapeHtml(selfDev.device_id)}">
         <span>${escapeHtml(shortId)}</span>
       </div>
@@ -616,6 +930,8 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
 function renderHostStage(dev, sunshineTargetId) {
   const detailsBtn = $("btnToggleHostDetails");
   const removeBtn = $("btnRemoveSelectedHost");
+  const reconnectBtn = $("btnReconnectHost");
+  const natBadgeEl = $("stageHostNatBadge");
   const detailsCard = $("hostDetailsCard");
   const primaryBtn = $("btnHeroPrimary");
   const primaryLabel = $("heroPrimaryLabel");
@@ -624,6 +940,8 @@ function renderHostStage(dev, sunshineTargetId) {
   if (!dev) {
     $("stageHostTitle").textContent = "未选择设备";
     $("stageHostSpec").textContent = "接入节点后即可管理串流、文件与电源";
+    natBadgeEl.hidden = true;
+    reconnectBtn.hidden = true;
     detailsBtn.hidden = true;
     removeBtn.hidden = true;
     detailsCard.hidden = true;
@@ -648,16 +966,22 @@ function renderHostStage(dev, sunshineTargetId) {
   }
 
   const link = devicePrimaryLink(dev.device_id);
+  const phase = link ? formatLinkPhase(link) : null;
+  const nat = formatNatBadge(dev.nat_type, dev.online);
   const isSunshineActive = sunshineTargetId && dev.device_id === sunshineTargetId;
   const specParts = [
     String(dev.os || "").toUpperCase(),
     dev.virtual_ip || null,
-    dev.nat_type || null,
     dev.is_self ? "本机" : null,
   ].filter(Boolean);
 
   $("stageHostTitle").textContent = dev.name || dev.device_id;
+  natBadgeEl.className = `nat-pill is-${nat.tone}`;
+  natBadgeEl.textContent = nat.label;
+  natBadgeEl.title = nat.raw ? `原始 NAT: ${nat.raw}` : "";
+  natBadgeEl.hidden = false;
   $("stageHostSpec").textContent = specParts.join(" · ") || dev.device_id;
+  reconnectBtn.hidden = !dev.online;
   detailsBtn.hidden = false;
   removeBtn.hidden = false;
 
@@ -665,20 +989,31 @@ function renderHostStage(dev, sunshineTargetId) {
   if (!dev.online) {
     $("heroLiveDot").className = "hero-live-dot is-offline";
     $("heroLiveText").textContent = `离线 · 上次在线 ${formatRelativeTime(dev.last_seen_unix)}`;
-  } else if (link && link.path_kind === "direct_ipv6") {
-    $("heroLiveDot").className = "hero-live-dot";
-    $("heroLiveText").textContent = "在线 · IPv6 直连";
-  } else if (link) {
-    $("heroLiveDot").className = "hero-live-dot is-ipv4";
-    $("heroLiveText").textContent = "在线 · IPv4 直连";
+  } else if (phase) {
+    const dotCls = phase.tone === "online"
+      ? "hero-live-dot"
+      : phase.tone === "info"
+        ? "hero-live-dot is-ipv4"
+        : phase.tone === "warn"
+          ? "hero-live-dot is-warn"
+          : phase.tone === "danger"
+            ? "hero-live-dot is-danger"
+            : "hero-live-dot is-offline";
+    $("heroLiveDot").className = dotCls;
+    $("heroLiveText").textContent = `在线 · ${phase.label}`;
   } else {
     $("heroLiveDot").className = "hero-live-dot";
     $("heroLiveText").textContent = dev.is_self ? "在线 · 本机节点" : "在线 · 等待直连";
   }
 
+  const heroRightInfo = link && phase
+    ? phase.connected
+      ? formatRtt(link.rtt_ms)
+      : phase.label
+    : "就绪";
   $("heroStreamTag").textContent = isSunshineActive
     ? "当前串流主机 · Sunshine"
-    : `${dev.os || "P2P"} · ${link ? formatRtt(link.rtt_ms) : "就绪"}`;
+    : `${dev.os || "P2P"} · ${heroRightInfo}`;
 
   // Hero primary CTA: switch Sunshine mapping target OR launch Moonlight info
   primaryBtn.disabled = false;
@@ -697,24 +1032,42 @@ function renderHostStage(dev, sunshineTargetId) {
   $("toolShutdown").disabled = !canPower;
   $("toolShutdown").title = canPower ? "远程关机" : "设备未声明电源控制能力";
 
-  // Telemetry strip (single datum per slot)
-  if (link) {
-    const rttNum = Number(link.rtt_ms);
-    if (Number.isFinite(rttNum) && rttNum >= 0) {
-      $("metricRtt").innerHTML = rttNum === 0
-        ? `<span>&lt;0.1</span><span class="metric-unit">ms</span>`
-        : `<span>${escapeHtml(rttNum.toFixed(rttNum < 10 ? 1 : 0))}</span><span class="metric-unit">ms</span>`;
-      $("metricRttDot").className = "metric-dot";
+  // Telemetry strip (single datum per slot; NEVER show stale RTT when not connected)
+  if (link && phase) {
+    if (phase.connected) {
+      const rttNum = Number(link.rtt_ms);
+      if (Number.isFinite(rttNum) && rttNum >= 0) {
+        $("metricRtt").innerHTML = rttNum === 0
+          ? `<span>&lt;0.1</span><span class="metric-unit">ms</span>`
+          : `<span>${escapeHtml(rttNum.toFixed(rttNum < 10 ? 1 : 0))}</span><span class="metric-unit">ms</span>`;
+        $("metricRttDot").className = "metric-dot";
+      } else {
+        $("metricRtt").innerHTML = "—";
+        $("metricRttDot").className = "metric-dot idle";
+      }
+      const lossVal = Number.isFinite(Number(link.loss_pct)) ? Number(link.loss_pct).toFixed(2) : "0.00";
+      $("metricLoss").innerHTML = `<span>${escapeHtml(lossVal)}</span><span class="metric-unit">%</span>`;
+      $("metricFec").innerHTML = `<span>${escapeHtml(String(link.udp_fec_recovered ?? 0))}</span><span class="metric-unit">包</span>`;
     } else {
       $("metricRtt").innerHTML = "—";
-      $("metricRttDot").className = "metric-dot idle";
+      $("metricRttDot").className = phase.isFailed
+        ? "metric-dot danger"
+        : phase.isActive
+          ? "metric-dot warn"
+          : "metric-dot idle";
+      $("metricLoss").innerHTML = "—";
+      $("metricFec").innerHTML = "—";
     }
-    const lossVal = Number.isFinite(Number(link.loss_pct)) ? Number(link.loss_pct).toFixed(2) : "0.00";
-    $("metricLoss").innerHTML = `<span>${escapeHtml(lossVal)}</span><span class="metric-unit">%</span>`;
-    $("metricFec").innerHTML = `<span>${escapeHtml(String(link.udp_fec_recovered ?? 0))}</span><span class="metric-unit">包</span>`;
-    $("metricPath").innerHTML = link.path_kind === "direct_ipv6"
-      ? `<span>IPv6</span><span class="metric-unit" style="color:var(--live-ink);">直连</span>`
-      : `<span>IPv4</span><span class="metric-unit" style="color:var(--accent);">直连</span>`;
+    const pathColor = phase.tone === "online"
+      ? "var(--live-ink)"
+      : phase.tone === "info"
+        ? "var(--accent)"
+        : phase.tone === "warn"
+          ? "var(--warn)"
+          : phase.tone === "danger"
+            ? "var(--danger)"
+            : "var(--ink-secondary)";
+    $("metricPath").innerHTML = `<span style="color:${pathColor};">${escapeHtml(phase.label)}</span>`;
   } else {
     $("metricRtt").innerHTML = "—";
     $("metricRttDot").className = "metric-dot idle";
@@ -735,7 +1088,10 @@ function renderHostStage(dev, sunshineTargetId) {
         </div>
         <div class="detail-item">
           <span class="detail-label">虚拟 IPv4 / NAT</span>
-          <span class="detail-val mono">${escapeHtml(dev.virtual_ip || "—")} · ${escapeHtml(dev.nat_type || "未知")}</span>
+          <span class="detail-val">
+            <span class="mono">${escapeHtml(dev.virtual_ip || "—")}</span>
+            <span class="nat-pill is-${escapeHtml(nat.tone)}" style="margin-left:6px;">${escapeHtml(nat.label)}</span>
+          </span>
         </div>
         <div class="detail-item">
           <span class="detail-label">IPv4 候选地址</span>
@@ -772,26 +1128,37 @@ function renderHome() {
 function renderLinksTable(tbody) {
   if (!tbody) return;
   if (!state.links.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty-state">暂无活跃直连链路</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">暂无活跃直连链路</td></tr>`;
     return;
   }
   tbody.innerHTML = state.links
     .map((link) => {
-      const pathBadge =
-        link.path_kind === "direct_ipv6"
-          ? `<span class="pill pill-online">IPv6 直连</span>`
-          : `<span class="pill pill-info">IPv4 直连</span>`;
+      const phase = formatLinkPhase(link);
+      const pillCls = phaseTonePillClass(phase.tone);
+      const stateBadge = `<span class="pill ${pillCls}">${escapeHtml(phase.stateLabel)}</span>`;
+      const pathBadge = phase.pathLabel === "—"
+        ? `<span class="muted">—</span>`
+        : `<span class="pill ${pillCls}">${escapeHtml(phase.pathLabel)}</span>`;
+      // NEVER display stale ms when link is disconnected/failed/not connected.
+      const rttText = phase.connected ? formatRtt(link.rtt_ms) : "—";
       const loss = Number.isFinite(Number(link.loss_pct)) ? `${Number(link.loss_pct).toFixed(2)}%` : "0.00%";
       const fecText = `${link.udp_fec_sent ?? 0} / ${link.udp_fec_recovered ?? 0}`;
+      const detailHtml = phase.detail
+        ? `<div class="link-phase-detail">${escapeHtml(phase.detail)}</div>`
+        : "";
       return `
         <tr>
-          <td><strong>${escapeHtml(deviceLabel(link.from_device_id))}</strong> ↔ <strong>${escapeHtml(deviceLabel(link.to_device_id))}</strong></td>
-          <td>${linkStateBadge(link.state)}</td>
+          <td>
+            <div><strong>${escapeHtml(deviceLabel(link.from_device_id))}</strong> ↔ <strong>${escapeHtml(deviceLabel(link.to_device_id))}</strong></div>
+            ${detailHtml}
+          </td>
+          <td>${stateBadge}</td>
           <td>${pathBadge}</td>
-          <td class="mono tabular">${escapeHtml(formatRtt(link.rtt_ms))}</td>
+          <td class="mono tabular">${escapeHtml(rttText)}</td>
           <td class="mono tabular">${escapeHtml(loss)}</td>
           <td class="mono tabular">${escapeHtml(String(link.retransmits ?? 0))}</td>
           <td class="mono tabular">${escapeHtml(fecText)}</td>
+          <td><button type="button" class="btn btn-sm" data-reconnect-device="${escapeHtml(link.from_device_id)}">重连</button></td>
         </tr>
       `;
     })
@@ -909,27 +1276,25 @@ async function setSelectedAsSunshineHost(dev) {
     port_mappings: [...existingNonSunshine, ...newSunshine],
   });
 
-  const btn = $("btnHeroPrimary");
-  btn.disabled = true;
-  try {
-    const saved = await api.saveNetwork(draft);
-    const cfg = unwrapNetworkResponse(saved) || draft;
-    state.network = buildNetworkPayload(cfg);
-    state.networkDirty = false;
-    renderHome();
-    renderNetwork();
-    if (typeof saved?.pushed_to === "number") {
-      toast(`已将「${dev.name || dev.device_id}」设为当前串流主机，并下发至 ${saved.pushed_to} 台设备`);
-    } else {
-      toast(`已将「${dev.name || dev.device_id}」设为当前串流主机`);
+  await withButtonLoading($("btnHeroPrimary"), "切换中…", async () => {
+    try {
+      const saved = await api.saveNetwork(draft);
+      const cfg = unwrapNetworkResponse(saved) || draft;
+      state.network = buildNetworkPayload(cfg);
+      state.networkDirty = false;
+      renderHome();
+      renderNetwork();
+      if (typeof saved?.pushed_to === "number") {
+        toast(`已将「${dev.name || dev.device_id}」设为当前串流主机，并下发至 ${saved.pushed_to} 台设备`);
+      } else {
+        toast(`已将「${dev.name || dev.device_id}」设为当前串流主机`);
+      }
+    } catch (err) {
+      if (err.status !== 401) {
+        toast(`切换串流主机失败：${err.message}`, "error");
+      }
     }
-  } catch (err) {
-    if (err.status !== 401) {
-      toast(`切换串流主机失败：${err.message}`, "error");
-    }
-  } finally {
-    btn.disabled = false;
-  }
+  });
 }
 
 // ---- Double-Confirm Power Action Modal with 5s Cancelable Countdown ----
@@ -1196,41 +1561,30 @@ async function saveNetworkConfig() {
   state.network.udp_fec_k = Number.isFinite(fecNum) && fecNum >= 0 ? Math.trunc(fecNum) : DEFAULT_UDP_FEC_K;
   state.network.allow_file_proxy = $("netFileProxy").value === "true";
 
-  try {
-    const btn = $("btnSaveNetwork");
-    btn.disabled = true;
-    const saved = await api.saveNetwork(state.network);
-    const cfg = unwrapNetworkResponse(saved) || state.network;
-    state.network = buildNetworkPayload(cfg);
-    state.savedAllowFileProxy = Boolean(state.network.allow_file_proxy);
-    markNetworkDirty(false);
-    renderHome();
-    renderNetwork();
-    updateFileChannelUi();
-    if (typeof saved?.pushed_to === "number") {
-      toast(`已保存并下发至 ${saved.pushed_to} 台在线设备`);
-    } else {
-      toast("组网与映射配置已保存并下发");
+  await withButtonLoading($("btnSaveNetwork"), "保存中…", async () => {
+    try {
+      const saved = await api.saveNetwork(state.network);
+      const cfg = unwrapNetworkResponse(saved) || state.network;
+      state.network = buildNetworkPayload(cfg);
+      state.savedAllowFileProxy = Boolean(state.network.allow_file_proxy);
+      markNetworkDirty(false);
+      renderHome();
+      renderNetwork();
+      updateFileChannelUi();
+      if (typeof saved?.pushed_to === "number") {
+        toast(`已保存并下发至 ${saved.pushed_to} 台在线设备`);
+      } else {
+        toast("组网与映射配置已保存并下发");
+      }
+    } catch (err) {
+      if (err.status !== 401) toast(`保存失败：${err.message}`, "error");
     }
-  } catch (err) {
-    if (err.status !== 401) toast(`保存失败：${err.message}`, "error");
-  } finally {
-    $("btnSaveNetwork").disabled = false;
-  }
+  });
 }
 
 // ---- Render: Files (Dual-Channel: Local Direct / Opt-in Controller Proxy, Native IDM Downloads, XHR Progress) ----
 function activeFsChannel() {
   return state.fileActiveChannel === "proxy" ? "proxy" : "direct";
-}
-
-function isLocalAgentUnreachable(err) {
-  if (!err) return true;
-  if (err.name === "AbortError" || err.name === "TimeoutError") return true;
-  if (err instanceof TypeError) return true;
-  const status = Number(err.status);
-  if (Number.isFinite(status) && status > 0) return false;
-  return true;
 }
 
 function updateFileChannelUi() {
@@ -1257,9 +1611,11 @@ function updateFileChannelUi() {
   if (desc) {
     if (isProxy) {
       const reasonText =
-        state.fileChannelReason === "fallback"
-          ? "未检测到本机 Agent，已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
-          : "经控制中心应急文件代理（仅限文件传输，隧道中继仍禁止）";
+        state.fileChannelReason === "peer_502"
+          ? "本机未与该设备建立直连（502），已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
+          : state.fileChannelReason === "fallback"
+            ? "未检测到本机 Agent，已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
+            : "经控制中心应急文件代理（仅限文件传输，隧道中继仍禁止）";
       desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg><span>${escapeHtml(reasonText)}</span>`;
     } else {
       desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3Z"/><path d="M9.5 12l1.8 1.8 3.7-3.8"/></svg><span>零中继直连加密传输（字节不经过控制中心）</span>`;
@@ -1381,8 +1737,9 @@ function syncFileDeviceSelect() {
       .map((d) => {
         const selectable = Boolean(d.online || d.is_self);
         const selfTag = d.is_self ? " [本机]" : "";
+        const noFsTag = d.capabilities?.file_manager === false ? " [未开启文件共享]" : "";
         const statusTag = d.online ? "在线" : d.is_self ? "本机" : "离线";
-        return `<option value="${escapeHtml(d.device_id)}" ${selectable ? "" : "disabled"}>${escapeHtml(d.name || d.device_id)}${selfTag} (${statusTag})</option>`;
+        return `<option value="${escapeHtml(d.device_id)}" ${selectable ? "" : "disabled"}>${escapeHtml(d.name || d.device_id)}${selfTag}${noFsTag} (${statusTag})</option>`;
       })
       .join("");
   const prevDev = state.devices.find((d) => d.device_id === prev);
@@ -1396,10 +1753,18 @@ function syncFileDeviceSelect() {
       state.fileShortcuts = [];
       state.filePath = "";
       state.fileEntries = [];
+      state.fileLoading = false;
+      state.fileLoadingText = "";
       renderFiles("目标设备已离线，请切换至其他在线设备");
     }
   }
   $("localAgentOriginInput").value = api.localAgentOrigin;
+}
+
+function setFileLoading(active, text = "", reqSeq = state.fileRequestSeq) {
+  if (reqSeq !== state.fileRequestSeq) return;
+  state.fileLoading = Boolean(active);
+  state.fileLoadingText = active ? text : "";
 }
 
 async function loadFileRoots(deviceId) {
@@ -1411,6 +1776,7 @@ async function loadFileRoots(deviceId) {
   state.filePath = "";
 
   if (!deviceId) {
+    setFileLoading(false, "", reqSeq);
     if (state.fileChannelMode === "proxy") {
       state.fileActiveChannel = "proxy";
       state.fileChannelReason = "manual";
@@ -1437,134 +1803,175 @@ async function loadFileRoots(deviceId) {
     state.fileShortcuts = data.shortcuts;
     const initialPath = data.shortcuts[0]?.path || data.roots[0] || "";
     if (!initialPath) {
+      setFileLoading(false, "", reqSeq);
       state.filePath = "";
       state.fileEntries = [];
       renderFiles("该设备未返回任何可访问的根目录");
       return;
     }
-    await loadFileList(deviceId, initialPath, reqSeq, channel);
+    setFileLoading(true, "正在读取远端目录内容…", reqSeq);
+    renderFiles();
+    await loadFileList(deviceId, initialPath, reqSeq, channel, { rethrow: true });
   };
 
-  const fallbackFromUnreachable = async () => {
+  const fallbackFromUnreachable = async (reason = "fallback") => {
     if (state.savedAllowFileProxy === true) {
       state.fileActiveChannel = "proxy";
-      state.fileChannelReason = "fallback";
+      state.fileChannelReason = reason;
       updateFileChannelUi();
+      setFileLoading(true, "正在通过应急文件代理获取远端目录…", reqSeq);
+      renderFiles();
       try {
         const proxyData = await fetchRootsAndShortcuts(deviceId, "proxy", reqSeq);
         if (!proxyData || reqSeq !== state.fileRequestSeq) return;
         await applyAndLoad("proxy", proxyData);
       } catch (proxyErr) {
-        if (reqSeq !== state.fileRequestSeq || proxyErr.status === 401) return;
+        if (reqSeq !== state.fileRequestSeq) return;
+        setFileLoading(false, "", reqSeq);
+        if (proxyErr.status === 401) return;
         renderFiles(`已切换应急文件代理，但加载失败：${proxyErr.message}`);
       }
       return;
     }
 
+    setFileLoading(false, "", reqSeq);
     renderFiles("", {
       emptyHtml: proxyDisabledEmptyHtml(
-        `无法连接本机 Agent (${api.localAgentOrigin})`,
-        "当前浏览器未检测到本地直连客户端，且「应急文件代理」处于关闭状态。如需无客户端直接传输文件（支持 IDM），可前往开启并保存应急文件代理（隧道中继仍禁止）。",
+        reason === "peer_502"
+          ? "本机 Agent 尚未与该设备建立直连 (HTTP 502)"
+          : `无法连接本机 Agent (${api.localAgentOrigin})`,
+        reason === "peer_502"
+          ? "该设备当前未与本机建立直连，且「应急文件代理」处于关闭状态。可前往开启并保存应急文件代理，或在首页触发「重新探测 / 重连」。"
+          : "当前浏览器未检测到本地直连客户端，且「应急文件代理」处于关闭状态。如需无客户端直接传输文件（支持 IDM），可前往开启并保存应急文件代理（隧道中继仍禁止）。",
       ),
     });
   };
 
-  if (state.fileChannelMode === "proxy") {
-    state.fileActiveChannel = "proxy";
-    state.fileChannelReason = "manual";
-    updateFileChannelUi();
-    if (!state.savedAllowFileProxy) {
-      renderFiles("", {
-        emptyHtml: proxyDisabledEmptyHtml(
-          "应急文件代理未开启",
-          "无客户端浏览器需要开启并保存「应急文件代理」后才能经控制中心浏览与传输文件（隧道中继仍严格禁止）。",
-        ),
-      });
-      return;
-    }
-    renderFiles();
-    try {
-      const data = await fetchRootsAndShortcuts(deviceId, "proxy", reqSeq);
-      if (!data || reqSeq !== state.fileRequestSeq) return;
-      await applyAndLoad("proxy", data);
-    } catch (err) {
-      if (reqSeq !== state.fileRequestSeq) return;
-      if (err.status === 401) return;
-      if (err.status === 403) {
+  beginBusy();
+  try {
+    if (state.fileChannelMode === "proxy") {
+      state.fileActiveChannel = "proxy";
+      state.fileChannelReason = "manual";
+      updateFileChannelUi();
+      if (!state.savedAllowFileProxy) {
+        setFileLoading(false, "", reqSeq);
         renderFiles("", {
           emptyHtml: proxyDisabledEmptyHtml(
-            "控制中心未允许应急文件代理",
-            err.message || "请前往「组网与映射」确认已开启并保存下发应急文件代理。",
+            "应急文件代理未开启",
+            "无客户端浏览器需要开启并保存「应急文件代理」后才能经控制中心浏览与传输文件（隧道中继仍严格禁止）。",
           ),
         });
         return;
       }
-      renderFiles(`应急文件代理连接失败：${err.message}`);
-    }
-    return;
-  }
-
-  // In Auto mode, avoid repeatedly re-probing an unreachable local agent within cooldown.
-  if (shouldSkipAutoProbe()) {
-    await fallbackFromUnreachable();
-    return;
-  }
-
-  // Direct or Auto mode: probe local agent first.
-  state.fileActiveChannel = "direct";
-  state.fileChannelReason = state.fileChannelMode === "direct" ? "manual" : "";
-  updateFileChannelUi();
-  renderFiles();
-
-  const isAuto = state.fileChannelMode === "auto";
-  const probeController = isAuto ? new AbortController() : null;
-  const probeTimer = probeController
-    ? setTimeout(() => probeController.abort(), 2500)
-    : null;
-
-  try {
-    const data = await fetchRootsAndShortcuts(
-      deviceId,
-      "direct",
-      reqSeq,
-      probeController ? { signal: probeController.signal } : {},
-    );
-    if (probeTimer) clearTimeout(probeTimer);
-    if (!data || reqSeq !== state.fileRequestSeq) return;
-    state.localAgentReachable = true;
-    state.localAgentCheckedAt = Date.now();
-    state.localAgentCheckedOrigin = api.localAgentOrigin;
-    await applyAndLoad("direct", data);
-  } catch (err) {
-    if (probeTimer) clearTimeout(probeTimer);
-    if (reqSeq !== state.fileRequestSeq) return;
-
-    if (isLocalAgentUnreachable(err)) {
-      recordLocalAgentProbe(false, "");
-    }
-
-    if (isAuto && isLocalAgentUnreachable(err)) {
-      if (state.savedAllowFileProxy === true) {
-        toast("未检测到本机 Agent，已自动切换至应急文件代理", "warn");
+      setFileLoading(true, "正在通过应急文件代理获取远端目录…", reqSeq);
+      renderFiles();
+      try {
+        const data = await fetchRootsAndShortcuts(deviceId, "proxy", reqSeq);
+        if (!data || reqSeq !== state.fileRequestSeq) return;
+        await applyAndLoad("proxy", data);
+      } catch (err) {
+        if (reqSeq !== state.fileRequestSeq) return;
+        setFileLoading(false, "", reqSeq);
+        if (err.status === 401) return;
+        if (err.status === 403) {
+          renderFiles("", {
+            emptyHtml: proxyDisabledEmptyHtml(
+              "控制中心未允许应急文件代理",
+              err.message || "请前往「组网与映射」确认已开启并保存下发应急文件代理。",
+            ),
+          });
+          return;
+        }
+        renderFiles(`应急文件代理连接失败：${err.message}`);
       }
-      await fallbackFromUnreachable();
       return;
     }
 
-    state.fileRoots = [];
-    state.fileShortcuts = [];
-    state.filePath = "";
-    state.fileEntries = [];
-    renderFiles(`无法连接本地 Agent (${api.localAgentOrigin})：${err.message}`);
+    // In Auto mode, avoid repeatedly re-probing an unreachable local agent within cooldown.
+    if (shouldSkipAutoProbe()) {
+      await fallbackFromUnreachable("fallback");
+      return;
+    }
+
+    // Direct or Auto mode: probe local agent first.
+    state.fileActiveChannel = "direct";
+    state.fileChannelReason = state.fileChannelMode === "direct" ? "manual" : "";
+    updateFileChannelUi();
+    setFileLoading(true, "正在探测本机 Agent 直连通道…", reqSeq);
+    renderFiles();
+
+    const isAuto = state.fileChannelMode === "auto";
+    const probeController = isAuto ? new AbortController() : null;
+    const probeTimer = probeController
+      ? setTimeout(() => probeController.abort(), 2500)
+      : null;
+
+    try {
+      setFileLoading(true, "正在获取远端磁盘与快捷目录…", reqSeq);
+      renderFiles();
+      const data = await fetchRootsAndShortcuts(
+        deviceId,
+        "direct",
+        reqSeq,
+        probeController ? { signal: probeController.signal } : {},
+      );
+      if (probeTimer) clearTimeout(probeTimer);
+      if (!data || reqSeq !== state.fileRequestSeq) return;
+      state.localAgentReachable = true;
+      state.localAgentCheckedAt = Date.now();
+      state.localAgentCheckedOrigin = api.localAgentOrigin;
+      await applyAndLoad("direct", data);
+    } catch (err) {
+      if (probeTimer) clearTimeout(probeTimer);
+      if (reqSeq !== state.fileRequestSeq) return;
+
+      const unreachable = isLocalAgentUnreachable(err);
+      const isPeer502 = Number(err?.status) === 502;
+      if (unreachable) {
+        recordLocalAgentProbe(false, "");
+      }
+
+      if (isAuto && (unreachable || isPeer502)) {
+        if (shouldAutoFallbackToProxy(err, state.savedAllowFileProxy)) {
+          toast(
+            isPeer502
+              ? "本机未与该设备建立直连（502），已自动切换至应急文件代理"
+              : "未检测到本机 Agent，已自动切换至应急文件代理",
+            "warn",
+          );
+        }
+        await fallbackFromUnreachable(isPeer502 ? "peer_502" : "fallback");
+        return;
+      }
+
+      setFileLoading(false, "", reqSeq);
+      state.fileRoots = [];
+      state.fileShortcuts = [];
+      state.filePath = "";
+      state.fileEntries = [];
+      renderFiles(`无法连接本地 Agent (${api.localAgentOrigin})：${err.message}`);
+    }
+  } finally {
+    endBusy();
   }
 }
 
-async function loadFileList(deviceId, path, reqSeq = ++state.fileRequestSeq, channel = activeFsChannel()) {
+async function loadFileList(
+  deviceId,
+  path,
+  reqSeq = ++state.fileRequestSeq,
+  channel = activeFsChannel(),
+  { rethrow = false } = {},
+) {
+  setFileLoading(true, "正在读取远端目录内容…", reqSeq);
+  renderFiles();
+  beginBusy();
   try {
     const res = channel === "proxy"
       ? await api.proxyFsList(deviceId, path)
       : await api.fsList(deviceId, path);
     if (reqSeq !== state.fileRequestSeq) return;
+    setFileLoading(false, "", reqSeq);
     state.filePath = path;
     const rawEntries = Array.isArray(res?.entries) ? res.entries : Array.isArray(res) ? res : [];
     state.fileEntries = [...rawEntries].sort((a, b) => {
@@ -1575,9 +1982,15 @@ async function loadFileList(deviceId, path, reqSeq = ++state.fileRequestSeq, cha
     renderFiles();
   } catch (err) {
     if (reqSeq !== state.fileRequestSeq) return;
+    if (rethrow) {
+      throw err;
+    }
+    setFileLoading(false, "", reqSeq);
     if (channel === "proxy" && err.status === 401) return;
     state.fileEntries = [];
     renderFiles(`读取目录失败：${err.message}`);
+  } finally {
+    endBusy();
   }
 }
 
@@ -1624,6 +2037,10 @@ function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
   }
 
   const tbody = $("filesTableBody");
+  if (state.fileLoading) {
+    tbody.innerHTML = `<tr><td colspan="5" class="empty-state"><span class="file-loading-state"><span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(state.fileLoadingText || "正在加载远端目录…")}</span></span></td></tr>`;
+    return;
+  }
   if (emptyHtml) {
     tbody.innerHTML = `<tr><td colspan="5" class="empty-state">${emptyHtml}</td></tr>`;
     return;
@@ -1834,7 +2251,9 @@ function bindEvents() {
   });
 
   // Topbar
-  $("btnRefreshAll").addEventListener("click", () => refreshAll({ confirmDiscard: true }));
+  $("btnRefreshAll").addEventListener("click", () =>
+    withButtonLoading($("btnRefreshAll"), "", () => refreshAll({ confirmDiscard: true })),
+  );
   $("btnOpenToken").addEventListener("click", () => openTokenModal({ allowCancel: Boolean(api.token) }));
 
   // Device Rail selection
@@ -1846,6 +2265,30 @@ function bindEvents() {
   });
 
   // Host Stage actions
+  $("btnReconnectHost").addEventListener("click", () => {
+    const dev = ensureSelectedDevice();
+    if (!dev) return;
+    reconnectDevices([dev.device_id], $("btnReconnectHost"));
+  });
+
+  $("btnReconnectAll").addEventListener("click", () => {
+    const onlineIds = state.devices.filter((d) => d.online).map((d) => d.device_id);
+    reconnectDevices(onlineIds, $("btnReconnectAll"));
+  });
+
+  $("btnReconnectNetworkLinks").addEventListener("click", () => {
+    const onlineIds = state.devices.filter((d) => d.online).map((d) => d.device_id);
+    reconnectDevices(onlineIds, $("btnReconnectNetworkLinks"));
+  });
+
+  const handleLinkTableReconnect = (e) => {
+    const btn = e.target.closest("[data-reconnect-device]");
+    if (!btn) return;
+    reconnectDevices([btn.dataset.reconnectDevice], btn);
+  };
+  $("homeLinksBody").addEventListener("click", handleLinkTableReconnect);
+  $("networkLinksBody").addEventListener("click", handleLinkTableReconnect);
+
   $("btnToggleHostDetails").addEventListener("click", () => {
     state.showHostDetails = !state.showHostDetails;
     renderHome();
@@ -1855,14 +2298,16 @@ function bindEvents() {
     const dev = ensureSelectedDevice();
     if (!dev) return;
     if (!window.confirm(`确定移除设备「${dev.name || dev.device_id}」吗？`)) return;
-    try {
-      await api.deleteDevice(dev.device_id);
-      toast("设备已移除");
-      state.selectedDeviceId = "";
-      await Promise.all([refreshDevices(), refreshLinks()]);
-    } catch (err) {
-      if (err.status !== 401) toast(err.message, "error");
-    }
+    await withButtonLoading($("btnRemoveSelectedHost"), "", async () => {
+      try {
+        await api.deleteDevice(dev.device_id);
+        toast("设备已移除");
+        state.selectedDeviceId = "";
+        await Promise.all([refreshDevices(), refreshLinks()]);
+      } catch (err) {
+        if (err.status !== 401) toast(err.message, "error");
+      }
+    });
   });
 
   $("btnHeroPrimary").addEventListener("click", async () => {
@@ -1873,7 +2318,7 @@ function bindEvents() {
     }
     const sunshineTargetId = activeSunshineTargetId();
     if (sunshineTargetId && dev.device_id === sunshineTargetId) {
-      const endpoint = "127.0.0.1:47984";
+      const endpoint = "127.0.0.1:47989";
       try {
         await copyText(endpoint);
       } catch {
@@ -1954,6 +2399,8 @@ function bindEvents() {
       state.unauthorizedHandled = false;
       closeModal("tokenModal");
       await refreshAll();
+      connectEventStream();
+      reschedulePolling();
     } catch (err) {
       errEl.textContent = err.message || "Master Token 验证失败";
       errEl.hidden = false;
@@ -2005,7 +2452,9 @@ function bindEvents() {
     $(id).addEventListener("input", syncNetworkFormToState);
   });
   $("btnSaveNetwork").addEventListener("click", saveNetworkConfig);
-  $("btnRefreshLinks").addEventListener("click", refreshLinks);
+  $("btnRefreshLinks").addEventListener("click", () =>
+    withButtonLoading($("btnRefreshLinks"), "刷新中…", refreshLinks),
+  );
 
   // Network Presets
   $("btnAddSunshine").addEventListener("click", () => {
@@ -2166,27 +2615,31 @@ function bindEvents() {
       }
     }
   });
-  $("btnSaveLocalAgent").addEventListener("click", async () => {
-    const saved = api.setLocalAgentOrigin($("localAgentOriginInput").value);
-    $("localAgentOriginInput").value = saved;
-    invalidateLocalAgentProbe();
-    await probeLocalAgentStatus();
-    renderHome();
-    syncFileDeviceSelect();
-    toast(`本地 Agent 地址已更新：${saved}`);
-    if (state.fileDeviceId && state.fileChannelMode !== "proxy") {
-      loadFileRoots(state.fileDeviceId);
-    }
-  });
+  $("btnSaveLocalAgent").addEventListener("click", () =>
+    withButtonLoading($("btnSaveLocalAgent"), "应用中…", async () => {
+      const saved = api.setLocalAgentOrigin($("localAgentOriginInput").value);
+      $("localAgentOriginInput").value = saved;
+      invalidateLocalAgentProbe();
+      await probeLocalAgentStatus();
+      renderHome();
+      syncFileDeviceSelect();
+      toast(`本地 Agent 地址已更新：${saved}`);
+      if (state.fileDeviceId && state.fileChannelMode !== "proxy") {
+        await loadFileRoots(state.fileDeviceId);
+      }
+    }),
+  );
   $("fileDeviceSelect").addEventListener("change", (e) => loadFileRoots(e.target.value));
   $("btnFileRefresh").addEventListener("click", () => {
     if (!state.fileDeviceId) return;
-    if (state.filePath) {
-      loadFileList(state.fileDeviceId, state.filePath);
-    } else {
-      invalidateLocalAgentProbe();
-      loadFileRoots(state.fileDeviceId);
-    }
+    withButtonLoading($("btnFileRefresh"), "刷新中…", async () => {
+      if (state.filePath) {
+        await loadFileList(state.fileDeviceId, state.filePath);
+      } else {
+        invalidateLocalAgentProbe();
+        await loadFileRoots(state.fileDeviceId);
+      }
+    });
   });
   $("fileShortcutsBar").addEventListener("click", (e) => {
     const btn = e.target.closest("[data-root]");
@@ -2260,53 +2713,55 @@ function bindEvents() {
     renderTransferQueues();
 
     let lastRenderAt = 0;
-    try {
-      const onProgress = (progress) => {
-        transfer.loaded = progress.loaded;
-        transfer.size = progress.total || transfer.size;
-        transfer.percent = progress.percent;
-        transfer.speedBytesPerSec = progress.speedBytesPerSec;
-        const now = Date.now();
-        if (progress.percent >= 100 || now - lastRenderAt >= 80) {
-          lastRenderAt = now;
-          renderTransferQueues();
+    await withButtonLoading($("btnFileUpload"), "上传中…", async () => {
+      try {
+        const onProgress = (progress) => {
+          transfer.loaded = progress.loaded;
+          transfer.size = progress.total || transfer.size;
+          transfer.percent = progress.percent;
+          transfer.speedBytesPerSec = progress.speedBytesPerSec;
+          const now = Date.now();
+          if (progress.percent >= 100 || now - lastRenderAt >= 80) {
+            lastRenderAt = now;
+            renderTransferQueues();
+          }
+        };
+        const res = channel === "proxy"
+          ? await api.proxyFsUploadWithProgress(deviceId, targetPath, file, onProgress, { signal: abortController.signal })
+          : await api.uploadFileWithProgress(deviceId, targetPath, file, onProgress, { signal: abortController.signal });
+
+        transfer.status = "done";
+        transfer.percent = 100;
+        transfer.size = Number(res?.size ?? res?.bytes_written ?? file.size) || transfer.size;
+        transfer.loaded = transfer.size;
+        transfer.shaVerified = typeof res?.sha256_verified === "boolean" ? res.sha256_verified : null;
+        renderTransferQueues();
+
+        const sizeText = formatBytes(transfer.size);
+        const shaText = transfer.shaVerified === true
+          ? "，SHA-256 已校验"
+          : transfer.shaVerified === false
+            ? "，SHA-256 校验未通过"
+            : "";
+        toast(
+          `已上传：${file.name}（${sizeText}${shaText}）`,
+          transfer.shaVerified === false ? "warn" : "success",
+        );
+
+        if (state.fileDeviceId === deviceId && state.filePath === dirPath) {
+          await loadFileList(deviceId, dirPath, ++state.fileRequestSeq, channel);
         }
-      };
-      const res = channel === "proxy"
-        ? await api.proxyFsUploadWithProgress(deviceId, targetPath, file, onProgress, { signal: abortController.signal })
-        : await api.uploadFileWithProgress(deviceId, targetPath, file, onProgress, { signal: abortController.signal });
-
-      transfer.status = "done";
-      transfer.percent = 100;
-      transfer.size = Number(res?.size ?? res?.bytes_written ?? file.size) || transfer.size;
-      transfer.loaded = transfer.size;
-      transfer.shaVerified = typeof res?.sha256_verified === "boolean" ? res.sha256_verified : null;
-      renderTransferQueues();
-
-      const sizeText = formatBytes(transfer.size);
-      const shaText = transfer.shaVerified === true
-        ? "，SHA-256 已校验"
-        : transfer.shaVerified === false
-          ? "，SHA-256 校验未通过"
-          : "";
-      toast(
-        `已上传：${file.name}（${sizeText}${shaText}）`,
-        transfer.shaVerified === false ? "warn" : "success",
-      );
-
-      if (state.fileDeviceId === deviceId && state.filePath === dirPath) {
-        await loadFileList(deviceId, dirPath, ++state.fileRequestSeq, channel);
+      } catch (err) {
+        transfer.status = "error";
+        transfer.error = err?.name === "AbortError" ? "已取消" : err.message || "上传失败";
+        renderTransferQueues();
+        if (err?.name === "AbortError") {
+          toast(`已取消上传：${file.name}`, "warn");
+        } else {
+          toast(`上传失败：${err.message}`, "error");
+        }
       }
-    } catch (err) {
-      transfer.status = "error";
-      transfer.error = err?.name === "AbortError" ? "已取消" : err.message || "上传失败";
-      renderTransferQueues();
-      if (err?.name === "AbortError") {
-        toast(`已取消上传：${file.name}`, "warn");
-      } else {
-        toast(`上传失败：${err.message}`, "error");
-      }
-    }
+    });
   });
   $("filesTableBody").addEventListener("click", async (e) => {
     const gotoProxyBtn = e.target.closest("[data-goto-enable-proxy]");
@@ -2321,7 +2776,9 @@ function bindEvents() {
     }
     const openBtn = e.target.closest("[data-fs-open]");
     if (openBtn) {
-      await loadFileList(state.fileDeviceId, openBtn.dataset.fsOpen);
+      await withButtonLoading(openBtn.classList.contains("btn") ? openBtn : null, "打开中…", () =>
+        loadFileList(state.fileDeviceId, openBtn.dataset.fsOpen),
+      );
       return;
     }
     const copyBtn = e.target.closest("[data-fs-copy-link]");
@@ -2383,17 +2840,19 @@ function bindEvents() {
         ? `确定删除目录 ${path} 吗？\n警告：将递归删除目录及其全部内容，且无法恢复。`
         : `确定删除文件 ${path} 吗？`;
       if (!window.confirm(confirmMsg)) return;
-      try {
-        if (channel === "proxy") {
-          await api.proxyFsDelete(state.fileDeviceId, path, isDir);
-        } else {
-          await api.fsDelete(state.fileDeviceId, path, isDir);
+      await withButtonLoading(delBtn, "删除中…", async () => {
+        try {
+          if (channel === "proxy") {
+            await api.proxyFsDelete(state.fileDeviceId, path, isDir);
+          } else {
+            await api.fsDelete(state.fileDeviceId, path, isDir);
+          }
+          toast("已删除");
+          await loadFileList(state.fileDeviceId, state.filePath, ++state.fileRequestSeq, channel);
+        } catch (err) {
+          toast(`删除失败：${err.message}`, "error");
         }
-        toast("已删除");
-        await loadFileList(state.fileDeviceId, state.filePath, ++state.fileRequestSeq, channel);
-      } catch (err) {
-        toast(`删除失败：${err.message}`, "error");
-      }
+      });
     }
   });
 
@@ -2421,12 +2880,15 @@ function bindEvents() {
     const cb = state.promptCallback;
     state.promptCallback = null;
     state.promptValidator = null;
-    closeModal("promptModal");
-    try {
-      await cb(finalVal);
-    } catch (err) {
-      toast(err.message || "操作失败", "error");
-    }
+    const submitBtn = e.currentTarget?.querySelector?.('button[type="submit"]') || null;
+    await withButtonLoading(submitBtn, "提交中…", async () => {
+      try {
+        await cb(finalVal);
+        closeModal("promptModal");
+      } catch (err) {
+        toast(err.message || "操作失败", "error");
+      }
+    });
   });
 
   // Install & Releases
@@ -2434,7 +2896,9 @@ function bindEvents() {
     btn.addEventListener("click", () => loadInstallInfo(btn.dataset.platform));
   });
   $("btnReloadInstall").addEventListener("click", () =>
-    loadInstallInfo(state.installPlatform, { forceRefreshAndroid: true }),
+    withButtonLoading($("btnReloadInstall"), "获取中…", () =>
+      loadInstallInfo(state.installPlatform, { forceRefreshAndroid: true }),
+    ),
   );
   $("btnCopyInstallCmd").addEventListener("click", async () => {
     try {
@@ -2444,7 +2908,24 @@ function bindEvents() {
       toast("浏览器拒绝剪贴板访问，请手动复制", "warn");
     }
   });
-  $("btnRefreshReleases").addEventListener("click", loadReleases);
+  $("btnRefreshReleases").addEventListener("click", () =>
+    withButtonLoading($("btnRefreshReleases"), "刷新中…", loadReleases),
+  );
+
+  // Page Visibility pause / immediate resume for SSE + polling
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        reschedulePolling();
+      } else if (api.token && !state.unauthorizedHandled) {
+        refreshLiveState();
+        if (!state.sseConnected) {
+          connectEventStream();
+        }
+        reschedulePolling();
+      }
+    });
+  }
 }
 
 // ---- Boot ----
@@ -2456,6 +2937,8 @@ function init() {
     openTokenModal({ allowCancel: false });
   } else {
     refreshAll();
+    connectEventStream();
+    reschedulePolling();
   }
 }
 

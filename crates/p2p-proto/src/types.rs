@@ -212,8 +212,11 @@ fn is_valid_ipv4_cidr(cidr: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LinkPathKind {
+    DirectLan,
     DirectIpv6,
     DirectIpv4,
+    PunchIpv4,
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -231,6 +234,10 @@ pub struct LinkStatus {
     pub udp_fec_sent: u64,
     pub udp_fec_recovered: u64,
     pub updated_at_unix: u64,
+    #[serde(default)]
+    pub phase_detail: String,
+    #[serde(default)]
+    pub attempt_count: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,8 +251,8 @@ pub struct ReleaseArtifact {
     pub download_url: String,
 }
 
-/// Returns the 7 Sunshine/Moonlight streaming preset port mapping rules:
-/// TCP 47984, 47989, 47990, 48010 and UDP 47998, 47999, 48000.
+/// Returns the 9 Sunshine/Moonlight streaming preset port mapping rules:
+/// TCP 47984, 47989, 47990, 48010 and UDP 47998, 47999, 48000, 48002, 48010.
 pub fn sunshine_preset_rules(
     source_device_id: &str,
     target_device_id: &str,
@@ -258,6 +265,8 @@ pub fn sunshine_preset_rules(
         (MappingProto::Udp, 47998, "Sunshine Video"),
         (MappingProto::Udp, 47999, "Sunshine Control"),
         (MappingProto::Udp, 48000, "Sunshine Audio"),
+        (MappingProto::Udp, 48002, "Sunshine Mic"),
+        (MappingProto::Udp, 48010, "Sunshine RTSP UDP"),
     ];
 
     entries
@@ -269,7 +278,7 @@ pub fn sunshine_preset_rules(
             };
             let addr = format!("127.0.0.1:{port}");
             PortMappingRule {
-                id: format!("sunshine-{proto_str}-{port}"),
+                id: format!("sunshine-{source_device_id}-{proto_str}-{port}"),
                 name: (*label).to_string(),
                 preset: Some("sunshine".to_string()),
                 source_device_id: source_device_id.to_string(),

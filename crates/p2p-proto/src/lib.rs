@@ -231,9 +231,9 @@ mod tests {
     }
 
     #[test]
-    fn sunshine_preset_rules_returns_seven_expected_rules() {
+    fn sunshine_preset_rules_returns_nine_expected_rules() {
         let rules = sunshine_preset_rules("client-a", "host-b");
-        assert_eq!(rules.len(), 7);
+        assert_eq!(rules.len(), 9);
 
         let tcp_ports: Vec<&str> = rules
             .iter()
@@ -257,15 +257,31 @@ mod tests {
             .collect();
         assert_eq!(
             udp_ports,
-            vec!["127.0.0.1:47998", "127.0.0.1:47999", "127.0.0.1:48000",]
+            vec![
+                "127.0.0.1:47998",
+                "127.0.0.1:47999",
+                "127.0.0.1:48000",
+                "127.0.0.1:48002",
+                "127.0.0.1:48010",
+            ]
         );
 
         for rule in &rules {
+            let proto_str = match rule.proto {
+                MappingProto::Tcp => "tcp",
+                MappingProto::Udp => "udp",
+            };
+            let port = rule.listen_addr.split(':').nth(1).unwrap();
+            assert_eq!(rule.id, format!("sunshine-client-a-{proto_str}-{port}"));
             assert_eq!(rule.preset.as_deref(), Some("sunshine"));
             assert_eq!(rule.source_device_id, "client-a");
             assert_eq!(rule.target_device_id, "host-b");
             assert!(rule.enabled);
         }
+
+        // Different clients produce distinct rule IDs without collision.
+        let rules_b = sunshine_preset_rules("client-b", "host-b");
+        assert_ne!(rules[0].id, rules_b[0].id);
     }
 
     #[test]
@@ -307,8 +323,42 @@ mod tests {
             udp_fec_sent: 100,
             udp_fec_recovered: 2,
             updated_at_unix: 1_700_000_020,
+            phase_detail: "ipv6_direct".to_string(),
+            attempt_count: 1,
         };
         roundtrip(&link);
+
+        for kind in [
+            LinkPathKind::DirectLan,
+            LinkPathKind::DirectIpv6,
+            LinkPathKind::DirectIpv4,
+            LinkPathKind::PunchIpv4,
+            LinkPathKind::Unknown,
+        ] {
+            roundtrip(&kind);
+        }
+
+        // Legacy LinkStatus JSON without phase_detail / attempt_count deserializes cleanly.
+        let legacy_link_json = r#"{
+            "from_device_id": "a",
+            "to_device_id": "b",
+            "state": "connected",
+            "path_kind": "punch_ipv4",
+            "peer_endpoint": "1.2.3.4:5000",
+            "rtt_ms": 10.0,
+            "loss_pct": 0.0,
+            "tx_bytes": 0,
+            "rx_bytes": 0,
+            "retransmits": 0,
+            "udp_fec_sent": 0,
+            "udp_fec_recovered": 0,
+            "updated_at_unix": 1
+        }"#;
+        let decoded_link: LinkStatus =
+            serde_json::from_str(legacy_link_json).expect("deserialize legacy LinkStatus");
+        assert_eq!(decoded_link.path_kind, LinkPathKind::PunchIpv4);
+        assert_eq!(decoded_link.phase_detail, "");
+        assert_eq!(decoded_link.attempt_count, 0);
 
         let artifact = ReleaseArtifact {
             platform: "windows".to_string(),
@@ -363,6 +413,8 @@ mod tests {
                     udp_fec_sent: 4,
                     udp_fec_recovered: 0,
                     updated_at_unix: 1_700_000_030,
+                    phase_detail: String::new(),
+                    attempt_count: 0,
                 }],
             },
             AgentToController::FileProxyResponse {
@@ -392,10 +444,12 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 device_id: "dev-01".to_string(),
                 config: NetworkConfig::default(),
+                stun_addr: Some("203.0.113.10:18080".to_string()),
             },
             ControllerToAgent::ConfigPush {
                 config: NetworkConfig::default(),
             },
+            ControllerToAgent::ReconcileNow,
             ControllerToAgent::PeerCandidates {
                 from_device_id: "dev-02".to_string(),
                 session_id: "sess-1".to_string(),
@@ -429,9 +483,11 @@ mod tests {
             roundtrip(msg);
         }
 
-        let err_json = serde_json::to_value(&c2a[6]).unwrap();
+        let err_json = serde_json::to_value(&c2a[7]).unwrap();
         assert_eq!(err_json["type"], "error");
-        let proxy_req_json = serde_json::to_value(&c2a[5]).unwrap();
+        let reconcile_json = serde_json::to_value(&c2a[2]).unwrap();
+        assert_eq!(reconcile_json["type"], "reconcile_now");
+        let proxy_req_json = serde_json::to_value(&c2a[6]).unwrap();
         assert_eq!(proxy_req_json["type"], "file_proxy_request");
         let minimal_proxy_resp: AgentToController = serde_json::from_str(
             r#"{"type":"file_proxy_response","request_id":"req-3","ok":true}"#,

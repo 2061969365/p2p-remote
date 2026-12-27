@@ -7,14 +7,20 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use p2p_proto::{ControllerToAgent, LinkStatus, NetworkConfig, RpcData, RpcOp};
 use thiserror::Error;
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, oneshot, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
 
 use crate::auth::MasterToken;
 use crate::store::Store;
 
 /// Window in seconds after the last heartbeat during which a device is considered online
 /// if its control WebSocket is not currently tracked and it has not cleanly disconnected.
-pub const HEARTBEAT_ONLINE_SECS: u64 = 90;
+pub const HEARTBEAT_ONLINE_SECS: u64 = 30;
+
+/// Maximum age in seconds of a reported link before it is pruned as stale.
+pub const LINK_STALE_SECS: u64 = 15;
+
+/// Capacity of the real-time SSE broadcast event channel.
+pub const EVENTS_CHANNEL_CAP: usize = 128;
 
 /// Bounded per-agent channel capacity for control/signaling frames.
 pub const AGENT_CONTROL_QUEUE_CAP: usize = 64;
@@ -129,6 +135,9 @@ pub struct AppState {
     pub master_token: MasterToken,
     pub public_url: String,
     pub web_dir: PathBuf,
+    pub stun_public_addr: Option<String>,
+    pub events_tx: broadcast::Sender<String>,
+    shutdown_tx: watch::Sender<bool>,
     next_conn_id: Arc<AtomicU64>,
     next_proxy_req_id: Arc<AtomicU64>,
     online_agents: Arc<RwLock<HashMap<String, ConnectedAgent>>>,
@@ -147,11 +156,16 @@ impl AppState {
     ) -> Self {
         let initial_config = store.get_network_config().unwrap_or_default();
         let initial_proxy = initial_config.allow_file_proxy;
+        let (events_tx, _) = broadcast::channel(EVENTS_CHANNEL_CAP);
+        let (shutdown_tx, _) = watch::channel(false);
         Self {
             store,
             master_token,
             public_url: public_url.trim_end_matches('/').to_string(),
             web_dir,
+            stun_public_addr: None,
+            events_tx,
+            shutdown_tx,
             next_conn_id: Arc::new(AtomicU64::new(1)),
             next_proxy_req_id: Arc::new(AtomicU64::new(1)),
             online_agents: Arc::new(RwLock::new(HashMap::new())),
@@ -160,6 +174,33 @@ impl AppState {
             cached_config: Arc::new(RwLock::new(initial_config)),
             allow_file_proxy_cached: Arc::new(AtomicBool::new(initial_proxy)),
         }
+    }
+
+    pub fn with_stun_public_addr(mut self, stun_public_addr: Option<String>) -> Self {
+        self.stun_public_addr = stun_public_addr;
+        self
+    }
+
+    /// Publishes a lightweight SSE notification (`{"kind":..., "ts":...}`).
+    pub fn emit_event(&self, kind: &str) {
+        let payload = serde_json::json!({
+            "kind": kind,
+            "ts": unix_now(),
+        })
+        .to_string();
+        let _ = self.events_tx.send(payload);
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<String> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn notify_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
     }
 
     pub async fn cached_network_config(&self) -> NetworkConfig {
@@ -194,8 +235,9 @@ impl AppState {
         }
     }
 
-    /// Removes the live WS entry (and its outgoing link entries + pending file-proxy waiters)
-    /// only if it still belongs to `conn_id`. Returns `true` if the device is now offline.
+    /// Removes the live WS entry (and both outgoing and incoming link entries + pending
+    /// file-proxy waiters) only if it still belongs to `conn_id`. Returns `true` if the
+    /// device is now offline.
     pub async fn unregister_agent(&self, device_id: &str, conn_id: u64) -> bool {
         let removed = {
             let mut agents = self.online_agents.write().await;
@@ -211,11 +253,16 @@ impl AppState {
             }
         };
         if removed {
-            {
+            let links_changed = {
                 let mut links = self.links.write().await;
-                links.retain(|(from, _), _| from != device_id);
-            }
+                let before = links.len();
+                links.retain(|(from, to), _| from != device_id && to != device_id);
+                links.len() != before
+            };
             self.cancel_pending_file_proxy_conn(device_id, conn_id);
+            if links_changed {
+                self.emit_event("links");
+            }
         }
         removed
     }
@@ -396,6 +443,20 @@ impl AppState {
         delivered
     }
 
+    pub async fn broadcast_reconcile(&self) -> usize {
+        let senders: Vec<AgentSender> = {
+            let agents = self.online_agents.read().await;
+            agents.values().map(|a| a.tx.clone()).collect()
+        };
+        let mut delivered = 0usize;
+        for tx in senders {
+            if tx.try_send(ControllerToAgent::ReconcileNow).is_ok() {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
     /// Atomically replace all link entries owned by `from_device_id`.
     pub async fn replace_links_for_device(&self, from_device_id: &str, report: Vec<LinkStatus>) {
         let mut map = self.links.write().await;
@@ -423,7 +484,12 @@ impl AppState {
     }
 
     pub async fn list_links(&self) -> Vec<LinkStatus> {
-        let map = self.links.read().await;
+        let now = unix_now();
+        let agents = self.online_agents.read().await;
+        let mut map = self.links.write().await;
+        map.retain(|(from, _), link| {
+            agents.contains_key(from) && now.saturating_sub(link.updated_at_unix) <= LINK_STALE_SECS
+        });
         let mut out: Vec<LinkStatus> = map.values().cloned().collect();
         out.sort_by(|a, b| {
             a.from_device_id
@@ -438,11 +504,16 @@ impl AppState {
             let mut agents = self.online_agents.write().await;
             agents.remove(device_id);
         }
-        {
+        let links_changed = {
             let mut links = self.links.write().await;
+            let before = links.len();
             links.retain(|(from, to), _| from != device_id && to != device_id);
-        }
+            links.len() != before
+        };
         self.cancel_pending_file_proxy(device_id);
+        if links_changed {
+            self.emit_event("links");
+        }
     }
 }
 
@@ -551,6 +622,11 @@ mod tests {
     #[tokio::test]
     async fn replace_links_for_device_replaces_only_own_entries() {
         let state = test_state();
+        let (tx_a, _ca, _pa) = AgentSender::channel_pair();
+        let (tx_b, _cb, _pb) = AgentSender::channel_pair();
+        state.register_agent("a".to_string(), 1, tx_a).await;
+        state.register_agent("b".to_string(), 2, tx_b).await;
+
         let make_link = |from: &str, to: &str| LinkStatus {
             from_device_id: from.to_string(),
             to_device_id: to.to_string(),
@@ -565,6 +641,8 @@ mod tests {
             udp_fec_sent: 0,
             udp_fec_recovered: 0,
             updated_at_unix: 0,
+            phase_detail: String::new(),
+            attempt_count: 0,
         };
         state
             .replace_links_for_device("a", vec![make_link("a", "b"), make_link("a", "c")])
@@ -581,5 +659,71 @@ mod tests {
             .map(|l| (l.from_device_id.as_str(), l.to_device_id.as_str()))
             .collect();
         assert_eq!(pairs, vec![("a", "d"), ("b", "a")]);
+    }
+
+    #[tokio::test]
+    async fn unregister_and_list_links_prune_stale_and_disconnected_links() {
+        let state = test_state();
+        let (tx_a, _ca, _pa) = AgentSender::channel_pair();
+        let (tx_b, _cb, _pb) = AgentSender::channel_pair();
+        let (tx_c, _cc, _pc) = AgentSender::channel_pair();
+        state.register_agent("a".to_string(), 1, tx_a).await;
+        state.register_agent("b".to_string(), 2, tx_b).await;
+        state.register_agent("c".to_string(), 3, tx_c).await;
+
+        let now = unix_now();
+        let make_link = |from: &str, to: &str, ts: u64| LinkStatus {
+            from_device_id: from.to_string(),
+            to_device_id: to.to_string(),
+            state: "connected".to_string(),
+            path_kind: LinkPathKind::DirectLan,
+            peer_endpoint: "192.168.1.2:40000".to_string(),
+            rtt_ms: 1.0,
+            loss_pct: 0.0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            retransmits: 0,
+            udp_fec_sent: 0,
+            udp_fec_recovered: 0,
+            updated_at_unix: ts,
+            phase_detail: "lan".to_string(),
+            attempt_count: 1,
+        };
+
+        // Stale link (older than LINK_STALE_SECS) must be pruned by list_links().
+        state
+            .replace_links_for_device(
+                "a",
+                vec![
+                    make_link("a", "b", now),
+                    make_link("a", "c", now.saturating_sub(LINK_STALE_SECS + 5)),
+                ],
+            )
+            .await;
+        state
+            .replace_links_for_device(
+                "b",
+                vec![make_link("b", "a", now), make_link("b", "c", now)],
+            )
+            .await;
+        state
+            .replace_links_for_device("c", vec![make_link("c", "b", now)])
+            .await;
+
+        let links = state.list_links().await;
+        let pairs: Vec<(&str, &str)> = links
+            .iter()
+            .map(|l| (l.from_device_id.as_str(), l.to_device_id.as_str()))
+            .collect();
+        assert_eq!(pairs, vec![("a", "b"), ("b", "a"), ("b", "c"), ("c", "b")]);
+
+        // Unregistering 'a' removes BOTH ('a', 'b') and ('b', 'a').
+        assert!(state.unregister_agent("a", 1).await);
+        let after_unreg = state.list_links().await;
+        let after_pairs: Vec<(&str, &str)> = after_unreg
+            .iter()
+            .map(|l| (l.from_device_id.as_str(), l.to_device_id.as_str()))
+            .collect();
+        assert_eq!(after_pairs, vec![("b", "c"), ("c", "b")]);
     }
 }

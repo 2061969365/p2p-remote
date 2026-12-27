@@ -2,8 +2,9 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::Parser;
-use p2p_controller::{build_router, AppState, MasterToken, Store};
-use tokio::net::TcpListener;
+use p2p_controller::{build_router, stun_server, AppState, MasterToken, Store};
+use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::oneshot;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
@@ -33,6 +34,14 @@ struct Cli {
     /// Directory containing built Web console static assets (web/dist).
     #[arg(long, env = "P2P_WEB_DIR")]
     web_dir: Option<PathBuf>,
+
+    /// UDP address for the built-in zero-relay STUN Binding responder (defaults to --listen; "off" disables).
+    #[arg(long, env = "P2P_STUN_LISTEN")]
+    stun_listen: Option<String>,
+
+    /// Public host:port advertised to agents for built-in STUN (auto-derived from --public-url when omitted).
+    #[arg(long, env = "P2P_STUN_PUBLIC_ADDR")]
+    stun_public_addr: Option<String>,
 }
 
 fn default_web_dir() -> PathBuf {
@@ -60,6 +69,52 @@ fn default_public_url(addr: SocketAddr) -> String {
     }
 }
 
+fn parse_stun_listen(
+    raw: Option<&str>,
+    default_listen: SocketAddr,
+) -> Result<Option<SocketAddr>, String> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(Some(default_listen)),
+        Some(val) if val.eq_ignore_ascii_case("off") || val.eq_ignore_ascii_case("none") => {
+            Ok(None)
+        }
+        Some(val) => val
+            .parse::<SocketAddr>()
+            .map(Some)
+            .map_err(|e| format!("invalid --stun-listen '{val}': {e}")),
+    }
+}
+
+fn derive_stun_public_addr(public_url: &str, stun_port: u16) -> Option<String> {
+    let trimmed = public_url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme.split(['/', '?', '#']).next()?.trim();
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, right)| right)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        let end = rest.find(']')?;
+        format!("[{}]", &rest[..end])
+    } else if let Some((h, _)) = host_port.rsplit_once(':') {
+        h.to_string()
+    } else {
+        host_port.to_string()
+    };
+
+    if host.is_empty() {
+        return None;
+    }
+    Some(format!("{host}:{stun_port}"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -82,12 +137,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| default_public_url(cli.listen));
     let web_dir = cli.web_dir.unwrap_or_else(default_web_dir);
 
+    let stun_listen_addr =
+        parse_stun_listen(cli.stun_listen.as_deref(), cli.listen).map_err(std::io::Error::other)?;
+
+    let mut stun_shutdown_tx = None;
+    let mut stun_task = None;
+    let mut bound_stun_addr = None;
+
+    if let Some(addr) = stun_listen_addr {
+        let udp_sock = UdpSocket::bind(addr).await?;
+        let local_stun = udp_sock.local_addr()?;
+        let (tx, rx) = oneshot::channel::<()>();
+        stun_shutdown_tx = Some(tx);
+        stun_task = Some(tokio::spawn(stun_server::serve_stun(udp_sock, rx)));
+        bound_stun_addr = Some(local_stun);
+    }
+
+    let stun_public_addr = cli
+        .stun_public_addr
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            bound_stun_addr.and_then(|addr| derive_stun_public_addr(&public_url, addr.port()))
+        });
+
     let state = AppState::new(
         store,
         MasterToken::new(token),
         public_url.clone(),
         web_dir.clone(),
-    );
+    )
+    .with_stun_public_addr(stun_public_addr.clone());
+    let shutdown_state = state.clone();
     let router = build_router(state).await;
 
     let listener = TcpListener::bind(cli.listen).await?;
@@ -95,17 +176,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!(
         listen = %bound,
         public_url = %public_url,
+        stun_listen = ?bound_stun_addr,
+        stun_public_addr = ?stun_public_addr,
         web_dir = %web_dir.display(),
         relay_enabled = false,
         "p2p-controller started"
     );
 
     axum::serve(listener, router)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
             info!("shutdown signal received");
+            shutdown_state.notify_shutdown();
         })
         .await?;
 
+    if let Some(tx) = stun_shutdown_tx {
+        let _ = tx.send(());
+    }
+    if let Some(task) = stun_task {
+        let _ = task.await;
+    }
+
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stun_cli_helpers_derive_and_parse_correctly() {
+        let default_addr: SocketAddr = "0.0.0.0:18080".parse().unwrap();
+        assert_eq!(
+            parse_stun_listen(None, default_addr).unwrap(),
+            Some(default_addr)
+        );
+        assert_eq!(parse_stun_listen(Some("off"), default_addr).unwrap(), None);
+        assert_eq!(parse_stun_listen(Some("OFF"), default_addr).unwrap(), None);
+        assert_eq!(
+            parse_stun_listen(Some("127.0.0.1:3478"), default_addr).unwrap(),
+            Some("127.0.0.1:3478".parse().unwrap())
+        );
+        assert!(parse_stun_listen(Some("not-an-addr"), default_addr).is_err());
+
+        assert_eq!(
+            derive_stun_public_addr("http://127.0.0.1:18080", 18080).as_deref(),
+            Some("127.0.0.1:18080")
+        );
+        assert_eq!(
+            derive_stun_public_addr("https://ctrl.example.com:8443/app", 3478).as_deref(),
+            Some("ctrl.example.com:3478")
+        );
+        assert_eq!(
+            derive_stun_public_addr("http://[2001:db8::1]:18080", 18080).as_deref(),
+            Some("[2001:db8::1]:18080")
+        );
+    }
 }

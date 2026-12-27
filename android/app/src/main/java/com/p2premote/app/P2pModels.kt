@@ -36,7 +36,9 @@ data class P2pConfig(
     val tunMtu: Int = 1360,
     val tunCidr: String = "10.88.0.2/24",
     val handshakeTimeoutMs: Long = 10_000L,
-    val disableIpv6: Boolean = false
+    val disableIpv6: Boolean = false,
+    val fsEnabled: Boolean = true,
+    val fsAllowedRoots: List<String> = emptyList()
 ) {
     fun toJson(): String {
         val obj = JSONObject()
@@ -57,6 +59,10 @@ data class P2pConfig(
         obj.put("tun_cidr", tunCidr)
         obj.put("handshake_timeout_ms", handshakeTimeoutMs)
         obj.put("disable_ipv6", disableIpv6)
+        obj.put("fs_enabled", fsEnabled)
+        val rootsArray = JSONArray()
+        fsAllowedRoots.forEach { rootsArray.put(it) }
+        obj.put("fs_allowed_roots", rootsArray)
         return obj.toString()
     }
 }
@@ -72,16 +78,31 @@ data class LinkStats(
     val udpFecRecovered: Long = 0L
 )
 
+private val PUNCHING_LINK_STATES = setOf(
+    "discovering",
+    "probing",
+    "punching",
+    "punching_lan",
+    "punching_ipv6",
+    "punching_ipv4",
+    "handshaking"
+)
+
 data class StatusLink(
     val peerDeviceId: String,
     val state: String,
     val pathKind: String = "direct_ipv4",
     val rttMs: Double? = null,
     val peerAddr: String? = null,
-    val localAddr: String? = null
+    val localAddr: String? = null,
+    val phaseDetail: String = "",
+    val attemptCount: Int = 0
 ) {
     val isConnected: Boolean
         get() = state.equals("connected", ignoreCase = true)
+
+    val isPunching: Boolean
+        get() = state.lowercase() in PUNCHING_LINK_STATES
 }
 
 data class P2pStatus(
@@ -204,13 +225,18 @@ data class LinkItem(
     val retransmits: Long,
     val udpFecSent: Long,
     val udpFecRecovered: Long,
-    val updatedAtUnix: Long
+    val updatedAtUnix: Long,
+    val phaseDetail: String = "",
+    val attemptCount: Int = 0
 ) {
     val isIpv6: Boolean
         get() = pathKind.equals("direct_ipv6", ignoreCase = true)
 
     val isConnected: Boolean
         get() = state.equals("connected", ignoreCase = true)
+
+    val isPunching: Boolean
+        get() = state.lowercase() in PUNCHING_LINK_STATES
 }
 
 data class MemberConfigItem(
@@ -451,7 +477,9 @@ object P2pJsonParser {
                     retransmits = obj.optLong("retransmits", 0L),
                     udpFecSent = obj.optLong("udp_fec_sent", 0L),
                     udpFecRecovered = obj.optLong("udp_fec_recovered", 0L),
-                    updatedAtUnix = obj.optLong("updated_at_unix", 0L)
+                    updatedAtUnix = obj.optLong("updated_at_unix", 0L),
+                    phaseDetail = obj.optString("phase_detail", ""),
+                    attemptCount = obj.optInt("attempt_count", 0)
                 )
             )
         }
@@ -522,7 +550,9 @@ object P2pJsonParser {
                     pathKind = obj.optString("path_kind", "direct_ipv4"),
                     rttMs = if (obj.isNull("rtt_ms")) null else obj.optDouble("rtt_ms").takeIf { it.isFinite() },
                     peerAddr = if (obj.isNull("peer_addr")) null else obj.optString("peer_addr").ifBlank { null },
-                    localAddr = if (obj.isNull("local_addr")) null else obj.optString("local_addr").ifBlank { null }
+                    localAddr = if (obj.isNull("local_addr")) null else obj.optString("local_addr").ifBlank { null },
+                    phaseDetail = obj.optString("phase_detail", ""),
+                    attemptCount = obj.optInt("attempt_count", 0)
                 )
             )
         }

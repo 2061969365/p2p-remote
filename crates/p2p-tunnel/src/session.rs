@@ -27,6 +27,63 @@ const TCP_EVENT_RESERVE: usize = 64;
 const CMD_CHANNEL_CAP: usize = 512;
 const UDP_FEC_MAX_GROUPS: usize = 32;
 const UDP_FEC_MAX_SEEN: usize = 1024;
+const UDP_FRAG_THRESHOLD: usize = 1200;
+const UDP_FRAG_CHUNK_SIZE: usize = 1150;
+const UDP_FRAG_MAX_INFLIGHT: usize = 128;
+const UDP_FRAG_TTL: Duration = Duration::from_millis(500);
+const UDP_FRAG_MAX_FRAGS: usize = 8;
+const UDP_FRAG_COMPLETED_CAP: usize = 256;
+const MAX_CONSECUTIVE_FATAL_SEND_ERRORS: u8 = 2;
+
+fn is_fatal_unreachable_error(err: &Error) -> bool {
+    matches!(
+        err.kind(),
+        ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable | ErrorKind::AddrNotAvailable
+    ) || matches!(err.raw_os_error(), Some(10051) | Some(10065))
+}
+
+struct UdpFragReassembly {
+    frag_count: u8,
+    frags: Vec<Option<Vec<u8>>>,
+    received: usize,
+    created_at: Instant,
+}
+
+impl UdpFragReassembly {
+    fn new(frag_count: u8) -> Self {
+        Self {
+            frag_count,
+            frags: vec![None; frag_count as usize],
+            received: 0,
+            created_at: Instant::now(),
+        }
+    }
+
+    fn insert(&mut self, frag_idx: u8, payload: Vec<u8>) -> bool {
+        let idx = frag_idx as usize;
+        if idx >= self.frags.len() {
+            return false;
+        }
+        if self.frags[idx].is_none() {
+            self.frags[idx] = Some(payload);
+            self.received += 1;
+        }
+        self.received == self.frag_count as usize
+    }
+
+    fn assemble(self) -> Vec<u8> {
+        let total: usize = self
+            .frags
+            .iter()
+            .filter_map(|f| f.as_ref().map(Vec::len))
+            .sum();
+        let mut out = Vec::with_capacity(total);
+        for chunk in self.frags.into_iter().flatten() {
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+}
 
 fn xor_into(acc: &mut Vec<u8>, payload: &[u8]) {
     let len = payload.len().min(u16::MAX as usize) as u16;
@@ -195,7 +252,7 @@ impl Default for TunnelConfig {
             psk: [0u8; 32],
             handshake_timeout: Duration::from_secs(10),
             heartbeat_interval: Duration::from_secs(2),
-            idle_timeout: Duration::from_secs(20),
+            idle_timeout: Duration::from_secs(8),
             rto_ms: 250,
             min_rto_ms: 50,
             max_rto_ms: 3000,
@@ -654,6 +711,11 @@ impl TunnelSession {
             udp_tx_seq: HashMap::new(),
             udp_fec_tx: HashMap::new(),
             udp_fec_rx: HashMap::new(),
+            udp_frag_next_msg_id: 0,
+            udp_frag_rx: HashMap::new(),
+            udp_frag_completed_set: HashSet::new(),
+            udp_frag_completed_order: VecDeque::new(),
+            consecutive_fatal_send_errs: 0,
             start_instant: Instant::now(),
             last_rx_at: Instant::now(),
             cached_init_resp,
@@ -734,6 +796,11 @@ struct SessionWorker {
     udp_tx_seq: HashMap<u16, u32>,
     udp_fec_tx: HashMap<u16, UdpFecTxGroup>,
     udp_fec_rx: HashMap<u16, UdpFecRxChannel>,
+    udp_frag_next_msg_id: u32,
+    udp_frag_rx: HashMap<(u16, u32), UdpFragReassembly>,
+    udp_frag_completed_set: HashSet<(u16, u32)>,
+    udp_frag_completed_order: VecDeque<(u16, u32)>,
+    consecutive_fatal_send_errs: u8,
     start_instant: Instant,
     last_rx_at: Instant,
     cached_init_resp: Option<(Vec<u8>, Vec<u8>)>,
@@ -821,56 +888,96 @@ impl SessionWorker {
                             }
                         }
                         Some(SessionCmd::SendUdp { channel_id, data }) => {
-                            let seq = {
-                                let entry = self.udp_tx_seq.entry(channel_id).or_insert(0);
-                                let s = *entry;
-                                *entry = entry.wrapping_add(1);
-                                s
-                            };
-                            let fec_frame = if self.config.udp_fec_k >= 2 {
-                                let k = self.config.udp_fec_k;
-                                let k_u32 = k as u32;
-                                let group_id = seq / k_u32;
-                                let slot = seq % k_u32;
-                                let grp = self
-                                    .udp_fec_tx
-                                    .entry(channel_id)
-                                    .or_insert_with(|| UdpFecTxGroup {
-                                        group_id,
-                                        parity: Vec::new(),
-                                    });
-                                if grp.group_id != group_id {
-                                    grp.group_id = group_id;
-                                    grp.parity.clear();
-                                }
-                                xor_into(&mut grp.parity, &data);
-                                if slot == k_u32 - 1 {
-                                    let parity = std::mem::take(&mut grp.parity);
-                                    grp.group_id = group_id.wrapping_add(1);
-                                    Some(Frame::UdpFec {
+                            if data.len() > UDP_FRAG_THRESHOLD {
+                                let frag_count = data.len().div_ceil(UDP_FRAG_CHUNK_SIZE);
+                                if frag_count > UDP_FRAG_MAX_FRAGS {
+                                    debug!(
                                         channel_id,
-                                        group_id,
-                                        k,
-                                        parity,
-                                    })
+                                        len = data.len(),
+                                        frag_count,
+                                        "Dropping oversized UDP datagram exceeding max fragment count"
+                                    );
                                 } else {
-                                    None
+                                    let msg_id = self.udp_frag_next_msg_id;
+                                    self.udp_frag_next_msg_id =
+                                        self.udp_frag_next_msg_id.wrapping_add(1);
+                                    let frag_count_u8 = frag_count as u8;
+                                    for (idx, chunk) in
+                                        data.chunks(UDP_FRAG_CHUNK_SIZE).enumerate()
+                                    {
+                                        let _ = self
+                                            .send_frame(&Frame::UdpFrag {
+                                                channel_id,
+                                                msg_id,
+                                                frag_idx: idx as u8,
+                                                frag_count: frag_count_u8,
+                                                payload: chunk.to_vec(),
+                                            })
+                                            .await;
+                                        if self.consecutive_fatal_send_errs
+                                            >= MAX_CONSECUTIVE_FATAL_SEND_ERRORS
+                                        {
+                                            break;
+                                        }
+                                    }
                                 }
                             } else {
-                                None
-                            };
-                            let _ = self
-                                .send_frame(&Frame::UdpData {
-                                    channel_id,
-                                    seq,
-                                    data,
-                                })
-                                .await;
-                            if let Some(fec) = fec_frame {
-                                self.stats.write().await.udp_fec_sent += 1;
-                                if !self.send_frame(&fec).await {
-                                    let mut stats = self.stats.write().await;
-                                    stats.udp_fec_sent = stats.udp_fec_sent.saturating_sub(1);
+                                let seq = {
+                                    let entry = self.udp_tx_seq.entry(channel_id).or_insert(0);
+                                    let s = *entry;
+                                    *entry = entry.wrapping_add(1);
+                                    s
+                                };
+                                let fec_frame = if self.config.udp_fec_k >= 2 {
+                                    let k = self.config.udp_fec_k;
+                                    let k_u32 = k as u32;
+                                    let group_id = seq / k_u32;
+                                    let slot = seq % k_u32;
+                                    let grp = self
+                                        .udp_fec_tx
+                                        .entry(channel_id)
+                                        .or_insert_with(|| UdpFecTxGroup {
+                                            group_id,
+                                            parity: Vec::new(),
+                                        });
+                                    if grp.group_id != group_id {
+                                        grp.group_id = group_id;
+                                        grp.parity.clear();
+                                    }
+                                    xor_into(&mut grp.parity, &data);
+                                    if slot == k_u32 - 1 {
+                                        let parity = std::mem::take(&mut grp.parity);
+                                        grp.group_id = group_id.wrapping_add(1);
+                                        Some(Frame::UdpFec {
+                                            channel_id,
+                                            group_id,
+                                            k,
+                                            parity,
+                                        })
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                };
+                                let _ = self
+                                    .send_frame(&Frame::UdpData {
+                                        channel_id,
+                                        seq,
+                                        data,
+                                    })
+                                    .await;
+                                if let Some(fec) = fec_frame {
+                                    if self.consecutive_fatal_send_errs
+                                        < MAX_CONSECUTIVE_FATAL_SEND_ERRORS
+                                    {
+                                        self.stats.write().await.udp_fec_sent += 1;
+                                        if !self.send_frame(&fec).await {
+                                            let mut stats = self.stats.write().await;
+                                            stats.udp_fec_sent =
+                                                stats.udp_fec_sent.saturating_sub(1);
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -885,6 +992,7 @@ impl SessionWorker {
                         debug!("Tunnel session idle timeout");
                         break;
                     }
+                    self.prune_expired_udp_frags();
                     self.flush_pending_tcp_events();
                     self.run_retransmits().await;
                 }
@@ -892,6 +1000,14 @@ impl SessionWorker {
                     let ts_us = self.start_instant.elapsed().as_micros() as u64;
                     let _ = self.send_frame(&Frame::Heartbeat { ts_us }).await;
                 }
+            }
+
+            if self.consecutive_fatal_send_errs >= MAX_CONSECUTIVE_FATAL_SEND_ERRORS {
+                debug!(
+                    count = self.consecutive_fatal_send_errs,
+                    "Terminating tunnel session after consecutive fatal send errors"
+                );
+                break;
             }
         }
 
@@ -950,6 +1066,22 @@ impl SessionWorker {
             .try_send(IncomingStreamEvent::UdpData { channel_id, data });
     }
 
+    fn prune_expired_udp_frags(&mut self) {
+        self.udp_frag_rx
+            .retain(|_, entry| entry.created_at.elapsed() < UDP_FRAG_TTL);
+    }
+
+    fn mark_udp_frag_completed(&mut self, key: (u16, u32)) {
+        if self.udp_frag_completed_set.insert(key) {
+            self.udp_frag_completed_order.push_back(key);
+            while self.udp_frag_completed_order.len() > UDP_FRAG_COMPLETED_CAP {
+                if let Some(old) = self.udp_frag_completed_order.pop_front() {
+                    self.udp_frag_completed_set.remove(&old);
+                }
+            }
+        }
+    }
+
     async fn send_frame(&mut self, frame: &Frame) -> bool {
         let encoded = encode_frame(frame);
         let sealed = match self.cipher.seal(&encoded) {
@@ -960,13 +1092,26 @@ impl SessionWorker {
             }
         };
         let len = sealed.len() as u64;
-        if self.transport.send(&sealed).await.is_ok() {
-            let mut stats = self.stats.write().await;
-            stats.tx_packets += 1;
-            stats.tx_bytes += len;
-            true
-        } else {
-            false
+        match self.transport.send(&sealed).await {
+            Ok(()) => {
+                self.consecutive_fatal_send_errs = 0;
+                let mut stats = self.stats.write().await;
+                stats.tx_packets += 1;
+                stats.tx_bytes += len;
+                true
+            }
+            Err(err) => {
+                if is_fatal_unreachable_error(&err) {
+                    self.consecutive_fatal_send_errs =
+                        self.consecutive_fatal_send_errs.saturating_add(1);
+                    debug!(
+                        error = %err,
+                        consecutive = self.consecutive_fatal_send_errs,
+                        "Fatal unreachable tunnel send error"
+                    );
+                }
+                false
+            }
         }
     }
 
@@ -1251,6 +1396,54 @@ impl SessionWorker {
                     }
                 }
             }
+            Frame::UdpFrag {
+                channel_id,
+                msg_id,
+                frag_idx,
+                frag_count,
+                payload,
+            } => {
+                if frag_count == 0
+                    || (frag_count as usize) > UDP_FRAG_MAX_FRAGS
+                    || frag_idx >= frag_count
+                {
+                    debug!(
+                        channel_id,
+                        msg_id, frag_idx, frag_count, "Ignoring invalid UdpFrag header"
+                    );
+                    return true;
+                }
+                let key = (channel_id, msg_id);
+                if self.udp_frag_completed_set.contains(&key) {
+                    return true;
+                }
+                self.prune_expired_udp_frags();
+                if !self.udp_frag_rx.contains_key(&key)
+                    && self.udp_frag_rx.len() >= UDP_FRAG_MAX_INFLIGHT
+                {
+                    if let Some(oldest_key) = self
+                        .udp_frag_rx
+                        .iter()
+                        .min_by_key(|(_, v)| v.created_at)
+                        .map(|(&k, _)| k)
+                    {
+                        self.udp_frag_rx.remove(&oldest_key);
+                    }
+                }
+                let entry = self
+                    .udp_frag_rx
+                    .entry(key)
+                    .or_insert_with(|| UdpFragReassembly::new(frag_count));
+                if entry.frag_count != frag_count {
+                    return true;
+                }
+                if entry.insert(frag_idx, payload) {
+                    if let Some(completed) = self.udp_frag_rx.remove(&key) {
+                        self.mark_udp_frag_completed(key);
+                        self.emit_udp_event(channel_id, completed.assemble());
+                    }
+                }
+            }
             Frame::Heartbeat { ts_us } => {
                 let _ = self.send_frame(&Frame::HeartbeatAck { ts_us }).await;
             }
@@ -1379,7 +1572,7 @@ impl SessionWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transport::{in_memory_pair, FaultConfig};
+    use crate::transport::{in_memory_pair, FaultConfig, InMemoryTransport};
 
     #[tokio::test]
     async fn udp_burst_does_not_drop_tcp_open_event() {
@@ -1428,5 +1621,145 @@ mod tests {
         server.close().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert!(client.is_closed());
+    }
+
+    #[tokio::test]
+    async fn udp_frag_1392b_and_4096b_in_order_and_out_of_order() {
+        for reorder_rate in [0.0, 1.0] {
+            let psk = [0x66u8; 32];
+            let (a, b) = in_memory_pair(
+                FaultConfig {
+                    reorder_rate,
+                    seed: 7,
+                    ..FaultConfig::default()
+                },
+                FaultConfig::default(),
+            );
+            let cfg = TunnelConfig {
+                psk,
+                handshake_timeout: Duration::from_secs(5),
+                ..TunnelConfig::default()
+            };
+            let (init_res, resp_res) = tokio::join!(
+                TunnelSession::connect_initiator(Arc::new(a), cfg.clone()),
+                TunnelSession::accept_responder(Arc::new(b), cfg),
+            );
+            let (client, _client_rx) = init_res.unwrap();
+            let (server, mut server_rx) = resp_res.unwrap();
+
+            let p1392: Vec<u8> = (0..1392).map(|i| (i % 251) as u8).collect();
+            let p4096: Vec<u8> = (0..4096).map(|i| ((i * 7 + 3) % 253) as u8).collect();
+
+            client.send_udp(5, &p1392).await.unwrap();
+            client.send_udp(5, &p4096).await.unwrap();
+
+            let mut received = Vec::new();
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while received.len() < 2 && tokio::time::Instant::now() < deadline {
+                match tokio::time::timeout(Duration::from_millis(500), server_rx.recv()).await {
+                    Ok(Some(IncomingStreamEvent::UdpData { channel_id, data })) => {
+                        assert_eq!(channel_id, 5);
+                        received.push(data);
+                    }
+                    _ => break,
+                }
+            }
+
+            assert!(
+                received.contains(&p1392),
+                "missing 1392B UDP datagram (reorder_rate={reorder_rate})"
+            );
+            assert!(
+                received.contains(&p4096),
+                "missing 4096B UDP datagram (reorder_rate={reorder_rate})"
+            );
+
+            client.close().await;
+            server.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn fatal_send_errors_terminate_session_after_two_failures() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct FatalSendTransport {
+            inner: InMemoryTransport,
+            fail_sends: Arc<AtomicBool>,
+            send_attempts: Arc<AtomicUsize>,
+        }
+
+        impl TunnelTransport for FatalSendTransport {
+            fn send<'a>(&'a self, data: &'a [u8]) -> crate::transport::BoxFuture<'a, IoResult<()>> {
+                Box::pin(async move {
+                    if self.fail_sends.load(Ordering::Acquire) {
+                        self.send_attempts.fetch_add(1, Ordering::AcqRel);
+                        return Err(Error::new(
+                            ErrorKind::NetworkUnreachable,
+                            "simulated network unreachable",
+                        ));
+                    }
+                    self.inner.send(data).await
+                })
+            }
+
+            fn recv<'a>(
+                &'a self,
+            ) -> crate::transport::BoxFuture<'a, IoResult<(Vec<u8>, Option<std::net::SocketAddr>)>>
+            {
+                self.inner.recv()
+            }
+
+            fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+                self.inner.peer_addr()
+            }
+
+            fn set_peer_addr(&self, addr: std::net::SocketAddr) {
+                self.inner.set_peer_addr(addr);
+            }
+        }
+
+        let psk = [0x99u8; 32];
+        let (a, b) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+        let fail_sends = Arc::new(AtomicBool::new(false));
+        let send_attempts = Arc::new(AtomicUsize::new(0));
+        let ta = Arc::new(FatalSendTransport {
+            inner: a,
+            fail_sends: Arc::clone(&fail_sends),
+            send_attempts: Arc::clone(&send_attempts),
+        });
+        let tb = Arc::new(b);
+        let cfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(5),
+            heartbeat_interval: Duration::from_millis(200),
+            idle_timeout: Duration::from_secs(8),
+            ..TunnelConfig::default()
+        };
+        assert_eq!(TunnelConfig::default().idle_timeout, Duration::from_secs(8));
+
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(ta, cfg.clone()),
+            TunnelSession::accept_responder(tb, cfg),
+        );
+        let (client, _client_rx) = init_res.unwrap();
+        let (server, _server_rx) = resp_res.unwrap();
+
+        fail_sends.store(true, Ordering::Release);
+        client.send_udp(1, b"pkt-1").await.unwrap();
+        client.send_udp(1, b"pkt-2").await.unwrap();
+
+        for _ in 0..40 {
+            if client.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            client.is_closed(),
+            "session must terminate immediately after 2 consecutive fatal send errors"
+        );
+        assert_eq!(send_attempts.load(Ordering::Acquire), 2);
+        server.close().await;
     }
 }

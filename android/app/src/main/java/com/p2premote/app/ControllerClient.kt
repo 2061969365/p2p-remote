@@ -112,6 +112,25 @@ object ControllerClient {
         }
     }
 
+    suspend fun triggerReconnect(
+        controllerUrl: String,
+        token: String,
+        deviceId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanId = deviceId.trim()
+            require(cleanId.isNotEmpty()) { "deviceId must not be blank" }
+            val (code, body) = executeRequest(
+                method = "POST",
+                baseUrl = controllerUrl,
+                path = "/api/v1/devices/${encodeQuery(cleanId)}/reconnect",
+                token = token,
+                jsonBody = "{}"
+            )
+            requireSuccess(code, body)
+        }
+    }
+
     suspend fun probeLocalSunshine(): Result<Boolean> =
         withContext(Dispatchers.IO) {
             runCatching {

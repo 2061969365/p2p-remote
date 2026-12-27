@@ -11,7 +11,7 @@ import org.junit.Test
 class P2pModelsTest {
 
     @Test
-    fun configJsonDefaultsToZeroRelayAndNoVpn() {
+    fun configJsonDefaultsToZeroRelayNoVpnAndFsEnabled() {
         val cfg = P2pConfig(
             pskB64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
             peerAddr = "10.0.2.2:41000",
@@ -21,15 +21,46 @@ class P2pModelsTest {
         val obj = JSONObject(cfg.toJson())
         assertFalse(obj.getBoolean("allow_relay"))
         assertFalse(obj.getBoolean("enable_tun"))
+        assertTrue(obj.getBoolean("fs_enabled"))
+        assertEquals(0, obj.getJSONArray("fs_allowed_roots").length())
         assertEquals(4, obj.getInt("udp_fec_k"))
         assertEquals(9, obj.getJSONArray("forwards").length())
+
+        val customFs = P2pConfig(
+            pskB64 = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+            fsEnabled = false,
+            fsAllowedRoots = listOf("/sdcard/Download", "/sdcard/DCIM")
+        )
+        val customObj = JSONObject(customFs.toJson())
+        assertFalse(customObj.getBoolean("fs_enabled"))
+        val roots = customObj.getJSONArray("fs_allowed_roots")
+        assertEquals(2, roots.length())
+        assertEquals("/sdcard/Download", roots.getString(0))
+        assertEquals("/sdcard/DCIM", roots.getString(1))
     }
 
     @Test
-    fun sunshinePresetContainsExpectedPorts() {
+    fun sunshinePresetContainsAllNinePortsAndSourceScopedIds() {
         val specs = P2pPresets.sunshineMoonlight().map { it.toForwardSpec() }
-        assertTrue(specs.contains("tcp:47989=127.0.0.1:47989"))
-        assertTrue(specs.contains("udp:47998=127.0.0.1:47998"))
+        val expectedSpecs = listOf(
+            "tcp:47984=127.0.0.1:47984",
+            "tcp:47989=127.0.0.1:47989",
+            "tcp:47990=127.0.0.1:47990",
+            "tcp:48010=127.0.0.1:48010",
+            "udp:47998=127.0.0.1:47998",
+            "udp:47999=127.0.0.1:47999",
+            "udp:48000=127.0.0.1:48000",
+            "udp:48002=127.0.0.1:48002",
+            "udp:48010=127.0.0.1:48010"
+        )
+        assertEquals(9, specs.size)
+        expectedSpecs.forEach { assertTrue("Missing preset $it", specs.contains(it)) }
+
+        val rules = BindUriParser.sunshinePresetRules("android-1", "win-host-a")
+        assertEquals(9, rules.size)
+        assertTrue(rules.all { it.id == "sunshine-android-1-${it.proto}-${it.listenAddr.substringAfter(':')}" })
+        assertTrue(rules.any { it.proto == "udp" && it.listenAddr == "127.0.0.1:48002" })
+        assertTrue(rules.any { it.proto == "udp" && it.listenAddr == "127.0.0.1:48010" })
     }
 
     @Test
@@ -114,7 +145,7 @@ class P2pModelsTest {
     }
 
     @Test
-    fun switchSunshineTargetReplacesAllSevenRulesAndForbidsRelay() {
+    fun switchSunshineTargetReplacesAllNineRulesAndForbidsRelay() {
         val initialRules = BindUriParser.sunshinePresetRules("android-1", "win-host-a") +
             listOf(
                 PortMappingRule(
@@ -129,7 +160,7 @@ class P2pModelsTest {
                     enabled = true
                 ),
                 PortMappingRule(
-                    id = "sunshine-tcp-47984",
+                    id = "sunshine-laptop-2-tcp-47984",
                     name = "Other Client Sunshine",
                     preset = "sunshine",
                     sourceDeviceId = "laptop-2",
@@ -152,9 +183,11 @@ class P2pModelsTest {
         val androidSunshine = switched.portMappings.filter {
             it.sourceDeviceId == "android-1" && it.preset == "sunshine"
         }
-        assertEquals(7, androidSunshine.size)
+        assertEquals(9, androidSunshine.size)
         assertTrue(androidSunshine.all { it.targetDeviceId == "win-host-b" && it.enabled })
+        assertTrue(androidSunshine.all { it.id.startsWith("sunshine-android-1-") })
         assertEquals("win-host-b", BindUriParser.activeSunshineTarget(switched, "android-1"))
+        assertEquals("win-host-a", BindUriParser.activeSunshineTarget(switched, "laptop-2"))
 
         // Custom RDP rule preserved
         assertTrue(switched.portMappings.any { it.id == "custom-rdp" && it.targetDeviceId == "win-host-a" })
@@ -164,7 +197,17 @@ class P2pModelsTest {
         // Verify serialized JSON contract
         val serialized = JSONObject(switched.toJson())
         assertFalse(serialized.getBoolean("allow_relay"))
-        assertEquals(9, serialized.getJSONArray("port_mappings").length())
+        assertEquals(11, serialized.getJSONArray("port_mappings").length())
+    }
+
+    @Test
+    fun activeSunshineTargetDoesNotFallbackAcrossDevices() {
+        val otherDeviceOnly = NetworkConfig(
+            portMappings = BindUriParser.sunshinePresetRules("laptop-2", "win-host-a")
+        )
+        assertEquals("win-host-a", BindUriParser.activeSunshineTarget(otherDeviceOnly, "laptop-2"))
+        assertNull(BindUriParser.activeSunshineTarget(otherDeviceOnly, "android-1"))
+        assertNull(BindUriParser.activeSunshineTarget(otherDeviceOnly, ""))
     }
 
     @Test
@@ -386,5 +429,106 @@ class P2pModelsTest {
         assertFalse(pwrErr.accepted)
         assertEquals(9, pwrErr.errorCode)
         assertEquals("explicit peer_device_id is required", pwrErr.error)
+    }
+
+    @Test
+    fun statusLinkAndLinkItemRecognizePunchingPhasesAndDetails() {
+        val punchingStates = listOf(
+            "discovering",
+            "probing",
+            "punching",
+            "punching_lan",
+            "punching_ipv6",
+            "punching_ipv4",
+            "handshaking"
+        )
+        val linksJson = punchingStates.mapIndexed { idx, state ->
+            """
+            {
+              "peer_device_id": "peer-$idx",
+              "state": "$state",
+              "path_kind": "punch_ipv4",
+              "phase_detail": "attempt ${idx + 1} UDP punch",
+              "attempt_count": ${idx + 1},
+              "rtt_ms": null,
+              "peer_addr": "203.0.113.10:41000",
+              "local_addr": "0.0.0.0:51000"
+            }
+            """.trimIndent()
+        }.joinToString(",")
+        val status = P2pJsonParser.parseStatus(
+            """
+            {
+              "state": "awaiting_peer",
+              "controller_connected": true,
+              "links": [
+                $linksJson,
+                {
+                  "peer_device_id": "peer-ok",
+                  "state": "connected",
+                  "path_kind": "direct_lan",
+                  "phase_detail": "established",
+                  "attempt_count": 2,
+                  "rtt_ms": 1.8
+                },
+                {
+                  "peer_device_id": "peer-down",
+                  "state": "disconnected",
+                  "path_kind": "unknown"
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        assertEquals(9, status.links.size)
+        for (i in punchingStates.indices) {
+            val link = status.links[i]
+            assertTrue("Expected isPunching=true for ${link.state}", link.isPunching)
+            assertFalse("Expected isConnected=false for ${link.state}", link.isConnected)
+            assertEquals("punch_ipv4", link.pathKind)
+            assertEquals("attempt ${i + 1} UDP punch", link.phaseDetail)
+            assertEquals(i + 1, link.attemptCount)
+        }
+        val okLink = status.links[7]
+        assertTrue(okLink.isConnected)
+        assertFalse(okLink.isPunching)
+        assertEquals("direct_lan", okLink.pathKind)
+        assertEquals("established", okLink.phaseDetail)
+        assertEquals(2, okLink.attemptCount)
+
+        val downLink = status.links[8]
+        assertFalse(downLink.isConnected)
+        assertFalse(downLink.isPunching)
+        assertEquals("", downLink.phaseDetail)
+        assertEquals(0, downLink.attemptCount)
+
+        val linkItems = P2pJsonParser.parseLinks(
+            """
+            [
+              {
+                "from_device_id": "android-1",
+                "to_device_id": "win-desk-01",
+                "state": "punching_ipv6",
+                "path_kind": "direct_ipv6",
+                "peer_endpoint": "[2001:db8::1]:41000",
+                "rtt_ms": 0.0,
+                "loss_pct": 0.0,
+                "tx_bytes": 0,
+                "rx_bytes": 0,
+                "retransmits": 0,
+                "udp_fec_sent": 0,
+                "udp_fec_recovered": 0,
+                "updated_at_unix": 1700000005,
+                "phase_detail": "probing v6",
+                "attempt_count": 3
+              }
+            ]
+            """.trimIndent()
+        )
+        assertEquals(1, linkItems.size)
+        assertTrue(linkItems[0].isPunching)
+        assertFalse(linkItems[0].isConnected)
+        assertEquals("probing v6", linkItems[0].phaseDetail)
+        assertEquals(3, linkItems[0].attemptCount)
     }
 }

@@ -63,9 +63,9 @@ pub const MULTI_STUN_SERVERS: &[&str] = &[
 pub const DOMESTIC_STUN_SERVERS: &[&str] = &[
     "stun.miwifi.com:3478",
     "stun.qq.com:3478",
+    "stun.chat.bilibili.com:3478",
     "stun.cloudflare.com:3478",
     "stun.hot-chilli.net:3478",
-    "stun.l.google.com:19302",
 ];
 
 // --- Timing constants (milliseconds) ---

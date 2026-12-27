@@ -15,6 +15,8 @@ const FRAME_UDP_FEC: u8 = 8;
 const FRAME_HEARTBEAT: u8 = 9;
 const FRAME_HEARTBEAT_ACK: u8 = 10;
 const FRAME_CLOSE: u8 = 11;
+/// Fragmented UDP datagram (`0x0C`; `FRAME_CLOSE` already occupies `11` / `0x0B`).
+const FRAME_UDP_FRAG: u8 = 12;
 
 /// Errors produced when decoding multiplexed tunnel frames.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -69,6 +71,13 @@ pub enum Frame {
         group_id: u32,
         k: u8,
         parity: Vec<u8>,
+    },
+    UdpFrag {
+        channel_id: u16,
+        msg_id: u32,
+        frag_idx: u8,
+        frag_count: u8,
+        payload: Vec<u8>,
     },
     Heartbeat {
         ts_us: u64,
@@ -168,6 +177,24 @@ pub fn encode_frame(frame: &Frame) -> Vec<u8> {
             out.extend_from_slice(&parity[..len as usize]);
             out
         }
+        Frame::UdpFrag {
+            channel_id,
+            msg_id,
+            frag_idx,
+            frag_count,
+            payload,
+        } => {
+            let len = payload.len().min(u16::MAX as usize) as u16;
+            let mut out = Vec::with_capacity(11 + len as usize);
+            out.push(FRAME_UDP_FRAG);
+            out.extend_from_slice(&channel_id.to_be_bytes());
+            out.extend_from_slice(&msg_id.to_be_bytes());
+            out.push(*frag_idx);
+            out.push(*frag_count);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&payload[..len as usize]);
+            out
+        }
         Frame::Heartbeat { ts_us } => {
             let mut out = Vec::with_capacity(9);
             out.push(FRAME_HEARTBEAT);
@@ -256,6 +283,21 @@ pub fn decode_frame(data: &[u8]) -> Result<Frame, FrameError> {
                 parity,
             }
         }
+        FRAME_UDP_FRAG => {
+            let channel_id = r.read_u16()?;
+            let msg_id = r.read_u32()?;
+            let frag_idx = r.read_u8()?;
+            let frag_count = r.read_u8()?;
+            let len = r.read_u16()? as usize;
+            let payload = r.read_bytes(len)?.to_vec();
+            Frame::UdpFrag {
+                channel_id,
+                msg_id,
+                frag_idx,
+                frag_count,
+                payload,
+            }
+        }
         FRAME_HEARTBEAT => Frame::Heartbeat {
             ts_us: r.read_u64()?,
         },
@@ -307,5 +349,25 @@ impl<'a> Reader<'a> {
         Ok(u64::from_be_bytes([
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
         ]))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_frag_roundtrip() {
+        let frame = Frame::UdpFrag {
+            channel_id: 42,
+            msg_id: 0xDEAD_BEEF,
+            frag_idx: 1,
+            frag_count: 4,
+            payload: vec![0xAB; 1150],
+        };
+        let encoded = encode_frame(&frame);
+        assert_eq!(encoded[0], FRAME_UDP_FRAG);
+        let decoded = decode_frame(&encoded).expect("decode UdpFrag");
+        assert_eq!(decoded, frame);
     }
 }

@@ -42,6 +42,23 @@ impl Default for FsPolicy {
     }
 }
 
+#[cfg(any(target_os = "android", test))]
+const ANDROID_ROOT_CANDIDATES: &[&str] = &["/storage/emulated/0", "/sdcard"];
+
+#[cfg(any(target_os = "android", test))]
+fn discover_android_roots_from(candidates: &[&str], fallback: PathBuf) -> Vec<String> {
+    let mut roots = Vec::new();
+    for candidate in candidates {
+        if std::fs::read_dir(candidate).is_ok() {
+            roots.push((*candidate).to_string());
+        }
+    }
+    if roots.is_empty() {
+        roots.push(fallback.to_string_lossy().into_owned());
+    }
+    roots
+}
+
 /// Discover available filesystem roots on the current operating system.
 pub fn discover_os_roots() -> Vec<String> {
     #[cfg(windows)]
@@ -55,7 +72,11 @@ pub fn discover_os_roots() -> Vec<String> {
         }
         roots
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        discover_android_roots_from(ANDROID_ROOT_CANDIDATES, std::env::temp_dir())
+    }
+    #[cfg(all(not(windows), not(target_os = "android")))]
     {
         vec!["/".to_string()]
     }
@@ -732,6 +753,37 @@ mod tests {
         .unwrap_err();
         assert!(write_err.contains("exceeds maximum allowed size"));
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn android_root_discovery_prefers_readable_candidates_and_falls_back() {
+        let base = std::env::temp_dir().join(format!(
+            "p2p-rpc-android-roots-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let existing = base.join("emulated_0");
+        let missing = base.join("missing_sdcard");
+        let fallback = base.join("fallback_tmp");
+        std::fs::create_dir_all(&existing).unwrap();
+        std::fs::create_dir_all(&fallback).unwrap();
+
+        let existing_str = existing.to_string_lossy().into_owned();
+        let missing_str = missing.to_string_lossy().into_owned();
+        let roots = discover_android_roots_from(&[&existing_str, &missing_str], fallback.clone());
+        assert_eq!(roots, vec![existing_str]);
+
+        let fallback_roots = discover_android_roots_from(&[&missing_str], fallback.clone());
+        assert_eq!(
+            fallback_roots,
+            vec![fallback.to_string_lossy().into_owned()]
+        );
+
+        assert_eq!(ANDROID_ROOT_CANDIDATES, ["/storage/emulated/0", "/sdcard"]);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

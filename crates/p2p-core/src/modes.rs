@@ -752,12 +752,31 @@ pub fn build_mode_plan(
 pub const FAST_PROBE_EARLY_MS: u64 = 150;
 /// Steady-state non-fidelity probe interval after the initial burst.
 pub const FAST_PROBE_STEADY_MS: u64 = 500;
+/// Maximum fallback delay in non-fidelity product mode.
+pub const FAST_FALLBACK_AFTER_MAX_MS: u64 = 2_000;
+
+fn tune_plan_non_fidelity_recursive(plan: &mut ModePlan) {
+    plan.sleep_before_ms = 0;
+    if let Some(ref mut after_ms) = plan.fallback_after_ms {
+        *after_ms = (*after_ms).min(FAST_FALLBACK_AFTER_MAX_MS);
+    }
+    if plan.repost_ms >= RETRY_SHORT_MS {
+        plan.repost_ms = FAST_PROBE_EARLY_MS;
+    }
+    if plan.retry_ms >= RETRY_SHORT_MS {
+        plan.retry_ms = FAST_PROBE_STEADY_MS;
+    }
+    if let Some(ref mut fb) = plan.fallback {
+        tune_plan_non_fidelity_recursive(fb);
+    }
+}
 
 /// Tune a `ModePlan` for non-fidelity product mode (`fidelity == false`):
 /// - For Cone<->Cone / direct modes (`mode 0 | 1`), avoid spawning 300 extra sockets
 ///   and send directly to the peer's candidate addresses so Initiator and Responder
 ///   never race on a closed ephemeral `extra_k` socket.
 /// - Lower `5s`/`120s` resend intervals to fast probes (`150ms` early, `500ms` steady).
+/// - Zero `sleep_before_ms` and cap `fallback_after_ms` at `2_000ms`.
 ///
 /// Legacy `build_mode_plan` remains untouched so golden-vector / fidelity tests stay exact.
 pub fn apply_non_fidelity_tuning(plan: &mut ModePlan, remote_candidates: &[(String, u16)]) {
@@ -775,20 +794,7 @@ pub fn apply_non_fidelity_tuning(plan: &mut ModePlan, remote_candidates: &[(Stri
         plan.targets = direct_targets;
     }
 
-    if plan.repost_ms >= RETRY_SHORT_MS {
-        plan.repost_ms = FAST_PROBE_EARLY_MS;
-    }
-    if plan.retry_ms >= RETRY_SHORT_MS {
-        plan.retry_ms = FAST_PROBE_STEADY_MS;
-    }
-    if let Some(ref mut fb) = plan.fallback {
-        if fb.repost_ms >= RETRY_SHORT_MS {
-            fb.repost_ms = FAST_PROBE_EARLY_MS;
-        }
-        if fb.retry_ms >= RETRY_SHORT_MS {
-            fb.retry_ms = FAST_PROBE_STEADY_MS;
-        }
-    }
+    tune_plan_non_fidelity_recursive(plan);
 }
 
 #[cfg(test)]
@@ -821,5 +827,53 @@ mod non_fidelity_tests {
         assert_eq!(plan.targets, vec![("198.51.100.2".to_string(), 40000)]);
         assert_eq!(plan.repost_ms, FAST_PROBE_EARLY_MS);
         assert_eq!(plan.retry_ms, FAST_PROBE_STEADY_MS);
+        assert_eq!(plan.sleep_before_ms, 0);
+    }
+
+    #[test]
+    fn non_fidelity_zeros_sleep_before_and_caps_fallback_after() {
+        let mut rng = StdPortRng::from_seed(7);
+        let opts = PlanOptions {
+            ice_role: Some(1),
+            predict_window: 16,
+            ..PlanOptions::default()
+        };
+        // Mode 5 has PRE_SLEEP_MS (2000ms) by default.
+        let mut m5 = build_mode_plan(
+            5,
+            "192.0.2.1",
+            &[("198.51.100.2".to_string(), 40000)],
+            3,
+            1,
+            0,
+            &mut rng,
+            &opts,
+        );
+        assert_eq!(m5.sleep_before_ms, crate::constants::PRE_SLEEP_MS);
+        apply_non_fidelity_tuning(&mut m5, &[("198.51.100.2".to_string(), 40000)]);
+        assert_eq!(m5.sleep_before_ms, 0);
+
+        // Mode 2 has MODE2_FALLBACK_MS (5000ms) by default.
+        let mut m2 = build_mode_plan(
+            2,
+            "192.0.2.1",
+            &[
+                ("198.51.100.2".to_string(), 40000),
+                ("198.51.100.2".to_string(), 40002),
+            ],
+            1,
+            2,
+            0,
+            &mut rng,
+            &opts,
+        );
+        assert_eq!(
+            m2.fallback_after_ms,
+            Some(crate::constants::MODE2_FALLBACK_MS)
+        );
+        apply_non_fidelity_tuning(&mut m2, &[("198.51.100.2".to_string(), 40000)]);
+        assert_eq!(m2.sleep_before_ms, 0);
+        assert_eq!(m2.fallback_after_ms, Some(FAST_FALLBACK_AFTER_MAX_MS));
+        assert_eq!(m2.fallback.as_ref().unwrap().sleep_before_ms, 0);
     }
 }

@@ -5,6 +5,7 @@ pub mod auth;
 pub mod proxy_fs;
 pub mod state;
 pub mod store;
+pub mod stun_server;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -14,7 +15,7 @@ use axum::extract::DefaultBodyLimit;
 use axum::http::header;
 use axum::routing::{delete, get, post};
 use axum::Router;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::oneshot;
 use tower_http::cors::{Any, CorsLayer};
 
@@ -43,8 +44,10 @@ pub async fn build_router(state: AppState) -> Router {
         .route("/api/v1/health", get(api::health))
         .route("/api/v1/auth/verify", post(api::verify_auth))
         .route("/api/v1/overview", get(api::get_overview))
+        .route("/api/v1/events", get(api::sse_events))
         .route("/api/v1/devices", get(api::list_devices))
         .route("/api/v1/devices/:id", delete(api::delete_device))
+        .route("/api/v1/devices/:id/reconnect", post(api::reconnect_device))
         .route(
             "/api/v1/network",
             get(api::get_network).put(api::put_network),
@@ -78,27 +81,42 @@ pub async fn build_router(state: AppState) -> Router {
 /// Handle to a running embedded `p2p-controller` instance (useful for integration tests).
 pub struct ControllerHandle {
     pub local_addr: SocketAddr,
+    pub stun_addr: Option<SocketAddr>,
     pub master_token: String,
     pub state: AppState,
     shutdown_tx: Option<oneshot::Sender<()>>,
+    stun_shutdown_tx: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+    stun_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ControllerHandle {
-    /// Spawns an in-memory controller bound to `127.0.0.1:0`.
+    /// Spawns an in-memory controller bound to `127.0.0.1:0` with an ephemeral loopback UDP STUN server.
     pub async fn spawn_ephemeral(master_token: Option<String>) -> Result<Self, StoreError> {
         let store = Store::open_in_memory()?;
         let (token, _) = store.load_or_create_master_token(master_token.as_deref())?;
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let local_addr = listener.local_addr()?;
         let public_url = format!("http://{local_addr}");
+
+        let stun_socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let stun_local_addr = stun_socket.local_addr()?;
+        let (stun_shutdown_tx, stun_shutdown_rx) = oneshot::channel::<()>();
+        let stun_task = tokio::spawn(stun_server::serve_stun(stun_socket, stun_shutdown_rx));
+
         let state = AppState::new(
             store,
             MasterToken::new(token.clone()),
             public_url,
             PathBuf::from("web/dist"),
-        );
-        Self::spawn_with_listener(listener, state, token).await
+        )
+        .with_stun_public_addr(Some(stun_local_addr.to_string()));
+
+        let mut handle = Self::spawn_with_listener(listener, state, token).await?;
+        handle.stun_addr = Some(stun_local_addr);
+        handle.stun_shutdown_tx = Some(stun_shutdown_tx);
+        handle.stun_task = Some(stun_task);
+        Ok(handle)
     }
 
     pub async fn spawn_with_listener(
@@ -119,10 +137,13 @@ impl ControllerHandle {
 
         Ok(Self {
             local_addr,
+            stun_addr: None,
             master_token,
             state,
             shutdown_tx: Some(shutdown_tx),
+            stun_shutdown_tx: None,
             task,
+            stun_task: None,
         })
     }
 
@@ -138,9 +159,16 @@ impl ControllerHandle {
     }
 
     pub async fn shutdown(mut self) {
+        self.state.notify_shutdown();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+        if let Some(tx) = self.stun_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
         let _ = self.task.await;
+        if let Some(stun_task) = self.stun_task.take() {
+            let _ = stun_task.await;
+        }
     }
 }

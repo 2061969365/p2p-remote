@@ -260,7 +260,10 @@ async fn connect_once(
     let link_report_secs = manager.config().link_report_interval_secs.max(1);
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(heartbeat_secs));
     let mut link_tick = tokio::time::interval(Duration::from_secs(link_report_secs));
-    let mut reconcile_tick = tokio::time::interval(Duration::from_secs(15));
+    let mut reconcile_tick = tokio::time::interval(Duration::from_secs(5));
+    let link_notify = manager.link_report_notify();
+    let hb_notify = manager.heartbeat_notify();
+    let mut had_links = false;
     // Skip immediate first tick for heartbeat (we just sent Register) and reconcile
     // (Welcome triggers reconcile upon arrival).
     heartbeat_tick.tick().await;
@@ -292,6 +295,18 @@ async fn connect_once(
                     }
                 }
             }
+            _ = hb_notify.notified() => {
+                let dev = manager.cached_device_info(false).await;
+                match ctrl_tx.try_send(AgentToController::Heartbeat { device: dev }) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        debug!("Control WS channel full; skipping notified Heartbeat");
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        break SessionExit::Disconnected { was_connected: true };
+                    }
+                }
+            }
             _ = reconcile_tick.tick() => {
                 let mgr = Arc::clone(manager);
                 tokio::spawn(async move {
@@ -300,11 +315,31 @@ async fn connect_once(
             }
             _ = link_tick.tick() => {
                 let links = manager.link_statuses().await;
-                if !links.is_empty() {
+                let is_non_empty = !links.is_empty();
+                if is_non_empty || had_links {
                     match ctrl_tx.try_send(AgentToController::LinkReport { links }) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            had_links = is_non_empty;
+                        }
                         Err(mpsc::error::TrySendError::Full(_)) => {
                             debug!("Control WS channel full; skipping periodic LinkReport");
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            break SessionExit::Disconnected { was_connected: true };
+                        }
+                    }
+                }
+            }
+            _ = link_notify.notified() => {
+                let links = manager.link_statuses().await;
+                let is_non_empty = !links.is_empty();
+                if is_non_empty || had_links {
+                    match ctrl_tx.try_send(AgentToController::LinkReport { links }) {
+                        Ok(()) => {
+                            had_links = is_non_empty;
+                        }
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            debug!("Control WS channel full; skipping notified LinkReport");
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
                             break SessionExit::Disconnected { was_connected: true };
@@ -315,7 +350,7 @@ async fn connect_once(
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_server_message(manager, &proxy_tx, &proxy_sem, &text).await;
+                        handle_server_message(manager, &ctrl_tx, &proxy_tx, &proxy_sem, &text).await;
                     }
                     Some(Ok(Message::Ping(payload))) => {
                         let _ = pong_tx.try_send(payload);
@@ -337,8 +372,15 @@ async fn connect_once(
     exit
 }
 
+fn extract_quoted_device_id(message: &str) -> Option<&str> {
+    let (_, rest) = message.split_once('\'')?;
+    let (id, _) = rest.split_once('\'')?;
+    (!id.trim().is_empty()).then_some(id.trim())
+}
+
 async fn handle_server_message(
     manager: &Arc<SessionManager>,
+    ctrl_tx: &mpsc::Sender<AgentToController>,
     proxy_tx: &mpsc::Sender<AgentToController>,
     proxy_sem: &Arc<Semaphore>,
     text: &str,
@@ -356,8 +398,10 @@ async fn handle_server_message(
             protocol_version,
             device_id,
             config,
+            stun_addr,
         } => {
-            info!(protocol_version, %device_id, "Received controller Welcome");
+            info!(protocol_version, %device_id, has_stun = stun_addr.is_some(), "Received controller Welcome");
+            manager.set_controller_stun_addr(stun_addr).await;
             if let Err(e) = manager.apply_network_config(config).await {
                 warn!(error = %e, "Rejected Welcome network config");
             }
@@ -371,6 +415,18 @@ async fn handle_server_message(
             if let Err(e) = manager.apply_network_config(config).await {
                 warn!(error = %e, "Rejected pushed network config");
             }
+        }
+        ControllerToAgent::ReconcileNow => {
+            info!("Received controller ReconcileNow");
+            let mgr = Arc::clone(manager);
+            let ctrl = ctrl_tx.clone();
+            tokio::spawn(async move {
+                let dev = mgr.refresh_discovery_now().await;
+                let _ = ctrl.try_send(AgentToController::Heartbeat { device: dev });
+                mgr.reconcile_peers().await;
+                let links = mgr.link_statuses().await;
+                let _ = ctrl.try_send(AgentToController::LinkReport { links });
+            });
         }
         ControllerToAgent::PeerCandidates {
             from_device_id,
@@ -459,6 +515,13 @@ async fn handle_server_message(
         }
         ControllerToAgent::Error { code, message } => {
             warn!(%code, %message, "Controller reported error");
+            if code == "peer_offline" {
+                if let Some(peer_id) = extract_quoted_device_id(&message) {
+                    manager.clear_in_flight_peer(peer_id).await;
+                } else {
+                    manager.clear_all_in_flight_peers().await;
+                }
+            }
         }
     }
 }

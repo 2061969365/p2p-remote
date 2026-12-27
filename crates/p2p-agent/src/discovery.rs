@@ -22,6 +22,30 @@ const IPV6_PROBE_TARGETS: &[&str] = &["[2606:4700:4700::1111]:53", "[2400:3200::
 const IPV4_PROBE_TARGETS: &[&str] = &["223.5.5.5:53", "1.1.1.1:53", "8.8.8.8:53"];
 const STUN_PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
 const STUN_SOCKET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+const OUTER_TIMEOUT_MARGIN: Duration = Duration::from_millis(1000);
+
+fn build_effective_stun_servers(
+    stun_servers: &[String],
+    controller_stun_addr: Option<&str>,
+) -> Vec<String> {
+    let mut servers: Vec<String> = if stun_servers.is_empty() {
+        DOMESTIC_STUN_SERVERS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect()
+    } else {
+        stun_servers.to_vec()
+    };
+
+    if let Some(ctrl_stun) = controller_stun_addr
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        servers.retain(|s| !s.eq_ignore_ascii_case(ctrl_stun));
+        servers.insert(0, ctrl_stun.to_string());
+    }
+    servers
+}
 
 /// Cached discovery snapshot advertised in `Register` / `Heartbeat` and punch offers.
 #[derive(Debug, Clone)]
@@ -139,6 +163,15 @@ pub fn discover_local_ipv4() -> Option<Ipv4Addr> {
 /// `"Cone"` when only a single STUN endpoint responds (port delta unmeasurable).
 /// Returns `(nat_type_name, port_step, ipv4_candidates)`.
 pub async fn discover_ipv4_nat(stun_servers: &[String]) -> (String, i32, Vec<String>) {
+    discover_ipv4_nat_with_controller_stun(stun_servers, None).await
+}
+
+/// Same as `discover_ipv4_nat`, prepending `controller_stun_addr` (when provided) as the #1
+/// STUN server and guaranteeing the inner STUN probe finishes before the outer safety timeout.
+pub async fn discover_ipv4_nat_with_controller_stun(
+    stun_servers: &[String],
+    controller_stun_addr: Option<&str>,
+) -> (String, i32, Vec<String>) {
     let Ok(sock1) = UdpSocket::bind("0.0.0.0:0").await else {
         return ("unknown".to_string(), 1, Vec::new());
     };
@@ -147,26 +180,22 @@ pub async fn discover_ipv4_nat(stun_servers: &[String]) -> (String, i32, Vec<Str
         sockets.push(Arc::new(sock2));
     }
 
-    let servers_owned: Vec<String>;
-    let effective_servers: &[String] = if stun_servers.is_empty() {
-        servers_owned = DOMESTIC_STUN_SERVERS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        &servers_owned
-    } else {
-        stun_servers
-    };
+    let effective_servers = build_effective_stun_servers(stun_servers, controller_stun_addr);
 
     let probe_fut = probe_nat_behavior_concurrent(
         &sockets,
-        effective_servers,
+        &effective_servers,
         STUN_PROBE_TOTAL_TIMEOUT,
         1,
         "multi-first",
     );
 
-    let summary = match tokio::time::timeout(STUN_PROBE_TOTAL_TIMEOUT, probe_fut).await {
+    let summary = match tokio::time::timeout(
+        STUN_PROBE_TOTAL_TIMEOUT + OUTER_TIMEOUT_MARGIN,
+        probe_fut,
+    )
+    .await
+    {
         Ok(Ok(summary)) => summary,
         Ok(Err(e)) => {
             debug!(error = %e, "IPv4 STUN NAT probe failed");
@@ -215,6 +244,16 @@ pub async fn resolve_socket_public_addr(
     socket: &UdpSocket,
     stun_servers: &[String],
 ) -> Option<SocketAddr> {
+    resolve_socket_public_addr_with_controller_stun(socket, stun_servers, None).await
+}
+
+/// Same as `resolve_socket_public_addr`, prepending `controller_stun_addr` (when provided)
+/// as the #1 STUN server.
+pub async fn resolve_socket_public_addr_with_controller_stun(
+    socket: &UdpSocket,
+    stun_servers: &[String],
+    controller_stun_addr: Option<&str>,
+) -> Option<SocketAddr> {
     let local = socket.local_addr().ok()?;
     if local.ip().is_loopback() {
         return Some(local);
@@ -229,20 +268,11 @@ pub async fn resolve_socket_public_addr(
         }
     }
 
-    let servers_owned: Vec<String>;
-    let effective_servers: &[String] = if stun_servers.is_empty() {
-        servers_owned = DOMESTIC_STUN_SERVERS
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
-        &servers_owned
-    } else {
-        stun_servers
-    };
+    let effective_servers = build_effective_stun_servers(stun_servers, controller_stun_addr);
 
     let stun_fut =
-        discover_mapped_concurrent(socket, effective_servers, STUN_SOCKET_RESOLVE_TIMEOUT);
-    match tokio::time::timeout(STUN_SOCKET_RESOLVE_TIMEOUT, stun_fut).await {
+        discover_mapped_concurrent(socket, &effective_servers, STUN_SOCKET_RESOLVE_TIMEOUT);
+    match tokio::time::timeout(STUN_SOCKET_RESOLVE_TIMEOUT + OUTER_TIMEOUT_MARGIN, stun_fut).await {
         Ok(res) => res.mapped,
         Err(_) => {
             debug!(%local, "STUN mapped address lookup timed out");
@@ -271,6 +301,18 @@ pub async fn discover_candidates_with_options(
     stun_servers: &[String],
     disable_ipv6: bool,
 ) -> DiscoveredCandidates {
+    discover_candidates_with_controller_stun(controller_url, stun_servers, disable_ipv6, None).await
+}
+
+/// Perform candidate discovery with optional IPv6 suppression and controller-hosted STUN
+/// address prepended as the #1 STUN server, running IPv4 STUN and global IPv6 discovery
+/// concurrently.
+pub async fn discover_candidates_with_controller_stun(
+    controller_url: &str,
+    stun_servers: &[String],
+    disable_ipv6: bool,
+    controller_stun_addr: Option<&str>,
+) -> DiscoveredCandidates {
     if is_loopback_controller(controller_url) {
         return DiscoveredCandidates {
             nat_type: "cone".to_string(),
@@ -281,14 +323,21 @@ pub async fn discover_candidates_with_options(
         };
     }
 
-    let mut ipv6_candidates = Vec::new();
-    if !disable_ipv6 {
-        if let Some(v6) = discover_global_ipv6() {
-            ipv6_candidates.push(format!("[{v6}]:0"));
+    let v6_fut = async {
+        if disable_ipv6 {
+            None
+        } else {
+            tokio::task::spawn_blocking(discover_global_ipv6)
+                .await
+                .ok()
+                .flatten()
         }
-    }
-
-    let (nat_type, port_step, ipv4_candidates) = discover_ipv4_nat(stun_servers).await;
+    };
+    let v4_fut = discover_ipv4_nat_with_controller_stun(stun_servers, controller_stun_addr);
+    let (v6_opt, (nat_type, port_step, ipv4_candidates)) = tokio::join!(v6_fut, v4_fut);
+    let ipv6_candidates = v6_opt
+        .map(|v6| vec![format!("[{v6}]:0")])
+        .unwrap_or_default();
 
     DiscoveredCandidates {
         nat_type,
@@ -401,5 +450,18 @@ mod tests {
                 "local IPv4 must not be unspecified: {ip}"
             );
         }
+    }
+
+    #[test]
+    fn controller_stun_addr_is_prepended_without_duplicates() {
+        let out = build_effective_stun_servers(
+            &["stun.qq.com:3478".to_string(), "1.2.3.4:3478".to_string()],
+            Some(" 1.2.3.4:3478 "),
+        );
+        assert_eq!(out, vec!["1.2.3.4:3478", "stun.qq.com:3478"]);
+
+        let defaults_with_ctrl = build_effective_stun_servers(&[], Some("198.51.100.1:3478"));
+        assert_eq!(defaults_with_ctrl[0], "198.51.100.1:3478");
+        assert!(defaults_with_ctrl.len() > 1);
     }
 }

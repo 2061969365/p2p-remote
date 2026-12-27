@@ -10,7 +10,7 @@ use std::ffi::{CStr, CString};
 use std::future::Future;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::os::raw::c_char;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -49,6 +49,10 @@ pub enum P2pErrorCode {
     ConnectFailed = 7,
     RpcError = 8,
     InvalidArgument = 9,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// JSON configuration accepted by [`p2p_create`].
@@ -112,6 +116,12 @@ pub struct FfiConfig {
     /// Optional TUN CIDR string (e.g. `"10.88.0.2/24"`).
     #[serde(default)]
     pub tun_cidr: Option<String>,
+    /// Whether remote file-manager RPC access to this device is enabled (default: true).
+    #[serde(default = "default_true")]
+    pub fs_enabled: bool,
+    /// Optional allowed filesystem root directories for file sharing (empty = platform defaults).
+    #[serde(default)]
+    pub fs_allowed_roots: Vec<String>,
 }
 
 /// Per-peer link status entry included in [`P2pStatusSnapshot`].
@@ -120,6 +130,10 @@ pub struct P2pLinkSnapshot {
     pub peer_device_id: String,
     pub state: String,
     pub path_kind: String,
+    #[serde(default)]
+    pub phase_detail: String,
+    #[serde(default)]
+    pub attempt_count: u32,
     pub rtt_ms: Option<f64>,
     pub peer_addr: Option<String>,
     pub local_addr: Option<String>,
@@ -237,6 +251,16 @@ fn infer_path_kind(peer_addr: &str) -> &'static str {
         "direct_ipv6"
     } else {
         "direct_ipv4"
+    }
+}
+
+fn link_path_kind_str(kind: p2p_proto::LinkPathKind) -> &'static str {
+    match kind {
+        p2p_proto::LinkPathKind::DirectLan => "direct_lan",
+        p2p_proto::LinkPathKind::DirectIpv6 => "direct_ipv6",
+        p2p_proto::LinkPathKind::DirectIpv4 => "direct_ipv4",
+        p2p_proto::LinkPathKind::PunchIpv4 => "punch_ipv4",
+        p2p_proto::LinkPathKind::Unknown => "unknown",
     }
 }
 
@@ -397,6 +421,62 @@ impl P2pHandle {
         }
     }
 
+    fn build_agent_config(&self, url: &str, token: &str) -> AgentConfig {
+        let device_id = self
+            .config
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("ffi-{}", p2p_agent::config::generate_device_id()));
+        let device_name = self
+            .config
+            .device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "Android".to_string());
+        let psk_base64 = {
+            let trimmed = self.config.psk_b64.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        };
+        let os_override = if cfg!(target_os = "android") {
+            Some(DeviceOs::Android)
+        } else {
+            None
+        };
+        let fs_allowed_roots = self
+            .config
+            .fs_allowed_roots
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+
+        AgentConfig {
+            controller_url: url.to_string(),
+            master_token: token.to_string(),
+            device_id,
+            device_name,
+            role: "guest".to_string(),
+            os_override,
+            fs_enabled: self.config.fs_enabled,
+            fs_allowed_roots,
+            power_enabled: false,
+            tun_enabled: self.config.enable_tun,
+            psk_base64,
+            disable_ipv6_discovery: self.config.disable_ipv6,
+            ..AgentConfig::default()
+        }
+    }
+
     fn start(&self) -> P2pErrorCode {
         {
             let mut inner = match self.inner.lock() {
@@ -416,50 +496,7 @@ impl P2pHandle {
             self.config.effective_controller_url(),
             self.config.effective_master_token(),
         ) {
-            let device_id = self
-                .config
-                .device_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("ffi-{}", p2p_agent::config::generate_device_id()));
-            let device_name = self
-                .config
-                .device_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| "Android".to_string());
-            let psk_base64 = {
-                let trimmed = self.config.psk_b64.trim();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed.to_string())
-                }
-            };
-            let os_override = if cfg!(target_os = "android") {
-                Some(DeviceOs::Android)
-            } else {
-                None
-            };
-
-            let agent_cfg = AgentConfig {
-                controller_url: url.to_string(),
-                master_token: token.to_string(),
-                device_id,
-                device_name,
-                role: "guest".to_string(),
-                os_override,
-                fs_enabled: false,
-                power_enabled: false,
-                tun_enabled: self.config.enable_tun,
-                psk_base64,
-                disable_ipv6_discovery: self.config.disable_ipv6,
-                ..AgentConfig::default()
-            };
+            let agent_cfg = self.build_agent_config(url, token);
 
             let manager = match SessionManager::new(agent_cfg) {
                 Ok(m) => Arc::new(m),
@@ -715,10 +752,9 @@ impl P2pHandle {
                         .map(|l| P2pLinkSnapshot {
                             peer_device_id: l.to_device_id,
                             state: l.state,
-                            path_kind: match l.path_kind {
-                                p2p_proto::LinkPathKind::DirectIpv6 => "direct_ipv6".to_string(),
-                                p2p_proto::LinkPathKind::DirectIpv4 => "direct_ipv4".to_string(),
-                            },
+                            path_kind: link_path_kind_str(l.path_kind).to_string(),
+                            phase_detail: l.phase_detail,
+                            attempt_count: l.attempt_count,
                             rtt_ms: if l.rtt_ms > 0.0 && l.rtt_ms.is_finite() {
                                 Some(l.rtt_ms)
                             } else {
@@ -786,6 +822,8 @@ impl P2pHandle {
                         peer_device_id: peer_id,
                         state: link_state,
                         path_kind,
+                        phase_detail: String::new(),
+                        attempt_count: 0,
                         rtt_ms: stats.rtt_ms,
                         peer_addr: self.config.peer_addr.clone(),
                         local_addr: local_addr.clone(),
@@ -2101,5 +2139,67 @@ mod tests {
         });
         let h_true = P2pHandle::from_config_json(&cfg_true.to_string()).unwrap();
         assert!(h_true.config.disable_ipv6);
+    }
+
+    #[test]
+    fn ffi_config_fs_enabled_defaults_true_and_wires_allowed_roots() {
+        let cfg_default = serde_json::json!({
+            "controller_url": "https://ctrl.example.com",
+            "master_token": "tok-123",
+            "device_id": "android-1"
+        });
+        let h_default = P2pHandle::from_config_json(&cfg_default.to_string()).unwrap();
+        assert!(h_default.config.fs_enabled);
+        assert!(h_default.config.fs_allowed_roots.is_empty());
+        let agent_default = h_default.build_agent_config("https://ctrl.example.com", "tok-123");
+        assert!(agent_default.fs_enabled);
+        assert!(agent_default.fs_allowed_roots.is_empty());
+
+        let cfg_explicit = serde_json::json!({
+            "controller_url": "https://ctrl.example.com",
+            "master_token": "tok-123",
+            "device_id": "android-1",
+            "fs_enabled": false,
+            "fs_allowed_roots": ["/sdcard/Download", "  ", "/sdcard/DCIM"]
+        });
+        let h_explicit = P2pHandle::from_config_json(&cfg_explicit.to_string()).unwrap();
+        assert!(!h_explicit.config.fs_enabled);
+        assert_eq!(
+            h_explicit.config.fs_allowed_roots,
+            vec!["/sdcard/Download", "  ", "/sdcard/DCIM"]
+        );
+        let agent_explicit = h_explicit.build_agent_config("https://ctrl.example.com", "tok-123");
+        assert!(!agent_explicit.fs_enabled);
+        assert_eq!(
+            agent_explicit.fs_allowed_roots,
+            vec![
+                PathBuf::from("/sdcard/Download"),
+                PathBuf::from("/sdcard/DCIM")
+            ]
+        );
+    }
+
+    #[test]
+    fn link_path_kind_str_maps_all_variants() {
+        assert_eq!(
+            link_path_kind_str(p2p_proto::LinkPathKind::DirectLan),
+            "direct_lan"
+        );
+        assert_eq!(
+            link_path_kind_str(p2p_proto::LinkPathKind::DirectIpv6),
+            "direct_ipv6"
+        );
+        assert_eq!(
+            link_path_kind_str(p2p_proto::LinkPathKind::DirectIpv4),
+            "direct_ipv4"
+        );
+        assert_eq!(
+            link_path_kind_str(p2p_proto::LinkPathKind::PunchIpv4),
+            "punch_ipv4"
+        );
+        assert_eq!(
+            link_path_kind_str(p2p_proto::LinkPathKind::Unknown),
+            "unknown"
+        );
     }
 }

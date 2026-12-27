@@ -19,7 +19,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::stream;
 use futures_util::StreamExt;
-use p2p_proto::{LinkStatus, NetworkMode, PowerActionKind, RpcData, RpcOp};
+use p2p_proto::{FileEntry, LinkStatus, NetworkMode, PowerActionKind, RpcData, RpcOp};
 use p2p_rpc::{
     fs_server::handle_fs_op, handle_power_action_async, FsPolicy, PowerExecutor, PowerPolicy,
     RpcClient, RpcError, DEFAULT_CHUNK_SIZE,
@@ -60,6 +60,15 @@ const USER_SHORTCUT_FOLDERS: &[(&str, &str, &str)] = &[
     ("Documents", "Documents", "documents"),
     ("Pictures", "Pictures", "pictures"),
     ("Videos", "Videos", "videos"),
+    ("Music", "Music", "music"),
+];
+
+const ANDROID_SHORTCUT_FOLDERS: &[(&str, &str, &str)] = &[
+    ("Download", "Download", "downloads"),
+    ("DCIM", "DCIM", "pictures"),
+    ("Pictures", "Pictures", "pictures"),
+    ("Documents", "Documents", "documents"),
+    ("Movies", "Movies", "videos"),
     ("Music", "Music", "music"),
 ];
 
@@ -1049,6 +1058,31 @@ fn push_unique_shortcut(
     }
 }
 
+fn match_shortcut_entries(
+    entries: &[FileEntry],
+    folders: &[(&str, &str, &'static str)],
+    case_insensitive: bool,
+) -> Vec<FsShortcut> {
+    let mut matched = Vec::new();
+    for (folder, label, kind) in folders {
+        if let Some(entry) = entries.iter().find(|e| {
+            e.is_dir
+                && if case_insensitive {
+                    e.name.eq_ignore_ascii_case(folder)
+                } else {
+                    e.name == *folder
+                }
+        }) {
+            matched.push(FsShortcut {
+                label: (*label).to_string(),
+                path: entry.path.clone(),
+                kind,
+            });
+        }
+    }
+    matched
+}
+
 async fn list_dir_home_shortcuts(
     rpc: &mut RpcTarget,
     home: &str,
@@ -1064,24 +1098,11 @@ async fn list_dir_home_shortcuts(
         _ => return None,
     };
 
-    let mut matched = Vec::new();
-    for (folder, label, kind) in USER_SHORTCUT_FOLDERS {
-        if let Some(entry) = entries.iter().find(|e| {
-            e.is_dir
-                && if case_insensitive {
-                    e.name.eq_ignore_ascii_case(folder)
-                } else {
-                    e.name == *folder
-                }
-        }) {
-            matched.push(FsShortcut {
-                label: label.to_string(),
-                path: entry.path.clone(),
-                kind,
-            });
-        }
-    }
-    Some(matched)
+    Some(match_shortcut_entries(
+        &entries,
+        USER_SHORTCUT_FOLDERS,
+        case_insensitive,
+    ))
 }
 
 async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQuery>) -> Response {
@@ -1250,6 +1271,33 @@ async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQu
         }
         if let Some(sc) = probe_dir_shortcut(&mut rpc, "/tmp".to_string(), "tmp", "tmp").await {
             push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
+        }
+    }
+
+    if let Some(android_root) = roots
+        .iter()
+        .find(|r| r.as_str() == "/storage/emulated/0")
+        .or_else(|| roots.iter().find(|r| r.as_str() == "/sdcard"))
+    {
+        push_unique_shortcut(
+            &mut shortcuts,
+            &mut seen,
+            FsShortcut {
+                label: "Storage".to_string(),
+                path: android_root.clone(),
+                kind: "home",
+            },
+            false,
+        );
+        if let Ok(RpcData::DirEntries { entries }) = rpc
+            .call(RpcOp::ListDir {
+                path: android_root.clone(),
+            })
+            .await
+        {
+            for sc in match_shortcut_entries(&entries, ANDROID_SHORTCUT_FOLDERS, true) {
+                push_unique_shortcut(&mut shortcuts, &mut seen, sc, false);
+            }
         }
     }
 

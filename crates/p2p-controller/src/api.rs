@@ -1,12 +1,17 @@
+use std::convert::Infallible;
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
-use p2p_proto::{LinkPathKind, NetworkConfig, PROTOCOL_VERSION};
+use futures_util::stream;
+use p2p_proto::{ControllerToAgent, DeviceInfo, LinkPathKind, NetworkConfig, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::broadcast;
 
 use crate::auth::is_authorized;
 use crate::state::{unix_now, AppState};
@@ -164,7 +169,10 @@ pub async fn get_overview(
     for link in &active_links {
         match link.path_kind {
             LinkPathKind::DirectIpv6 => ipv6_links += 1,
-            LinkPathKind::DirectIpv4 => ipv4_links += 1,
+            LinkPathKind::DirectIpv4 | LinkPathKind::PunchIpv4 | LinkPathKind::DirectLan => {
+                ipv4_links += 1
+            }
+            LinkPathKind::Unknown => {}
         }
         if link.rtt_ms.is_finite() && link.rtt_ms > 0.0 {
             rtt_sum += link.rtt_ms;
@@ -191,6 +199,28 @@ pub async fn get_overview(
     .into_response()
 }
 
+async fn build_devices_snapshot(state: &AppState) -> Result<Vec<DeviceInfo>, String> {
+    let mut devices = state.store.list_devices().map_err(|e| e.to_string())?;
+    for dev in &mut devices {
+        dev.online = state
+            .is_device_online(&dev.device_id, dev.online, dev.last_seen_unix)
+            .await;
+    }
+    Ok(devices)
+}
+
+async fn build_sse_snapshot_json(state: &AppState) -> Result<String, String> {
+    let devices = build_devices_snapshot(state).await?;
+    let links = state.list_links().await;
+    let network = state.cached_network_config().await;
+    Ok(json!({
+        "devices": devices,
+        "links": links,
+        "network": network,
+    })
+    .to_string())
+}
+
 /// `GET /api/v1/devices`
 pub async fn list_devices(
     State(state): State<AppState>,
@@ -201,18 +231,10 @@ pub async fn list_devices(
         return unauthorized();
     }
 
-    let mut devices = match state.store.list_devices() {
-        Ok(list) => list,
-        Err(err) => return internal_error(err.to_string()),
-    };
-
-    for dev in &mut devices {
-        dev.online = state
-            .is_device_online(&dev.device_id, dev.online, dev.last_seen_unix)
-            .await;
+    match build_devices_snapshot(&state).await {
+        Ok(devices) => Json(devices).into_response(),
+        Err(err) => internal_error(err),
     }
-
-    Json(devices).into_response()
 }
 
 /// `DELETE /api/v1/devices/:id`
@@ -229,6 +251,7 @@ pub async fn delete_device(
     match state.store.delete_device(&device_id) {
         Ok(true) => {
             state.remove_device_runtime(&device_id).await;
+            state.emit_event("devices");
             (
                 StatusCode::OK,
                 Json(json!({ "ok": true, "deleted": device_id })),
@@ -242,6 +265,127 @@ pub async fn delete_device(
             .into_response(),
         Err(err) => internal_error(err.to_string()),
     }
+}
+
+/// `POST /api/v1/devices/:id/reconnect`
+pub async fn reconnect_device(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    AxumPath(device_id): AxumPath<String>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+
+    if device_id == "all" {
+        let pushed_to = state.broadcast_reconcile().await;
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "target": "all",
+                "pushed_to": pushed_to,
+            })),
+        )
+            .into_response();
+    }
+
+    if state
+        .send_to_device(&device_id, ControllerToAgent::ReconcileNow)
+        .await
+    {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "device_id": device_id,
+                "pushed_to": 1,
+            })),
+        )
+            .into_response();
+    }
+
+    match state.store.list_devices() {
+        Ok(devices) if devices.iter().any(|d| d.device_id == device_id) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "device_offline",
+                "message": format!("device '{device_id}' is offline"),
+            })),
+        )
+            .into_response(),
+        Ok(_) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "device_not_found" })),
+        )
+            .into_response(),
+        Err(err) => internal_error(err.to_string()),
+    }
+}
+
+/// `GET /api/v1/events` (SSE stream)
+pub async fn sse_events(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+
+    let rx = state.subscribe_events();
+    let shutdown_rx = state.subscribe_shutdown();
+    let initial_snapshot = match build_sse_snapshot_json(&state).await {
+        Ok(json) => json,
+        Err(err) => return internal_error(err),
+    };
+
+    let event_stream = stream::unfold(
+        (Some(initial_snapshot), state, rx, shutdown_rx),
+        |(pending_snapshot, state, mut rx, mut shutdown_rx)| async move {
+            if *shutdown_rx.borrow() {
+                return None;
+            }
+            if let Some(snapshot) = pending_snapshot {
+                let evt = Event::default().event("snapshot").data(snapshot);
+                return Some((Ok::<Event, Infallible>(evt), (None, state, rx, shutdown_rx)));
+            }
+
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return None;
+                        }
+                    }
+                    msg = rx.recv() => match msg {
+                        Ok(payload) => {
+                            let evt = Event::default().data(payload);
+                            return Some((Ok(evt), (None, state, rx, shutdown_rx)));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if let Ok(snapshot) = build_sse_snapshot_json(&state).await {
+                                let evt = Event::default().event("snapshot").data(snapshot);
+                                return Some((Ok(evt), (None, state, rx, shutdown_rx)));
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        },
+    );
+
+    Sse::new(event_stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keepalive"),
+        )
+        .into_response()
 }
 
 /// `GET /api/v1/network`
@@ -292,6 +436,7 @@ pub async fn put_network(
     }
 
     state.set_cached_network_config(config.clone()).await;
+    state.emit_event("network");
     let pushed_to = state.broadcast_config(&config).await;
     Json(NetworkUpdateResponse { config, pushed_to }).into_response()
 }
@@ -553,5 +698,68 @@ mod tests {
         assert!(has_forbidden_install_char("tok\u{2019}bad"));
         assert_eq!(escape_posix_single_quoted("a'b'c"), "a'\\''b'\\''c");
         assert_eq!(escape_ps_single_quoted("a'b'c"), "a''b''c");
+    }
+
+    #[tokio::test]
+    async fn overview_counts_connected_ipv6_and_ipv4_variants() {
+        use crate::auth::MasterToken;
+        use crate::state::AgentSender;
+        use crate::store::Store;
+        use p2p_proto::LinkStatus;
+        use std::path::PathBuf;
+
+        let store = Store::open_in_memory().unwrap();
+        let state = AppState::new(
+            store,
+            MasterToken::new("tok"),
+            "http://127.0.0.1:18080".to_string(),
+            PathBuf::from("web/dist"),
+        );
+        let (tx, _c, _p) = AgentSender::channel_pair();
+        state.register_agent("a".to_string(), 1, tx).await;
+
+        let now = unix_now();
+        let mk = |to: &str, st: &str, kind: LinkPathKind| LinkStatus {
+            from_device_id: "a".to_string(),
+            to_device_id: to.to_string(),
+            state: st.to_string(),
+            path_kind: kind,
+            peer_endpoint: "1.2.3.4:1000".to_string(),
+            rtt_ms: 10.0,
+            loss_pct: 0.0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            retransmits: 0,
+            udp_fec_sent: 0,
+            udp_fec_recovered: 0,
+            updated_at_unix: now,
+            phase_detail: String::new(),
+            attempt_count: 1,
+        };
+        state
+            .replace_links_for_device(
+                "a",
+                vec![
+                    mk("b", "connected", LinkPathKind::DirectIpv6),
+                    mk("c", "connected", LinkPathKind::DirectLan),
+                    mk("d", "connected", LinkPathKind::PunchIpv4),
+                    mk("e", "connected", LinkPathKind::DirectIpv4),
+                    mk("f", "connected", LinkPathKind::Unknown),
+                    mk("g", "probing", LinkPathKind::DirectIpv4),
+                ],
+            )
+            .await;
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer tok".parse().unwrap());
+        let resp = get_overview(State(state), headers, Query(TokenQuery::default())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["active_direct_links"], 5);
+        assert_eq!(v["ipv6_links"], 1);
+        assert_eq!(v["ipv4_links"], 3);
     }
 }

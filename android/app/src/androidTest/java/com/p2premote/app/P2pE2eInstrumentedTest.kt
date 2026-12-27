@@ -137,7 +137,7 @@ class P2pE2eInstrumentedTest {
         val fsPeers = parseCsvArg(args.getString("fs_peers")).filter { it != deviceId }
         val proxyPeers = parseCsvArg(args.getString("proxy_peers")).filter { it != deviceId }
         val sunshinePeer = args.getString("sunshine_peer")?.trim().orEmpty()
-        val sunshinePort = args.getString("sunshine_port")?.trim()?.toIntOrNull() ?: 47984
+        val sunshinePort = args.getString("sunshine_port")?.trim()?.toIntOrNull() ?: 47989
         val tcpFwdPort = args.getString("tcp_fwd_port")?.trim()?.toIntOrNull() ?: 0
         val udpFwdPort = args.getString("udp_fwd_port")?.trim()?.toIntOrNull() ?: 0
         val safePowerPeer = args.getString("safe_power_peer")?.trim().orEmpty()
@@ -267,7 +267,7 @@ class P2pE2eInstrumentedTest {
             if (sunshinePeer.isNotBlank()) {
                 val sunObj = JSONObject().put("peer", sunshinePeer).put("port", sunshinePort)
                 if (sunshinePeer in connectedPeers) {
-                    val probe = probeSunshineHttps(sunshinePort)
+                    val probe = probeSunshineServerInfo(sunshinePort)
                     sunObj.put("ok", probe.ok)
                         .put("http_status", probe.httpStatus)
                         .put("latency_ms", probe.latencyMs)
@@ -417,7 +417,7 @@ class P2pE2eInstrumentedTest {
         }
         if (sunshinePeer.isNotBlank()) {
             val ok = forwardReport.optJSONObject("sunshine")?.optBoolean("ok", false) ?: false
-            assertTrue("Sunshine HTTPS probe failed for peer $sunshinePeer", ok)
+            assertTrue("Sunshine serverinfo probe failed for peer $sunshinePeer", ok)
         }
         if (safePowerPeer.isNotBlank()) {
             val ok = powerReport.optJSONObject("safe_power_dry_run")?.optBoolean("ok", false) ?: false
@@ -723,25 +723,33 @@ class P2pE2eInstrumentedTest {
         val error: String? = null
     )
 
-    private fun probeSunshineHttps(port: Int): SunshineProbeResult {
+    private fun probeSunshineServerInfo(port: Int): SunshineProbeResult {
         val started = System.currentTimeMillis()
-        val trustAll = arrayOf<TrustManager>(
-            object : X509TrustManager {
-                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
-                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
-            }
-        )
-        val sslContext = SSLContext.getInstance("TLS").apply {
-            init(null, trustAll, SecureRandom())
+        val useHttps = port == 47984
+        val sslSocketFactory = if (useHttps) {
+            val trustAll = arrayOf<TrustManager>(
+                object : X509TrustManager {
+                    override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                    override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                    override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                }
+            )
+            SSLContext.getInstance("TLS").apply {
+                init(null, trustAll, SecureRandom())
+            }.socketFactory
+        } else {
+            null
         }
+        val scheme = if (useHttps) "https" else "http"
         var lastErr: String? = null
         for (attempt in 1..5) {
-            var conn: HttpsURLConnection? = null
+            var conn: HttpURLConnection? = null
             try {
-                conn = (URL("https://127.0.0.1:$port/serverinfo").openConnection() as HttpsURLConnection).apply {
-                    sslSocketFactory = sslContext.socketFactory
-                    hostnameVerifier = HostnameVerifier { _, _ -> true }
+                conn = (URL("$scheme://127.0.0.1:$port/serverinfo").openConnection() as HttpURLConnection).apply {
+                    if (this is HttpsURLConnection && sslSocketFactory != null) {
+                        this.sslSocketFactory = sslSocketFactory
+                        this.hostnameVerifier = HostnameVerifier { _, _ -> true }
+                    }
                     requestMethod = "GET"
                     connectTimeout = 3_000
                     readTimeout = 5_000

@@ -37,14 +37,14 @@ const PRESERVE_STALE_CACHE_MAX_AGE: Duration = Duration::from_secs(600);
 const FAILED_PHASE_TTL: Duration = Duration::from_secs(6);
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(30);
 const PENDING_OFFER_TTL: Duration = Duration::from_secs(30);
-const PUNCH_ENGINE_FAST_TIMEOUT: Duration = Duration::from_secs(4);
+const PUNCH_ENGINE_FAST_TIMEOUT: Duration = Duration::from_secs(6);
 const PUNCH_ENGINE_SYMMETRIC_TIMEOUT: Duration = Duration::from_secs(16);
-const OFFER_STUN_FAST_TIMEOUT: Duration = Duration::from_millis(2_000);
+const FAST_STUN_TIMEOUT: Duration = Duration::from_millis(600);
 const FALLBACK_CONTROLLER_STUN_TIMEOUT: Duration = Duration::from_millis(2_500);
 const IPV6_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const IPV6_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
-const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(80);
+const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(50);
 const TUNNEL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(2000);
 const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 const IPV6_DEGRADATION_MIN_AGE_SECS: u64 = 10;
@@ -1492,8 +1492,8 @@ impl SessionManager {
                 || is_loopback_controller(&self.config.controller_url);
             let mut lan_socket_opt: Option<Arc<UdpSocket>> = None;
             let mut lan_candidates: Vec<SocketAddr> = Vec::new();
-            if !loopback && !lan_targets.is_empty() {
-                if let Some(ip) = local_lan_ip {
+            if !loopback {
+                if let Some(ip) = local_lan_ip.filter(|ip| !ip.is_loopback()) {
                     if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
                         if let Ok(local) = s.local_addr() {
                             lan_candidates.push(SocketAddr::new(IpAddr::V4(ip), local.port()));
@@ -1502,16 +1502,20 @@ impl SessionManager {
                     }
                 }
             }
-            if !loopback && !same_lan_24 && !fresh_v4.is_empty() {
+            let has_v6_sock = v6_sock_opt.is_some();
+            let has_warm_v4 = !bound_v4.is_empty();
+            if !loopback && !same_lan_24 && !fresh_v4.is_empty() && !has_v6_sock && !has_warm_v4 {
                 let mapped_list = resolve_sockets_stun_concurrent(
                     &fresh_v4,
                     controller_stun.as_deref(),
-                    Some(OFFER_STUN_FAST_TIMEOUT),
+                    Some(FAST_STUN_TIMEOUT),
                 )
                 .await;
                 mapped_v4.extend(mapped_list.into_iter().flatten());
+                bound_v4.extend(fresh_v4);
+            } else if !has_v6_sock && !has_warm_v4 {
+                bound_v4.extend(fresh_v4);
             }
-            bound_v4.extend(fresh_v4);
             if bound_v4.is_empty() && v6_sock_opt.is_none() && lan_socket_opt.is_none() {
                 self.set_peer_phase(
                     from_device_id,
@@ -1551,7 +1555,11 @@ impl SessionManager {
                 let adv = local.into_iter().collect();
                 (list, adv, "cone".to_string(), 1)
             } else {
-                if mapped_v4.is_empty() && lan_candidates.is_empty() && !same_lan_24 {
+                if mapped_v4.is_empty()
+                    && lan_candidates.is_empty()
+                    && v6_sock_opt.is_none()
+                    && !same_lan_24
+                {
                     if let Some(fallback_addr) =
                         fallback_controller_stun_probe(&bound_v4[0], controller_stun.as_deref())
                             .await
@@ -1714,8 +1722,8 @@ impl SessionManager {
                     .is_ok_and(|a| a.ip().is_loopback());
             let mut lan_socket_opt: Option<Arc<UdpSocket>> = None;
             let mut lan_candidates: Vec<SocketAddr> = Vec::new();
-            if !loopback && kind == LinkPathKind::DirectIpv4 && !lan_targets.is_empty() {
-                if let Some(ip) = local_lan_ip {
+            if !loopback && kind == LinkPathKind::DirectIpv4 {
+                if let Some(ip) = local_lan_ip.filter(|ip| !ip.is_loopback()) {
                     if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
                         if let Ok(local) = s.local_addr() {
                             lan_candidates.push(SocketAddr::new(IpAddr::V4(ip), local.port()));
@@ -1774,18 +1782,14 @@ impl SessionManager {
                     Vec::new(),
                 )
             } else {
-                let stun_timeout = if same_lan_24 {
-                    Some(OFFER_STUN_FAST_TIMEOUT)
-                } else {
-                    None
-                };
                 let mut mapped_addrs = pre_mapped_v4;
+                let has_warm_v4 = !mapped_addrs.is_empty();
                 let fresh_start = mapped_addrs.len();
-                if !same_lan_24 && fresh_start < bound_sockets.len() {
+                if !same_lan_24 && !has_warm_v4 && fresh_start < bound_sockets.len() {
                     let mapped_list = resolve_sockets_stun_concurrent(
                         &bound_sockets[fresh_start..],
                         controller_stun.as_deref(),
-                        stun_timeout,
+                        Some(FAST_STUN_TIMEOUT),
                     )
                     .await;
                     mapped_addrs.extend(mapped_list.into_iter().flatten());
@@ -1926,29 +1930,39 @@ impl SessionManager {
                 Box<dyn std::future::Future<Output = Result<RaceOutcome, TunnelError>> + Send>,
             >;
 
-            let lan_fut: Option<RaceFuture> =
-                lan_target_opt
-                    .zip(lan_socket)
-                    .map(|(lan_target, lan_sock)| -> RaceFuture {
-                        Box::pin(async move {
-                            let transport: Arc<dyn TunnelTransport> =
-                                Arc::new(UdpTransport::single(lan_sock, lan_target));
-                            let tcfg = TunnelConfig {
-                                psk,
-                                handshake_timeout: IPV4_HANDSHAKE_TIMEOUT,
-                                heartbeat_interval: TUNNEL_HEARTBEAT_INTERVAL,
-                                idle_timeout: TUNNEL_IDLE_TIMEOUT,
-                                udp_fec_k,
-                                ..TunnelConfig::default()
-                            };
-                            let res = if is_answer {
-                                TunnelSession::connect_initiator(transport, tcfg).await
-                            } else {
-                                TunnelSession::accept_responder(transport, tcfg).await
-                            };
-                            res.map(|(sess, rx)| (sess, rx, LinkPathKind::DirectLan, lan_target))
-                        })
-                    });
+            let lan_fut: Option<RaceFuture> = if has_lan_path {
+                let lan_targets_race = lan_targets.clone();
+                lan_socket.map(|lan_sock| -> RaceFuture {
+                    let lan_primary = lan_targets_race[0];
+                    Box::pin(async move {
+                        let transport: Arc<dyn TunnelTransport> = if lan_targets_race.len() > 1 {
+                            let pairs = lan_targets_race
+                                .into_iter()
+                                .map(|addr| (Arc::clone(&lan_sock), addr))
+                                .collect();
+                            Arc::new(UdpTransport::new(pairs)?)
+                        } else {
+                            Arc::new(UdpTransport::single(lan_sock, lan_primary))
+                        };
+                        let tcfg = TunnelConfig {
+                            psk,
+                            handshake_timeout: Duration::from_secs(4),
+                            heartbeat_interval: TUNNEL_HEARTBEAT_INTERVAL,
+                            idle_timeout: TUNNEL_IDLE_TIMEOUT,
+                            udp_fec_k,
+                            ..TunnelConfig::default()
+                        };
+                        let res = if is_answer {
+                            TunnelSession::connect_initiator(transport, tcfg).await
+                        } else {
+                            TunnelSession::accept_responder(transport, tcfg).await
+                        };
+                        res.map(|(sess, rx)| (sess, rx, LinkPathKind::DirectLan, lan_primary))
+                    })
+                })
+            } else {
+                None
+            };
 
             let v6_fut: Option<RaceFuture> =
                 race_v6_pair.map(|(v6_sock, v6_target)| -> RaceFuture {
@@ -3046,6 +3060,7 @@ impl ReconcileCtx {
             .map(|c| c.nat_type.clone())
             .unwrap_or_else(|| "unknown".to_string());
 
+        let mut offer_tasks = Vec::new();
         for peer_id in targets {
             let peer_offline = {
                 let known = self.known_peers.read().await;
@@ -3156,57 +3171,62 @@ impl ReconcileCtx {
             )
             .await;
 
-            let known_peer_nat = self.known_peer_nats.read().await.get(&peer_id).cloned();
-            let offer_res = self
-                .prepare_offer(&peer_id, loopback, peer_v6, known_peer_nat.as_deref())
-                .await;
-            let Some((pending_offer, candidates, ipv6_candidates, nat_type, port_step)) = offer_res
-            else {
-                update_peer_phase(
-                    &self.peer_phases,
-                    &self.link_report_notify,
-                    &peer_id,
-                    "failed",
-                    LinkPathKind::Unknown,
-                    String::new(),
-                    "failed to prepare local offer candidates".to_string(),
-                    false,
-                )
-                .await;
-                release_in_flight_if_matches(&self.in_flight_peers, &peer_id, &session_id).await;
-                continue;
-            };
+            let ctx = self.clone();
+            let tx = tx.clone();
+            offer_tasks.push(tokio::spawn(async move {
+                let known_peer_nat = ctx.known_peer_nats.read().await.get(&peer_id).cloned();
+                let offer_res = ctx
+                    .prepare_offer(&peer_id, loopback, peer_v6, known_peer_nat.as_deref())
+                    .await;
+                let Some((pending_offer, candidates, ipv6_candidates, nat_type, port_step)) =
+                    offer_res
+                else {
+                    update_peer_phase(
+                        &ctx.peer_phases,
+                        &ctx.link_report_notify,
+                        &peer_id,
+                        "failed",
+                        LinkPathKind::Unknown,
+                        String::new(),
+                        "failed to prepare local offer candidates".to_string(),
+                        false,
+                    )
+                    .await;
+                    release_in_flight_if_matches(&ctx.in_flight_peers, &peer_id, &session_id).await;
+                    return;
+                };
 
-            self.pending_offers
-                .write()
-                .await
-                .insert(session_id.clone(), pending_offer);
+                ctx.pending_offers
+                    .write()
+                    .await
+                    .insert(session_id.clone(), pending_offer);
 
-            info!(
-                peer = %peer_id,
-                session_id = %session_id,
-                v4 = ?candidates,
-                v6 = ?ipv6_candidates,
-                %nat_type,
-                port_step,
-                "Sending automatic PunchOffer"
-            );
+                info!(
+                    peer = %peer_id,
+                    session_id = %session_id,
+                    v4 = ?candidates,
+                    v6 = ?ipv6_candidates,
+                    %nat_type,
+                    port_step,
+                    "Sending automatic PunchOffer"
+                );
 
-            let msg = AgentToController::PunchOffer {
-                to_device_id: peer_id.clone(),
-                session_id: session_id.clone(),
-                psk_hint: self.config.psk_hint(),
-                candidates,
-                ipv6_candidates,
-                nat_type,
-                port_step,
-            };
-            if tx.send(msg).await.is_err() {
-                self.pending_offers.write().await.remove(&session_id);
-                release_in_flight_if_matches(&self.in_flight_peers, &peer_id, &session_id).await;
-                break;
-            }
+                let msg = AgentToController::PunchOffer {
+                    to_device_id: peer_id.clone(),
+                    session_id: session_id.clone(),
+                    psk_hint: ctx.config.psk_hint(),
+                    candidates,
+                    ipv6_candidates,
+                    nat_type,
+                    port_step,
+                };
+                if tx.send(msg).await.is_err() {
+                    ctx.pending_offers.write().await.remove(&session_id);
+                    release_in_flight_if_matches(&ctx.in_flight_peers, &peer_id, &session_id).await;
+                }
+            }));
         }
+        let _ = futures_util::future::join_all(offer_tasks).await;
     }
 
     async fn prepare_offer(
@@ -3274,13 +3294,13 @@ impl ReconcileCtx {
         let mut port_step = if v6_sock.is_some() { 0 } else { 1 };
 
         let controller_stun = self.controller_stun_addr.read().await.clone();
-        let (has_warm_cache, cached_nat_label) = {
-            let guard = self.discovered_cache.read().await;
-            match guard.as_ref() {
-                Some(c) => (true, c.nat_type.clone()),
-                None => (false, "unknown".to_string()),
-            }
-        };
+        let cached_nat_label = self
+            .discovered_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.nat_type.clone())
+            .unwrap_or_else(|| "unknown".to_string());
         let desired_sock_count =
             preferred_prebound_socket_count(&cached_nat_label, remote_nat_label);
         let warm_entries = self.warm_pool.checkout(desired_sock_count);
@@ -3290,37 +3310,39 @@ impl ReconcileCtx {
             bound_sockets.push(entry.socket);
             mapped_addrs.push(entry.mapped_addr);
         }
-        let deficit = desired_sock_count.saturating_sub(bound_sockets.len());
-        let mut fresh_sockets = Vec::with_capacity(deficit);
-        for idx in 0..deficit {
-            match UdpSocket::bind("0.0.0.0:0").await {
-                Ok(s) => fresh_sockets.push(Arc::new(s)),
-                Err(e) => {
-                    if bound_sockets.is_empty() && idx == 0 {
-                        warn!(peer = %peer_id, error = %e, "Failed to bind IPv4 offer socket");
-                    } else {
-                        debug!(peer = %peer_id, error = %e, idx, wanted = desired_sock_count, "Additional IPv4 offer socket bind failed");
+        let has_v6_sock = v6_sock.is_some();
+        let has_warm_v4 = !bound_sockets.is_empty();
+        // Only bind fresh sockets and run a fast cold STUN probe when neither an IPv6
+        // socket nor any warm IPv4 socket is available; never block offer latency.
+        if !has_v6_sock && !has_warm_v4 {
+            let deficit = desired_sock_count.saturating_sub(bound_sockets.len());
+            let mut fresh_sockets = Vec::with_capacity(deficit);
+            for idx in 0..deficit {
+                match UdpSocket::bind("0.0.0.0:0").await {
+                    Ok(s) => fresh_sockets.push(Arc::new(s)),
+                    Err(e) => {
+                        if bound_sockets.is_empty() && idx == 0 {
+                            warn!(peer = %peer_id, error = %e, "Failed to bind IPv4 offer socket");
+                        } else {
+                            debug!(peer = %peer_id, error = %e, idx, wanted = desired_sock_count, "Additional IPv4 offer socket bind failed");
+                        }
+                        break;
                     }
-                    break;
                 }
             }
+            if !fresh_sockets.is_empty() {
+                let mapped_list = resolve_sockets_stun_concurrent(
+                    &fresh_sockets,
+                    controller_stun.as_deref(),
+                    Some(FAST_STUN_TIMEOUT),
+                )
+                .await;
+                mapped_addrs.extend(mapped_list.into_iter().flatten());
+                bound_sockets.extend(fresh_sockets);
+            }
         }
-        if !fresh_sockets.is_empty() {
-            let stun_timeout = if has_warm_cache {
-                Some(OFFER_STUN_FAST_TIMEOUT)
-            } else {
-                None
-            };
-            let mapped_list = resolve_sockets_stun_concurrent(
-                &fresh_sockets,
-                controller_stun.as_deref(),
-                stun_timeout,
-            )
-            .await;
-            mapped_addrs.extend(mapped_list.into_iter().flatten());
-            bound_sockets.extend(fresh_sockets);
-        }
-        if let Some(local_lan_ip) = discovery::discover_local_ipv4() {
+        if let Some(local_lan_ip) = discovery::discover_local_ipv4().filter(|ip| !ip.is_loopback())
+        {
             match UdpSocket::bind("0.0.0.0:0").await {
                 Ok(s) => {
                     if let Ok(local) = s.local_addr() {
@@ -3335,7 +3357,7 @@ impl ReconcileCtx {
             }
         }
         if !bound_sockets.is_empty() {
-            if mapped_addrs.is_empty() {
+            if mapped_addrs.is_empty() && v6_sock.is_none() && lan_socket.is_none() {
                 if let Some(fallback_addr) =
                     fallback_controller_stun_probe(&bound_sockets[0], controller_stun.as_deref())
                         .await
@@ -3591,12 +3613,13 @@ pub fn prioritize_lan_candidates(
     (out, same_lan)
 }
 
-/// Split IPv4 candidates into true same-LAN targets (same `/24` or same RFC1918
-/// block sharing a public WAN) and WAN targets (public IPv4 first, then non-LAN
-/// private fallbacks) so LAN and WAN sockets never target each other's paths.
+/// Split IPv4 candidates into LAN targets (all private IPv4s in the same RFC1918
+/// block or same `/24`, sorted `same_24 > same_16 > same_rfc1918`, regardless of
+/// whether public WAN IPs match) and WAN targets (all public IPv4s first, then
+/// non-matching private fallbacks) so campus multi-egress LAN and WAN race independently.
 pub fn split_lan_wan_targets(
     candidates: Vec<SocketAddr>,
-    local_wan_ips: &[IpAddr],
+    _local_wan_ips: &[IpAddr],
     local_lan_ip: Option<Ipv4Addr>,
 ) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
     if candidates.is_empty() {
@@ -3605,21 +3628,24 @@ pub fn split_lan_wan_targets(
     let Some(local) = local_lan_ip else {
         return (Vec::new(), candidates);
     };
-    let shares_wan = candidates
-        .iter()
-        .any(|a| !is_lan_ipv4(a.ip()) && local_wan_ips.contains(&a.ip()));
     let lo = local.octets();
-    let mut lan = Vec::new();
+    let mut same_24_list = Vec::new();
+    let mut same_16_list = Vec::new();
+    let mut same_block_list = Vec::new();
     let mut public_wan = Vec::new();
     let mut private_wan = Vec::new();
     for addr in candidates {
         match addr.ip() {
             IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => {
                 let ro = v4.octets();
-                let same_24 = ro[0] == lo[0] && ro[1] == lo[1] && ro[2] == lo[2];
-                let same_block_shared_wan = same_rfc1918_block(v4, local) && shares_wan;
-                if same_24 || same_block_shared_wan {
-                    lan.push(addr);
+                if ro[0] == lo[0] && ro[1] == lo[1] && ro[2] == lo[2] {
+                    same_24_list.push(addr);
+                } else if same_rfc1918_block(v4, local) {
+                    if ro[0] == lo[0] && ro[1] == lo[1] {
+                        same_16_list.push(addr);
+                    } else {
+                        same_block_list.push(addr);
+                    }
                 } else {
                     private_wan.push(addr);
                 }
@@ -3627,6 +3653,11 @@ pub fn split_lan_wan_targets(
             _ => public_wan.push(addr),
         }
     }
+    let mut lan =
+        Vec::with_capacity(same_24_list.len() + same_16_list.len() + same_block_list.len());
+    lan.extend(same_24_list);
+    lan.extend(same_16_list);
+    lan.extend(same_block_list);
     public_wan.extend(private_wan);
     (lan, public_wan)
 }
@@ -4136,6 +4167,42 @@ fn merge_handoff_pairs(
     established
 }
 
+/// Expand non-loopback public IPv4 candidates with lightweight `±2` neighborhood
+/// ports (`[p-2, p-1, p+1, p+2]`, deduplicated and clamped to `1024..=65535`)
+/// when both peers are `NAT_CONE`, covering small campus/double-NAT port drift.
+fn expand_cone_neighbor_ports(
+    remote_candidates: Vec<SocketAddr>,
+    local_nat: i32,
+    remote_nat: i32,
+) -> Vec<SocketAddr> {
+    if local_nat != NAT_CONE || remote_nat != NAT_CONE {
+        return remote_candidates;
+    }
+    let mut seen: BTreeSet<SocketAddr> = BTreeSet::new();
+    let mut out: Vec<SocketAddr> = Vec::with_capacity(remote_candidates.len() * 5);
+    for addr in &remote_candidates {
+        if seen.insert(*addr) {
+            out.push(*addr);
+        }
+    }
+    for addr in &remote_candidates {
+        if !addr.is_ipv4() || addr.ip().is_loopback() || is_lan_ipv4(addr.ip()) {
+            continue;
+        }
+        let port = addr.port() as i32;
+        for delta in [-2_i32, -1, 1, 2] {
+            let candidate_port = port + delta;
+            if (1024..=65535).contains(&candidate_port) {
+                let neighbor = SocketAddr::new(addr.ip(), candidate_port as u16);
+                if seen.insert(neighbor) {
+                    out.push(neighbor);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ipv4_punch(
     sockets: Vec<Arc<UdpSocket>>,
@@ -4167,6 +4234,7 @@ async fn run_ipv4_punch(
         );
     }
 
+    let remote_candidates = expand_cone_neighbor_ports(remote_candidates, local_nat, remote_nat);
     let timeout = adaptive_punch_timeout(local_nat, remote_nat);
     let mut engine = PunchEngine::new(build_ipv4_punch_config(
         local_candidates,
@@ -5949,6 +6017,263 @@ mod tests {
         assert!(should_mark_ipv6_degraded(10, 0.0, 500.0, 3));
         assert_eq!(TUNNEL_HEARTBEAT_INTERVAL, Duration::from_millis(2000));
         assert_eq!(TUNNEL_IDLE_TIMEOUT, Duration::from_secs(8));
-        assert_eq!(HAPPY_EYEBALLS_WAN_HEADSTART, Duration::from_millis(80));
+        assert_eq!(HAPPY_EYEBALLS_WAN_HEADSTART, Duration::from_millis(50));
+    }
+
+    #[tokio::test]
+    async fn fast_race02_dual_egress_campus_lan_splits_and_sorts_and_wins_three_way() {
+        let local_ip = "10.23.128.229".parse::<Ipv4Addr>().unwrap();
+        let local_wan = ["203.0.113.5".parse::<IpAddr>().unwrap()];
+        let same_24: SocketAddr = "10.23.128.10:40001".parse().unwrap();
+        let same_16: SocketAddr = "10.23.100.5:40002".parse().unwrap();
+        let same_block: SocketAddr = "10.22.200.185:40003".parse().unwrap();
+        let other_rfc1918: SocketAddr = "192.168.1.2:40004".parse().unwrap();
+        let peer_wan: SocketAddr = "198.51.100.42:51000".parse().unwrap();
+
+        let (lan, wan) = split_lan_wan_targets(
+            vec![other_rfc1918, peer_wan, same_block, same_16, same_24],
+            &local_wan,
+            Some(local_ip),
+        );
+        assert_eq!(
+            lan,
+            vec![same_24, same_16, same_block],
+            "all same-RFC1918 private IPs must enter lan_targets sorted same_24 > same_16 > same_rfc1918 even with different public WANs"
+        );
+        assert_eq!(
+            wan,
+            vec![peer_wan, other_rfc1918],
+            "public IPv4 must stay first in wan_targets followed by non-matching private fallbacks"
+        );
+
+        // Verify three-way race lets LAN win immediately while IPv6 and WAN are blocked/pending.
+        let init_lan = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let resp_lan = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let init_addr = init_lan.local_addr().unwrap();
+        let resp_addr = resp_lan.local_addr().unwrap();
+        let psk = [0x42u8; 32];
+
+        let resp_task = tokio::spawn(async move {
+            let t: Arc<dyn TunnelTransport> = Arc::new(UdpTransport::single(resp_lan, init_addr));
+            TunnelSession::accept_responder(
+                t,
+                TunnelConfig {
+                    psk,
+                    handshake_timeout: Duration::from_secs(4),
+                    ..TunnelConfig::default()
+                },
+            )
+            .await
+            .expect("LAN responder")
+        });
+
+        type TestRaceOut = Result<
+            (
+                TunnelSession,
+                mpsc::Receiver<IncomingStreamEvent>,
+                LinkPathKind,
+                SocketAddr,
+            ),
+            TunnelError,
+        >;
+        type TestRaceFut = std::pin::Pin<Box<dyn std::future::Future<Output = TestRaceOut> + Send>>;
+
+        let start = Instant::now();
+        let lan_fut = Some(async move {
+            let t: Arc<dyn TunnelTransport> = Arc::new(UdpTransport::single(init_lan, resp_addr));
+            TunnelSession::connect_initiator(
+                t,
+                TunnelConfig {
+                    psk,
+                    handshake_timeout: Duration::from_secs(4),
+                    ..TunnelConfig::default()
+                },
+            )
+            .await
+            .map(|(s, rx)| (s, rx, LinkPathKind::DirectLan, resp_addr))
+        });
+        let v6_fut: Option<TestRaceFut> = Some(Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Err(TunnelError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "simulated v6 blackhole",
+            )))
+        }));
+        let wan_fut: Option<TestRaceFut> = Some(Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Err(TunnelError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "simulated wan delay",
+            )))
+        }));
+
+        let (_sess, _rx, kind, won_addr, _v6_lost) = race_three_way(lan_fut, v6_fut, wan_fut)
+            .await
+            .expect("LAN must win three-way race");
+        let elapsed = start.elapsed();
+        assert_eq!(kind, LinkPathKind::DirectLan);
+        assert_eq!(won_addr, resp_addr);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "LAN three-way race took {elapsed:?}, expected <500ms"
+        );
+        let _ = resp_task.await;
+    }
+
+    #[tokio::test]
+    async fn fast_race02_5g_cgnat_lan_probe_does_not_block_wan_0ms_race() {
+        // 5G CGNAT (10.2.71.203) vs Campus (10.23.128.229): split puts 10.2.x.x in lan_targets
+        // and public WAN in wan_targets; when LAN stalls, WAN wins immediately with 0ms headstart.
+        let (lan, wan) = split_lan_wan_targets(
+            vec![
+                "10.2.71.203:45000".parse().unwrap(),
+                "198.51.100.77:52000".parse().unwrap(),
+            ],
+            &["203.0.113.5".parse().unwrap()],
+            Some("10.23.128.229".parse().unwrap()),
+        );
+        assert_eq!(lan, vec!["10.2.71.203:45000".parse().unwrap()]);
+        assert_eq!(wan, vec!["198.51.100.77:52000".parse().unwrap()]);
+
+        let init_wan = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let resp_wan = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let init_addr = init_wan.local_addr().unwrap();
+        let resp_addr = resp_wan.local_addr().unwrap();
+        let psk = [0x55u8; 32];
+
+        let resp_task = tokio::spawn(async move {
+            let t: Arc<dyn TunnelTransport> = Arc::new(UdpTransport::single(resp_wan, init_addr));
+            TunnelSession::accept_responder(
+                t,
+                TunnelConfig {
+                    psk,
+                    handshake_timeout: Duration::from_secs(4),
+                    ..TunnelConfig::default()
+                },
+            )
+            .await
+            .expect("WAN responder")
+        });
+
+        type TestRaceOut = Result<
+            (
+                TunnelSession,
+                mpsc::Receiver<IncomingStreamEvent>,
+                LinkPathKind,
+                SocketAddr,
+            ),
+            TunnelError,
+        >;
+        type TestRaceFut = std::pin::Pin<Box<dyn std::future::Future<Output = TestRaceOut> + Send>>;
+
+        let start = Instant::now();
+        let lan_fut: Option<TestRaceFut> = Some(Box::pin(async {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Err(TunnelError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "5G CGNAT LAN unreachable",
+            )))
+        }));
+        let v6_fut: Option<TestRaceFut> = None;
+        let wan_fut = Some(async move {
+            let t: Arc<dyn TunnelTransport> = Arc::new(UdpTransport::single(init_wan, resp_addr));
+            TunnelSession::connect_initiator(
+                t,
+                TunnelConfig {
+                    psk,
+                    handshake_timeout: Duration::from_secs(4),
+                    ..TunnelConfig::default()
+                },
+            )
+            .await
+            .map(|(s, rx)| (s, rx, LinkPathKind::DirectIpv4, resp_addr))
+        });
+
+        let (_sess, _rx, kind, won_addr, _v6_lost) = race_three_way(lan_fut, v6_fut, wan_fut)
+            .await
+            .expect("WAN must win without being blocked by LAN probe");
+        let elapsed = start.elapsed();
+        assert_eq!(kind, LinkPathKind::DirectIpv4);
+        assert_eq!(won_addr, resp_addr);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "WAN race blocked by LAN took {elapsed:?}, expected <500ms"
+        );
+        let _ = resp_task.await;
+    }
+
+    #[tokio::test]
+    async fn fast_race02_prepare_offer_with_ipv6_and_empty_warm_pool_does_not_block_cold_stun() {
+        let Some(global_v6) = discovery::discover_global_ipv6() else {
+            eprintln!("skipping IPv6 offer latency test: host has no global IPv6 address");
+            return;
+        };
+        let cfg = AgentConfig {
+            device_id: "fast-init".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "https://controller.invalid".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+        assert_eq!(mgr.warm_pool().len(), 0);
+        // Point controller STUN at a non-routable local blackhole port so cold STUN would stall.
+        *mgr.controller_stun_addr.write().await = Some("192.0.2.1:3478".to_string());
+
+        let ctx = mgr.reconcile_ctx();
+        let start = Instant::now();
+        let offer = ctx
+            .prepare_offer("fast-peer", false, Some(global_v6), Some("cone"))
+            .await
+            .expect("offer must succeed with IPv6 even when warm_pool is empty");
+        let elapsed = start.elapsed();
+        assert!(!offer.2.is_empty(), "offer must include IPv6 candidate");
+        assert!(
+            elapsed < Duration::from_millis(1200),
+            "prepare_offer with IPv6 and empty warm_pool stalled for {elapsed:?} (must not wait 2-4s cold STUN)"
+        );
+        mgr.shutdown().await;
+    }
+
+    #[test]
+    fn fast_race02_cone_neighbor_ports_expand_public_v4_only() {
+        let pub_addr: SocketAddr = "203.0.113.10:40000".parse().unwrap();
+        let edge_low: SocketAddr = "203.0.113.11:1025".parse().unwrap();
+        let edge_high: SocketAddr = "203.0.113.12:65534".parse().unwrap();
+        let lan_addr: SocketAddr = "10.23.128.229:40000".parse().unwrap();
+        let loop_addr: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let v6_addr: SocketAddr = "[2001:db8::1]:40000".parse().unwrap();
+
+        let expanded = expand_cone_neighbor_ports(
+            vec![
+                pub_addr, pub_addr, edge_low, edge_high, lan_addr, loop_addr, v6_addr,
+            ],
+            NAT_CONE,
+            NAT_CONE,
+        );
+        assert_eq!(expanded[0], pub_addr);
+        for p in [39998u16, 39999, 40001, 40002] {
+            assert!(expanded.contains(&SocketAddr::new(pub_addr.ip(), p)));
+        }
+        // Duplicate original removed.
+        assert_eq!(expanded.iter().filter(|&&a| a == pub_addr).count(), 1);
+        // Low boundary clamped to >= 1024.
+        assert!(expanded.contains(&"203.0.113.11:1024".parse().unwrap()));
+        assert!(!expanded.contains(&"203.0.113.11:1023".parse().unwrap()));
+        assert!(expanded.contains(&"203.0.113.11:1026".parse().unwrap()));
+        assert!(expanded.contains(&"203.0.113.11:1027".parse().unwrap()));
+        // High boundary clamped to <= 65535.
+        assert!(expanded.contains(&"203.0.113.12:65535".parse().unwrap()));
+        assert!(expanded.contains(&"203.0.113.12:65533".parse().unwrap()));
+        assert!(expanded.contains(&"203.0.113.12:65532".parse().unwrap()));
+        // Non-public candidates NOT expanded.
+        assert!(!expanded.contains(&"10.23.128.229:40001".parse().unwrap()));
+        assert!(!expanded.contains(&"127.0.0.1:40001".parse().unwrap()));
+        assert!(!expanded.contains(&"[2001:db8::1]:40001".parse().unwrap()));
+
+        // Symmetric peer does NOT trigger Cone-Cone neighbor expansion.
+        let sym_unchanged =
+            expand_cone_neighbor_ports(vec![pub_addr], NAT_CONE, NAT_RANDOM_SYMMETRIC);
+        assert_eq!(sym_unchanged, vec![pub_addr]);
     }
 }

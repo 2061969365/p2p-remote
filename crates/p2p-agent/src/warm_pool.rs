@@ -18,7 +18,7 @@ use tracing::{debug, trace};
 use crate::discovery;
 
 /// Maximum number of pre-bound IPv4 sockets held in the warm pool.
-pub const WARM_POOL_CAPACITY: usize = 3;
+pub const WARM_POOL_CAPACITY: usize = 6;
 
 /// Background STUN keepalive/refresh cadence (`20s`).
 pub const WARM_POOL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);

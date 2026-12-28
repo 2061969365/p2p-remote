@@ -308,7 +308,7 @@ async fn connect_once(
     let link_report_secs = manager.config().link_report_interval_secs.max(1);
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(heartbeat_secs));
     let mut link_tick = tokio::time::interval(Duration::from_secs(link_report_secs));
-    let mut reconcile_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut reconcile_tick = tokio::time::interval(Duration::from_secs(3));
     let mut liveness_tick = tokio::time::interval(WS_READ_LIVENESS_CHECK_INTERVAL);
     let mut network_tick = tokio::time::interval(LOCAL_NETWORK_MONITOR_INTERVAL);
     liveness_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);

@@ -31,10 +31,25 @@ data class KeepaliveState(
     val notificationsEnabled: Boolean,
     val notificationPermissionRequired: Boolean,
     val lowLatencyWifiLockSupported: Boolean,
-    val oemInfo: OemBackgroundInfo
+    val oemInfo: OemBackgroundInfo,
+    val oemBackgroundConfirmed: Boolean = false
 ) {
-    val isFullyConfigured: Boolean
+    /** Items the OS can actually verify for us (battery whitelist + notifications). */
+    val systemVerified: Boolean
         get() = batteryOptimizationIgnored && notificationsEnabled
+
+    /** Fully configured only after the user also confirms OEM self-start/background limits. */
+    val isFullyConfigured: Boolean
+        get() = systemVerified && oemBackgroundConfirmed
+}
+
+enum class KeepaliveReadiness {
+    /** Battery whitelist or notifications are still missing (system-verifiable). */
+    SYSTEM_NOT_READY,
+    /** System items are green, but OEM self-start/background limits are unconfirmed. */
+    OEM_UNCONFIRMED,
+    /** System items verified and the user explicitly confirmed OEM settings. */
+    READY
 }
 
 /**
@@ -43,6 +58,14 @@ data class KeepaliveState(
 object KeepaliveAdvisor {
 
     const val DEFAULT_RECONNECT_COOLDOWN_MS = 15_000L
+
+    fun evaluateReadiness(state: KeepaliveState): KeepaliveReadiness {
+        return when {
+            !state.systemVerified -> KeepaliveReadiness.SYSTEM_NOT_READY
+            !state.oemBackgroundConfirmed -> KeepaliveReadiness.OEM_UNCONFIRMED
+            else -> KeepaliveReadiness.READY
+        }
+    }
 
     fun detectOem(manufacturer: String, brand: String = ""): OemBackgroundInfo {
         val combined = "${manufacturer.trim()} ${brand.trim()}".lowercase(Locale.US)
@@ -155,7 +178,9 @@ object KeepaliveAdvisor {
         }
 
         if (status.state.equals("error", ignoreCase = true) && !status.lastError.isNullOrBlank()) {
-            val concise = status.lastError.replace('\n', ' ').trim().take(48)
+            val friendly = UserFacingMessages.lastErrorToChinese(status.lastError)
+                ?: "直连尚未建立，请回到 App 重试或更换网络"
+            val concise = friendly.replace('\n', ' ').trim().take(48)
             return KeepaliveNotificationContent(
                 title = title,
                 text = "连接异常：$concise"
@@ -267,9 +292,30 @@ object KeepaliveHelper {
             notificationsEnabled = areNotificationsEnabled(context),
             notificationPermissionRequired = isNotificationPermissionRequired(),
             lowLatencyWifiLockSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
-            oemInfo = KeepaliveAdvisor.detectOem(Build.MANUFACTURER.orEmpty(), Build.BRAND.orEmpty())
+            oemInfo = KeepaliveAdvisor.detectOem(Build.MANUFACTURER.orEmpty(), Build.BRAND.orEmpty()),
+            oemBackgroundConfirmed = isOemBackgroundConfirmed(context)
         )
     }
+
+    /**
+     * OEM self-start / background-limit settings cannot be read reliably on
+     * Android. We only record the user's explicit confirmation instead of
+     * pretending the system verified them.
+     */
+    fun isOemBackgroundConfirmed(context: Context): Boolean {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_OEM_BACKGROUND_CONFIRMED, false)
+    }
+
+    fun setOemBackgroundConfirmed(context: Context, confirmed: Boolean) {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_OEM_BACKGROUND_CONFIRMED, confirmed).apply()
+    }
+
+    private const val PREFS_NAME = "p2p_remote_keepalive"
+    private const val KEY_OEM_BACKGROUND_CONFIRMED = "oem_background_confirmed"
 
     @SuppressLint("BatteryLife")
     fun requestIgnoreBatteryOptimizations(context: Context) {

@@ -2,6 +2,8 @@
 
 export const DEFAULT_VIRTUAL_CIDR = "10.3.2.0/24";
 export const DEFAULT_UDP_FEC_K = 4;
+export const UDP_FEC_MIN = 1;
+export const UDP_FEC_MAX = 64;
 export const DEFAULT_DENSE_LARGE_STEP_WINDOW = 256;
 export const DEFAULT_LOCAL_AGENT_ORIGIN = "http://127.0.0.1:18800";
 
@@ -182,17 +184,107 @@ export function validateSingleSegmentName(name) {
   return { ok: true, value: trimmed };
 }
 
+function isValidIpv4Host(host) {
+  const parts = String(host || "").split(".");
+  if (parts.length !== 4) return false;
+  return parts.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
+}
+
 /**
- * Validates host:port (including [ipv6]:port) mapping addresses with port in 1..65535.
+ * Parses an IPv4 or [IPv6] host:port mapping address. Hostnames are rejected to
+ * stay aligned with the backend SocketAddr parser.
+ */
+export function parseMappingAddr(addr) {
+  const raw = String(addr ?? "").trim();
+  if (!raw) return null;
+  const match = raw.match(/^(?:\[([^\]]+)\]|([^:\s\[\]]+)):(\d+)$/);
+  if (!match) return null;
+  const port = Number(match[3]);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (match[1]) {
+    const literal = match[1].trim();
+    if (!literal || !literal.includes(":") || !/^[0-9A-Fa-f:.]+$/.test(literal)) return null;
+    try {
+      const parsed = new URL(`http://[${literal}]:${port}/`);
+      const host = parsed.hostname.toLowerCase();
+      return { host, port, family: 6, normalized: `${host}:${port}` };
+    } catch {
+      return null;
+    }
+  }
+  const host = match[2].trim();
+  if (!isValidIpv4Host(host)) return null;
+  return { host, port, family: 4, normalized: `${host}:${port}` };
+}
+
+/**
+ * Validates IPv4:port and [IPv6]:port mapping addresses with port in 1..65535.
  */
 export function validateMappingAddr(addr) {
-  const raw = String(addr || "").trim();
-  if (!raw) return false;
-  const match = raw.match(/^(?:\[([^\]]+)\]|([^:\s]+)):(\d+)$/);
-  if (!match) return false;
-  const host = (match[1] || match[2] || "").trim();
-  const port = Number(match[3]);
-  return host.length > 0 && Number.isInteger(port) && port >= 1 && port <= 65535;
+  return Boolean(parseMappingAddr(addr));
+}
+
+export function normalizeMappingAddr(addr) {
+  const parsed = parseMappingAddr(addr);
+  return parsed ? parsed.normalized : String(addr ?? "").trim().toLowerCase();
+}
+
+/**
+ * Matches the backend unique key: (source_device_id, proto, listen_addr).
+ */
+export function mappingRuleDedupeKey(rule) {
+  const source = String(rule?.source_device_id || "").trim();
+  const proto = String(rule?.proto || "tcp").trim().toLowerCase() === "udp" ? "udp" : "tcp";
+  return `${source}\u0000${proto}\u0000${normalizeMappingAddr(rule?.listen_addr)}`;
+}
+
+export function findMappingRuleConflicts(existingRules, candidateRules) {
+  const existing = Array.isArray(existingRules) ? existingRules : [];
+  const candidates = (Array.isArray(candidateRules) ? candidateRules : [candidateRules]).filter(Boolean);
+  const keys = new Set(existing.map(mappingRuleDedupeKey));
+  const accepted = [];
+  const conflicts = [];
+  for (const rule of candidates) {
+    const key = mappingRuleDedupeKey(rule);
+    if (keys.has(key)) {
+      conflicts.push(rule);
+    } else {
+      keys.add(key);
+      accepted.push(rule);
+    }
+  }
+  return { accepted, conflicts };
+}
+
+export function summarizePresetRules(rules) {
+  const list = (Array.isArray(rules) ? rules : [rules]).filter(Boolean);
+  const ports = { tcp: [], udp: [] };
+  for (const rule of list) {
+    const proto = String(rule.proto || "tcp").toLowerCase() === "udp" ? "udp" : "tcp";
+    const listen = String(rule.listen_addr || "");
+    const port = listen.slice(listen.lastIndexOf(":") + 1);
+    if (port && !ports[proto].includes(port)) ports[proto].push(port);
+  }
+  const portLines = [];
+  if (ports.tcp.length) portLines.push(`TCP 端口 ${ports.tcp.join(" / ")}`);
+  if (ports.udp.length) portLines.push(`UDP 端口 ${ports.udp.join(" / ")}`);
+  return {
+    count: list.length,
+    portLines,
+    ruleLines: list.map((r) => `${String(r.proto || "tcp").toUpperCase()} ${r.listen_addr} → ${r.target_addr}`),
+  };
+}
+
+export function formatRelayPolicyLabel(allowFileProxy = false) {
+  return allowFileProxy ? "直连优先 · 零中继（应急文件代理除外）" : "直连优先 · 零中继";
+}
+
+export function normalizeUdpFecK(value, fallback = DEFAULT_UDP_FEC_K) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  const k = Math.trunc(n);
+  if (k < UDP_FEC_MIN || k > UDP_FEC_MAX) return fallback;
+  return k;
 }
 
 /**
@@ -225,8 +317,7 @@ export function buildNetworkPayload(draft = {}) {
     ? draft.transport_pref
     : TRANSPORT_PREFS.IPV6_FIRST;
 
-  const fecNum = Number(draft.udp_fec_k);
-  const udpFecK = Number.isFinite(fecNum) && fecNum >= 0 ? Math.trunc(fecNum) : DEFAULT_UDP_FEC_K;
+  const udpFecK = normalizeUdpFecK(draft.udp_fec_k);
 
   const winNum = Number(draft.dense_large_step_window);
   const denseWindow =
@@ -813,7 +904,192 @@ export class ApiError extends Error {
     this.name = "ApiError";
     this.status = status;
     this.payload = payload;
+    this.code =
+      payload && typeof payload === "object"
+        ? String(payload.error || payload.code || "").trim()
+        : "";
   }
+}
+
+const ERROR_CODE_HINTS = Object.freeze({
+  invalid_network_config: {
+    reason: "组网配置未通过校验",
+    suggestion: "请检查虚拟网段、UDP FEC（1–64）、成员虚拟 IP 和端口映射监听地址后再保存。",
+  },
+  relay_forbidden: {
+    reason: "当前产品禁止隧道中继",
+    suggestion: "请保持 allow_relay=false；只有应急文件代理允许文件字节经控制中心转发。",
+  },
+  invalid_install_parameter: {
+    reason: "安装参数包含非法字符",
+    suggestion: "请检查控制中心地址和 Master Token，去除控制字符或中文引号后重试。",
+  },
+  unsupported_platform: {
+    reason: "暂不支持该安装平台",
+    suggestion: "请选择 Windows、Linux 或 Android 平台后重试。",
+  },
+  unauthorized: {
+    reason: "Master Token 未授权或已失效",
+    suggestion: "请点击右上角 Token，重新输入控制中心配置的 Master Token。",
+  },
+  device_not_found: {
+    reason: "设备不存在或已被移除",
+    suggestion: "请刷新设备列表，确认设备已重新注册并在线。",
+  },
+  device_offline: {
+    reason: "目标设备当前离线",
+    suggestion: "请确认设备已开机且 Agent 正在运行，待其重新上线后再试。",
+  },
+  file_proxy_disabled: {
+    reason: "应急文件代理未开启",
+    suggestion: "请到「组网与映射」将「应急文件代理」设为开启，或改用本机直连。",
+  },
+  payload_too_large: {
+    reason: "文件或请求内容过大",
+    suggestion: "单文件上限 128 MiB；请压缩、拆分文件或改用本机直连上传。",
+  },
+  not_found: {
+    reason: "请求的资源不存在",
+    suggestion: "请刷新页面，确认设备、目录或文件仍然存在。",
+  },
+  internal_error: {
+    reason: "控制中心内部错误",
+    suggestion: "请稍后重试；若持续出现，请查看控制中心日志。",
+  },
+});
+
+function extractErrorMessage(err) {
+  if (!err) return "";
+  if (typeof err === "string") return err.trim();
+  const payload = err.payload;
+  const parts = [];
+  if (err.message) parts.push(String(err.message));
+  if (payload && typeof payload === "object") {
+    if (payload.error) parts.push(String(payload.error));
+    if (payload.message) parts.push(String(payload.message));
+  } else if (typeof payload === "string" && payload.trim()) {
+    parts.push(payload.trim());
+  }
+  return parts.join(" · ").trim();
+}
+
+function extractErrorCode(err) {
+  if (!err) return "";
+  const payload = err.payload;
+  const candidates = [];
+  if (typeof err === "object") {
+    if (err.code) candidates.push(err.code);
+    if (err.error) candidates.push(err.error);
+    if (payload && typeof payload === "object") {
+      if (payload.error) candidates.push(payload.error);
+      if (payload.code) candidates.push(payload.code);
+    }
+  }
+  for (const raw of candidates) {
+    const key = String(raw || "").trim().toLowerCase();
+    if (ERROR_CODE_HINTS[key]) return key;
+  }
+  return "";
+}
+
+/**
+ * Converts machine error codes / raw backend messages into a user-facing
+ * Chinese reason plus an actionable next step.
+ */
+export function explainError(err, options = {}) {
+  const opts = typeof options === "string" ? { fallback: options } : options || {};
+  const fallback = opts.fallback || "操作失败";
+  const context = String(opts.context || "").trim();
+  const message = extractErrorMessage(err);
+  const lower = message.toLowerCase();
+  const code = extractErrorCode(err);
+  const status = Number(err?.status) || 0;
+  const payloadError =
+    err && typeof err === "object" && err.payload && typeof err.payload === "object"
+      ? String(err.payload.error || "").trim().toLowerCase()
+      : "";
+
+  const make = (reason, suggestion) => ({
+    code: code || payloadError,
+    reason,
+    suggestion,
+    text: `${reason}。${suggestion}`,
+  });
+
+  if (/udp_fec_k must be in 1\.\.=64|udp_fec_k.*1.*64/.test(lower)) {
+    return make("UDP FEC 系数必须在 1–64 之间", "请在「组网与映射」重新选择 1–64 之间的 FEC 数值（推荐 k=4）后再保存");
+  }
+  if (/invalid ipv4 virtual_cidr/.test(lower)) {
+    return make("虚拟网段不是合法的 IPv4 CIDR", "请填写形如 10.3.2.0/24 的网段后重试");
+  }
+  if (/invalid listen_addr|invalid target_addr|invalid socket address/.test(lower)) {
+    return make("端口映射地址格式无效", "请填写 IPv4 或 [IPv6] 加端口，例如 127.0.0.1:8080（不支持 localhost 等主机名）");
+  }
+  if (/duplicate port mapping listener/.test(lower)) {
+    return make("同一来源设备重复监听同一端口", "请删除或修改冲突规则；同一「来源 + 协议 + 监听地址」只能出现一次");
+  }
+  if (/duplicate member virtual_ip/.test(lower)) {
+    return make("成员虚拟 IP 重复", "请为每位成员分配不同的虚拟 IP 后再保存");
+  }
+  if (/payload too large|payload_too_large|exceeds maximum allowed size|content-length.*exceeds|request entity too large/.test(lower) || status === 413) {
+    return make("文件或请求内容过大", "单文件上限 128 MiB；请压缩、拆分文件或改用本机直连上传");
+  }
+  if (/confirm_token must not be empty/.test(lower)) {
+    return make("缺少电源操作确认词", "请按提示输入完整确认词（REBOOT 或 SHUTDOWN）后重试");
+  }
+  if (/disabled by policy/.test(lower)) {
+    return make("目标设备已禁用该操作", "请检查目标设备的电源控制安全策略，或先在设备上开启对应能力");
+  }
+  if (/peer_offline|peer offline|target device .*offline/.test(lower) || code === "device_offline") {
+    return make("目标设备当前离线", "请确认设备已开机且 Agent 正在运行，待其重新上线后再试");
+  }
+  if (code === "device_not_found") {
+    return make("设备不存在或已被移除", "请刷新设备列表，确认设备已重新注册并在线");
+  }
+  if (/no such file|os error 2/.test(lower)) {
+    return make("找不到指定文件或目录", "请刷新文件列表，确认路径仍然存在后再操作");
+  }
+  if (code === "not_found" || /\bnot found\b/.test(lower)) {
+    return make("请求的资源不存在", "请刷新页面，确认设备、目录或文件仍然存在");
+  }
+  if (/access denied|permission denied|outside allowed roots|path traversal|is a directory|not a regular file|read-only/.test(lower)) {
+    return make("文件操作被拒绝", "请确认文件未被占用、不是只读文件，且路径位于共享目录内");
+  }
+  if (/(failed to fetch|networkerror|load failed|fetch failed|network error)/.test(lower) || (err && err.name === "TypeError")) {
+    if (context === "local-agent") {
+      return make("未检测到本机 Agent 或网络中断", "请确认运行 P2P Agent 的电脑已启动托盘程序；远程电源需在装有 Agent 的电脑上操作，或改用手机 App");
+    }
+    return make("无法连接控制中心", "请确认控制中心正在运行且地址可达，稍后点击刷新重试");
+  }
+  if (status === 502) {
+    return make("本机 Agent 无法连接目标设备", "请先在设备页确认两者已建立直连，或稍后重试");
+  }
+  if (status === 401 || code === "unauthorized" || payloadError === "unauthorized") {
+    return make("Master Token 未授权或已失效", "请点击右上角 Token，重新输入控制中心配置的 Master Token");
+  }
+  if (code && ERROR_CODE_HINTS[code]) {
+    return make(ERROR_CODE_HINTS[code].reason, ERROR_CODE_HINTS[code].suggestion);
+  }
+  if (status === 400) {
+    return make("请求参数未被接受", "请检查表单内容（地址、端口、FEC 等）后重试");
+  }
+  if (status === 403) {
+    return make("操作被策略禁止", "请检查目标设备的安全策略或应急文件代理开关");
+  }
+  if (status === 404) {
+    return make("请求的资源不存在", "请刷新页面，确认设备、目录或文件仍然存在");
+  }
+  if (status >= 500) {
+    return make("控制中心内部错误", "请稍后重试；若持续出现，请查看控制中心日志");
+  }
+  if (message && /[\u4e00-\u9fff]/.test(message)) {
+    return make(message, "请稍后重试；若持续失败，请刷新页面或查看控制中心日志");
+  }
+  return make(fallback, "请稍后重试；若持续失败，请刷新页面并查看控制中心日志");
+}
+
+export function humanizeError(err, fallbackOrOptions = "操作失败") {
+  return explainError(err, fallbackOrOptions).text;
 }
 
 export class ConsoleApi {
@@ -869,7 +1145,7 @@ export class ConsoleApi {
 
     if (!res.ok) {
       const msg =
-        (payload && typeof payload === "object" && (payload.error || payload.message)) ||
+        (payload && typeof payload === "object" && (payload.message || payload.error)) ||
         (typeof payload === "string" && payload.trim()) ||
         `请求失败 (HTTP ${res.status})`;
       throw new ApiError(msg, res.status, payload);
@@ -898,7 +1174,7 @@ export class ConsoleApi {
     const payload = isJson ? await res.json().catch(() => null) : await res.text().catch(() => "");
     if (!res.ok) {
       const msg =
-        (payload && typeof payload === "object" && (payload.error || payload.message)) ||
+        (payload && typeof payload === "object" && (payload.message || payload.error)) ||
         (typeof payload === "string" && payload.trim()) ||
         `验证失败 (HTTP ${res.status})`;
       throw new ApiError(msg, res.status, payload);
@@ -1167,7 +1443,7 @@ export class ConsoleApi {
           finish(resolve, payload);
         } else {
           const msg =
-            (payload && typeof payload === "object" && (payload.error || payload.message)) ||
+            (payload && typeof payload === "object" && (payload.message || payload.error)) ||
             (typeof payload === "string" && payload.trim()) ||
             `上传失败 (HTTP ${xhr.status})`;
           finish(reject, new ApiError(msg, xhr.status, payload));

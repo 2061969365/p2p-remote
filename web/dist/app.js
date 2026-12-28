@@ -11,23 +11,28 @@ import {
   buildSunshinePreset,
   evaluateSunshineTarget,
   findActiveRoot,
+  findMappingRuleConflicts,
   findOtherLinks,
   findSelfLink,
   formatBytes,
   formatDateTime,
   formatLinkPhase,
   formatNatBadge,
+  formatRelayPolicyLabel,
   formatRelativeTime,
   formatRtt,
   formatSpeed,
   formatTopbarFleetSummary,
+  humanizeError,
   isLocalAgentUnreachable,
   isSafeHttpUrl,
   joinRemotePath,
+  normalizeUdpFecK,
   parentRemotePath,
   peerDeviceIdForLink,
   shouldAutoFallbackToProxy,
   splitBreadcrumbs,
+  summarizePresetRules,
   unwrapNetworkResponse,
   validateMappingAddr,
   validateSingleSegmentName,
@@ -41,6 +46,7 @@ const LOCAL_AGENT_PROBE_COOLDOWN_MS = 30_000;
 const SSE_BACKOFF_MS = [1000, 2000, 5000];
 const POLL_FAST_MS = 2000;
 const POLL_SAFE_MS = 10000;
+const LIVE_REFRESH_MIN_INTERVAL_MS = 1000;
 
 const state = {
   route: "home",
@@ -94,6 +100,11 @@ const state = {
   pollTimer: null,
   liveRefreshInFlight: false,
   liveRefreshPending: false,
+  liveDirty: { devices: false, network: false, links: false },
+  lastLiveRefreshAt: 0,
+  fileDeviceSig: "",
+  presetCtx: null,
+  powerModeByDevice: {},
 };
 
 function emptyNetworkState() {
@@ -151,15 +162,25 @@ async function withButtonLoading(btn, busyText, fn) {
   if (btn && btn.dataset.loading === "1") {
     return undefined;
   }
-  const origHtml = btn ? btn.innerHTML : "";
   const origDisabled = btn ? btn.disabled : false;
+  let spinner = null;
+  let loadingLabel = null;
   if (btn) {
     btn.dataset.loading = "1";
     btn.disabled = true;
     btn.classList.add("is-loading");
-    btn.innerHTML = busyText
-      ? `<span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(busyText)}</span>`
-      : `<span class="btn-spinner" aria-hidden="true"></span>`;
+    btn.setAttribute("aria-busy", "true");
+    spinner = document.createElement("span");
+    spinner.className = "btn-spinner";
+    spinner.dataset.injectedSpinner = "1";
+    spinner.setAttribute("aria-hidden", "true");
+    if (busyText) {
+      loadingLabel = document.createElement("span");
+      loadingLabel.className = "btn-loading-text";
+      loadingLabel.textContent = busyText;
+    }
+    btn.appendChild(spinner);
+    if (loadingLabel) btn.appendChild(loadingLabel);
   }
   beginBusy();
   try {
@@ -169,7 +190,9 @@ async function withButtonLoading(btn, busyText, fn) {
     if (btn) {
       delete btn.dataset.loading;
       btn.classList.remove("is-loading");
-      btn.innerHTML = origHtml;
+      btn.removeAttribute("aria-busy");
+      spinner?.remove();
+      loadingLabel?.remove();
       btn.disabled = origDisabled;
     }
   }
@@ -422,10 +445,44 @@ function phaseTonePillClass(tone) {
   return "pill-offline";
 }
 
+function relayProxyEnabled() {
+  return Boolean(state.savedAllowFileProxy || (state.network?.allow_file_proxy && !state.networkDirty));
+}
+
+function updateRelayScopeWording() {
+  const proxyOn = relayProxyEnabled();
+  const label = formatRelayPolicyLabel(proxyOn);
+  const pill = $("connStatusPill");
+  if (pill) {
+    pill.title = proxyOn
+      ? `${label}：隧道流量不经过控制中心；应急文件代理仅转发文件字节`
+      : `${label}：隧道流量不经过控制中心，不中转任何数据`;
+  }
+  const transferPolicy = $("homeTransferPolicy");
+  if (transferPolicy) {
+    transferPolicy.textContent = proxyOn ? label : "直连隧道 · 零中转";
+  }
+  const linksPolicy = $("homeLinksPolicy");
+  if (linksPolicy) {
+    linksPolicy.textContent = `当前活跃的设备直连状态（${label}）`;
+  }
+  const networkPolicy = $("networkPolicySubtitle");
+  if (networkPolicy) {
+    networkPolicy.textContent = proxyOn
+      ? "支持免网卡端口转发、虚拟网卡组网与混合模式；隧道严格禁止中继，已开启应急文件代理（仅文件字节可经控制中心）"
+      : "支持免网卡端口转发、虚拟网卡组网与混合模式，严格禁止中继流量";
+  }
+}
+
 function updateTopbarConnStatus() {
   if (!api.token || state.unauthorizedHandled) return;
+  updateRelayScopeWording();
   const summary = formatTopbarFleetSummary(state.links);
-  setConnStatus(summary.text, summary.cls);
+  let label = summary.text;
+  if (relayProxyEnabled() && label.includes("零中继")) {
+    label = label.replace("零中继", "零中继（应急文件代理除外）");
+  }
+  setConnStatus(label, summary.cls);
 }
 
 function openModal(id) {
@@ -434,6 +491,67 @@ function openModal(id) {
 
 function closeModal(id) {
   $(id)?.classList.remove("open");
+  if (id === "presetModal") state.presetCtx = null;
+}
+
+const FOCUS_KEY_ATTRS = [
+  "data-select-device",
+  "data-reconnect-device",
+  "data-fs-open",
+  "data-fs-rename",
+  "data-fs-delete",
+  "data-root",
+  "data-transfer-cancel",
+];
+
+function captureFocusSnapshot(root) {
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  if (!root || !active || !root.contains(active)) return null;
+  for (const attr of FOCUS_KEY_ATTRS) {
+    if (active.hasAttribute?.(attr)) {
+      return { attr, value: active.getAttribute(attr) };
+    }
+  }
+  if (active.id) return { id: active.id };
+  return null;
+}
+
+function restoreFocusSnapshot(root, snapshot) {
+  if (!root || !snapshot) return;
+  let target = null;
+  if (snapshot.attr) {
+    target = Array.from(root.querySelectorAll(`[${snapshot.attr}]`)).find(
+      (el) => el.getAttribute(snapshot.attr) === snapshot.value,
+    );
+  } else if (snapshot.id) {
+    const byId = document.getElementById(snapshot.id);
+    if (byId && root.contains(byId)) target = byId;
+  }
+  if (target && typeof target.focus === "function") {
+    try {
+      target.focus({ preventScroll: true });
+    } catch {
+      target.focus();
+    }
+  }
+}
+
+function setHtmlPreservingFocus(el, html) {
+  if (!el) return;
+  if (el.__lastRenderedHtml === html) return;
+  const snapshot = captureFocusSnapshot(el);
+  el.innerHTML = html;
+  el.__lastRenderedHtml = html;
+  restoreFocusSnapshot(el, snapshot);
+}
+
+function isEditableFocus() {
+  if (typeof document === "undefined") return false;
+  const el = document.activeElement;
+  if (!el) return false;
+  const tag = String(el.tagName || "").toUpperCase();
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+  return Boolean(el.isContentEditable);
 }
 
 async function copyText(text) {
@@ -513,15 +631,53 @@ function disconnectEventStream() {
   state.sseConnected = false;
 }
 
-function scheduleLiveRefresh(delayMs = 200) {
+function markLiveDirty(domains) {
+  for (const domain of domains || []) {
+    if (Object.prototype.hasOwnProperty.call(state.liveDirty, domain)) {
+      state.liveDirty[domain] = true;
+    }
+  }
+}
+
+function markAllLiveDirty() {
+  markLiveDirty(["devices", "network", "links"]);
+}
+
+function eventDomains(type) {
+  switch (type) {
+    case "devices":
+    case "device_status":
+      return ["devices"];
+    case "network":
+      return ["network"];
+    case "links":
+    case "link_status":
+    case "punch":
+      return ["links"];
+    case "snapshot":
+      return ["devices", "network", "links"];
+    default:
+      return ["devices", "links"];
+  }
+}
+
+function scheduleLiveRefresh(delayMs = 200, domains = null) {
   if (!api.token || state.unauthorizedHandled) return;
+  if (typeof document !== "undefined" && document.hidden) return;
+  if (Array.isArray(domains)) {
+    markLiveDirty(domains);
+  } else {
+    markAllLiveDirty();
+  }
   if (state.sseDebounceTimer) {
     clearTimeout(state.sseDebounceTimer);
   }
+  const sinceLast = Date.now() - state.lastLiveRefreshAt;
+  const waitMs = Math.max(delayMs, Math.max(0, LIVE_REFRESH_MIN_INTERVAL_MS - sinceLast));
   state.sseDebounceTimer = setTimeout(() => {
     state.sseDebounceTimer = null;
     refreshLiveState();
-  }, delayMs);
+  }, waitMs);
 }
 
 function reschedulePolling() {
@@ -536,7 +692,7 @@ function reschedulePolling() {
   state.pollTimer = setInterval(() => {
     if (typeof document !== "undefined" && document.hidden) return;
     if (!api.token || state.unauthorizedHandled) return;
-    refreshLiveState();
+    scheduleLiveRefresh(0);
   }, intervalMs);
 }
 
@@ -564,12 +720,22 @@ function connectEventStream() {
     reschedulePolling();
   };
 
-  const onEvent = () => {
+  const onEvent = (evt) => {
     if (state.sseSource !== es) return;
-    scheduleLiveRefresh(200);
+    scheduleLiveRefresh(200, eventDomains(evt?.type || "message"));
   };
   es.onmessage = onEvent;
-  for (const evtName of ["devices", "links", "network", "state", "update", "device_status", "link_status"]) {
+  for (const evtName of [
+    "devices",
+    "links",
+    "network",
+    "state",
+    "update",
+    "device_status",
+    "link_status",
+    "snapshot",
+    "punch",
+  ]) {
     es.addEventListener(evtName, onEvent);
   }
 
@@ -596,22 +762,42 @@ function connectEventStream() {
   };
 }
 
-async function refreshLiveState() {
+async function refreshLiveState({ force = false, all = false } = {}) {
   if (!api.token || state.unauthorizedHandled) return;
-  if (state.liveRefreshInFlight) {
-    state.liveRefreshPending = true;
-    return;
-  }
+  if (!force && typeof document !== "undefined" && document.hidden) return;
+  if (all) markAllLiveDirty();
+  if (state.liveRefreshInFlight) return;
+  const wanted = Object.keys(state.liveDirty).filter((domain) => state.liveDirty[domain]);
+  if (!wanted.length) return;
+  for (const domain of wanted) state.liveDirty[domain] = false;
   state.liveRefreshInFlight = true;
+  state.lastLiveRefreshAt = Date.now();
   try {
     // Deliberately skip probeLocalAgentStatus() during background SSE/poll refreshes.
-    const [devRes, netRes, linkRes] = await Promise.allSettled([
-      api.getDevices(),
-      api.getNetwork(),
-      api.getLinks(),
-    ]);
+    const labels = [];
+    const tasks = [];
+    if (wanted.includes("devices")) {
+      labels.push("devices");
+      tasks.push(api.getDevices());
+    }
+    if (wanted.includes("network")) {
+      labels.push("network");
+      tasks.push(api.getNetwork());
+    }
+    if (wanted.includes("links")) {
+      labels.push("links");
+      tasks.push(api.getLinks());
+    }
+    const settled = await Promise.allSettled(tasks);
+    const results = {};
+    labels.forEach((label, idx) => {
+      results[label] = settled[idx];
+    });
+    const devRes = results.devices || { status: "skipped" };
+    const netRes = results.network || { status: "skipped" };
+    const linkRes = results.links || { status: "skipped" };
 
-    const got401 = [devRes, netRes, linkRes].some(
+    const got401 = settled.some(
       (r) => r.status === "rejected" && r.reason?.status === 401,
     );
     if (got401) {
@@ -643,30 +829,35 @@ async function refreshLiveState() {
           : [];
     }
 
-    const anyOk = devRes.status === "fulfilled" || netRes.status === "fulfilled" || linkRes.status === "fulfilled";
+    const deviceChanged = devRes.status === "fulfilled";
+    const networkChanged = netRes.status === "fulfilled" && !state.networkDirty;
+    const linksChanged = linkRes.status === "fulfilled";
+    const anyOk = settled.some((r) => r.status === "fulfilled");
     if (anyOk) {
       updateTopbarConnStatus();
     } else if (!state.unauthorizedHandled) {
       setConnStatus("控制中心不可达", "is-warn");
     }
 
-    renderHome();
-    if (!state.networkDirty) {
+    if (deviceChanged || networkChanged || linksChanged) {
+      renderHome();
+    }
+    if (networkChanged) {
       renderNetwork();
-    } else {
+    } else if (linksChanged) {
       renderLinksTable($("networkLinksBody"));
     }
-    syncFileDeviceSelect();
-    updateFileChannelUi();
+    if (deviceChanged) syncFileDeviceSelect();
+    if (deviceChanged || networkChanged) updateFileChannelUi();
   } catch (err) {
     if (err.status === 401) {
       handleUnauthorized();
     }
   } finally {
     state.liveRefreshInFlight = false;
-    if (state.liveRefreshPending) {
-      state.liveRefreshPending = false;
-      scheduleLiveRefresh(150);
+    const pendingDomains = Object.keys(state.liveDirty).filter((domain) => state.liveDirty[domain]);
+    if (pendingDomains.length && !(typeof document !== "undefined" && document.hidden)) {
+      scheduleLiveRefresh(150, pendingDomains);
     }
   }
 }
@@ -739,7 +930,7 @@ async function refreshAll({ confirmDiscard = false } = {}) {
       handleUnauthorized();
     } else {
       setConnStatus("不可达", "is-danger");
-      toast(err.message || "加载状态失败", "error");
+      toast(humanizeError(err, "加载状态失败"), "error");
     }
   } finally {
     endBusy();
@@ -754,7 +945,7 @@ async function refreshDevices() {
     renderHome();
     syncFileDeviceSelect();
   } catch (err) {
-    if (err.status !== 401) toast(err.message, "error");
+    if (err.status !== 401) toast(humanizeError(err, "刷新设备失败"), "error");
   }
 }
 
@@ -766,7 +957,7 @@ async function refreshLinks() {
     renderHome();
     renderLinksTable($("networkLinksBody"));
   } catch (err) {
-    if (err.status !== 401) toast(err.message, "error");
+    if (err.status !== 401) toast(humanizeError(err, "刷新链路失败"), "error");
   }
 }
 
@@ -794,7 +985,7 @@ async function reconnectDevices(deviceIds, triggerBtn = null) {
       scheduleLiveRefresh(350);
     } else {
       const firstErr = results.find((r) => r.status === "rejected")?.reason;
-      toast(`重新探测失败：${firstErr?.message || "未知错误"}`, "error");
+      toast(humanizeError(firstErr, "重新探测失败"), "error");
     }
   });
 }
@@ -803,7 +994,7 @@ async function reconnectDevices(deviceIds, triggerBtn = null) {
 function renderDeviceRail(selectedDev, sunshineTargetId) {
   const railEl = $("deviceRailList");
   if (!state.devices.length) {
-    railEl.innerHTML = `<div class="rail-empty">暂无已注册设备<br />点击右上角 + 接入节点</div>`;
+    setHtmlPreservingFocus(railEl, `<div class="rail-empty">暂无已注册设备<br />点击右上角 + 接入节点</div>`);
     return;
   }
 
@@ -902,33 +1093,35 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
     html += `<div class="rail-group-label" style="margin-top:8px;"><span>离线</span><span class="tabular">${offlineList.length}</span></div>`;
     html += `<div class="rail-list">${offlineList.map(renderItem).join("")}</div>`;
   }
-  railEl.innerHTML = html;
+  setHtmlPreservingFocus(railEl, html);
 
   const selfDev = state.devices.find((d) => Boolean(d.is_self));
   const footer = $("railSelfFooter");
+  const proxyOn = Boolean(state.network?.allow_file_proxy || state.savedAllowFileProxy);
+  const proxySuffix = proxyOn ? "应急文件代理除外" : "仅直连";
   if (selfDev) {
     const shortId = selfDev.device_id.length > 18
       ? `${selfDev.device_id.slice(0, 10)}…${selfDev.device_id.slice(-4)}`
       : selfDev.device_id;
     const selfNat = formatNatBadge(selfDev.nat_type, selfDev.online);
-    footer.innerHTML = `
+    setHtmlPreservingFocus(footer, `
       <div class="rail-footer-head">
         <span>本机节点</span>
         <span class="rail-footer-tag">${selfDev.online ? "打洞就绪" : "本机"}</span>
       </div>
-      <div class="rail-footer-meta"><span class="nat-pill is-${escapeHtml(selfNat.tone)}">${escapeHtml(selfNat.label)}</span> · 仅直连</div>
+      <div class="rail-footer-meta"><span class="nat-pill is-${escapeHtml(selfNat.tone)}">${escapeHtml(selfNat.label)}</span> · ${escapeHtml(proxySuffix)}</div>
       <div class="rail-footer-id" title="${escapeHtml(selfDev.device_id)}">
         <span>${escapeHtml(shortId)}</span>
       </div>
-    `;
+    `);
   } else {
-    footer.innerHTML = `
+    setHtmlPreservingFocus(footer, `
       <div class="rail-footer-head">
-        <span>零中继直连</span>
-        <span class="rail-footer-tag">仅直连 · 零中继</span>
+        <span>${escapeHtml(formatRelayPolicyLabel(proxyOn))}</span>
+        <span class="rail-footer-tag">${escapeHtml(proxySuffix)}</span>
       </div>
-      <div class="rail-footer-meta">端到端加密 · 流量不经过控制中心</div>
-    `;
+      <div class="rail-footer-meta">${proxyOn ? "端到端加密 · 隧道流量不经过控制中心；应急文件代理仅转发文件字节" : "端到端加密 · 流量不经过控制中心"}</div>
+    `);
   }
 }
 
@@ -941,6 +1134,7 @@ function renderHostStage(dev, sunshineTargetId) {
   const primaryBtn = $("btnHeroPrimary");
   const primaryLabel = $("heroPrimaryLabel");
   const secondaryLabel = $("heroSecondaryLabel");
+  const primaryLoading = Boolean(primaryBtn && primaryBtn.dataset.loading === "1");
 
   if (!dev) {
     $("stageHostTitle").textContent = "未选择设备";
@@ -954,9 +1148,9 @@ function renderHostStage(dev, sunshineTargetId) {
     $("heroLiveDot").className = "hero-live-dot is-offline";
     $("heroLiveText").textContent = "等待设备";
     $("heroStreamTag").textContent = "P2P 直连";
-    primaryBtn.disabled = false;
-    primaryLabel.textContent = "绑定第一台设备";
-    secondaryLabel.textContent = "前往安装配对";
+    if (primaryBtn && !primaryLoading) primaryBtn.disabled = false;
+    if (primaryLabel) primaryLabel.textContent = "绑定第一台设备";
+    if (secondaryLabel) secondaryLabel.textContent = "前往安装配对";
 
     $("toolFiles").disabled = true;
     $("toolReboot").disabled = true;
@@ -1077,13 +1271,13 @@ function renderHostStage(dev, sunshineTargetId) {
     : `${dev.os || "P2P"} · ${heroRightInfo}`;
 
   // Hero primary CTA: switch Sunshine mapping target OR launch Moonlight info
-  primaryBtn.disabled = false;
+  if (primaryBtn && !primaryLoading) primaryBtn.disabled = false;
   if (isSunshineActive) {
-    primaryLabel.textContent = "启动 Moonlight";
+    if (primaryLabel) primaryLabel.textContent = "启动 Moonlight";
   } else {
-    primaryLabel.textContent = "设为当前串流主机";
+    if (primaryLabel) primaryLabel.textContent = "设为当前串流主机";
   }
-  secondaryLabel.textContent = dev.online || dev.is_self ? "浏览文件" : "查看端口映射";
+  if (secondaryLabel) secondaryLabel.textContent = dev.online || dev.is_self ? "浏览文件" : "查看端口映射";
 
   // Quick tools state
   $("toolFiles").disabled = !(dev.online || dev.is_self);
@@ -1192,10 +1386,10 @@ function renderHome() {
 function renderLinksTable(tbody) {
   if (!tbody) return;
   if (!state.links.length) {
-    tbody.innerHTML = `<tr><td colspan="8" class="empty-state">暂无活跃直连链路</td></tr>`;
+    setHtmlPreservingFocus(tbody, `<tr><td colspan="8" class="empty-state">暂无活跃直连链路</td></tr>`);
     return;
   }
-  tbody.innerHTML = state.links
+  const html = state.links
     .map((link) => {
       const phase = formatLinkPhase(link);
       const pillCls = phaseTonePillClass(phase.tone);
@@ -1231,6 +1425,7 @@ function renderLinksTable(tbody) {
       `;
     })
     .join("");
+  setHtmlPreservingFocus(tbody, html);
 }
 
 // ---- Transfer Queue (Shared between #home and #files) ----
@@ -1314,9 +1509,9 @@ function renderTransferQueues() {
   if (homeCount && homeList) {
     homeCount.textContent = countText;
     homeCount.className = countCls;
-    homeList.innerHTML = state.transfers.length
+    setHtmlPreservingFocus(homeList, state.transfers.length
       ? state.transfers.slice(0, 4).map(renderTransferItemHtml).join("")
-      : `<div class="queue-empty">暂无进行中的文件传输 · 点击「文件传输」浏览远端目录或上传文件</div>`;
+      : `<div class="queue-empty">暂无进行中的文件传输 · 点击「文件传输」浏览远端目录或上传文件</div>`);
   }
 
   const filesCard = $("filesTransferCard");
@@ -1326,47 +1521,236 @@ function renderTransferQueues() {
     filesCard.hidden = state.transfers.length === 0;
     filesCount.textContent = countText;
     filesCount.className = countCls;
-    filesList.innerHTML = state.transfers.map(renderTransferItemHtml).join("");
+    setHtmlPreservingFocus(filesList, state.transfers.map(renderTransferItemHtml).join(""));
+  }
+}
+
+const PRESET_KINDS = {
+  sunshine: {
+    title: "确认应用 Sunshine 9 端口映射",
+    build: (src, dst) => buildSunshinePreset(src, dst),
+  },
+  ssh: {
+    title: "确认应用 SSH 端口映射",
+    build: (src, dst) => [buildSshPreset(src, dst)],
+  },
+  rdp: {
+    title: "确认应用 RDP 端口映射",
+    build: (src, dst) => [buildRdpPreset(src, dst)],
+  },
+};
+
+function suggestPresetPair() {
+  const selected = ensureSelectedDevice();
+  if (selected && !selected.is_self && state.devices.length >= 2) {
+    const src = pickSourceForTarget(selected.device_id);
+    if (src) return [src, selected.device_id];
+  }
+  const selfId = state.selfDeviceId || state.devices.find((d) => Boolean(d.is_self))?.device_id || "";
+  if (selfId) {
+    const target =
+      state.devices.find((d) => d.device_id !== selfId && d.online) ||
+      state.devices.find((d) => d.device_id !== selfId);
+    if (target) return [selfId, target.device_id];
+  }
+  return defaultPeerPair();
+}
+
+function openPresetConfirm({ kind, targetId = "", replaceSunshine = false } = {}) {
+  const meta = PRESET_KINDS[kind];
+  if (!meta) return;
+  if (state.devices.length < 2) {
+    toast("至少需要 2 台设备才能创建预设映射规则，请先接入节点", "warn");
+    return;
+  }
+  let srcId = "";
+  let dstId = "";
+  if (replaceSunshine) {
+    dstId = targetId || ensureSelectedDevice()?.device_id || "";
+    srcId = pickSourceForTarget(dstId);
+  } else {
+    [srcId, dstId] = suggestPresetPair();
+  }
+  if (!srcId || !dstId || srcId === dstId) {
+    toast("至少需要 2 台不同设备才能创建预设映射规则，请先接入节点", "warn");
+    return;
+  }
+
+  state.presetCtx = { kind, replaceSunshine, meta };
+  const options = state.devices
+    .map(
+      (d) =>
+        `<option value="${escapeHtml(d.device_id)}">${escapeHtml(d.name || d.device_id)}${d.is_self ? " [本机]" : ""}</option>`,
+    )
+    .join("");
+  const srcSel = $("presetSource");
+  const dstSel = $("presetTarget");
+  srcSel.innerHTML = options;
+  dstSel.innerHTML = options;
+  srcSel.value = srcId;
+  dstSel.value = dstId;
+  dstSel.disabled = replaceSunshine;
+  $("presetModalTitle").textContent = replaceSunshine
+    ? `确认把「${deviceLabel(dstId)}」设为串流主机`
+    : meta.title;
+  $("presetConfirmBtn").textContent = replaceSunshine ? "确认并保存下发" : "确认添加";
+  $("presetErrorText").hidden = true;
+  $("presetErrorText").textContent = "";
+  openModal("presetModal");
+  refreshPresetModalPreview();
+  setTimeout(() => srcSel.focus(), 40);
+}
+
+function refreshPresetModalPreview() {
+  const ctx = state.presetCtx;
+  if (!ctx) return;
+  const srcId = $("presetSource").value;
+  const dstId = $("presetTarget").value;
+  const summaryEl = $("presetSummary");
+  const confirmBtn = $("presetConfirmBtn");
+  const errEl = $("presetErrorText");
+  errEl.hidden = true;
+  confirmBtn.disabled = false;
+  if (!srcId || !dstId || srcId === dstId) {
+    summaryEl.innerHTML = `<div class="preset-warning">请选择两台不同的设备：来源设备（监听端）与目标设备（服务所在端）。</div>`;
+    confirmBtn.disabled = true;
+    return;
+  }
+  const built = ctx.meta.build(srcId, dstId);
+  const rules = Array.isArray(built) ? built : [built];
+  const info = summarizePresetRules(rules);
+  let note = "";
+  if (ctx.replaceSunshine) {
+    const targetDev = state.devices.find((d) => d.device_id === dstId) || { device_id: dstId, os: "" };
+    const check = evaluateSunshineTarget(srcId, targetDev);
+    if (!check.allowed) {
+      summaryEl.innerHTML = `<div class="preset-warning">${escapeHtml(check.reason)}</div>`;
+      confirmBtn.disabled = true;
+      return;
+    }
+    const existingSunshine = state.network.port_mappings.filter((r) => isSunshineRule(r));
+    const otherCount = state.network.port_mappings.length - existingSunshine.length;
+    note = `将替换现有 ${existingSunshine.length} 条 Sunshine 规则，并保留其余 ${otherCount} 条规则；确认后会立即保存并下发。`;
+    if (check.warnNonWindows) note += ` 注意：${check.reason}。`;
+    if (state.networkDirty) note += " 当前还有未保存的组网修改，确认后会一并保存。";
+  } else {
+    const { accepted, conflicts } = findMappingRuleConflicts(state.network.port_mappings, rules);
+    if (!accepted.length) {
+      note = `${rules.length} 条规则都已存在（同一来源 + 协议 + 监听地址），无需重复添加。`;
+      confirmBtn.disabled = true;
+    } else if (conflicts.length) {
+      note = `其中 ${conflicts.length} 条与现有规则冲突将被跳过，确认后添加 ${accepted.length} 条。`;
+    } else {
+      note = `将添加 ${accepted.length} 条规则到「组网与映射」，保存配置后生效。`;
+    }
+  }
+  summaryEl.innerHTML = `
+    <div class="preset-summary-row">
+      <span>来源设备（监听端）</span>
+      <strong>${escapeHtml(deviceLabel(srcId))}</strong>
+    </div>
+    <div class="preset-summary-row">
+      <span>目标设备（服务所在端）</span>
+      <strong>${escapeHtml(deviceLabel(dstId))}</strong>
+    </div>
+    <div class="preset-summary-row">
+      <span>端口规则（${info.count} 条）</span>
+      <div class="preset-port-lines">${info.portLines.map((line) => `<span>${escapeHtml(line)}</span>`).join("")}</div>
+    </div>
+    <details class="preset-details">
+      <summary>查看逐条规则</summary>
+      <pre>${escapeHtml(info.ruleLines.join("\n"))}</pre>
+    </details>
+    <div class="preset-note">${escapeHtml(note)}</div>
+  `;
+}
+
+async function commitPresetConfirm() {
+  const ctx = state.presetCtx;
+  if (!ctx) return;
+  const srcId = $("presetSource").value;
+  const dstId = $("presetTarget").value;
+  const errEl = $("presetErrorText");
+  const fail = (message) => {
+    errEl.textContent = message;
+    errEl.hidden = false;
+  };
+  if (!srcId || !dstId || srcId === dstId) {
+    fail("来源设备与目标设备必须是两台不同的设备。");
+    return;
+  }
+  const built = ctx.meta.build(srcId, dstId);
+  const rules = Array.isArray(built) ? built : [built];
+  if (!rules.length) {
+    fail("无法生成映射规则，请检查设备选择。");
+    return;
+  }
+
+  if (ctx.replaceSunshine) {
+    const targetDev = state.devices.find((d) => d.device_id === dstId) || { device_id: dstId, os: "" };
+    const check = evaluateSunshineTarget(srcId, targetDev);
+    if (!check.allowed) {
+      fail(check.reason);
+      return;
+    }
+    const existingNonSunshine = state.network.port_mappings.filter((r) => !isSunshineRule(r));
+    const draft = buildNetworkPayload({
+      ...state.network,
+      port_mappings: [...existingNonSunshine, ...rules],
+    });
+    closeModal("presetModal");
+    state.presetCtx = null;
+    await withButtonLoading($("btnHeroPrimary"), "切换中…", async () => {
+      try {
+        const saved = await api.saveNetwork(draft);
+        const cfg = unwrapNetworkResponse(saved) || draft;
+        state.network = buildNetworkPayload(cfg);
+        state.networkDirty = false;
+        state.savedAllowFileProxy = Boolean(state.network.allow_file_proxy);
+        renderHome();
+        renderNetwork();
+        updateFileChannelUi();
+        const baseMsg =
+          typeof saved?.pushed_to === "number"
+            ? `已将「${deviceLabel(dstId)}」设为当前串流主机，并下发至 ${saved.pushed_to} 台设备`
+            : `已将「${deviceLabel(dstId)}」设为当前串流主机`;
+        if (check.warnNonWindows) {
+          toast(`${baseMsg}（注意：${check.reason}）`, "warn");
+        } else {
+          toast(baseMsg);
+        }
+      } catch (err) {
+        if (err.status !== 401) {
+          toast(humanizeError(err, "切换串流主机失败"), "error");
+        }
+      }
+    });
+    renderHome();
+    renderNetwork();
+    return;
+  }
+
+  const { accepted, conflicts } = findMappingRuleConflicts(state.network.port_mappings, rules);
+  if (!accepted.length) {
+    fail(describeRuleConflict(conflicts[0] || rules[0]));
+    return;
+  }
+  state.network.port_mappings.push(...accepted);
+  markNetworkDirty(true);
+  renderHome();
+  renderNetwork();
+  closeModal("presetModal");
+  state.presetCtx = null;
+  if (conflicts.length) {
+    toast(`已添加 ${accepted.length} 条规则，跳过 ${conflicts.length} 条冲突规则`, "warn");
+  } else {
+    toast(`已添加 ${accepted.length} 条端口映射规则`);
   }
 }
 
 async function setSelectedAsSunshineHost(dev) {
   if (!dev) return;
-  const srcId = pickSourceForTarget(dev.device_id);
-  const check = evaluateSunshineTarget(srcId, dev);
-  if (!check.allowed) {
-    toast(check.reason, "warn");
-    return;
-  }
-  const existingNonSunshine = state.network.port_mappings.filter((r) => !isSunshineRule(r));
-  const newSunshine = buildSunshinePreset(srcId, dev.device_id);
-  const draft = buildNetworkPayload({
-    ...state.network,
-    port_mappings: [...existingNonSunshine, ...newSunshine],
-  });
-
-  await withButtonLoading($("btnHeroPrimary"), "切换中…", async () => {
-    try {
-      const saved = await api.saveNetwork(draft);
-      const cfg = unwrapNetworkResponse(saved) || draft;
-      state.network = buildNetworkPayload(cfg);
-      state.networkDirty = false;
-      renderHome();
-      renderNetwork();
-      const baseMsg = typeof saved?.pushed_to === "number"
-        ? `已将「${dev.name || dev.device_id}」设为当前串流主机，并下发至 ${saved.pushed_to} 台设备`
-        : `已将「${dev.name || dev.device_id}」设为当前串流主机`;
-      if (check.warnNonWindows) {
-        toast(`${baseMsg}（注意：${check.reason}）`, "warn");
-      } else {
-        toast(baseMsg);
-      }
-    } catch (err) {
-      if (err.status !== 401) {
-        toast(`切换串流主机失败：${err.message}`, "error");
-      }
-    }
-  });
+  openPresetConfirm({ kind: "sunshine", targetId: dev.device_id, replaceSunshine: true });
 }
 
 // ---- Double-Confirm Power Action Modal with 5s Cancelable Countdown ----
@@ -1375,6 +1759,17 @@ function openPowerModal(deviceId, action) {
   const label = action === "reboot" ? "重启" : "关机";
   const keyword = action === "reboot" ? "REBOOT" : "SHUTDOWN";
   const name = deviceLabel(deviceId);
+  const knownMode = state.powerModeByDevice[deviceId] || "";
+  const modeBadge = $("powerModeBadge");
+  if (modeBadge) {
+    modeBadge.textContent =
+      knownMode === "dry"
+        ? "演练模式（不会真正执行）"
+        : knownMode === "real"
+          ? "真实模式（将实际执行）"
+          : "模式待回执确认（演练模式不会实际执行）";
+    modeBadge.className = `power-mode-badge ${knownMode === "dry" ? "is-dry" : knownMode === "real" ? "is-real" : "is-unknown"}`;
+  }
 
   state.powerCtx = {
     deviceId,
@@ -1385,14 +1780,14 @@ function openPowerModal(deviceId, action) {
     abortController: null,
   };
   $("powerModalTitle").textContent = `确认${label}：${name}`;
-  $("powerModalDesc").textContent = `即将向设备「${name}」下发远程${label}指令。为防误触，请完成二次确认并等待 5 秒可取消倒计时。`;
+  $("powerModalDesc").textContent = `即将向设备「${name}」下发远程${label}指令。5 秒倒计时内可点击「立即取消」撤销；发送后不可撤销。目标若处于演练模式，回执会明确标注且不会实际执行。`;
   $("powerConfirmLabel").textContent = `请输入 ${keyword} 以确认`;
   $("powerConfirmInput").value = "";
   $("powerConfirmField").hidden = false;
   $("powerCountdownBox").hidden = true;
   $("powerErrorText").hidden = true;
   $("btnPowerProceed").disabled = false;
-  $("btnPowerProceed").textContent = "开始 5 秒倒计时";
+  $("btnPowerProceed").textContent = "开始 5 秒倒计时（可撤销）";
   $("btnPowerCancel").textContent = "取消";
   openModal("powerModal");
   setTimeout(() => $("powerConfirmInput").focus(), 40);
@@ -1439,7 +1834,7 @@ async function handlePowerProceed() {
   const actionLabel = ctx.action === "reboot" ? "重启" : "关机";
   const box = $("powerCountdownBox");
   box.hidden = false;
-  box.textContent = `${remaining} 秒后发送${actionLabel}指令，可随时点击「立即取消」中止...`;
+  box.textContent = `可撤销倒计时 ${remaining} 秒：${remaining} 秒后发送${actionLabel}指令，点击「立即取消」可中止...`;
 
   state.powerTimer = setInterval(async () => {
     if (ctx.cancelled || state.powerCtx !== ctx) {
@@ -1448,7 +1843,7 @@ async function handlePowerProceed() {
     }
     remaining -= 1;
     if (remaining > 0) {
-      box.textContent = `${remaining} 秒后发送${actionLabel}指令，可随时点击「立即取消」中止...`;
+      box.textContent = `可撤销倒计时 ${remaining} 秒：${remaining} 秒后发送${actionLabel}指令，点击「立即取消」可中止...`;
       return;
     }
     clearPowerCountdown();
@@ -1464,13 +1859,17 @@ async function handlePowerProceed() {
       if (ctx.cancelled || state.powerCtx !== ctx) return;
 
       const result = res?.result && typeof res.result === "object" ? res.result : res;
+      state.powerModeByDevice[ctx.deviceId] = result?.dry_run ? "dry" : "real";
       if (result?.dry_run) {
-        const parts = [`dry-run：未实际执行 ${deviceLabel(ctx.deviceId)} 的${actionLabel}`];
-        if (result.executed_command) parts.push(`命令：${result.executed_command}`);
-        if (result.message) parts.push(result.message);
+        const parts = [`演练模式：未实际执行「${deviceLabel(ctx.deviceId)}」的${actionLabel}`];
+        if (result.executed_command) parts.push(`演练命令：${result.executed_command}`);
+        if (result.message) parts.push(`设备说明：${result.message}`);
         toast(parts.join(" · "), "warn");
       } else if (result?.accepted === false) {
-        const msg = result.message || result.error || "设备拒绝了电源指令";
+        const msg = humanizeError(
+          { message: result.message || result.error || "", status: 400 },
+          { fallback: "设备拒绝了电源指令" },
+        );
         box.hidden = true;
         $("powerConfirmField").hidden = false;
         $("btnPowerProceed").disabled = false;
@@ -1478,10 +1877,10 @@ async function handlePowerProceed() {
         $("powerErrorText").textContent = msg;
         $("powerErrorText").hidden = false;
         ctx.inFlight = false;
-        toast(`${actionLabel}指令被拒绝：${msg}`, "error");
+        toast(`真实模式：${actionLabel}指令被拒绝 · ${msg}`, "error");
         return;
       } else {
-        toast(`已向 ${deviceLabel(ctx.deviceId)} 发送${actionLabel}指令`);
+        toast(`真实模式：已向 ${deviceLabel(ctx.deviceId)} 发送${actionLabel}指令`);
       }
 
       closeModal("powerModal");
@@ -1496,7 +1895,10 @@ async function handlePowerProceed() {
       $("powerConfirmField").hidden = false;
       $("btnPowerProceed").disabled = false;
       $("btnPowerCancel").textContent = "取消";
-      $("powerErrorText").textContent = err.message || "电源指令下发失败";
+      $("powerErrorText").textContent = humanizeError(err, {
+        fallback: "电源指令下发失败",
+        context: "local-agent",
+      });
       $("powerErrorText").hidden = false;
     }
   }, 1000);
@@ -1505,9 +1907,10 @@ async function handlePowerProceed() {
 // ---- Render: Network & Mappings ----
 function networkStatusHint(dirty) {
   const proxyState = state.network.allow_file_proxy ? "true" : "false";
+  const policy = formatRelayPolicyLabel(Boolean(state.network.allow_file_proxy));
   return dirty
-    ? `存在未保存的更改 · 点击「保存并下发」生效 · allow_relay = false · allow_file_proxy = ${proxyState}`
-    : `配置已同步 · allow_relay = false · allow_file_proxy = ${proxyState}`;
+    ? `存在未保存的更改 · 点击「保存并下发」生效 · ${policy} · allow_file_proxy = ${proxyState}`
+    : `配置已同步 · ${policy} · allow_file_proxy = ${proxyState}`;
 }
 
 function markNetworkDirty(dirty = true) {
@@ -1519,8 +1922,7 @@ function syncNetworkFormToState() {
   state.network.mode = $("netMode").value;
   state.network.virtual_cidr = $("netCidr").value;
   state.network.transport_pref = $("netTransport").value;
-  const fecVal = Number($("netFec").value);
-  state.network.udp_fec_k = Number.isFinite(fecVal) && fecVal >= 0 ? Math.trunc(fecVal) : DEFAULT_UDP_FEC_K;
+  state.network.udp_fec_k = normalizeUdpFecK($("netFec").value, DEFAULT_UDP_FEC_K);
   state.network.allow_file_proxy = $("netFileProxy").value === "true";
   markNetworkDirty(true);
 }
@@ -1532,9 +1934,7 @@ function renderNetwork() {
   $("netFileProxy").value = state.network.allow_file_proxy ? "true" : "false";
 
   const fecSelect = $("netFec");
-  const fecNum = Number.isFinite(Number(state.network.udp_fec_k)) && Number(state.network.udp_fec_k) >= 0
-    ? Math.trunc(Number(state.network.udp_fec_k))
-    : DEFAULT_UDP_FEC_K;
+  const fecNum = normalizeUdpFecK(state.network.udp_fec_k, DEFAULT_UDP_FEC_K);
   const fecStr = String(fecNum);
   Array.from(fecSelect.options).forEach((opt) => {
     if (opt.dataset.dynamic === "1" && opt.value !== fecStr) {
@@ -1544,7 +1944,7 @@ function renderNetwork() {
   if (!Array.from(fecSelect.options).some((opt) => opt.value === fecStr)) {
     const opt = document.createElement("option");
     opt.value = fecStr;
-    opt.textContent = fecNum > 0 ? `k=${fecNum} (自定义)` : "关闭";
+    opt.textContent = `k=${fecNum} (自定义)`;
     opt.dataset.dynamic = "1";
     fecSelect.appendChild(opt);
   }
@@ -1602,35 +2002,40 @@ function renderNetwork() {
   }
 
   renderLinksTable($("networkLinksBody"));
+  updateRelayScopeWording();
 }
 
-function addMappingRules(rules) {
-  let added = 0;
-  for (const rule of rules) {
-    const exists = state.network.port_mappings.some(
-      (r) => r.proto === rule.proto && r.listen_addr === rule.listen_addr && r.target_addr === rule.target_addr,
-    );
-    if (!exists) {
-      state.network.port_mappings.push(rule);
-      added += 1;
-    }
+function describeRuleConflict(rule) {
+  return `同一来源设备已监听该端口：${deviceLabel(rule.source_device_id)} · ${String(rule.proto || "tcp").toUpperCase()} ${rule.listen_addr}。同一「来源 + 协议 + 监听地址」只能配置一条规则，请先修改或删除原规则。`;
+}
+
+function addMappingRules(rules, { silent = false } = {}) {
+  const { accepted, conflicts } = findMappingRuleConflicts(state.network.port_mappings, rules);
+  for (const rule of accepted) {
+    state.network.port_mappings.push(rule);
   }
+  const added = accepted.length;
   if (added > 0) {
     markNetworkDirty(true);
     renderHome();
     renderNetwork();
-    toast(`已添加 ${added} 条端口映射规则`);
-  } else {
-    toast("相同规则已存在，无需重复添加", "warn");
   }
+  if (!silent) {
+    if (added > 0 && !conflicts.length) {
+      toast(`已添加 ${added} 条端口映射规则`);
+    } else if (conflicts.length) {
+      const conflictMsg = `${describeRuleConflict(conflicts[0])}${added > 0 ? ` 其余 ${added} 条已添加。` : ""}`;
+      toast(conflictMsg, "warn");
+    }
+  }
+  return { added, accepted, conflicts };
 }
 
 async function saveNetworkConfig() {
   state.network.mode = $("netMode").value;
   state.network.virtual_cidr = $("netCidr").value.trim() || DEFAULT_VIRTUAL_CIDR;
   state.network.transport_pref = $("netTransport").value;
-  const fecNum = Number($("netFec").value);
-  state.network.udp_fec_k = Number.isFinite(fecNum) && fecNum >= 0 ? Math.trunc(fecNum) : DEFAULT_UDP_FEC_K;
+  state.network.udp_fec_k = normalizeUdpFecK($("netFec").value, DEFAULT_UDP_FEC_K);
   state.network.allow_file_proxy = $("netFileProxy").value === "true";
 
   await withButtonLoading($("btnSaveNetwork"), "保存中…", async () => {
@@ -1649,7 +2054,7 @@ async function saveNetworkConfig() {
         toast("组网与映射配置已保存并下发");
       }
     } catch (err) {
-      if (err.status !== 401) toast(`保存失败：${err.message}`, "error");
+      if (err.status !== 401) toast(humanizeError(err, "保存失败"), "error");
     }
   });
 }
@@ -1684,10 +2089,10 @@ function updateFileChannelUi() {
     if (isProxy) {
       const reasonText =
         state.fileChannelReason === "peer_502"
-          ? "本机未与该设备建立直连（502），已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
+          ? "直连优先 · 零中继（应急文件代理除外）：本机未与该设备建立直连（502），已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
           : state.fileChannelReason === "fallback"
-            ? "未检测到本机 Agent，已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
-            : "经控制中心应急文件代理（仅限文件传输，隧道中继仍禁止）";
+            ? "直连优先 · 零中继（应急文件代理除外）：未检测到本机 Agent，已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
+            : "直连优先 · 零中继（应急文件代理除外）：当前经控制中心应急文件代理（仅限文件传输，隧道中继仍禁止）";
       desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg><span>${escapeHtml(reasonText)}</span>`;
     } else {
       desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3Z"/><path d="M9.5 12l1.8 1.8 3.7-3.8"/></svg><span>零中继直连加密传输（字节不经过控制中心）</span>`;
@@ -1699,6 +2104,7 @@ function updateFileChannelUi() {
   if (tokenHint) {
     tokenHint.hidden = !isProxy;
   }
+  updateRelayScopeWording();
 }
 
 function proxyDisabledEmptyHtml(title, desc) {
@@ -1803,17 +2209,32 @@ function normalizeShortcuts(res) {
 function syncFileDeviceSelect() {
   const select = $("fileDeviceSelect");
   const prev = state.fileDeviceId || select.value;
-  select.innerHTML =
-    `<option value="">选择目标设备...</option>` +
-    state.devices
-      .map((d) => {
-        const selectable = Boolean(d.online || d.is_self);
-        const selfTag = d.is_self ? " [本机]" : "";
-        const noFsTag = d.capabilities?.file_manager === false ? " [未开启文件共享]" : "";
-        const statusTag = d.online ? "在线" : d.is_self ? "本机" : "离线";
-        return `<option value="${escapeHtml(d.device_id)}" ${selectable ? "" : "disabled"}>${escapeHtml(d.name || d.device_id)}${selfTag}${noFsTag} (${statusTag})</option>`;
-      })
-      .join("");
+  const hadFocus = typeof document !== "undefined" && document.activeElement === select;
+  const signature = state.devices
+    .map((d) =>
+      [
+        d.device_id,
+        d.name || "",
+        d.online ? "1" : "0",
+        d.is_self ? "1" : "0",
+        d.capabilities?.file_manager === false ? "0" : "1",
+      ].join("|"),
+    )
+    .join("\n");
+  if (signature !== state.fileDeviceSig) {
+    select.innerHTML =
+      `<option value="">选择目标设备...</option>` +
+      state.devices
+        .map((d) => {
+          const selectable = Boolean(d.online || d.is_self);
+          const selfTag = d.is_self ? " [本机]" : "";
+          const noFsTag = d.capabilities?.file_manager === false ? " [未开启文件共享]" : "";
+          const statusTag = d.online ? "在线" : d.is_self ? "本机" : "离线";
+          return `<option value="${escapeHtml(d.device_id)}" ${selectable ? "" : "disabled"}>${escapeHtml(d.name || d.device_id)}${selfTag}${noFsTag} (${statusTag})</option>`;
+        })
+        .join("");
+    state.fileDeviceSig = signature;
+  }
   const prevDev = state.devices.find((d) => d.device_id === prev);
   if (prevDev && (prevDev.online || prevDev.is_self)) {
     select.value = prev;
@@ -1830,7 +2251,11 @@ function syncFileDeviceSelect() {
       renderFiles("目标设备已离线，请切换至其他在线设备");
     }
   }
-  $("localAgentOriginInput").value = api.localAgentOrigin;
+  if (hadFocus) select.focus({ preventScroll: true });
+  const originInput = $("localAgentOriginInput");
+  if (originInput && document.activeElement !== originInput) {
+    originInput.value = api.localAgentOrigin;
+  }
 }
 
 function setFileLoading(active, text = "", reqSeq = state.fileRequestSeq) {
@@ -1901,7 +2326,7 @@ async function loadFileRoots(deviceId) {
         if (reqSeq !== state.fileRequestSeq) return;
         setFileLoading(false, "", reqSeq);
         if (proxyErr.status === 401) return;
-        renderFiles(`已切换应急文件代理，但加载失败：${proxyErr.message}`);
+        renderFiles(`已切换应急文件代理，但加载失败：${humanizeError(proxyErr, "加载远端目录失败")}`);
       }
       return;
     }
@@ -1946,15 +2371,16 @@ async function loadFileRoots(deviceId) {
         setFileLoading(false, "", reqSeq);
         if (err.status === 401) return;
         if (err.status === 403) {
+          const disabledMsg = humanizeError(err, "应急文件代理未开启");
           renderFiles("", {
             emptyHtml: proxyDisabledEmptyHtml(
               "控制中心未允许应急文件代理",
-              err.message || "请前往「组网与映射」确认已开启并保存下发应急文件代理。",
+              `${disabledMsg} 请前往「组网与映射」确认已开启并保存下发应急文件代理。`,
             ),
           });
           return;
         }
-        renderFiles(`应急文件代理连接失败：${err.message}`);
+        renderFiles(`应急文件代理连接失败：${humanizeError(err, "应急文件代理连接失败")}`);
       }
       return;
     }
@@ -2021,7 +2447,7 @@ async function loadFileRoots(deviceId) {
       state.fileShortcuts = [];
       state.filePath = "";
       state.fileEntries = [];
-      renderFiles(`无法连接本地 Agent (${api.localAgentOrigin})：${err.message}`);
+      renderFiles(`无法连接本地 Agent (${api.localAgentOrigin})：${humanizeError(err, { fallback: "无法连接本地 Agent", context: "local-agent" })}`);
     }
   } finally {
     endBusy();
@@ -2060,7 +2486,7 @@ async function loadFileList(
     setFileLoading(false, "", reqSeq);
     if (channel === "proxy" && err.status === 401) return;
     state.fileEntries = [];
-    renderFiles(`读取目录失败：${err.message}`);
+    renderFiles(`读取目录失败：${humanizeError(err, "读取目录失败")}`);
   } finally {
     endBusy();
   }
@@ -2152,8 +2578,8 @@ function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
           <td>
             ${
               entry.is_dir
-                ? `<button type="button" class="fs-dir-btn" data-fs-open="${escapeHtml(entry.path)}">${folderSvg}<span>${escapeHtml(entry.name)}</span></button>`
-                : `<span class="fs-entry-name">${fileSvg}<span>${escapeHtml(entry.name)}</span></span>`
+                ? `<button type="button" class="fs-dir-btn" data-fs-open="${escapeHtml(entry.path)}" title="${escapeHtml(entry.name)}">${folderSvg}<span>${escapeHtml(entry.name)}</span></button>`
+                : `<span class="fs-entry-name" title="${escapeHtml(entry.name)}">${fileSvg}<span>${escapeHtml(entry.name)}</span></span>`
             }
           </td>
           <td>${typeLabel}</td>
@@ -2207,7 +2633,7 @@ async function loadInstallInfo(platform, { forceRefreshAndroid = false } = {}) {
     bindPayload = info?.bind_uri || info?.qr_payload || "";
   } catch (err) {
     if (err.status === 401) return;
-    fetchError = err.message || "无法获取安装信息";
+    fetchError = humanizeError(err, "无法获取安装信息");
     toast(`获取 ${platform} 安装信息失败：${fetchError}`, "error");
   }
 
@@ -2277,8 +2703,9 @@ async function loadReleases() {
   } catch (err) {
     state.releases = [];
     if (err.status === 401) return;
-    toast(`加载发布版本失败：${err.message}`, "error");
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:var(--danger);">加载发布版本失败：${escapeHtml(err.message)}</td></tr>`;
+    const releaseError = humanizeError(err, "加载发布版本失败");
+    toast(releaseError, "error");
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:var(--danger);">${escapeHtml(releaseError)}</td></tr>`;
     return;
   }
   if (!state.releases.length) {
@@ -2377,7 +2804,7 @@ function bindEvents() {
         state.selectedDeviceId = "";
         await Promise.all([refreshDevices(), refreshLinks()]);
       } catch (err) {
-        if (err.status !== 401) toast(err.message, "error");
+        if (err.status !== 401) toast(humanizeError(err, "移除设备失败"), "error");
       }
     });
   });
@@ -2474,7 +2901,7 @@ function bindEvents() {
       connectEventStream();
       reschedulePolling();
     } catch (err) {
-      errEl.textContent = err.message || "Master Token 验证失败";
+      errEl.textContent = humanizeError(err, "Master Token 验证失败");
       errEl.hidden = false;
     } finally {
       submitBtn.disabled = false;
@@ -2530,14 +2957,17 @@ function bindEvents() {
 
   // Network Presets
   $("btnAddSunshine").addEventListener("click", () => {
-    addPresetPair((src, dst) => buildSunshinePreset(src, dst));
+    openPresetConfirm({ kind: "sunshine" });
   });
   $("btnAddSsh").addEventListener("click", () => {
-    addPresetPair((src, dst) => [buildSshPreset(src, dst)]);
+    openPresetConfirm({ kind: "ssh" });
   });
   $("btnAddRdp").addEventListener("click", () => {
-    addPresetPair((src, dst) => [buildRdpPreset(src, dst)]);
+    openPresetConfirm({ kind: "rdp" });
   });
+  $("presetSource").addEventListener("change", refreshPresetModalPreview);
+  $("presetTarget").addEventListener("change", refreshPresetModalPreview);
+  $("presetConfirmBtn").addEventListener("click", commitPresetConfirm);
 
   // Members
   $("btnAddMember").addEventListener("click", () => {
@@ -2591,7 +3021,7 @@ function bindEvents() {
       : `<option value="">未绑定设备</option>`;
     $("ruleSource").innerHTML = opts;
     $("ruleTarget").innerHTML = opts;
-    const [src, dst] = defaultPeerPair();
+    const [src, dst] = suggestPresetPair();
     if (src) $("ruleSource").value = src;
     if (dst) $("ruleTarget").value = dst;
     $("ruleName").value = "";
@@ -2615,17 +3045,17 @@ function bindEvents() {
       return;
     }
     if (!validateMappingAddr(listenAddr)) {
-      errEl.textContent = "本地监听地址格式无效，请包含有效端口（例如 127.0.0.1:8080）";
+      errEl.textContent = "本地监听地址格式无效：请使用 IPv4 或 [IPv6] 加端口（例如 127.0.0.1:8080），不支持 localhost 等主机名";
       errEl.hidden = false;
       return;
     }
     if (!validateMappingAddr(targetAddr)) {
-      errEl.textContent = "目标地址格式无效，请包含有效端口（例如 127.0.0.1:8080）";
+      errEl.textContent = "目标地址格式无效：请使用 IPv4 或 [IPv6] 加端口（例如 127.0.0.1:8080），不支持 localhost 等主机名";
       errEl.hidden = false;
       return;
     }
     errEl.hidden = true;
-    addMappingRules([
+    const result = addMappingRules([
       {
         id: `custom-${Date.now()}`,
         name: $("ruleName").value.trim(),
@@ -2637,8 +3067,14 @@ function bindEvents() {
         target_addr: targetAddr,
         enabled: true,
       },
-    ]);
+    ], { silent: true });
+    if (result.conflicts.length) {
+      errEl.textContent = describeRuleConflict(result.conflicts[0]);
+      errEl.hidden = false;
+      return;
+    }
     closeModal("ruleModal");
+    if (result.added > 0) toast("已添加端口映射规则");
   });
   $("mappingsTableBody").addEventListener("change", (e) => {
     const toggle = e.target.closest("[data-rule-toggle]");
@@ -2825,12 +3261,13 @@ function bindEvents() {
         }
       } catch (err) {
         transfer.status = "error";
-        transfer.error = err?.name === "AbortError" ? "已取消" : err.message || "上传失败";
+        transfer.error =
+          err?.name === "AbortError" ? "已取消" : humanizeError(err, "上传失败");
         renderTransferQueues();
         if (err?.name === "AbortError") {
           toast(`已取消上传：${file.name}`, "warn");
         } else {
-          toast(`上传失败：${err.message}`, "error");
+          toast(`上传失败：${transfer.error}`, "error");
         }
       }
     });
@@ -2922,7 +3359,7 @@ function bindEvents() {
           toast("已删除");
           await loadFileList(state.fileDeviceId, state.filePath, ++state.fileRequestSeq, channel);
         } catch (err) {
-          toast(`删除失败：${err.message}`, "error");
+          toast(humanizeError(err, "删除失败"), "error");
         }
       });
     }
@@ -2958,7 +3395,7 @@ function bindEvents() {
         await cb(finalVal);
         closeModal("promptModal");
       } catch (err) {
-        toast(err.message || "操作失败", "error");
+        toast(humanizeError(err, "操作失败"), "error");
       }
     });
   });
@@ -2988,9 +3425,10 @@ function bindEvents() {
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", () => {
       if (document.hidden) {
+        disconnectEventStream();
         reschedulePolling();
       } else if (api.token && !state.unauthorizedHandled) {
-        refreshLiveState();
+        refreshLiveState({ force: true, all: true });
         if (!state.sseConnected) {
           connectEventStream();
         }

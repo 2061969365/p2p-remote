@@ -8,29 +8,40 @@ import {
   ConsoleApi,
   DEFAULT_VIRTUAL_CIDR,
   DEFAULT_UDP_FEC_K,
+  UDP_FEC_MAX,
+  UDP_FEC_MIN,
   buildBindUri,
   buildSunshinePreset,
   buildSshPreset,
   buildRdpPreset,
   buildNetworkPayload,
   evaluateSunshineTarget,
+  explainError,
   findActiveRoot,
+  findMappingRuleConflicts,
   findOtherLinks,
   findSelfLink,
   formatBytes,
   formatLinkPhase,
   formatNatBadge,
+  formatRelayPolicyLabel,
   formatRtt,
   formatSpeed,
   formatTopbarFleetSummary,
+  humanizeError,
   isLocalAgentUnreachable,
   isRootActive,
   isSafeHttpUrl,
   joinRemotePath,
+  mappingRuleDedupeKey,
+  normalizeMappingAddr,
+  normalizeUdpFecK,
+  parseMappingAddr,
   parentRemotePath,
   peerDeviceIdForLink,
   shouldAutoFallbackToProxy,
   splitBreadcrumbs,
+  summarizePresetRules,
   unwrapNetworkResponse,
   validateMappingAddr,
   validateSingleSegmentName,
@@ -923,4 +934,147 @@ test("Web Console UI enforces agentless pair labeling, 来源 → 目标 table h
 test("styles.css enforces global [hidden] { display: none !important; }", async () => {
   const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
   assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+});
+
+test("Wave 23 FEC is constrained to 1..=64 and the UI no longer offers value 0", async () => {
+  assert.equal(UDP_FEC_MIN, 1);
+  assert.equal(UDP_FEC_MAX, 64);
+  assert.equal(normalizeUdpFecK(0), DEFAULT_UDP_FEC_K);
+  assert.equal(normalizeUdpFecK(65), DEFAULT_UDP_FEC_K);
+  assert.equal(normalizeUdpFecK(1), 1);
+  assert.equal(normalizeUdpFecK(64), 64);
+  assert.equal(normalizeUdpFecK("8"), 8);
+  assert.equal(buildNetworkPayload({ udp_fec_k: 0 }).udp_fec_k, DEFAULT_UDP_FEC_K);
+  assert.equal(buildNetworkPayload({ udp_fec_k: 64 }).udp_fec_k, 64);
+
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+  const fecBlock = html.match(/<select[^>]*id="netFec"[\s\S]*?<\/select>/)?.[0] || "";
+  assert.ok(fecBlock.includes('id="netFec"'));
+  assert.equal(fecBlock.includes('value="0"'), false, "FEC select must not offer closed/0 option");
+  assert.equal(fecBlock.includes(">关闭<"), false, "FEC select must not label an option 关闭");
+  assert.ok(fecBlock.includes('<option value="4">k=4 (推荐)</option>'));
+  assert.ok(fecBlock.includes('<option value="8">k=8</option>'));
+  assert.ok(app.includes('normalizeUdpFecK($("netFec").value'));
+});
+
+test("Wave 23 mapping addresses stay aligned with SocketAddr and dedupe by source+proto+listen", () => {
+  assert.equal(validateMappingAddr("localhost:8080"), false);
+  assert.equal(validateMappingAddr("127.0.0.1:0"), false);
+  assert.equal(validateMappingAddr("192.168.1.10:47989"), true);
+  assert.equal(validateMappingAddr("[2001:db8::1]:47989"), true);
+  assert.equal(validateMappingAddr("[0:0:0:0:0:0:0:1]:47989"), true);
+  assert.equal(parseMappingAddr("[0:0:0:0:0:0:0:1]:47989").normalized, "[::1]:47989");
+  assert.equal(normalizeMappingAddr("127.0.0.1:047989"), "127.0.0.1:47989");
+  assert.equal(parseMappingAddr("localhost:8080"), null);
+
+  const a = buildSunshinePreset("src-a", "dst-a")[0];
+  const b = buildSunshinePreset("src-b", "dst-b")[0];
+  const sameListenerOtherTarget = { ...a, id: "another", target_device_id: "dst-c", target_addr: "127.0.0.1:47984" };
+  assert.notEqual(mappingRuleDedupeKey(a), mappingRuleDedupeKey(b));
+  assert.equal(mappingRuleDedupeKey(a), mappingRuleDedupeKey(sameListenerOtherTarget));
+
+  const result = findMappingRuleConflicts([a], [sameListenerOtherTarget, b]);
+  assert.equal(result.conflicts.length, 1);
+  assert.equal(result.accepted.length, 1);
+  assert.equal(mappingRuleDedupeKey(result.accepted[0]), mappingRuleDedupeKey(b));
+});
+
+test("Wave 23 preset summary lists source/target ports for Sunshine, SSH and RDP", () => {
+  const sunshine = summarizePresetRules(buildSunshinePreset("src", "dst"));
+  assert.equal(sunshine.count, 9);
+  assert.equal(sunshine.portLines.length, 2);
+  assert.ok(sunshine.portLines[0].includes("TCP 端口 47984"));
+  assert.ok(sunshine.portLines[1].includes("UDP 端口 47998"));
+  assert.equal(sunshine.ruleLines.length, 9);
+  assert.ok(sunshine.ruleLines[0].includes("→"));
+
+  const ssh = summarizePresetRules(buildSshPreset("src", "dst"));
+  assert.equal(ssh.ruleLines[0], "TCP 127.0.0.1:2222 → 127.0.0.1:22");
+  const rdp = summarizePresetRules(buildRdpPreset("src", "dst"));
+  assert.equal(rdp.ruleLines[0], "TCP 127.0.0.1:13389 → 127.0.0.1:3389");
+  assert.equal(formatRelayPolicyLabel(false), "直连优先 · 零中继");
+  assert.equal(formatRelayPolicyLabel(true), "直连优先 · 零中继（应急文件代理除外）");
+});
+
+test("Wave 23 machine errors are translated into Chinese reason plus next action", () => {
+  const fec = explainError({
+    status: 400,
+    payload: { error: "invalid_network_config", message: "udp_fec_k must be in 1..=64, got 0" },
+  });
+  assert.ok(fec.reason.includes("FEC"));
+  assert.ok(fec.suggestion.includes("1–64"));
+  assert.equal(/invalid_network_config|udp_fec_k/.test(fec.text), false);
+
+  const tooLarge = humanizeError({ status: 413, payload: { error: "payload_too_large" } });
+  assert.ok(tooLarge.includes("128 MiB"));
+  assert.ok(tooLarge.includes("文件"));
+
+  const auth = humanizeError({ status: 401, payload: { error: "unauthorized" } });
+  assert.ok(auth.includes("Token"));
+
+  const localAgent = humanizeError(new TypeError("Failed to fetch"), {
+    fallback: "操作失败",
+    context: "local-agent",
+  });
+  assert.ok(localAgent.includes("本机 Agent"));
+  assert.ok(localAgent.includes("托盘程序"));
+
+  const offline = humanizeError({ status: 502 });
+  assert.ok(offline.includes("直连"));
+  assert.ok(humanizeError({ message: "Cannot set properties of null" }).includes("请稍后重试"));
+});
+
+test("Wave 23 console regressions: loading DOM, preset confirm, SSE throttle, focus guard and mobile CSS", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  // P1-1: loading never replaces button child DOM; hero label has null guards.
+  assert.equal(app.includes("btn.innerHTML"), false, "withButtonLoading must not overwrite button innerHTML");
+  assert.ok(app.includes('spinner.dataset.injectedSpinner = "1"'));
+  assert.ok(css.includes('[data-loading="1"] > :not(.btn-spinner):not(.btn-loading-text)'));
+  assert.ok(app.includes("if (primaryLabel) primaryLabel.textContent"));
+  assert.ok(app.includes("if (primaryBtn && !primaryLoading) primaryBtn.disabled = false"));
+
+  // P1-2: throttled, domain-aware SSE refresh; hidden pages pause and stop SSE.
+  assert.ok(app.includes("LIVE_REFRESH_MIN_INTERVAL_MS"));
+  assert.ok(app.includes("LIVE_REFRESH_MIN_INTERVAL_MS - sinceLast"));
+  assert.ok(app.includes("eventDomains(evt?.type"));
+  assert.ok(app.includes('if (typeof document !== "undefined" && document.hidden) return;'));
+  assert.ok(app.includes("disconnectEventStream();") && app.includes("refreshLiveState({ force: true, all: true })"));
+  assert.ok(app.includes("setHtmlPreservingFocus"));
+  assert.ok(app.includes("captureFocusSnapshot(el)"));
+  assert.ok(app.includes("state.fileDeviceSig"));
+
+  // P1-3/P1-7/P1-8: FEC options, preset confirm modal and summary.
+  assert.ok(html.includes('id="presetModal"'));
+  assert.ok(html.includes('id="presetSource"'));
+  assert.ok(html.includes('id="presetTarget"'));
+  assert.ok(html.includes('id="presetConfirmBtn"'));
+  assert.ok(html.includes('id="presetSummary"'));
+  assert.ok(app.includes("summarizePresetRules(rules)"));
+  assert.ok(app.includes("findMappingRuleConflicts(state.network.port_mappings"));
+  assert.ok(app.includes("describeRuleConflict"));
+
+  // P1-4/5/6: 390px topbar rows, wrapping transfer card head, ellipsis file table.
+  assert.ok(css.includes("@media (max-width: 640px)"));
+  assert.ok(css.includes("grid-template-rows: auto auto auto"));
+  assert.ok(css.includes("flex: 1 1 100%"));
+  assert.ok(css.includes("table-layout: fixed"));
+  assert.ok(css.includes("text-overflow: ellipsis"));
+  assert.ok(html.includes('class="files-table"'));
+  assert.ok(app.includes('title="${escapeHtml(entry.name)}"'));
+
+  // Power mode + undo countdown wording.
+  assert.ok(html.includes('id="powerModeBadge"'));
+  assert.ok(app.includes("可撤销倒计时"));
+  assert.ok(app.includes("演练模式：未实际执行"));
+  assert.ok(app.includes("真实模式：已向"));
+
+  // Global zero-relay wording reflects the opt-in emergency file proxy.
+  assert.ok(html.includes("直连优先 · 零中继"));
+  assert.ok(app.includes("formatRelayPolicyLabel"));
+  assert.ok(app.includes("homeTransferPolicy"));
+  assert.ok(app.includes("updateRelayScopeWording"));
 });

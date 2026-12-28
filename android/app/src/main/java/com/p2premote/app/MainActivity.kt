@@ -193,18 +193,6 @@ private val D1ColorScheme = lightColorScheme(
 
 private val TnumStyle = TextStyle(fontFeatureSettings = "tnum")
 
-private data class TransferRecord(
-    val id: String,
-    val hostId: String,
-    val hostName: String,
-    val fileName: String,
-    val direction: String, // "up" | "down"
-    val status: String,    // "传输中" | "已完成" | "失败"
-    val detail: String,
-    val progressPct: Int? = null,
-    val speedText: String = ""
-)
-
 private enum class BadgeTone {
     GREEN,
     AMBER,
@@ -310,7 +298,6 @@ private fun P2pRemoteApp(
     var isBoundVerified by remember { mutableStateOf(false) }
     var isSyncing by remember { mutableStateOf(false) }
     var bannerMessage by remember { mutableStateOf<Pair<String, Boolean>?>(null) } // message to isError
-    var transfers by remember { mutableStateOf<List<TransferRecord>>(emptyList()) }
     var sunshineReachable by remember { mutableStateOf<Boolean?>(null) }
     var isProbingSunshine by remember { mutableStateOf(false) }
     var autoStartKey by remember { mutableStateOf<String?>(null) }
@@ -365,6 +352,15 @@ private fun P2pRemoteApp(
 
     val activeSunshineTargetId = remember(networkConfig, selfDeviceId) {
         BindUriParser.activeSunshineTarget(networkConfig, selfDeviceId)
+    }
+    val activeSunshineHostName = remember(hostDevices, activeSunshineTargetId) {
+        if (activeSunshineTargetId.isBlank()) {
+            ""
+        } else {
+            hostDevices.firstOrNull { it.deviceId == activeSunshineTargetId }
+                ?.let { host -> host.name.ifBlank { host.deviceId } }
+                ?: activeSunshineTargetId
+        }
     }
 
     val vpnPrepareLauncher = rememberLauncherForActivityResult(
@@ -509,7 +505,7 @@ private fun P2pRemoteApp(
                                     roleHint = "client"
                                 )
                             }.onFailure { err ->
-                                bannerMessage = "自动注册本机到网络配置失败: ${err.message}" to true
+                                bannerMessage = "自动注册本机到网络配置失败：${UserFacingMessages.failureToChinese(err.message)}" to true
                             }
                         }
                     }
@@ -543,12 +539,12 @@ private fun P2pRemoteApp(
                     linkRes.onSuccess { links = it }
 
                     if (devRes.isFailure) {
-                        bannerMessage = "同步设备失败: ${devRes.exceptionOrNull()?.message}" to true
+                        bannerMessage = "同步设备失败：${UserFacingMessages.failureToChinese(devRes.exceptionOrNull()?.message)}" to true
                     }
                 } else {
                     isBoundVerified = false
                     val err = okResult.exceptionOrNull()?.message ?: "Token 校验未通过"
-                    bannerMessage = "连接控制中心失败: $err" to true
+                    bannerMessage = "连接控制中心失败：${UserFacingMessages.failureToChinese(err)}" to true
                 }
                 isSyncing = false
             }
@@ -570,7 +566,7 @@ private fun P2pRemoteApp(
                     bannerMessage = "$label (已推送至 $pushed 台设备)" to false
                     onSuccess()
                 }.onFailure { err ->
-                    bannerMessage = "更新应急文件代理设置失败: ${err.message}" to true
+                    bannerMessage = "更新应急文件代理设置失败：${UserFacingMessages.failureToChinese(err.message)}" to true
                 }
             }
         }
@@ -596,10 +592,12 @@ private fun P2pRemoteApp(
                 syncFromController()
             } else {
                 isBoundVerified = false
-                val msg = verify.exceptionOrNull()?.message ?: "Token 无效或无法访问控制中心"
-                qrBindError = "绑定验证失败: $msg"
+                val msg = UserFacingMessages.failureToChinese(
+                    verify.exceptionOrNull()?.message ?: "Token 无效或无法访问控制中心"
+                )
+                qrBindError = "绑定验证失败：$msg"
                 qrVerifyAttemptSeq += 1
-                bannerMessage = "绑定失败: $msg" to true
+                bannerMessage = "绑定失败：$msg" to true
             }
             isVerifyingQr = false
             isSyncing = false
@@ -699,7 +697,7 @@ private fun P2pRemoteApp(
                 if (url.isNotBlank() && tok.isNotBlank() && targetId.isNotBlank()) {
                     ControllerClient.triggerReconnect(url, tok, targetId)
                         .onFailure { err ->
-                            bannerMessage = "触发远端重连通知失败: ${err.message}" to true
+                            bannerMessage = "触发远端重连失败：${UserFacingMessages.failureToChinese(err.message)}" to true
                         }
                 }
                 if (P2pForegroundService.isEngineActive()) {
@@ -712,7 +710,7 @@ private fun P2pRemoteApp(
                     autoStartKey = "$controllerUrl|$targetId"
                     startTunnel(hostObj?.preferredPeerAddr, targetId, null)
                 }
-                bannerMessage = "已触发立即重连与打洞探测" to false
+                bannerMessage = "已请求立即重连，正在重新探测直连路径…" to false
             } finally {
                 isReconnecting = false
             }
@@ -774,13 +772,6 @@ private fun P2pRemoteApp(
             }
         } else {
             sunshineReachable = false
-        }
-    }
-
-    LaunchedEffect(deepLinkBind) {
-        deepLinkBind?.let { payload ->
-            onConsumeDeepLinkBind()
-            applyBindPayload(payload)
         }
     }
 
@@ -886,27 +877,11 @@ private fun P2pRemoteApp(
                         isThirdPartyVpnActive = isThirdPartyVpnActive,
                         keepaliveState = keepaliveState,
                         onSetupKeepalive = handleQuickKeepaliveSetup,
-                        isActiveSunshine = detailHost.deviceId == activeSunshineTargetId || detailHost.deviceId == activeHostId,
+                        isActiveSunshine = detailHost.deviceId == activeSunshineTargetId,
+                        activeSunshineTargetName = activeSunshineHostName,
                         onBack = { showHostDetailId = null },
-                        onEnsureSunshineProvisioned = {
-                            if (detailHost.online) {
-                                scope.launch {
-                                    ensureSunshineProvisioned(detailHost, false)
-                                }
-                            }
-                        },
                         onLaunchMoonlight = { launchMoonlightForHost(detailHost) },
-                        onOpenMoonlightOnly = {
-                            scope.launch {
-                                isSwitchingHost = true
-                                try {
-                                    ensureSunshineProvisioned(detailHost, false)
-                                    openMoonlightApp(detailHost.name)
-                                } finally {
-                                    isSwitchingHost = false
-                                }
-                            }
-                        },
+                        onOpenMoonlightOnly = { openMoonlightApp(detailHost.name) },
                         onCopyLocalAddress = {
                             clipboard.setText(AnnotatedString("127.0.0.1:47989"))
                             bannerMessage = "已复制 127.0.0.1:47989，请在 Moonlight 点「+」手动添加" to false
@@ -937,7 +912,7 @@ private fun P2pRemoteApp(
                             isThirdPartyVpnActive = isThirdPartyVpnActive,
                             keepaliveState = keepaliveState,
                             onSetupKeepalive = handleQuickKeepaliveSetup,
-                            activeSunshineHostId = activeSunshineTargetId ?: activeHostId,
+                            activeSunshineHostId = activeSunshineTargetId,
                             onScanBind = {
                                 qrBindError = null
                                 showQrScanner = true
@@ -963,24 +938,6 @@ private fun P2pRemoteApp(
                             masterToken = masterToken,
                             networkConfig = networkConfig,
                             onEnableFileProxy = { onDone -> updateFileProxyEnabled(true, onDone) },
-                            transfers = transfers,
-                            onAddTransfer = { rec ->
-                                transfers = listOf(rec) + transfers.take(19)
-                            },
-                            onUpdateTransfer = { id, statusText, detail, progressPct, speedText ->
-                                transfers = transfers.map { item ->
-                                    if (item.id == id) {
-                                        item.copy(
-                                            status = statusText,
-                                            detail = detail,
-                                            progressPct = progressPct,
-                                            speedText = speedText
-                                        )
-                                    } else {
-                                        item
-                                    }
-                                }
-                            },
                             onNotify = { msg, err -> bannerMessage = msg to err }
                         )
 
@@ -1045,6 +1002,11 @@ private fun P2pRemoteApp(
                             onRequestBatteryExemption = { KeepaliveHelper.requestIgnoreBatteryOptimizations(context) },
                             onRequestNotificationPermission = requestNotificationPermissionOrSettings,
                             onOpenOemBackgroundSettings = { KeepaliveHelper.openOemBackgroundSettings(context) },
+                            onConfirmOemBackground = {
+                                KeepaliveHelper.setOemBackgroundConfirmed(context, true)
+                                keepaliveState = KeepaliveHelper.readState(context)
+                                bannerMessage = "已记录你对厂商后台限制的手动确认；系统仍可能在极端省电时回收后台" to false
+                            },
                             isRefreshingMetrics = isRefreshingMetrics,
                             isReconnecting = isReconnecting,
                             onScanBind = {
@@ -1145,6 +1107,21 @@ private fun P2pRemoteApp(
             }
         )
     }
+
+    deepLinkBind?.let { payload ->
+        BindConfirmDialog(
+            payload = payload,
+            boundControllerUrl = controllerUrl,
+            boundTokenFingerprint = UserFacingMessages.tokenFingerprint(masterToken),
+            hasExistingBind = bindStore.isBound(),
+            isVerifying = isVerifyingQr,
+            onConfirm = {
+                onConsumeDeepLinkBind()
+                applyBindPayload(payload)
+            },
+            onDismiss = { onConsumeDeepLinkBind() }
+        )
+    }
 }
 
 @Composable
@@ -1226,6 +1203,7 @@ private fun KeepaliveWarningBanner(
     val missingItems = buildList {
         if (!state.batteryOptimizationIgnored) add("电池优化白名单")
         if (!state.notificationsEnabled) add("前台保活通知")
+        if (!state.oemBackgroundConfirmed) add("厂商自启动/后台限制（需手动确认）")
     }
     if (missingItems.isEmpty()) return
 
@@ -1250,7 +1228,7 @@ private fun KeepaliveWarningBanner(
             )
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "未开启后台保活，切到 Moonlight 容易被系统断连",
+                    text = "后台保活尚未完全确认，切到 Moonlight 容易被系统断连",
                     color = D1Amber,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1752,7 +1730,7 @@ private fun HostCard(
                 Text(
                     text = host.os.replaceFirstChar { it.uppercase() } +
                         (host.virtualIp?.let { " · $it" } ?: "") +
-                        (if (host.natType.isNotBlank()) " · ${host.natType}" else ""),
+                        (if (host.natType.isNotBlank()) " · ${UserFacingMessages.natTypeLabel(host.natType)}" else ""),
                     fontSize = 11.sp,
                     color = D1InkMuted,
                     maxLines = 1,
@@ -1788,8 +1766,8 @@ private fun HostDetailScreen(
     keepaliveState: KeepaliveState,
     onSetupKeepalive: () -> Unit,
     isActiveSunshine: Boolean,
+    activeSunshineTargetName: String,
     onBack: () -> Unit,
-    onEnsureSunshineProvisioned: () -> Unit,
     onLaunchMoonlight: () -> Unit,
     onOpenMoonlightOnly: () -> Unit,
     onCopyLocalAddress: () -> Unit,
@@ -1804,10 +1782,10 @@ private fun HostDetailScreen(
     var showPortsDialog by remember { mutableStateOf(false) }
     var pendingPowerAction by remember { mutableStateOf<String?>(null) }
     var detectedMoonlights by remember { mutableStateOf<List<MoonlightClientInfo>>(emptyList()) }
+    var pendingSunshineSwitch by remember(host.deviceId) { mutableStateOf(false) }
 
     LaunchedEffect(host.deviceId) {
         detectedMoonlights = withContext(Dispatchers.IO) { detectInstalledMoonlightApps(context) }
-        onEnsureSunshineProvisioned()
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -2253,7 +2231,13 @@ private fun HostDetailScreen(
             // Primary Launch Moonlight CTA
             item {
                 Button(
-                    onClick = onLaunchMoonlight,
+                    onClick = {
+                        if (!isActiveSunshine && activeSunshineTargetName.isNotBlank()) {
+                            pendingSunshineSwitch = true
+                        } else {
+                            onLaunchMoonlight()
+                        }
+                    },
                     enabled = host.online && !isSwitchingHost,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2346,7 +2330,7 @@ private fun HostDetailScreen(
                         )
                         MetricRow("设备 ID", host.deviceId)
                         MetricRow("系统架构", "${host.os} / ${host.arch.ifBlank { "-" }}")
-                        MetricRow("NAT 类型", host.natType.ifBlank { "-" })
+                        MetricRow("NAT 类型", UserFacingMessages.natTypeLabel(host.natType))
                         MetricRow("IPv6 候选", host.bestIpv6 ?: "未探测")
                         MetricRow("IPv4 候选", host.bestIpv4 ?: "未探测")
                         MetricRow("虚拟 IP", host.virtualIp ?: "免 VPN 模式")
@@ -2396,6 +2380,46 @@ private fun HostDetailScreen(
         )
     }
 
+    if (pendingSunshineSwitch) {
+        val targetName = host.name.ifBlank { host.deviceId }
+        AlertDialog(
+            onDismissRequest = { pendingSunshineSwitch = false },
+            containerColor = D1Card,
+            title = { Text("切换 Sunshine 串流目标？", fontWeight = FontWeight.Bold, color = D1InkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "当前串流主机是「$activeSunshineTargetName」。切换后，9 个 Sunshine 端口会全部改指向「$targetName」，正在进行的 Moonlight 会话将断开。",
+                        fontSize = 13.sp,
+                        color = D1InkSecondary,
+                        lineHeight = 18.sp
+                    )
+                    Text(
+                        text = "只有点击下方「切换并启动」后才会修改全局映射规则。",
+                        fontSize = 11.sp,
+                        color = D1InkSecondary
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingSunshineSwitch = false
+                        onLaunchMoonlight()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt)
+                ) {
+                    Text("切换并启动")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSunshineSwitch = false }) {
+                    Text("取消", color = D1InkSecondary)
+                }
+            }
+        )
+    }
+
     pendingPowerAction?.let { action ->
         val label = if (action == "reboot") "重启" else "关机"
         AlertDialog(
@@ -2405,9 +2429,15 @@ private fun HostDetailScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "确定向「${host.name}」发送 5 秒延迟$label 指令吗？请确认远端未运行未保存的重要任务。",
+                        text = "确定向「${host.name}」发送$label 指令吗？请先保存远端正在处理的重要工作。",
                         fontSize = 13.sp,
                         color = D1InkSecondary
+                    )
+                    Text(
+                        text = "执行时间：Windows 约 5 秒后执行；Linux 会在下一分钟执行。发送后无法在手机上撤销。",
+                        fontSize = 11.sp,
+                        color = D1InkSecondary,
+                        lineHeight = 16.sp
                     )
                     Surface(
                         color = D1AmberSoft,
@@ -2415,7 +2445,7 @@ private fun HostDetailScreen(
                         border = BorderStroke(1.dp, Color(0xFFFDE68A))
                     ) {
                         Text(
-                            text = "安全提示：若远端 Agent 处于演练模式，回执会标注 dry_run=true，不会实际触发电源操作。",
+                            text = "演练模式提示：电脑端若开启了演练模式，指令只会被记录、不会真的执行。手机暂时无法提前读取该开关；若不确定，请先在电脑托盘中确认。",
                             fontSize = 11.sp,
                             color = D1Amber,
                             modifier = Modifier.padding(10.dp)
@@ -2443,15 +2473,13 @@ private fun HostDetailScreen(
                                 } else {
                                     val parsed = runCatching { P2pJsonParser.parsePowerResult(raw) }.getOrNull()
                                     if (parsed != null) {
-                                        if (parsed.accepted) {
-                                            val dryNote = if (parsed.dryRun) " (dry_run 演练)" else ""
-                                            onPowerFeedback("$label 指令已回执$dryNote: ${parsed.executedCommand}", false)
-                                        } else {
-                                            val reason = parsed.error ?: parsed.message.ifBlank { "code=${parsed.errorCode}" }
-                                            onPowerFeedback("$label 指令被拒绝: $reason", true)
-                                        }
+                                        val message = UserFacingMessages.describePowerResult(label, parsed)
+                                        onPowerFeedback(message.text, message.isError)
                                     } else {
-                                        onPowerFeedback("$label 指令回执: $raw", false)
+                                        onPowerFeedback(
+                                            "未收到$label 指令的有效回执。下一步：请确认电脑端 Agent 在线后重试。",
+                                            true
+                                        )
                                     }
                                 }
                             }
@@ -2459,7 +2487,7 @@ private fun HostDetailScreen(
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = if (action == "reboot") D1Amber else D1Danger)
                 ) {
-                    Text("确认 5s 后$label")
+                    Text("确认发送$label 指令")
                 }
             },
             dismissButton = {
@@ -2518,13 +2546,11 @@ private fun TransferTab(
     masterToken: String,
     networkConfig: NetworkConfig,
     onEnableFileProxy: (onDone: () -> Unit) -> Unit,
-    transfers: List<TransferRecord>,
-    onAddTransfer: (TransferRecord) -> Unit,
-    onUpdateTransfer: (String, String, String, Int?, String) -> Unit,
     onNotify: (String, Boolean) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val transfers by TransferManager.transfers.collectAsState()
     val selectableHosts = remember(hosts) {
         val online = hosts.filter { it.online }
         if (online.isNotEmpty()) online else hosts
@@ -2733,7 +2759,8 @@ private fun TransferTab(
 
     val uploadUri: (Uri) -> Unit = { uri ->
         val hostId = activeHost?.deviceId.orEmpty()
-        val fileName = queryDisplayName(context, uri) ?: "upload_${System.currentTimeMillis()}"
+        val appContext = context.applicationContext
+        val fileName = queryDisplayName(appContext, uri) ?: "upload_${System.currentTimeMillis()}"
         val targetFolder = browsingPath ?: defaultUploadBasePath
         val pathUsesWindows = isPathWindows(targetFolder, isWindowsHost)
         val remoteSep = if (pathUsesWindows) "\\" else "/"
@@ -2743,25 +2770,25 @@ private fun TransferTab(
             if (hostId.isBlank()) {
                 onNotify("请先选择目标主机", true)
             } else {
-                scope.launch {
-                    val recId = "up-${UUID.randomUUID()}"
-                    val totalSize = queryFileSize(context, uri) ?: -1L
-                    onAddTransfer(
-                        TransferRecord(
-                            id = recId,
-                            hostId = hostId,
-                            hostName = hostDisplayName,
-                            fileName = fileName,
-                            direction = "up",
-                            status = "传输中",
-                            detail = "应急代理 · $targetFolder",
-                            progressPct = 0,
-                            speedText = ""
-                        )
+                val recId = "up-${UUID.randomUUID()}"
+                val totalSize = queryFileSize(appContext, uri) ?: -1L
+                TransferManager.add(
+                    TransferRecord(
+                        id = recId,
+                        hostId = hostId,
+                        hostName = hostDisplayName,
+                        fileName = fileName,
+                        direction = "up",
+                        status = TransferStatus.RUNNING,
+                        detail = "应急代理 · $targetFolder",
+                        progressPct = 0,
+                        speedText = ""
                     )
+                )
+                TransferManager.launch(recId) {
                     val res = withContext(Dispatchers.IO) {
                         runCatching {
-                            context.contentResolver.openInputStream(uri)?.use { input ->
+                            appContext.contentResolver.openInputStream(uri)?.use { input ->
                                 ControllerClient.proxyFsUploadFile(
                                     controllerUrl = controllerUrl,
                                     token = masterToken,
@@ -2770,15 +2797,15 @@ private fun TransferTab(
                                     inputStream = input,
                                     totalBytes = totalSize,
                                     onProgress = { done, total, bps ->
-                                        val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else null
-                                        val spd = formatSpeed(bps)
-                                        val detailText = if (total > 0L) {
-                                            "${formatBytes(done)} / ${formatBytes(total)}"
-                                        } else {
-                                            formatBytes(done)
-                                        }
-                                        scope.launch {
-                                            onUpdateTransfer(recId, "传输中", detailText, pct, spd)
+                                        if (!TransferManager.isCanceled(recId)) {
+                                            val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else null
+                                            val spd = formatSpeed(bps)
+                                            val detailText = if (total > 0L) {
+                                                "${formatBytes(done)} / ${formatBytes(total)}"
+                                            } else {
+                                                formatBytes(done)
+                                            }
+                                            TransferManager.update(recId, TransferStatus.RUNNING, detailText, pct, spd)
                                         }
                                     }
                                 ).getOrThrow()
@@ -2787,12 +2814,19 @@ private fun TransferTab(
                     }
                     res.onSuccess { sha ->
                         val note = if (sha.isNotBlank()) "SHA256 ${sha.take(10)}…" else "应急代理完成"
-                        onUpdateTransfer(recId, "已完成", note, 100, "")
-                        onNotify("已通过应急代理上传 $fileName", false)
-                        if (browsingPath != null) openFolder(targetFolder)
+                        val accepted = TransferManager.update(recId, TransferStatus.COMPLETED, note, 100, "")
+                        if (accepted) {
+                            withContext(Dispatchers.Main) {
+                                onNotify("已通过应急代理上传 $fileName", false)
+                                if (browsingPath != null) openFolder(targetFolder)
+                            }
+                        }
                     }.onFailure { err ->
-                        onUpdateTransfer(recId, "失败", err.message ?: "上传失败", null, "")
-                        onNotify("应急代理上传失败: ${err.message}", true)
+                        val msg = UserFacingMessages.transferErrorToChinese(err.message, null)
+                        val accepted = TransferManager.update(recId, TransferStatus.FAILED, msg, null, "")
+                        if (accepted) {
+                            withContext(Dispatchers.Main) { onNotify("应急代理上传失败：$msg", true) }
+                        }
                     }
                 }
             }
@@ -2800,25 +2834,26 @@ private fun TransferTab(
             if (hostId.isBlank() || !P2pForegroundService.isEngineActive()) {
                 onNotify("尚未连接直连隧道，无法上传", true)
             } else {
-                scope.launch {
-                    val recId = "up-${UUID.randomUUID()}"
-                    onAddTransfer(
-                        TransferRecord(
-                            id = recId,
-                            hostId = hostId,
-                            hostName = hostDisplayName,
-                            fileName = fileName,
-                            direction = "up",
-                            status = "传输中",
-                            detail = targetFolder
-                        )
+                val recId = "up-${UUID.randomUUID()}"
+                TransferManager.add(
+                    TransferRecord(
+                        id = recId,
+                        hostId = hostId,
+                        hostName = hostDisplayName,
+                        fileName = fileName,
+                        direction = "up",
+                        status = TransferStatus.RUNNING,
+                        detail = targetFolder
                     )
-                    val cacheFile = File(context.cacheDir, "p2p_up_${UUID.randomUUID()}_$fileName")
+                )
+                TransferManager.launch(recId) {
+                    val cacheFile = File(appContext.cacheDir, "p2p_up_${UUID.randomUUID()}_$fileName")
                     val result = withContext(Dispatchers.IO) {
                         runCatching {
-                            context.contentResolver.openInputStream(uri)?.use { input ->
+                            appContext.contentResolver.openInputStream(uri)?.use { input ->
                                 cacheFile.outputStream().use { output -> input.copyTo(output) }
                             } ?: error("无法读取所选文件")
+                            if (TransferManager.isCanceled(recId)) error("传输已取消")
                             val raw = P2pForegroundService.withActiveHandle { h ->
                                 P2pNative.nativeFsUploadPeer(h, hostId, cacheFile.absolutePath, remotePath)
                             } ?: error("直连隧道已断开")
@@ -2829,17 +2864,26 @@ private fun TransferTab(
                     }
                     result.onSuccess { tr ->
                         if (tr.ok) {
-                            onUpdateTransfer(recId, "已完成", "SHA256 ${tr.sha256.take(10)}…", 100, "")
-                            onNotify("已上传 $fileName 至 $hostDisplayName", false)
-                            if (browsingPath != null) openFolder(targetFolder)
+                            val accepted = TransferManager.update(recId, TransferStatus.COMPLETED, "SHA256 ${tr.sha256.take(10)}…", 100, "")
+                            if (accepted) {
+                                withContext(Dispatchers.Main) {
+                                    onNotify("已上传 $fileName 至 $hostDisplayName", false)
+                                    if (browsingPath != null) openFolder(targetFolder)
+                                }
+                            }
                         } else {
-                            val errText = tr.error ?: "code=${tr.errorCode}"
-                            onUpdateTransfer(recId, "失败", errText, null, "")
-                            onNotify("上传失败 ($errText)", true)
+                            val errText = UserFacingMessages.transferErrorToChinese(tr.error, tr.errorCode)
+                            val accepted = TransferManager.update(recId, TransferStatus.FAILED, errText, null, "")
+                            if (accepted) {
+                                withContext(Dispatchers.Main) { onNotify("上传失败：$errText", true) }
+                            }
                         }
                     }.onFailure { err ->
-                        onUpdateTransfer(recId, "失败", err.message ?: "未知错误", null, "")
-                        onNotify("上传失败: ${err.message}", true)
+                        val msg = UserFacingMessages.transferErrorToChinese(err.message, null)
+                        val accepted = TransferManager.update(recId, TransferStatus.FAILED, msg, null, "")
+                        if (accepted) {
+                            withContext(Dispatchers.Main) { onNotify("上传失败：$msg", true) }
+                        }
                     }
                 }
             }
@@ -2850,28 +2894,29 @@ private fun TransferTab(
 
     val pullRemoteFile: (String) -> Unit = { remotePath ->
         val hostId = activeHost?.deviceId.orEmpty()
+        val appContext = context.applicationContext
         val fileName = remotePath.substringAfterLast('/').substringAfterLast('\\').ifBlank { "download.bin" }
 
         if (activeChannel == "proxy") {
             if (hostId.isBlank()) {
                 onNotify("请先选择目标主机", true)
             } else {
-                scope.launch {
-                    val recId = "dl-${UUID.randomUUID()}"
-                    onAddTransfer(
-                        TransferRecord(
-                            id = recId,
-                            hostId = hostId,
-                            hostName = hostDisplayName,
-                            fileName = fileName,
-                            direction = "down",
-                            status = "传输中",
-                            detail = "应急代理 · $remotePath",
-                            progressPct = 0,
-                            speedText = ""
-                        )
+                val recId = "dl-${UUID.randomUUID()}"
+                TransferManager.add(
+                    TransferRecord(
+                        id = recId,
+                        hostId = hostId,
+                        hostName = hostDisplayName,
+                        fileName = fileName,
+                        direction = "down",
+                        status = TransferStatus.RUNNING,
+                        detail = "应急代理 · $remotePath",
+                        progressPct = 0,
+                        speedText = ""
                     )
-                    val tempFile = File(context.cacheDir, "p2p_proxy_dl_${UUID.randomUUID()}_$fileName")
+                )
+                TransferManager.launch(recId) {
+                    val tempFile = File(appContext.cacheDir, "p2p_proxy_dl_${UUID.randomUUID()}_$fileName")
                     val res = withContext(Dispatchers.IO) {
                         runCatching {
                             val bytes = ControllerClient.proxyFsDownloadToFile(
@@ -2881,30 +2926,38 @@ private fun TransferTab(
                                 remotePath = remotePath,
                                 destFile = tempFile,
                                 onProgress = { done, total, bps ->
-                                    val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else null
-                                    val spd = formatSpeed(bps)
-                                    val detailText = if (total > 0L) {
-                                        "${formatBytes(done)} / ${formatBytes(total)}"
-                                    } else {
-                                        formatBytes(done)
-                                    }
-                                    scope.launch {
-                                        onUpdateTransfer(recId, "传输中", detailText, pct, spd)
+                                    if (!TransferManager.isCanceled(recId)) {
+                                        val pct = if (total > 0L) ((done * 100L) / total).toInt().coerceIn(0, 100) else null
+                                        val spd = formatSpeed(bps)
+                                        val detailText = if (total > 0L) {
+                                            "${formatBytes(done)} / ${formatBytes(total)}"
+                                        } else {
+                                            formatBytes(done)
+                                        }
+                                        TransferManager.update(recId, TransferStatus.RUNNING, detailText, pct, spd)
                                     }
                                 }
                             ).getOrThrow()
-                            val savedLabel = saveFileToDownloads(context, tempFile, fileName)
+                            if (TransferManager.isCanceled(recId)) error("传输已取消")
+                            val savedLabel = saveFileToDownloads(appContext, tempFile, fileName)
                             bytes to savedLabel
                         }.also {
                             runCatching { tempFile.delete() }
                         }
                     }
                     res.onSuccess { (bytes, savedLabel) ->
-                        onUpdateTransfer(recId, "已完成", "${formatBytes(bytes)} · $savedLabel", 100, "")
-                        onNotify("已保存 $fileName 到 $savedLabel", false)
+                        val accepted = TransferManager.update(recId, TransferStatus.COMPLETED, "${formatBytes(bytes)} · $savedLabel", 100, "")
+                        if (accepted) {
+                            withContext(Dispatchers.Main) {
+                                onNotify("已保存 $fileName 到 $savedLabel", false)
+                            }
+                        }
                     }.onFailure { err ->
-                        onUpdateTransfer(recId, "失败", err.message ?: "下载失败", null, "")
-                        onNotify("应急代理下载失败: ${err.message}", true)
+                        val msg = UserFacingMessages.transferErrorToChinese(err.message, null)
+                        val accepted = TransferManager.update(recId, TransferStatus.FAILED, msg, null, "")
+                        if (accepted) {
+                            withContext(Dispatchers.Main) { onNotify("应急代理下载失败：$msg", true) }
+                        }
                     }
                 }
             }
@@ -2912,28 +2965,29 @@ private fun TransferTab(
             if (hostId.isBlank() || !P2pForegroundService.isEngineActive()) {
                 onNotify("尚未连接直连隧道，无法拉取", true)
             } else {
-                scope.launch {
-                    val recId = "dl-${UUID.randomUUID()}"
-                    onAddTransfer(
-                        TransferRecord(
-                            id = recId,
-                            hostId = hostId,
-                            hostName = hostDisplayName,
-                            fileName = fileName,
-                            direction = "down",
-                            status = "传输中",
-                            detail = remotePath
-                        )
+                val recId = "dl-${UUID.randomUUID()}"
+                TransferManager.add(
+                    TransferRecord(
+                        id = recId,
+                        hostId = hostId,
+                        hostName = hostDisplayName,
+                        fileName = fileName,
+                        direction = "down",
+                        status = TransferStatus.RUNNING,
+                        detail = remotePath
                     )
-                    val tempFile = File(context.cacheDir, "p2p_direct_dl_${UUID.randomUUID()}_$fileName")
+                )
+                TransferManager.launch(recId) {
+                    val tempFile = File(appContext.cacheDir, "p2p_direct_dl_${UUID.randomUUID()}_$fileName")
                     val res = withContext(Dispatchers.IO) {
                         runCatching {
                             val raw = P2pForegroundService.withActiveHandle { h ->
                                 P2pNative.nativeFsDownloadPeer(h, hostId, remotePath, tempFile.absolutePath)
                             } ?: error("直连隧道已断开")
+                            if (TransferManager.isCanceled(recId)) error("传输已取消")
                             val tr = P2pJsonParser.parseTransfer(raw)
                             if (tr.ok && tempFile.exists()) {
-                                val savedLabel = saveFileToDownloads(context, tempFile, fileName)
+                                val savedLabel = saveFileToDownloads(appContext, tempFile, fileName)
                                 Triple(tr, savedLabel, tempFile.length())
                             } else {
                                 Triple(tr, "", 0L)
@@ -2944,16 +2998,25 @@ private fun TransferTab(
                     }
                     res.onSuccess { (tr, savedLabel, sizeBytes) ->
                         if (tr.ok) {
-                            onUpdateTransfer(recId, "已完成", "${formatBytes(sizeBytes)} · $savedLabel", 100, "")
-                            onNotify("已拉取 $fileName 至 $savedLabel", false)
+                            val accepted = TransferManager.update(recId, TransferStatus.COMPLETED, "${formatBytes(sizeBytes)} · $savedLabel", 100, "")
+                            if (accepted) {
+                                withContext(Dispatchers.Main) {
+                                    onNotify("已拉取 $fileName 至 $savedLabel", false)
+                                }
+                            }
                         } else {
-                            val errText = tr.error ?: "code=${tr.errorCode}"
-                            onUpdateTransfer(recId, "失败", errText, null, "")
-                            onNotify("拉取失败 ($errText)", true)
+                            val errText = UserFacingMessages.transferErrorToChinese(tr.error, tr.errorCode)
+                            val accepted = TransferManager.update(recId, TransferStatus.FAILED, errText, null, "")
+                            if (accepted) {
+                                withContext(Dispatchers.Main) { onNotify("拉取失败：$errText", true) }
+                            }
                         }
                     }.onFailure { err ->
-                        onUpdateTransfer(recId, "失败", err.message ?: "未知错误", null, "")
-                        onNotify("拉取失败: ${err.message}", true)
+                        val msg = UserFacingMessages.transferErrorToChinese(err.message, null)
+                        val accepted = TransferManager.update(recId, TransferStatus.FAILED, msg, null, "")
+                        if (accepted) {
+                            withContext(Dispatchers.Main) { onNotify("拉取失败：$msg", true) }
+                        }
                     }
                 }
             }
@@ -3539,7 +3602,7 @@ private fun TransferTab(
                                     }
                                     Column(horizontalAlignment = Alignment.End) {
                                         Text(
-                                            text = if (rec.status == "传输中" && rec.progressPct != null) {
+                                            text = if (rec.status == TransferStatus.RUNNING && rec.progressPct != null) {
                                                 "${rec.progressPct}%"
                                             } else {
                                                 rec.status
@@ -3548,12 +3611,13 @@ private fun TransferTab(
                                             fontWeight = FontWeight.SemiBold,
                                             style = TnumStyle,
                                             color = when (rec.status) {
-                                                "已完成" -> D1Green
-                                                "失败" -> D1Danger
+                                                TransferStatus.COMPLETED -> D1Green
+                                                TransferStatus.FAILED -> D1Danger
+                                                TransferStatus.CANCELED -> D1InkMuted
                                                 else -> D1Cobalt
                                             }
                                         )
-                                        if (rec.speedText.isNotBlank() && rec.status == "传输中") {
+                                        if (rec.speedText.isNotBlank() && rec.status == TransferStatus.RUNNING) {
                                             Text(
                                                 text = rec.speedText,
                                                 fontSize = 10.sp,
@@ -3563,7 +3627,7 @@ private fun TransferTab(
                                         }
                                     }
                                 }
-                                if (rec.status == "传输中" && rec.progressPct != null) {
+                                if (rec.status == TransferStatus.RUNNING && rec.progressPct != null) {
                                     LinearProgressIndicator(
                                         progress = { (rec.progressPct / 100f).coerceIn(0f, 1f) },
                                         modifier = Modifier
@@ -3573,6 +3637,19 @@ private fun TransferTab(
                                         color = D1Cobalt,
                                         trackColor = D1CobaltSoft
                                     )
+                                }
+                                if (rec.canCancel) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End
+                                    ) {
+                                        TextButton(
+                                            onClick = { TransferManager.cancel(rec.id) },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                                        ) {
+                                            Text("取消传输", fontSize = 11.sp, color = D1Danger)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4095,7 +4172,7 @@ private fun TransferTab(
                                             onNotify("已删除 ${entry.name}", false)
                                             if (targetDir != null) openFolder(targetDir)
                                         } else {
-                                            onNotify("删除失败 (code=$code)", true)
+                                            onNotify("删除失败：${UserFacingMessages.transferErrorToChinese(null, code)}", true)
                                         }
                                     } else {
                                         onNotify("当前通道不可用，无法删除", true)
@@ -4178,6 +4255,7 @@ private fun ProfileTab(
     onRequestBatteryExemption: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onOpenOemBackgroundSettings: () -> Unit,
+    onConfirmOemBackground: () -> Unit,
     isRefreshingMetrics: Boolean,
     isReconnecting: Boolean,
     onScanBind: () -> Unit,
@@ -4329,7 +4407,8 @@ private fun ProfileTab(
                 isWifiLockLowLatency = isWifiLockLowLatency,
                 onRequestBatteryExemption = onRequestBatteryExemption,
                 onRequestNotificationPermission = onRequestNotificationPermission,
-                onOpenOemBackgroundSettings = onOpenOemBackgroundSettings
+                onOpenOemBackgroundSettings = onOpenOemBackgroundSettings,
+                onConfirmOemBackground = onConfirmOemBackground
             )
         }
 
@@ -4542,7 +4621,7 @@ private fun ProfileTab(
                                 status.links.any { it.isConnected } -> "已直连"
                                 status.links.any { it.isPunching } -> "打洞中"
                                 status.controllerConnected -> "信令在线"
-                                else -> status.state
+                                else -> UserFacingMessages.connectionStateLabel(status.state)
                             },
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
@@ -4652,8 +4731,8 @@ private fun ProfileTab(
                     MetricRow("远端直连", primaryStatusLink?.peerAddr ?: status.peerAddr ?: "-")
                     MetricRow("本地端点", primaryStatusLink?.localAddr ?: status.localAddr ?: "-")
                     MetricRow("内核版本", status.version.ifBlank { "-" })
-                    status.lastError?.let { err ->
-                        Text("错误: $err", color = D1Danger, fontSize = 12.sp)
+                    UserFacingMessages.lastErrorToChinese(status.lastError)?.let { friendlyErr ->
+                        Text("最近错误：$friendlyErr", color = D1Danger, fontSize = 12.sp)
                     }
 
                     val isTunnelRunning = P2pForegroundService.isEngineActive() ||
@@ -4755,8 +4834,24 @@ private fun KeepaliveSettingsCard(
     isWifiLockLowLatency: Boolean,
     onRequestBatteryExemption: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
-    onOpenOemBackgroundSettings: () -> Unit
+    onOpenOemBackgroundSettings: () -> Unit,
+    onConfirmOemBackground: () -> Unit
 ) {
+    val readiness = KeepaliveAdvisor.evaluateReadiness(state)
+    val fullyConfirmed = readiness == KeepaliveReadiness.READY
+    val lockHeld = isWakeLockHeld || isWifiLockHeld
+    val lockStatus = when {
+        isWakeLockHeld && isWifiLockHeld && isWifiLockLowLatency -> "唤醒锁 + Wi-Fi 锁已持有（系统仍可能限制）"
+        isWakeLockHeld && isWifiLockHeld -> "唤醒锁 + Wi-Fi 锁已持有"
+        isWakeLockHeld -> "仅唤醒锁已持有"
+        else -> "未运行（待机）"
+    }
+    val headerSubtitle = when (readiness) {
+        KeepaliveReadiness.SYSTEM_NOT_READY -> "系统项未完成：请先开启电池优化白名单与保活通知"
+        KeepaliveReadiness.OEM_UNCONFIRMED -> "系统项已开启 · 还差你手动确认厂商后台限制"
+        KeepaliveReadiness.READY -> "系统项已开启，厂商限制已由你确认；被系统强杀或极端省电时仍可能中断"
+    }
+
     D1SurfaceCard {
         Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(
@@ -4765,14 +4860,14 @@ private fun KeepaliveSettingsCard(
             ) {
                 Surface(
                     shape = RoundedCornerShape(10.dp),
-                    color = if (state.isFullyConfigured) D1GreenSoft else D1AmberSoft,
+                    color = if (fullyConfirmed) D1GreenSoft else D1AmberSoft,
                     modifier = Modifier.size(36.dp)
                 ) {
                     Box(contentAlignment = Alignment.Center) {
                         Icon(
                             imageVector = Icons.Rounded.Shield,
                             contentDescription = null,
-                            tint = if (state.isFullyConfigured) D1Green else D1Amber,
+                            tint = if (fullyConfirmed) D1Green else D1Amber,
                             modifier = Modifier.size(19.dp)
                         )
                     }
@@ -4785,17 +4880,20 @@ private fun KeepaliveSettingsCard(
                         color = D1InkPrimary
                     )
                     Text(
-                        text = if (state.isFullyConfigured) {
-                            "已就绪 · 切到 Moonlight 可稳定保持直连"
-                        } else {
-                            "建议全部开启，防止切到 Moonlight 后超时断连"
-                        },
+                        text = headerSubtitle,
                         fontSize = 12.sp,
-                        color = if (state.isFullyConfigured) D1Green else D1Amber
+                        color = if (fullyConfirmed) D1Green else D1Amber,
+                        lineHeight = 16.sp
                     )
                 }
             }
 
+            Text(
+                text = "系统已验证（可自动检测）",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = D1InkSecondary
+            )
             KeepaliveStatusPillRow(
                 label = "电池优化白名单",
                 statusText = if (state.batteryOptimizationIgnored) "已豁免" else "未豁免",
@@ -4810,18 +4908,21 @@ private fun KeepaliveSettingsCard(
                 actionText = if (state.notificationsEnabled) null else "去开启",
                 onAction = onRequestNotificationPermission
             )
-            val lockStatus = when {
-                isWifiLockHeld && isWifiLockLowLatency && isWakeLockHeld -> "低延迟锁定中"
-                isWifiLockHeld && isWakeLockHeld -> "高性能锁定中"
-                state.lowLatencyWifiLockSupported -> "支持低延迟（待机）"
-                else -> "兼容模式（待机）"
-            }
+
+            HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+
+            Text(
+                text = "需你手动确认（系统无法读取）",
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = D1InkSecondary
+            )
             KeepaliveStatusPillRow(
-                label = "Wi-Fi 低延迟锁 & WakeLock",
-                statusText = lockStatus,
-                isOk = (isWifiLockHeld && isWakeLockHeld) || state.lowLatencyWifiLockSupported,
-                actionText = null,
-                onAction = {}
+                label = "厂商自启动 / 后台限制",
+                statusText = if (state.oemBackgroundConfirmed) "已手动确认" else "待确认",
+                isOk = state.oemBackgroundConfirmed,
+                actionText = "打开设置",
+                onAction = onOpenOemBackgroundSettings
             )
 
             Surface(
@@ -4848,6 +4949,39 @@ private fun KeepaliveSettingsCard(
                     )
                 }
             }
+
+            OutlinedButton(
+                onClick = onConfirmOemBackground,
+                enabled = !state.oemBackgroundConfirmed,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, if (state.oemBackgroundConfirmed) D1Border else D1Cobalt)
+            ) {
+                Text(
+                    text = if (state.oemBackgroundConfirmed) "已确认完成厂商后台设置" else "我已按步骤完成设置，确认",
+                    fontSize = 12.sp,
+                    color = if (state.oemBackgroundConfirmed) D1InkSecondary else D1Cobalt,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            KeepaliveStatusPillRow(
+                label = "后台唤醒锁（应急保活）",
+                statusText = lockStatus,
+                isOk = lockHeld,
+                actionText = null,
+                onAction = {}
+            )
+            Text(
+                text = if (state.lowLatencyWifiLockSupported) {
+                    "提示：Wi-Fi 低延迟锁仅在屏幕点亮且本应用位于前台时生效，切到 Moonlight 后不能保证低延迟；真正可依赖的是电池白名单、通知与前台服务。"
+                } else {
+                    "提示：本机不支持低延迟 Wi-Fi 锁；请优先完成电池白名单、通知与厂商后台设置。"
+                },
+                fontSize = 11.sp,
+                color = D1InkSecondary,
+                lineHeight = 16.sp
+            )
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
@@ -5016,7 +5150,7 @@ private fun MoonlightAddressDialog(
                                 modifier = Modifier.size(16.dp)
                             )
                             Text(
-                                text = "未开启后台保活，切到 Moonlight 容易断连 → 点此一键设置",
+                                text = "后台保活尚未完全确认，切到 Moonlight 容易断连 → 点此一键设置",
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 color = D1Amber,
@@ -5137,6 +5271,141 @@ private fun ManualBindDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss) {
+                Text("取消", color = D1InkSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun BindConfirmDialog(
+    payload: BindPayload,
+    boundControllerUrl: String,
+    boundTokenFingerprint: String,
+    hasExistingBind: Boolean,
+    isVerifying: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    var replaceStep by remember(payload) { mutableStateOf(false) }
+    val isHttps = payload.controllerUrl.startsWith("https://", ignoreCase = true)
+    val newFingerprint = UserFacingMessages.tokenFingerprint(payload.token)
+
+    AlertDialog(
+        onDismissRequest = { if (!isVerifying) onDismiss() },
+        containerColor = D1Card,
+        title = {
+            Text(
+                text = if (replaceStep) "替换现有控制中心？" else "确认绑定控制中心",
+                fontWeight = FontWeight.Bold,
+                color = D1InkPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (replaceStep) {
+                    Text(
+                        text = "当前已绑定：$boundControllerUrl（Token 指纹 $boundTokenFingerprint）。",
+                        fontSize = 13.sp,
+                        color = D1InkSecondary,
+                        lineHeight = 18.sp
+                    )
+                    Text(
+                        text = "替换为：${payload.controllerUrl}（Token 指纹 $newFingerprint）。确认后旧绑定会被覆盖，隧道将改用新的控制中心。",
+                        fontSize = 13.sp,
+                        color = D1InkPrimary,
+                        lineHeight = 18.sp
+                    )
+                    Surface(
+                        color = D1AmberSoft,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                    ) {
+                        Text(
+                            text = "请确认这是你本人发起的绑定。来源不明的链接可能尝试接管你的控制中心绑定。",
+                            fontSize = 11.sp,
+                            color = D1Amber,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "收到一个绑定控制中心的链接，请核对后再确认：",
+                        fontSize = 13.sp,
+                        color = D1InkSecondary
+                    )
+                    MetricRow("控制中心地址", payload.controllerUrl)
+                    MetricRow("传输协议", if (isHttps) "HTTPS（加密）" else "HTTP（明文，不安全）")
+                    MetricRow("Token 指纹", newFingerprint)
+                    Text(
+                        text = "完整 Token 不会在此显示，仅显示脱敏指纹用于核对。确认后才会写入本地绑定并开始同步。",
+                        fontSize = 11.sp,
+                        color = D1InkSecondary,
+                        lineHeight = 16.sp
+                    )
+                    if (!isHttps) {
+                        Surface(
+                            color = D1AmberSoft,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                        ) {
+                            Text(
+                                text = "警告：目标是明文 HTTP 地址，Token 与文件流量可能在局域网内被截获。如非局域网自托管，请取消并改用 HTTPS。",
+                                fontSize = 11.sp,
+                                color = D1Amber,
+                                lineHeight = 16.sp,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+                    if (hasExistingBind) {
+                        Text(
+                            text = "本机已绑定其他控制中心，下一步会再次确认替换。",
+                            fontSize = 11.sp,
+                            color = D1Amber,
+                            lineHeight = 16.sp
+                        )
+                    }
+                }
+                if (isVerifying) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = D1Cobalt
+                        )
+                        Text("正在校验控制中心与 Token…", fontSize = 11.sp, color = D1InkSecondary)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (replaceStep) {
+                Button(
+                    onClick = { if (!isVerifying) onConfirm() },
+                    enabled = !isVerifying,
+                    colors = ButtonDefaults.buttonColors(containerColor = D1Amber)
+                ) {
+                    Text("替换现有控制中心")
+                }
+            } else {
+                Button(
+                    onClick = {
+                        if (hasExistingBind) replaceStep = true else onConfirm()
+                    },
+                    enabled = !isVerifying,
+                    colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt)
+                ) {
+                    Text(if (hasExistingBind) "下一步：替换现有绑定" else "确认绑定")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isVerifying) {
                 Text("取消", color = D1InkSecondary)
             }
         }
@@ -5296,17 +5565,22 @@ private fun resolveHostLinkDisplay(
         val rawState = (statusLink?.state ?: controllerLink?.state ?: "").lowercase(Locale.US)
         val statusDetail = statusLink?.phaseDetail
         val ctrlDetail = controllerLink?.phaseDetail
-        val detail = when {
+        val rawDetail = when {
             !statusDetail.isNullOrBlank() -> statusDetail
             !ctrlDetail.isNullOrBlank() -> ctrlDetail
             else -> ""
         }
+        val detail = if (rawDetail.isNotBlank()) {
+            UserFacingMessages.phaseDetailToChinese(rawDetail, isPunching = true)
+        } else {
+            ""
+        }
         val attempts = statusLink?.attemptCount ?: controllerLink?.attemptCount ?: 0
         val pk = (statusLink?.pathKind ?: controllerLink?.pathKind ?: "").lowercase(Locale.US)
         val label = when {
-            rawState == "punching_ipv6" || pk.contains("ipv6") || detail.contains("ipv6", ignoreCase = true) || detail.contains("v6", ignoreCase = true) ->
+            rawState == "punching_ipv6" || pk.contains("ipv6") || rawDetail.contains("ipv6", ignoreCase = true) || rawDetail.contains("v6", ignoreCase = true) ->
                 "IPv6 探测中…"
-            rawState == "punching_ipv4" || pk.contains("ipv4") || detail.contains("ipv4", ignoreCase = true) || detail.contains("punch", ignoreCase = true) ->
+            rawState == "punching_ipv4" || pk.contains("ipv4") || rawDetail.contains("ipv4", ignoreCase = true) || rawDetail.contains("punch", ignoreCase = true) ->
                 "IPv4 打洞中…"
             else -> "正在打洞中…"
         }
@@ -5322,9 +5596,14 @@ private fun resolveHostLinkDisplay(
         )
     }
 
-    val fallbackDetail = statusLink?.phaseDetail?.takeIf { it.isNotBlank() }
+    val rawFallbackDetail = statusLink?.phaseDetail?.takeIf { it.isNotBlank() }
         ?: controllerLink?.phaseDetail?.takeIf { it.isNotBlank() }
         ?: ""
+    val fallbackDetail = if (rawFallbackDetail.isNotBlank()) {
+        UserFacingMessages.phaseDetailToChinese(rawFallbackDetail, isPunching = false)
+    } else {
+        ""
+    }
     val fallbackAttempts = statusLink?.attemptCount ?: controllerLink?.attemptCount ?: 0
 
     return HostLinkBadge(
@@ -5507,7 +5786,8 @@ private fun parseNativeError(raw: String): String? {
     return runCatching {
         val obj = JSONObject(trimmed)
         val err = obj.optString("error", "")
-        if (err.isNotBlank()) err else "错误码 ${obj.optInt("error_code", -1)}"
+        val code = obj.optInt("error_code", -1)
+        UserFacingMessages.transferErrorToChinese(err, if (code >= 0) code else null)
     }.getOrNull()
 }
 

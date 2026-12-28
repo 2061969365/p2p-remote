@@ -1,4 +1,5 @@
 use std::convert::Infallible;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -248,9 +249,8 @@ pub async fn delete_device(
         return unauthorized();
     }
 
-    match state.store.delete_device(&device_id) {
+    match state.delete_device_and_revoke(&device_id).await {
         Ok(true) => {
-            state.remove_device_runtime(&device_id).await;
             state.emit_event("devices");
             (
                 StatusCode::OK,
@@ -469,6 +469,102 @@ fn escape_ps_single_quoted(value: &str) -> String {
     value.replace('\'', "''")
 }
 
+fn valid_host_port(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.bytes().all(|b| b.is_ascii_digit())
+        && raw.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
+fn valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    host.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+    })
+}
+
+/// Accepts only a bare `host[:port]` authority that can safely be embedded in
+/// install commands and binding URIs. Userinfo, paths, control characters, and
+/// unusable wildcard addresses are rejected.
+fn sanitize_host_authority(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 262 {
+        return None;
+    }
+    if raw
+        .bytes()
+        .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']')))
+    {
+        return None;
+    }
+    if let Some(rest) = raw.strip_prefix('[') {
+        let end = rest.find(']')?;
+        let inner = &rest[..end];
+        let ip: Ipv6Addr = inner.parse().ok()?;
+        if ip.is_unspecified() || ip.is_multicast() {
+            return None;
+        }
+        let suffix = &rest[end + 1..];
+        if !suffix.is_empty() {
+            let port = suffix.strip_prefix(':')?;
+            if !valid_host_port(port) {
+                return None;
+            }
+        }
+        return Some(raw.to_string());
+    }
+
+    let (host, port) = match raw.split_once(':') {
+        Some((host, port)) => {
+            if port.contains(':') || !valid_host_port(port) {
+                return None;
+            }
+            (host, Some(port))
+        }
+        None => (raw, None),
+    };
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+        if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+            return None;
+        }
+    } else if !valid_dns_hostname(host) {
+        return None;
+    }
+    Some(match port {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_string(),
+    })
+}
+
+fn public_url_scheme(fallback: &str) -> &str {
+    match fallback.split_once("://") {
+        Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => "https",
+        _ => "http",
+    }
+}
+
+fn resolve_controller_url(state: &AppState, headers: &HeaderMap) -> String {
+    if state.derives_public_url_from_host() {
+        if let Some(host) = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok())
+        {
+            if let Some(authority) = sanitize_host_authority(host) {
+                return format!("{}://{authority}", public_url_scheme(&state.public_url));
+            }
+        }
+    }
+    state.public_url.clone()
+}
+
 /// `GET /api/v1/install/:platform` (`windows`, `linux`, `android`)
 pub async fn get_install_payload(
     State(state): State<AppState>,
@@ -480,7 +576,7 @@ pub async fn get_install_payload(
         return unauthorized();
     }
 
-    let controller_url = state.public_url.clone();
+    let controller_url = resolve_controller_url(&state, &headers);
     let token = state.master_token.as_str();
     if has_forbidden_install_char(&controller_url) || has_forbidden_install_char(token) {
         return (
@@ -698,6 +794,105 @@ mod tests {
         assert!(has_forbidden_install_char("tok\u{2019}bad"));
         assert_eq!(escape_posix_single_quoted("a'b'c"), "a'\\''b'\\''c");
         assert_eq!(escape_ps_single_quoted("a'b'c"), "a''b''c");
+    }
+
+    #[test]
+    fn host_header_validation_rejects_injection_and_unusable_addresses() {
+        assert_eq!(
+            sanitize_host_authority("ctrl.example.com:8443").as_deref(),
+            Some("ctrl.example.com:8443")
+        );
+        assert_eq!(
+            sanitize_host_authority("192.168.1.5:18080").as_deref(),
+            Some("192.168.1.5:18080")
+        );
+        assert_eq!(
+            sanitize_host_authority("[2001:db8::1]:8443").as_deref(),
+            Some("[2001:db8::1]:8443")
+        );
+        assert!(sanitize_host_authority("127.0.0.1:0").is_none());
+        assert!(sanitize_host_authority("ctrl.example.com/path").is_none());
+        assert!(sanitize_host_authority("ctrl.example.com:abc").is_none());
+        assert!(sanitize_host_authority("u@ctrl.example.com").is_none());
+        assert!(sanitize_host_authority("ctrl.example.com;sh").is_none());
+        assert!(sanitize_host_authority("ctrl..example.com").is_none());
+        assert!(sanitize_host_authority("[::]:80").is_none());
+        assert!(sanitize_host_authority("0.0.0.0:80").is_none());
+    }
+
+    #[tokio::test]
+    async fn install_payload_prefers_valid_host_when_public_url_is_not_explicit() {
+        use crate::auth::MasterToken;
+        use crate::store::Store;
+
+        let state = AppState::new(
+            Store::open_in_memory().unwrap(),
+            MasterToken::new("tok"),
+            "http://127.0.0.1:18080".to_string(),
+            PathBuf::from("web/dist"),
+        )
+        .with_dynamic_public_url(true);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer tok".parse().unwrap());
+        headers.insert(header::HOST, "ctrl.example.com:8443".parse().unwrap());
+        let resp = get_install_payload(
+            State(state.clone()),
+            headers,
+            Query(TokenQuery::default()),
+            AxumPath("linux".to_string()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["controller_url"], "http://ctrl.example.com:8443");
+        assert!(v["command"]
+            .as_str()
+            .unwrap()
+            .contains("http://ctrl.example.com:8443/install/linux.sh"));
+        assert!(v["bind_uri"]
+            .as_str()
+            .unwrap()
+            .contains("controller=http%3A%2F%2Fctrl.example.com%3A8443"));
+
+        // Invalid Host header falls back to the configured public URL instead of
+        // reflecting attacker-controlled text into the install command.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert(header::AUTHORIZATION, "Bearer tok".parse().unwrap());
+        bad_headers.insert(header::HOST, "ctrl.example.com/evil".parse().unwrap());
+        let resp = get_install_payload(
+            State(state.clone()),
+            bad_headers,
+            Query(TokenQuery::default()),
+            AxumPath("android".to_string()),
+        )
+        .await;
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["controller_url"], "http://127.0.0.1:18080");
+
+        // Explicit/public-URL mode never trusts the Host header.
+        let fixed = state.clone().with_dynamic_public_url(false);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer tok".parse().unwrap());
+        headers.insert(header::HOST, "ctrl.example.com:8443".parse().unwrap());
+        let resp = get_install_payload(
+            State(fixed),
+            headers,
+            Query(TokenQuery::default()),
+            AxumPath("linux".to_string()),
+        )
+        .await;
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["controller_url"], "http://127.0.0.1:18080");
     }
 
     #[tokio::test]

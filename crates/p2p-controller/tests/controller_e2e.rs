@@ -90,6 +90,26 @@ async fn recv_non_config_push(ws: &mut AgentWs) -> ControllerToAgent {
     }
 }
 
+async fn expect_ws_closed(ws: &mut AgentWs) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        match timeout(remaining, ws.next()).await {
+            Ok(Some(Ok(WsMessage::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => return,
+            Ok(Some(Ok(_))) => continue,
+            Err(_) => panic!("expected controller to close the old agent websocket"),
+        }
+    }
+}
+
+async fn send_heartbeat(ws: &mut AgentWs, device: DeviceInfo) {
+    ws.send(WsMessage::Text(
+        serde_json::to_string(&AgentToController::Heartbeat { device }).unwrap(),
+    ))
+    .await
+    .expect("send heartbeat");
+}
+
 #[tokio::test]
 async fn health_and_auth_verify() {
     let handle = ControllerHandle::spawn_ephemeral(Some("test-master-token-123".to_string()))
@@ -935,6 +955,165 @@ async fn peer_endpoints_pushed_on_register_and_endpoint_change_only() {
     // Sender ws_a must not receive its own heartbeat ConfigPush echo.
     let echo = timeout(Duration::from_millis(150), ws_a.next()).await;
     assert!(echo.is_err(), "sender must not receive own endpoint echo");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn heartbeat_port_jitter_ignored_and_endpoint_broadcast_cooldown_applies() {
+    let handle = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+
+    let mut dev_a = sample_device("peer-a", "Peer A", DeviceOs::Windows);
+    dev_a.ipv4_candidates = vec![
+        "203.0.113.10:40000".to_string(),
+        "203.0.113.11:40000".to_string(),
+    ];
+    let dev_b = sample_device("peer-b", "Peer B", DeviceOs::Linux);
+
+    let mut ws_a = connect_and_register(&handle, dev_a.clone()).await;
+    let mut ws_b = connect_and_register(&handle, dev_b).await;
+    // Registration of the second device broadcasts one ConfigPush to both agents.
+    let _ = recv_c2a(&mut ws_a).await;
+    let _ = recv_c2a(&mut ws_b).await;
+
+    // Same public IP set, reordered candidates, new warm-pool ports and port_step:
+    // this is pure jitter and must not fan out a ConfigPush.
+    let mut jitter = dev_a.clone();
+    jitter.port_step = 9;
+    jitter.ipv4_candidates = vec![
+        "203.0.113.11:31000".to_string(),
+        "203.0.113.10:32000".to_string(),
+    ];
+    jitter.ipv6_candidates = vec!["[2001:db8::10]:45000".to_string()];
+    jitter.last_seen_unix = 999_999;
+    send_heartbeat(&mut ws_a, jitter).await;
+    let unexpected = timeout(Duration::from_millis(300), ws_b.next()).await;
+    assert!(
+        unexpected.is_err(),
+        "port/order jitter must not trigger ConfigPush, got {unexpected:?}"
+    );
+
+    // First real change (nat_type) is broadcast immediately.
+    let mut real_change = dev_a.clone();
+    real_change.nat_type = "symmetric".to_string();
+    send_heartbeat(&mut ws_a, real_change.clone()).await;
+    match recv_c2a(&mut ws_b).await {
+        ControllerToAgent::ConfigPush { peer_endpoints, .. } => {
+            let a_ep = peer_endpoints
+                .iter()
+                .find(|p| p.device_id == "peer-a")
+                .expect("peer-a endpoint");
+            assert_eq!(a_ep.nat_type, "symmetric");
+        }
+        other => panic!("expected ConfigPush on real endpoint change, got {other:?}"),
+    }
+
+    // A second real change immediately afterwards is suppressed by the 3s
+    // per-device cooldown, then delivered once the cooldown has elapsed.
+    let mut real_change_2 = real_change.clone();
+    real_change_2.ipv4_candidates = vec!["198.51.100.44:51234".to_string()];
+    send_heartbeat(&mut ws_a, real_change_2.clone()).await;
+    let suppressed = timeout(Duration::from_millis(400), ws_b.next()).await;
+    assert!(
+        suppressed.is_err(),
+        "second endpoint broadcast inside 3s cooldown must be suppressed, got {suppressed:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(3100)).await;
+    send_heartbeat(&mut ws_a, real_change_2).await;
+    match recv_c2a(&mut ws_b).await {
+        ControllerToAgent::ConfigPush { peer_endpoints, .. } => {
+            let a_ep = peer_endpoints
+                .iter()
+                .find(|p| p.device_id == "peer-a")
+                .expect("peer-a endpoint");
+            assert_eq!(
+                a_ep.ipv4_candidates,
+                vec!["198.51.100.44:51234".to_string()]
+            );
+        }
+        other => panic!("expected deferred ConfigPush after cooldown, got {other:?}"),
+    }
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn delete_device_and_duplicate_registration_revoke_old_websockets() {
+    let handle = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+    let client = reqwest::Client::new();
+    let base = handle.url();
+
+    let mut ws_old =
+        connect_and_register(&handle, sample_device("dev-revoke", "Old", DeviceOs::Linux)).await;
+
+    // Same device_id registering from a new WS immediately closes the old one.
+    let mut ws_new =
+        connect_and_register(&handle, sample_device("dev-revoke", "New", DeviceOs::Linux)).await;
+    expect_ws_closed(&mut ws_old).await;
+
+    // The new connection remains active; a reconnect command reaches it.
+    let resp = client
+        .post(format!("{base}/api/v1/devices/dev-revoke/reconnect"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        recv_non_config_push(&mut ws_new).await,
+        ControllerToAgent::ReconcileNow
+    );
+
+    // DELETE actively closes the live WS and removes the device row.
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/dev-revoke"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    expect_ws_closed(&mut ws_new).await;
+
+    let devices: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        devices.as_array().is_some_and(|list| list.is_empty()),
+        "deleted device must not be resurrected: {devices:?}"
+    );
+
+    // A brand-new connection may register the same id after deletion.
+    let mut ws_fresh = connect_and_register(
+        &handle,
+        sample_device("dev-revoke", "Fresh", DeviceOs::Windows),
+    )
+    .await;
+    let devices: Value = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices[0]["device_id"], "dev-revoke");
+    assert_eq!(devices[0]["name"], "Fresh");
+
+    // Avoid unused warning and confirm the fresh socket stays open.
+    let still_open = timeout(Duration::from_millis(150), ws_fresh.next()).await;
+    assert!(still_open.is_err());
 
     handle.shutdown().await;
 }

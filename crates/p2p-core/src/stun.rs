@@ -572,6 +572,18 @@ fn unique_responsive_mappings(mappings: &[StunServerMapping]) -> Vec<&StunServer
     unique
 }
 
+/// Returns responsive same-socket mappings sorted by mapped port so classification is
+/// independent of DNS completion / response arrival order.
+fn sorted_mapping_pairs(mappings: &[StunServerMapping]) -> Vec<(String, u16)> {
+    let unique = unique_responsive_mappings(mappings);
+    let mut pairs: Vec<(String, u16)> = unique
+        .into_iter()
+        .filter_map(|m| m.mapped.map(|addr| (addr.ip().to_string(), addr.port())))
+        .collect();
+    pairs.sort_by_key(|(_, port)| *port);
+    pairs
+}
+
 /// Probe all STUN servers sequentially on the same bound `UdpSocket`.
 ///
 /// Deduplicates responsive endpoints by `(resolved_ip, server_port)` so DNS aliases
@@ -690,6 +702,10 @@ pub async fn probe_socket_multi_stun(
         }
     }
 
+    // Classify on the port set, never on the observation order: concurrent probes and
+    // DNS resolution can complete in any order for the same NAT allocation sequence.
+    distinct_ports.sort_unstable();
+    resp_ports.sort_unstable();
     let same_socket_deltas: Vec<i32> = resp_ports
         .windows(2)
         .map(|w| i32::from(w[1]) - i32::from(w[0]))
@@ -870,11 +886,7 @@ pub async fn probe_nat_behavior(
 
     let (same_socket_mappings, same_socket_consistent, same_socket_delta) = match best_probe {
         Some(probe) => {
-            let unique = unique_responsive_mappings(&probe.mappings);
-            let pairs: Vec<(String, u16)> = unique
-                .into_iter()
-                .filter_map(|m| m.mapped.map(|addr| (addr.ip().to_string(), addr.port())))
-                .collect();
+            let pairs = sorted_mapping_pairs(&probe.mappings);
             let (consistent, delta) = match probe.mapping_behavior.as_str() {
                 "eim" => (Some(true), Some(0)),
                 "edm_linear" => (Some(false), probe.same_socket_deltas.first().copied()),
@@ -930,6 +942,8 @@ fn summarize_multi_stun_probe(
         }
     }
 
+    distinct_ports.sort_unstable();
+    resp_ports.sort_unstable();
     let same_socket_deltas: Vec<i32> = resp_ports
         .windows(2)
         .map(|w| i32::from(w[1]) - i32::from(w[0]))
@@ -1331,8 +1345,8 @@ pub async fn discover_mapped_concurrent(
 /// - Probes STUN servers concurrently within `total_timeout`, stopping early once 2 distinct
 ///   responsive STUN endpoints have answered (plus a 150ms grace window for a 3rd).
 /// - When fewer than 2 distinct STUN endpoints respond on the same socket (port delta
-///   unmeasurable), classifies as `NAT_CONE` fallback (capable of Mode 1/2 punch) instead
-///   of `NAT_RANDOM_SYMMETRIC` or `NAT_UNCLASSIFIED`.
+///   unmeasurable), returns `NAT_UNCLASSIFIED` so callers can apply conservative mode
+///   selection instead of treating the network as a full random symmetric NAT.
 pub async fn probe_nat_behavior_concurrent(
     sockets: &[Arc<UdpSocket>],
     servers: &[String],
@@ -1471,11 +1485,7 @@ pub async fn probe_nat_behavior_concurrent(
     let best_probe = probes.iter().find(|p| p.mapping_behavior != "insufficient");
     let (same_socket_mappings, same_socket_consistent, same_socket_delta) = match best_probe {
         Some(probe) => {
-            let unique = unique_responsive_mappings(&probe.mappings);
-            let pairs: Vec<(String, u16)> = unique
-                .into_iter()
-                .filter_map(|m| m.mapped.map(|addr| (addr.ip().to_string(), addr.port())))
-                .collect();
+            let pairs = sorted_mapping_pairs(&probe.mappings);
             let (consistent, delta) = match probe.mapping_behavior.as_str() {
                 "eim" => (Some(true), Some(0)),
                 "edm_linear" => (Some(false), probe.same_socket_deltas.first().copied()),
@@ -1676,5 +1686,40 @@ mod concurrent_tests {
             err.contains("no IPv4 addresses"),
             "expected strict IPv4 family rejection, got {err:?}"
         );
+    }
+
+    fn linear_mapping(server: &str, port: u16) -> StunServerMapping {
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+        StunServerMapping {
+            server: server.to_string(),
+            resolved_ip: Some(ip),
+            mapped: Some(SocketAddr::new(ip, port)),
+            elapsed_s: 0.0,
+            error: None,
+            attempts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn summarize_multi_stun_is_order_insensitive_for_linear_ports() {
+        let permutations: [[u16; 3]; 6] = [
+            [45000, 45004, 45008],
+            [45000, 45008, 45004],
+            [45004, 45000, 45008],
+            [45004, 45008, 45000],
+            [45008, 45000, 45004],
+            [45008, 45004, 45000],
+        ];
+        for ports in permutations {
+            let mappings = vec![
+                linear_mapping("198.51.100.1:3478", ports[0]),
+                linear_mapping("198.51.100.1:3479", ports[1]),
+                linear_mapping("198.51.100.1:3480", ports[2]),
+            ];
+            let probe = summarize_multi_stun_probe(None, mappings, Duration::ZERO);
+            assert_eq!(probe.mapping_behavior, "edm_linear", "ports={ports:?}");
+            assert_eq!(probe.same_socket_deltas, vec![4, 4], "ports={ports:?}");
+            assert_eq!(probe.distinct_ports, vec![45000, 45004, 45008]);
+        }
     }
 }

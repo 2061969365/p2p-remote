@@ -8,8 +8,8 @@ use std::time::Duration;
 use p2p_core::signaling::{SignalingClient, SignalingError};
 use p2p_core::stun::{
     build_binding_request, discover_mapped, format_server, normalize_server, parse_mapped_address,
-    probe_nat_behavior, probe_socket_multi_stun, ATTR_XOR_MAPPED_ADDRESS, BINDING_SUCCESS_RESPONSE,
-    MAGIC_COOKIE,
+    probe_nat_behavior, probe_nat_behavior_concurrent, probe_socket_multi_stun,
+    ATTR_XOR_MAPPED_ADDRESS, BINDING_SUCCESS_RESPONSE, MAGIC_COOKIE,
 };
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -274,6 +274,48 @@ async fn stun_probe_nat_behavior_multi_modes() {
     let bad_mode =
         probe_nat_behavior(&sockets, &servers, Duration::from_millis(500), 1, "bogus").await;
     assert!(bad_mode.is_err());
+}
+
+#[tokio::test]
+async fn stun_descending_stun_order_still_classifies_linear_symmetric() {
+    let ip = Ipv4Addr::new(198, 51, 100, 9);
+    let high = spawn_mock_stun_server(ip, 45008, 0).await;
+    let mid = spawn_mock_stun_server(ip, 45004, 0).await;
+    let low = spawn_mock_stun_server(ip, 45000, 0).await;
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let sockets = vec![Arc::clone(&sock)];
+    let servers = vec![high, mid, low];
+
+    let summary = probe_nat_behavior(
+        &sockets,
+        &servers,
+        Duration::from_millis(500),
+        1,
+        "multi-first",
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.probes[0].mapping_behavior, "edm_linear");
+    assert_eq!(summary.probes[0].same_socket_deltas, vec![4, 4]);
+    assert_eq!(summary.inferred_nat_type, 2);
+    assert_eq!(summary.inferred_port_step, 4);
+    assert_eq!(summary.classification_reason, "edm_linear_same_socket");
+
+    let concurrent = probe_nat_behavior_concurrent(
+        &sockets,
+        &servers,
+        Duration::from_millis(800),
+        1,
+        "multi-first",
+    )
+    .await
+    .unwrap();
+    assert_eq!(concurrent.probes[0].mapping_behavior, "edm_linear");
+    assert_eq!(concurrent.inferred_nat_type, 2);
+    assert_eq!(concurrent.inferred_port_step, 4);
+    assert_eq!(concurrent.same_socket_delta, Some(4));
+    assert_eq!(concurrent.classification_reason, "edm_linear_same_socket");
 }
 
 #[tokio::test]

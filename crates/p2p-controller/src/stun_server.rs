@@ -5,6 +5,7 @@
 //! packets are silently dropped.
 
 use std::net::{SocketAddr, SocketAddrV4};
+use std::time::{Duration, Instant};
 
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
@@ -18,6 +19,32 @@ pub const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020;
 const STUN_HEADER_LEN: usize = 20;
 const FAMILY_IPV4: u8 = 0x01;
 const FAMILY_IPV6: u8 = 0x02;
+const MAX_UDP_PAYLOAD: usize = 65_536;
+const RECV_WARN_INTERVAL: Duration = Duration::from_secs(1);
+
+struct WarnThrottle {
+    interval: Duration,
+    last: Option<Instant>,
+}
+
+impl WarnThrottle {
+    fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last: None,
+        }
+    }
+
+    fn allow(&mut self, now: Instant) -> bool {
+        match self.last {
+            Some(last) if now.saturating_duration_since(last) < self.interval => false,
+            _ => {
+                self.last = Some(now);
+                true
+            }
+        }
+    }
+}
 
 /// Validates an incoming RFC 5389 Binding Request and writes a Binding Success Response
 /// (`XOR-MAPPED-ADDRESS`) into `out`, returning the encoded byte length.
@@ -88,8 +115,11 @@ pub fn build_binding_response(req: &[u8], peer: SocketAddr, out: &mut [u8; 44]) 
 
 /// Runs the zero-relay UDP STUN Binding responder until `shutdown` fires.
 pub async fn serve_stun(socket: UdpSocket, mut shutdown: oneshot::Receiver<()>) {
-    let mut buf = [0u8; 2048];
+    // Full UDP payload capacity avoids Windows WSAEMSGSIZE/truncation errors on
+    // oversized garbage datagrams; log throttling below is a second safety net.
+    let mut buf = vec![0u8; MAX_UDP_PAYLOAD];
     let mut resp = [0u8; 44];
+    let mut recv_warn = WarnThrottle::new(RECV_WARN_INTERVAL);
 
     loop {
         tokio::select! {
@@ -105,7 +135,11 @@ pub async fn serve_stun(socket: UdpSocket, mut shutdown: oneshot::Receiver<()>) 
                 }
                 Err(err) => {
                     // Windows can emit WSAECONNRESET on UDP recv_from; keep serving.
-                    warn!(error = %err, "stun recv_from error");
+                    if recv_warn.allow(Instant::now()) {
+                        warn!(error = %err, "stun recv_from error");
+                    } else {
+                        debug!(error = %err, "stun recv_from error (throttled)");
+                    }
                 }
             }
         }
@@ -226,5 +260,43 @@ mod tests {
 
         // Short packet rejected.
         assert!(build_binding_response(&req[..19], peer, &mut out).is_none());
+    }
+
+    #[test]
+    fn recv_warn_throttle_limits_bursts_to_one_per_second() {
+        let mut throttle = WarnThrottle::new(RECV_WARN_INTERVAL);
+        let start = Instant::now();
+        let emitted = (0..300).filter(|_| throttle.allow(start)).count();
+        assert_eq!(emitted, 1);
+        assert!(!throttle.allow(start + Duration::from_millis(999)));
+        assert!(throttle.allow(start + Duration::from_secs(1)));
+        assert!(!throttle.allow(start + Duration::from_millis(1500)));
+    }
+
+    #[tokio::test]
+    async fn oversized_garbage_does_not_break_stun_loop() {
+        let server_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_sock.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn(serve_stun(server_sock, shutdown_rx));
+
+        let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let garbage = vec![0xA5u8; 60_000];
+        client_sock.send_to(&garbage, server_addr).await.unwrap();
+
+        let txid = [9u8; 12];
+        let req = build_binding_request(&txid);
+        client_sock.send_to(&req, server_addr).await.unwrap();
+        let mut buf = [0u8; 128];
+        let (n, from) =
+            tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut buf))
+                .await
+                .expect("stun timeout after garbage")
+                .expect("recv_from");
+        assert_eq!(from, server_addr);
+        assert!(decode_xor_mapped_response(&buf[..n], &txid).is_some());
+
+        let _ = shutdown_tx.send(());
+        let _ = server_task.await;
     }
 }

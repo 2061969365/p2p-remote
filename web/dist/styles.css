@@ -2388,3 +2388,335 @@ tbody tr:last-child td {
   font-size: 11.5px;
   color: var(--ink-muted);
 }
+
+/* ── Wave 23: loading buttons keep child DOM intact ── */
+[data-loading="1"] > :not(.btn-spinner):not(.btn-loading-text) {
+  display: none !important;
+}
+
+[data-loading="1"] {
+  pointer-events: none;
+  cursor: progress;
+}
+
+.btn-loading-text {
+  white-space: nowrap;
+}
+
+/* ── Wave 23: mapping preset confirmation + power mode ── */
+.preset-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.preset-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-md);
+  background: var(--surface-subtle);
+  font-size: 12.5px;
+}
+
+.preset-summary-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.preset-summary-row > span {
+  color: var(--ink-muted);
+  flex-shrink: 0;
+}
+
+.preset-summary-row > strong,
+.preset-summary-row > div {
+  text-align: right;
+  min-width: 0;
+}
+
+.preset-port-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+.preset-details summary {
+  cursor: pointer;
+  color: var(--ink-secondary);
+  font-size: 12px;
+}
+
+.preset-details pre {
+  margin: 6px 0 0;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.preset-note,
+.preset-warning {
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-secondary);
+}
+
+.preset-warning {
+  color: var(--warn);
+}
+
+.power-mode-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.power-mode-badge.is-dry {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.power-mode-badge.is-real {
+  background: var(--live-soft);
+  color: var(--live-ink);
+}
+
+.power-mode-badge.is-unknown {
+  background: var(--surface-inset);
+  color: var(--ink-secondary);
+}
+
+/* ── Wave 23: table and long-name safeguards ── */
+.card-head-left {
+  min-width: 0;
+}
+
+.card-head-left .card-title,
+.count-pill,
+.link-subtle {
+  white-space: nowrap;
+}
+
+.link-table {
+  min-width: 820px;
+}
+
+.files-table {
+  table-layout: fixed;
+  min-width: 880px;
+}
+
+.files-table th:nth-child(1),
+.files-table td:nth-child(1) {
+  width: 38%;
+}
+
+.files-table th:nth-child(2),
+.files-table td:nth-child(2) {
+  width: 9%;
+}
+
+.files-table th:nth-child(3),
+.files-table td:nth-child(3) {
+  width: 11%;
+}
+
+.files-table th:nth-child(4),
+.files-table td:nth-child(4) {
+  width: 17%;
+}
+
+.files-table th:nth-child(5),
+.files-table td:nth-child(5) {
+  width: 25%;
+}
+
+.files-table td:first-child {
+  max-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.files-table td:not(:first-child) {
+  white-space: nowrap;
+}
+
+.files-table .btn-group {
+  flex-wrap: nowrap;
+}
+
+.fs-entry-name,
+.fs-dir-btn {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.fs-entry-name > span,
+.fs-dir-btn > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── Wave 23: 390px phone layout fixes ── */
+@media (max-width: 900px) {
+  .topbar {
+    grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  }
+  .brand {
+    min-width: 0;
+    overflow: hidden;
+  }
+  .brand-link {
+    min-width: 0;
+  }
+  .brand-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .topbar-right {
+    min-width: 0;
+  }
+  .status-pill {
+    min-width: 0;
+    overflow: hidden;
+  }
+  #connStatusText {
+    display: block;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar {
+    height: auto;
+    padding: 10px 12px;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto auto auto;
+    gap: 8px;
+  }
+  .brand {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .topbar-right {
+    grid-column: 1;
+    grid-row: 2;
+    width: 100%;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .topbar-right .status-pill {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .topbar-right .btn,
+  .topbar-right .ghost-icon-btn {
+    flex-shrink: 0;
+  }
+  .seg-nav {
+    grid-column: 1;
+    grid-row: 3;
+    width: 100%;
+  }
+  .card-head-row {
+    flex-wrap: wrap;
+    align-items: center;
+    row-gap: 6px;
+  }
+  .card-head-left {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-wrap: nowrap;
+  }
+  .card-head-right {
+    flex: 1 1 100%;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .preset-grid {
+    grid-template-columns: 1fr;
+  }
+  .files-table {
+    display: block;
+    min-width: 0;
+    table-layout: auto;
+  }
+  .files-table thead {
+    display: none;
+  }
+  .files-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .files-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 8px;
+    padding: 10px;
+    border: 1px solid var(--hairline);
+    border-radius: 10px;
+    background: var(--surface);
+  }
+  .files-table td {
+    display: block;
+    min-width: 0;
+    padding: 0;
+    border: none;
+    white-space: normal;
+  }
+  .files-table td:first-child {
+    grid-column: 1 / -1;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .files-table td:nth-child(2) {
+    display: none;
+  }
+  .files-table td:nth-child(3) {
+    grid-column: 1;
+    font-size: 12px;
+    color: var(--ink-secondary);
+  }
+  .files-table td:nth-child(4) {
+    grid-column: 2;
+    justify-self: end;
+    font-size: 11.5px;
+    color: var(--ink-muted);
+  }
+  .files-table td:nth-child(5) {
+    grid-column: 1 / -1;
+  }
+  .files-table td:nth-child(5) .btn-group {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .files-table td[colspan] {
+    grid-column: 1 / -1;
+    text-align: center;
+  }
+}

@@ -36,6 +36,7 @@ const MAX_DRAIN_PER_SOCKET: usize = 256;
 const MAX_POLL_SLEEP: Duration = Duration::from_millis(2);
 const PACE_BATCH_SIZE: usize = 4;
 const PACE_INTERVAL_MS: u64 = 10;
+const MAX_PACE_CATCHUP_BATCHES: usize = 2;
 const MODE5_ROTATE_INTERVAL_MS: u64 = 6_000;
 const MAX_MODE4_SPRAY_SOCKETS: usize = 2;
 const MAX_MODE5_TARGETS: usize = 5;
@@ -1181,7 +1182,31 @@ impl PunchEngine {
         // 4) Non-blocking paced send queue drain
         if let Some(due) = self.next_pace_at {
             if now >= due {
-                self.drain_pace_queue(now).await;
+                // Late OS timer wakeups (e.g. 15.6ms Windows granularity) must not stretch
+                // the 400pps cadence. Catch up at most two batches per pass and rebase if
+                // still behind, so stalls never turn into a large burst.
+                let mut cursor = due;
+                for _ in 0..MAX_PACE_CATCHUP_BATCHES {
+                    self.drain_pace_queue(cursor).await;
+                    if self.stopped || self.pace_queue.is_empty() {
+                        break;
+                    }
+                    match self.next_pace_at {
+                        Some(next) if next <= now && next > cursor => cursor = next,
+                        _ => break,
+                    }
+                }
+                if self.stopped {
+                    return;
+                }
+                if let Some(next) = self.next_pace_at {
+                    if !self.pace_queue.is_empty() && next <= now {
+                        let interval = self
+                            .scaled_ms(PACE_INTERVAL_MS)
+                            .max(Duration::from_nanos(1));
+                        self.next_pace_at = Some(now + interval);
+                    }
+                }
             }
         }
 
@@ -2409,6 +2434,63 @@ mod tests {
         // Random fill in [1024..=65535] fills the remaining slots.
         assert!(!plan.random_ports.is_empty());
         assert!(plan.random_ports.iter().all(|&p| p >= 1024));
+    }
+
+    #[tokio::test]
+    async fn mode9_non_fidelity_responder_resends_multiple_scans_within_16s_budget() {
+        let mut prebound = Vec::new();
+        let mut local_candidates = Vec::new();
+        for idx in 2..5 {
+            let addr: SocketAddr = format!("127.0.0.{idx}:0").parse().unwrap();
+            let s = PunchEngine::bind_direct_socket(addr).await.unwrap();
+            local_candidates.push(s.local_addr().unwrap());
+            prebound.push(s);
+        }
+        let mut remote_candidates = Vec::new();
+        let mut silent = Vec::new();
+        for _ in 0..3 {
+            let s = PunchEngine::bind_direct_socket("127.0.0.5:0".parse().unwrap())
+                .await
+                .unwrap();
+            remote_candidates.push(s.local_addr().unwrap());
+            silent.push(s);
+        }
+
+        let cfg = PunchConfig {
+            role: "controlled".to_string(),
+            local_candidates,
+            remote_candidates,
+            local_nat: Some(NAT_RANDOM_SYMMETRIC),
+            remote_nat: Some(NAT_RANDOM_SYMMETRIC),
+            mode_override: Some(9),
+            startup_delay_ms: 0,
+            time_scale: 1.0,
+            firewall_check: false,
+            punch_all_candidates: true,
+            fidelity: false,
+            stop_on_established: true,
+            establish_on_request: true,
+            seed: Some(7),
+            ..PunchConfig::default()
+        };
+
+        let mut engine = PunchEngine::new(cfg).with_prebound_sockets(prebound);
+        let res = engine
+            .run(Duration::from_secs(7))
+            .await
+            .expect("engine run");
+        assert!(!res.established);
+        assert!(
+            res.stats.sent_requests >= 2_000,
+            "Mode 9 responder must resend multiple full scans, sent={}",
+            res.stats.sent_requests
+        );
+        assert!(
+            res.stats.sent_requests < 4_000,
+            "Mode 9 responder cadence must stay throttled, sent={}",
+            res.stats.sent_requests
+        );
+        drop(silent);
     }
 
     #[test]

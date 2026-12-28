@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Error, ErrorKind, Result as IoResult};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -35,6 +35,11 @@ const UDP_FRAG_MAX_INFLIGHT: usize = 128;
 const UDP_FRAG_TTL: Duration = Duration::from_millis(500);
 const UDP_FRAG_MAX_FRAGS: usize = 8;
 const UDP_FRAG_COMPLETED_CAP: usize = 256;
+/// High bit of `UdpFec.group_id` marks a parity frame protecting a fragmented
+/// UDP datagram (`msg_id` occupies the low 31 bits; `k` is the fragment count).
+/// This reuses the existing `UdpFec` wire format without changing any frame layout.
+const UDP_FRAG_FEC_TAG: u32 = 0x8000_0000;
+const ZERO_WINDOW_PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_CONSECUTIVE_FATAL_SEND_ERRORS: u8 = 2;
 
 fn is_fatal_unreachable_error(err: &Error) -> bool {
@@ -48,6 +53,8 @@ struct UdpFragReassembly {
     frag_count: u8,
     frags: Vec<Option<Vec<u8>>>,
     received: usize,
+    parity: Option<Vec<u8>>,
+    recovered: bool,
     created_at: Instant,
 }
 
@@ -57,6 +64,8 @@ impl UdpFragReassembly {
             frag_count,
             frags: vec![None; frag_count as usize],
             received: 0,
+            parity: None,
+            recovered: false,
             created_at: Instant::now(),
         }
     }
@@ -70,7 +79,42 @@ impl UdpFragReassembly {
             self.frags[idx] = Some(payload);
             self.received += 1;
         }
+        self.try_recover_fragment();
         self.received == self.frag_count as usize
+    }
+
+    fn insert_parity(&mut self, parity: Vec<u8>) {
+        if self.parity.is_none() {
+            self.parity = Some(parity);
+        }
+        self.try_recover_fragment();
+    }
+
+    fn try_recover_fragment(&mut self) {
+        if self.recovered || self.received + 1 != self.frag_count as usize {
+            return;
+        }
+        let mut recovered = match self.parity.as_ref() {
+            Some(parity) if parity.len() >= 2 => parity.clone(),
+            _ => return,
+        };
+        let Some(missing_idx) = self.frags.iter().position(Option::is_none) else {
+            return;
+        };
+        for frag in self.frags.iter().flatten() {
+            xor_into(&mut recovered, frag);
+        }
+        if recovered.len() < 2 {
+            return;
+        }
+        let orig_len = u16::from_be_bytes([recovered[0], recovered[1]]) as usize;
+        if orig_len > UDP_FRAG_CHUNK_SIZE || orig_len > recovered.len() - 2 {
+            return;
+        }
+        self.frags[missing_idx] = Some(recovered[2..2 + orig_len].to_vec());
+        self.received += 1;
+        self.recovered = true;
+        self.parity = None;
     }
 
     fn assemble(self) -> Vec<u8> {
@@ -368,9 +412,53 @@ pub enum IncomingStreamEvent {
 /// Reliable ordered multiplexed TCP byte stream over the encrypted tunnel.
 pub struct TunnelTcpStream {
     stream_id: u32,
-    rx: mpsc::Receiver<Vec<u8>>,
+    rx: Option<mpsc::Receiver<Vec<u8>>>,
     cmd_tx: mpsc::Sender<SessionCmd>,
-    closed: bool,
+    app_tx_bytes: Arc<AtomicUsize>,
+    window_update_pending: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
+}
+
+async fn recv_stream_chunk(
+    rx: &mut mpsc::Receiver<Vec<u8>>,
+    app_tx_bytes: &AtomicUsize,
+    window_update_pending: &AtomicBool,
+    cmd_tx: &mpsc::Sender<SessionCmd>,
+    stream_id: u32,
+) -> Option<Vec<u8>> {
+    let chunk = rx.recv().await?;
+    if !chunk.is_empty() {
+        let len = chunk.len();
+        let _ = app_tx_bytes.try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            Some(current.saturating_sub(len))
+        });
+        if !window_update_pending.swap(true, Ordering::AcqRel) {
+            let _ = cmd_tx.try_send(SessionCmd::StreamWindowUpdate { stream_id });
+        }
+    }
+    Some(chunk)
+}
+
+async fn send_stream_chunks(
+    cmd_tx: &mpsc::Sender<SessionCmd>,
+    stream_id: u32,
+    data: &[u8],
+) -> IoResult<()> {
+    for chunk in data.chunks(MAX_STREAM_CHUNK) {
+        let (ack_tx, ack_rx) = oneshot::channel();
+        cmd_tx
+            .send(SessionCmd::StreamSend {
+                stream_id,
+                data: chunk.to_vec(),
+                queued: ack_tx,
+            })
+            .await
+            .map_err(|_| Error::new(ErrorKind::BrokenPipe, "tunnel session closed"))?;
+        ack_rx
+            .await
+            .map_err(|_| Error::new(ErrorKind::BrokenPipe, "tunnel session closed"))??;
+    }
+    Ok(())
 }
 
 impl TunnelTcpStream {
@@ -381,40 +469,128 @@ impl TunnelTcpStream {
 
     /// Receive the next ordered chunk, or `None` on EOF/reset.
     pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        self.rx.recv().await
+        recv_stream_chunk(
+            self.rx.as_mut()?,
+            &self.app_tx_bytes,
+            &self.window_update_pending,
+            &self.cmd_tx,
+            self.stream_id,
+        )
+        .await
     }
 
     /// Reliably send `data` over this stream, chunked to `MAX_STREAM_CHUNK`.
     pub async fn send(&mut self, data: &[u8]) -> IoResult<()> {
-        if self.closed {
+        if self.closed.load(Ordering::Acquire) {
             return Err(Error::new(ErrorKind::NotConnected, "stream closed"));
         }
         if data.is_empty() {
             return Ok(());
         }
-        for chunk in data.chunks(MAX_STREAM_CHUNK) {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            self.cmd_tx
-                .send(SessionCmd::StreamSend {
-                    stream_id: self.stream_id,
-                    data: chunk.to_vec(),
-                    queued: ack_tx,
-                })
-                .await
-                .map_err(|_| Error::new(ErrorKind::BrokenPipe, "tunnel session closed"))?;
-            ack_rx
-                .await
-                .map_err(|_| Error::new(ErrorKind::BrokenPipe, "tunnel session closed"))??;
-        }
-        Ok(())
+        send_stream_chunks(&self.cmd_tx, self.stream_id, data).await
     }
 
     /// Half-close the sending side of this stream by sending a reliable FIN.
     pub async fn close(&mut self) {
-        if self.closed {
+        if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.closed = true;
+        let _ = self
+            .cmd_tx
+            .send(SessionCmd::StreamFin {
+                stream_id: self.stream_id,
+            })
+            .await;
+    }
+
+    /// Split into independent read and write halves for full-duplex pumping.
+    pub fn split(mut self) -> (TunnelTcpReadHalf, TunnelTcpWriteHalf) {
+        let rx = self.rx.take().expect("tunnel stream already split");
+        let read = TunnelTcpReadHalf {
+            stream_id: self.stream_id,
+            rx,
+            cmd_tx: self.cmd_tx.clone(),
+            app_tx_bytes: Arc::clone(&self.app_tx_bytes),
+            window_update_pending: Arc::clone(&self.window_update_pending),
+        };
+        let write = TunnelTcpWriteHalf {
+            stream_id: self.stream_id,
+            cmd_tx: self.cmd_tx.clone(),
+            closed: Arc::clone(&self.closed),
+        };
+        // Prevent the consumed stream's Drop from aborting the split stream.
+        self.closed = Arc::new(AtomicBool::new(true));
+        (read, write)
+    }
+}
+
+impl Drop for TunnelTcpStream {
+    fn drop(&mut self) {
+        if !self.closed.swap(true, Ordering::AcqRel) {
+            let _ = self.cmd_tx.try_send(SessionCmd::StreamAbort {
+                stream_id: self.stream_id,
+            });
+        }
+    }
+}
+
+/// Read half of a split [`TunnelTcpStream`].
+pub struct TunnelTcpReadHalf {
+    stream_id: u32,
+    rx: mpsc::Receiver<Vec<u8>>,
+    cmd_tx: mpsc::Sender<SessionCmd>,
+    app_tx_bytes: Arc<AtomicUsize>,
+    window_update_pending: Arc<AtomicBool>,
+}
+
+impl TunnelTcpReadHalf {
+    /// Return this stream's multiplexed identifier.
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    /// Receive the next ordered chunk, or `None` on EOF/reset.
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        recv_stream_chunk(
+            &mut self.rx,
+            &self.app_tx_bytes,
+            &self.window_update_pending,
+            &self.cmd_tx,
+            self.stream_id,
+        )
+        .await
+    }
+}
+
+/// Write half of a split [`TunnelTcpStream`].
+pub struct TunnelTcpWriteHalf {
+    stream_id: u32,
+    cmd_tx: mpsc::Sender<SessionCmd>,
+    closed: Arc<AtomicBool>,
+}
+
+impl TunnelTcpWriteHalf {
+    /// Return this stream's multiplexed identifier.
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+
+    /// Reliably send `data` over this stream, chunked to `MAX_STREAM_CHUNK`.
+    pub async fn send(&mut self, data: &[u8]) -> IoResult<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::new(ErrorKind::NotConnected, "stream closed"));
+        }
+        if data.is_empty() {
+            return Ok(());
+        }
+        send_stream_chunks(&self.cmd_tx, self.stream_id, data).await
+    }
+
+    /// Half-close the sending side of this stream by sending a reliable FIN.
+    pub async fn close(&mut self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let _ = self
             .cmd_tx
             .send(SessionCmd::StreamFin {
@@ -424,10 +600,9 @@ impl TunnelTcpStream {
     }
 }
 
-impl Drop for TunnelTcpStream {
+impl Drop for TunnelTcpWriteHalf {
     fn drop(&mut self) {
-        if !self.closed {
-            self.closed = true;
+        if !self.closed.swap(true, Ordering::AcqRel) {
             let _ = self.cmd_tx.try_send(SessionCmd::StreamAbort {
                 stream_id: self.stream_id,
             });
@@ -449,6 +624,9 @@ enum SessionCmd {
         stream_id: u32,
     },
     StreamAbort {
+        stream_id: u32,
+    },
+    StreamWindowUpdate {
         stream_id: u32,
     },
     SendUdp {
@@ -486,56 +664,127 @@ struct StreamState {
     pending_writes: VecDeque<(Vec<u8>, oneshot::Sender<IoResult<()>>)>,
     pending_fin: bool,
     fin_sent: bool,
+    last_zero_window_probe_at: Option<Instant>,
 
     // Receiver state
     next_rx_seq: u32,
     reorder_buf: BTreeMap<u32, Vec<u8>>,
+    reorder_bytes: usize,
     deliver_queue: VecDeque<Vec<u8>>,
+    deliver_bytes: usize,
+    recv_window_bytes: usize,
+    app_tx_bytes: Arc<AtomicUsize>,
+    window_update_pending: Arc<AtomicBool>,
+    last_advertised_window: u32,
     fin_seq: Option<u32>,
     fin_delivered: bool,
     app_tx: Option<mpsc::Sender<Vec<u8>>>,
 }
 
 impl StreamState {
-    fn new(app_tx: mpsc::Sender<Vec<u8>>, initial_window: usize) -> Self {
+    fn new(
+        app_tx: mpsc::Sender<Vec<u8>>,
+        recv_window_bytes: usize,
+        app_tx_bytes: Arc<AtomicUsize>,
+        window_update_pending: Arc<AtomicBool>,
+    ) -> Self {
+        let recv_window_bytes = recv_window_bytes.max(MAX_STREAM_CHUNK);
         Self {
             next_tx_seq: 0,
-            peer_window: initial_window.max(MAX_STREAM_CHUNK),
+            peer_window: 0,
             in_flight_bytes: 0,
             unacked: BTreeMap::new(),
             pending_writes: VecDeque::new(),
             pending_fin: false,
             fin_sent: false,
+            last_zero_window_probe_at: None,
             next_rx_seq: 0,
             reorder_buf: BTreeMap::new(),
+            reorder_bytes: 0,
             deliver_queue: VecDeque::new(),
+            deliver_bytes: 0,
+            recv_window_bytes,
+            app_tx_bytes,
+            window_update_pending,
+            last_advertised_window: recv_window_bytes.min(u32::MAX as usize) as u32,
             fin_seq: None,
             fin_delivered: false,
             app_tx: Some(app_tx),
         }
     }
 
-    fn advertised_window(&self, max_window: usize) -> u32 {
-        let buffered_bytes: usize = self.deliver_queue.iter().map(|c| c.len()).sum::<usize>()
-            + self.reorder_buf.values().map(|c| c.len()).sum::<usize>();
-        max_window.saturating_sub(buffered_bytes) as u32
+    fn buffered_bytes(&self) -> usize {
+        self.deliver_bytes
+            .saturating_add(self.reorder_bytes)
+            .saturating_add(self.app_tx_bytes.load(Ordering::Acquire))
+    }
+
+    fn advertised_window(&self) -> u32 {
+        self.recv_window_bytes
+            .saturating_sub(self.buffered_bytes())
+            .min(u32::MAX as usize) as u32
+    }
+
+    fn ack_frame(&mut self, stream_id: u32) -> Frame {
+        let window = self.advertised_window();
+        self.last_advertised_window = window;
+        Frame::TcpAck {
+            stream_id,
+            ack_seq: self.next_rx_seq,
+            window,
+        }
+    }
+
+    fn window_update_frame(&mut self, stream_id: u32) -> Option<Frame> {
+        let window = self.advertised_window();
+        if window <= self.last_advertised_window {
+            return None;
+        }
+        let threshold = (self.recv_window_bytes / 8).max(MAX_STREAM_CHUNK) as u32;
+        if self.last_advertised_window >= MAX_STREAM_CHUNK as u32
+            && window.saturating_sub(self.last_advertised_window) < threshold
+        {
+            return None;
+        }
+        self.last_advertised_window = window;
+        Some(Frame::TcpAck {
+            stream_id,
+            ack_seq: self.next_rx_seq,
+            window,
+        })
+    }
+
+    fn can_queue_rx(&self, len: usize) -> bool {
+        self.buffered_bytes().saturating_add(len) <= self.recv_window_bytes
+    }
+
+    fn push_deliver(&mut self, data: Vec<u8>) {
+        self.deliver_bytes = self.deliver_bytes.saturating_add(data.len());
+        self.deliver_queue.push_back(data);
     }
 
     fn flush_deliver_queue(&mut self) {
         let Some(tx) = self.app_tx.as_ref() else {
             self.deliver_queue.clear();
+            self.deliver_bytes = 0;
             return;
         };
         while let Some(front) = self.deliver_queue.pop_front() {
+            let len = front.len();
+            self.deliver_bytes = self.deliver_bytes.saturating_sub(len);
             match tx.try_send(front) {
-                Ok(()) => {}
+                Ok(()) => {
+                    self.app_tx_bytes.fetch_add(len, Ordering::AcqRel);
+                }
                 Err(mpsc::error::TrySendError::Full(item)) => {
+                    self.deliver_bytes = self.deliver_bytes.saturating_add(len);
                     self.deliver_queue.push_front(item);
                     break;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {
                     self.app_tx = None;
                     self.deliver_queue.clear();
+                    self.deliver_bytes = 0;
                     return;
                 }
             }
@@ -559,7 +808,9 @@ impl StreamState {
     fn reset(&mut self) {
         self.app_tx = None;
         self.deliver_queue.clear();
+        self.deliver_bytes = 0;
         self.reorder_buf.clear();
+        self.reorder_bytes = 0;
         while let Some((_, tx)) = self.pending_writes.pop_front() {
             let _ = tx.send(Err(Error::new(ErrorKind::ConnectionReset, "stream reset")));
         }
@@ -913,6 +1164,14 @@ impl SessionWorker {
                                 }
                             }
                         }
+                        Some(SessionCmd::StreamWindowUpdate { stream_id }) => {
+                            if let Some(st) = self.streams.get_mut(&stream_id) {
+                                st.window_update_pending.store(false, Ordering::Release);
+                                if let Some(ack) = st.window_update_frame(stream_id) {
+                                    let _ = self.send_frame(&ack).await;
+                                }
+                            }
+                        }
                         Some(SessionCmd::SendUdp { channel_id, data }) => {
                             if data.len() > UDP_FRAG_THRESHOLD {
                                 let frag_count = data.len().div_ceil(UDP_FRAG_CHUNK_SIZE);
@@ -924,13 +1183,20 @@ impl SessionWorker {
                                         "Dropping oversized UDP datagram exceeding max fragment count"
                                     );
                                 } else {
-                                    let msg_id = self.udp_frag_next_msg_id;
+                                    let msg_id =
+                                        self.udp_frag_next_msg_id & !UDP_FRAG_FEC_TAG;
                                     self.udp_frag_next_msg_id =
-                                        self.udp_frag_next_msg_id.wrapping_add(1);
+                                        msg_id.wrapping_add(1) & !UDP_FRAG_FEC_TAG;
                                     let frag_count_u8 = frag_count as u8;
+                                    let mut frag_parity = (self.config.udp_fec_k >= 2
+                                        && frag_count >= 2)
+                                        .then(Vec::new);
                                     for (idx, chunk) in
                                         data.chunks(UDP_FRAG_CHUNK_SIZE).enumerate()
                                     {
+                                        if let Some(parity) = frag_parity.as_mut() {
+                                            xor_into(parity, chunk);
+                                        }
                                         let _ = self
                                             .send_frame(&Frame::UdpFrag {
                                                 channel_id,
@@ -944,6 +1210,24 @@ impl SessionWorker {
                                             >= MAX_CONSECUTIVE_FATAL_SEND_ERRORS
                                         {
                                             break;
+                                        }
+                                    }
+                                    if let Some(parity) = frag_parity {
+                                        if self.consecutive_fatal_send_errs
+                                            < MAX_CONSECUTIVE_FATAL_SEND_ERRORS
+                                        {
+                                            let fec = Frame::UdpFec {
+                                                channel_id,
+                                                group_id: UDP_FRAG_FEC_TAG | msg_id,
+                                                k: frag_count_u8,
+                                                parity,
+                                            };
+                                            self.stats.write().await.udp_fec_sent += 1;
+                                            if !self.send_frame(&fec).await {
+                                                let mut stats = self.stats.write().await;
+                                                stats.udp_fec_sent =
+                                                    stats.udp_fec_sent.saturating_sub(1);
+                                            }
                                         }
                                     }
                                 }
@@ -1097,6 +1381,46 @@ impl SessionWorker {
             .retain(|_, entry| entry.created_at.elapsed() < UDP_FRAG_TTL);
     }
 
+    fn udp_frag_entry(
+        &mut self,
+        key: (u16, u32),
+        frag_count: u8,
+    ) -> Option<&mut UdpFragReassembly> {
+        self.prune_expired_udp_frags();
+        if !self.udp_frag_rx.contains_key(&key) && self.udp_frag_rx.len() >= UDP_FRAG_MAX_INFLIGHT {
+            if let Some(oldest_key) = self
+                .udp_frag_rx
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(&k, _)| k)
+            {
+                self.udp_frag_rx.remove(&oldest_key);
+            }
+        }
+        let entry = self
+            .udp_frag_rx
+            .entry(key)
+            .or_insert_with(|| UdpFragReassembly::new(frag_count));
+        if entry.frag_count != frag_count {
+            return None;
+        }
+        Some(entry)
+    }
+
+    fn take_completed_udp_frag(&mut self, key: (u16, u32)) -> Option<(Vec<u8>, bool)> {
+        let complete = self
+            .udp_frag_rx
+            .get(&key)
+            .is_some_and(|entry| entry.received == entry.frag_count as usize);
+        if !complete {
+            return None;
+        }
+        let entry = self.udp_frag_rx.remove(&key)?;
+        let recovered = entry.recovered;
+        self.mark_udp_frag_completed(key);
+        Some((entry.assemble(), recovered))
+    }
+
     fn mark_udp_frag_completed(&mut self, key: (u16, u32)) {
         if self.udp_frag_completed_set.insert(key) {
             self.udp_frag_completed_order.push_back(key);
@@ -1219,13 +1543,26 @@ impl SessionWorker {
                     return true;
                 }
                 let (app_tx, app_rx) = mpsc::channel(STREAM_RECV_CHANNEL_CAP);
-                let st = StreamState::new(app_tx, self.config.send_window_bytes);
+                let app_tx_bytes = Arc::new(AtomicUsize::new(0));
+                let window_update_pending = Arc::new(AtomicBool::new(false));
+                let st = StreamState::new(
+                    app_tx,
+                    self.config.send_window_bytes,
+                    app_tx_bytes.clone(),
+                    window_update_pending.clone(),
+                );
                 self.streams.insert(stream_id, st);
+                let initial_ack = self
+                    .streams
+                    .get_mut(&stream_id)
+                    .map(|st| st.ack_frame(stream_id));
                 let stream = TunnelTcpStream {
                     stream_id,
-                    rx: app_rx,
+                    rx: Some(app_rx),
                     cmd_tx: self.cmd_tx.clone(),
-                    closed: false,
+                    app_tx_bytes,
+                    window_update_pending,
+                    closed: Arc::new(AtomicBool::new(false)),
                 };
                 let _ = self
                     .send_frame(&Frame::TcpOpenOk {
@@ -1233,6 +1570,9 @@ impl SessionWorker {
                         ok: true,
                     })
                     .await;
+                if let Some(ack) = initial_ack {
+                    let _ = self.send_frame(&ack).await;
+                }
                 self.emit_tcp_event(IncomingStreamEvent::TcpOpen {
                     stream_id,
                     rule_idx,
@@ -1243,16 +1583,32 @@ impl SessionWorker {
                 if let Some(pending) = self.pending_opens.remove(&stream_id) {
                     if ok {
                         let (app_tx, app_rx) = mpsc::channel(STREAM_RECV_CHANNEL_CAP);
+                        let app_tx_bytes = Arc::new(AtomicUsize::new(0));
+                        let window_update_pending = Arc::new(AtomicBool::new(false));
                         self.streams.insert(
                             stream_id,
-                            StreamState::new(app_tx, self.config.send_window_bytes),
+                            StreamState::new(
+                                app_tx,
+                                self.config.send_window_bytes,
+                                app_tx_bytes.clone(),
+                                window_update_pending.clone(),
+                            ),
                         );
+                        let initial_ack = self
+                            .streams
+                            .get_mut(&stream_id)
+                            .map(|st| st.ack_frame(stream_id));
                         let stream = TunnelTcpStream {
                             stream_id,
-                            rx: app_rx,
+                            rx: Some(app_rx),
                             cmd_tx: self.cmd_tx.clone(),
-                            closed: false,
+                            app_tx_bytes,
+                            window_update_pending,
+                            closed: Arc::new(AtomicBool::new(false)),
                         };
+                        if let Some(ack) = initial_ack {
+                            let _ = self.send_frame(&ack).await;
+                        }
                         let _ = pending.reply.send(Ok(stream));
                     } else {
                         let _ = pending
@@ -1268,26 +1624,30 @@ impl SessionWorker {
             } => {
                 let ack = if let Some(st) = self.streams.get_mut(&stream_id) {
                     st.flush_deliver_queue();
-                    if seq == st.next_rx_seq {
-                        st.deliver_queue.push_back(data);
-                        st.next_rx_seq = st.next_rx_seq.wrapping_add(1);
-                        while let Some(next_data) = st.reorder_buf.remove(&st.next_rx_seq) {
-                            st.deliver_queue.push_back(next_data);
+                    if data.is_empty() {
+                        // Zero-window probe: elicit a fresh window ACK without consuming
+                        // sequence space or receive-window credit.
+                    } else if seq == st.next_rx_seq {
+                        if st.can_queue_rx(data.len()) {
+                            st.push_deliver(data);
                             st.next_rx_seq = st.next_rx_seq.wrapping_add(1);
+                            while let Some(next_data) = st.reorder_buf.remove(&st.next_rx_seq) {
+                                st.reorder_bytes = st.reorder_bytes.saturating_sub(next_data.len());
+                                st.push_deliver(next_data);
+                                st.next_rx_seq = st.next_rx_seq.wrapping_add(1);
+                            }
+                            st.flush_deliver_queue();
+                            st.try_finish_rx();
                         }
-                        st.flush_deliver_queue();
-                        st.try_finish_rx();
                     } else if seq > st.next_rx_seq
                         && st.reorder_buf.len() < MAX_REORDER_CHUNKS
                         && !st.reorder_buf.contains_key(&seq)
+                        && st.can_queue_rx(data.len())
                     {
+                        st.reorder_bytes = st.reorder_bytes.saturating_add(data.len());
                         st.reorder_buf.insert(seq, data);
                     }
-                    Some(Frame::TcpAck {
-                        stream_id,
-                        ack_seq: st.next_rx_seq,
-                        window: st.advertised_window(self.config.send_window_bytes),
-                    })
+                    Some(st.ack_frame(stream_id))
                 } else {
                     None
                 };
@@ -1341,11 +1701,7 @@ impl SessionWorker {
                         st.flush_deliver_queue();
                         st.try_finish_rx();
                     }
-                    Some(Frame::TcpAck {
-                        stream_id,
-                        ack_seq: st.next_rx_seq,
-                        window: st.advertised_window(self.config.send_window_bytes),
-                    })
+                    Some(st.ack_frame(stream_id))
                 } else {
                     None
                 };
@@ -1399,7 +1755,33 @@ impl SessionWorker {
                 k,
                 parity,
             } => {
-                if k >= 2 {
+                if group_id & UDP_FRAG_FEC_TAG != 0 {
+                    let msg_id = group_id & !UDP_FRAG_FEC_TAG;
+                    let frag_count = k;
+                    if frag_count < 2
+                        || (frag_count as usize) > UDP_FRAG_MAX_FRAGS
+                        || parity.len() < 2
+                        || parity.len() > 2 + UDP_FRAG_CHUNK_SIZE
+                    {
+                        return true;
+                    }
+                    let key = (channel_id, msg_id);
+                    if self.udp_frag_completed_set.contains(&key) {
+                        return true;
+                    }
+                    let inserted = self.udp_frag_entry(key, frag_count).is_some_and(|entry| {
+                        entry.insert_parity(parity);
+                        true
+                    });
+                    if inserted {
+                        if let Some((assembled, recovered)) = self.take_completed_udp_frag(key) {
+                            if recovered {
+                                self.stats.write().await.udp_fec_recovered += 1;
+                            }
+                            self.emit_udp_event(channel_id, assembled);
+                        }
+                    }
+                } else if k >= 2 {
                     let recovered = {
                         let ch = self
                             .udp_fec_rx
@@ -1443,30 +1825,16 @@ impl SessionWorker {
                 if self.udp_frag_completed_set.contains(&key) {
                     return true;
                 }
-                self.prune_expired_udp_frags();
-                if !self.udp_frag_rx.contains_key(&key)
-                    && self.udp_frag_rx.len() >= UDP_FRAG_MAX_INFLIGHT
-                {
-                    if let Some(oldest_key) = self
-                        .udp_frag_rx
-                        .iter()
-                        .min_by_key(|(_, v)| v.created_at)
-                        .map(|(&k, _)| k)
-                    {
-                        self.udp_frag_rx.remove(&oldest_key);
-                    }
-                }
-                let entry = self
-                    .udp_frag_rx
-                    .entry(key)
-                    .or_insert_with(|| UdpFragReassembly::new(frag_count));
-                if entry.frag_count != frag_count {
-                    return true;
-                }
-                if entry.insert(frag_idx, payload) {
-                    if let Some(completed) = self.udp_frag_rx.remove(&key) {
-                        self.mark_udp_frag_completed(key);
-                        self.emit_udp_event(channel_id, completed.assemble());
+                let inserted = self.udp_frag_entry(key, frag_count).is_some_and(|entry| {
+                    entry.insert(frag_idx, payload);
+                    true
+                });
+                if inserted {
+                    if let Some((assembled, recovered)) = self.take_completed_udp_frag(key) {
+                        if recovered {
+                            self.stats.write().await.udp_fec_recovered += 1;
+                        }
+                        self.emit_udp_event(channel_id, assembled);
                     }
                 }
             }
@@ -1491,9 +1859,12 @@ impl SessionWorker {
     async fn flush_stream_tx(&mut self, stream_id: u32) {
         let mut to_send = Vec::new();
         if let Some(st) = self.streams.get_mut(&stream_id) {
-            let max_flight = st.peer_window.max(MAX_STREAM_CHUNK);
             while let Some((chunk, queued_tx)) = st.pending_writes.pop_front() {
-                if st.in_flight_bytes + chunk.len() > max_flight && st.in_flight_bytes > 0 {
+                let fits = st
+                    .in_flight_bytes
+                    .checked_add(chunk.len())
+                    .is_some_and(|total| total <= st.peer_window);
+                if !fits {
                     st.pending_writes.push_front((chunk, queued_tx));
                     break;
                 }
@@ -1541,6 +1912,8 @@ impl SessionWorker {
     async fn run_retransmits(&mut self) {
         let now = Instant::now();
         let mut resend_frames = Vec::new();
+        let mut window_updates = Vec::new();
+        let mut probe_frames = Vec::new();
 
         for (&stream_id, pending) in &mut self.pending_opens {
             let effective_rto = self.rtt.rto_for_retry(pending.retransmit_count);
@@ -1557,24 +1930,53 @@ impl SessionWorker {
         for (&stream_id, st) in &mut self.streams {
             st.flush_deliver_queue();
             st.try_finish_rx();
+            let _ = st.window_update_pending.swap(false, Ordering::AcqRel);
+            if let Some(update) = st.window_update_frame(stream_id) {
+                window_updates.push(update);
+            }
             for (&seq, item) in &mut st.unacked {
                 let effective_rto = self.rtt.rto_for_retry(item.retransmit_count);
                 if now.duration_since(item.sent_at) >= effective_rto {
-                    item.sent_at = now;
-                    item.retransmitted = true;
-                    item.retransmit_count = item.retransmit_count.saturating_add(1);
                     match &item.payload {
-                        UnackedPayload::Data(d) => resend_frames.push(Frame::TcpData {
-                            stream_id,
-                            seq,
-                            data: d.clone(),
-                        }),
-                        UnackedPayload::Fin => resend_frames.push(Frame::TcpFin { stream_id, seq }),
+                        UnackedPayload::Data(d) => {
+                            if d.len() > st.peer_window {
+                                continue;
+                            }
+                            item.sent_at = now;
+                            item.retransmitted = true;
+                            item.retransmit_count = item.retransmit_count.saturating_add(1);
+                            resend_frames.push(Frame::TcpData {
+                                stream_id,
+                                seq,
+                                data: d.clone(),
+                            });
+                        }
+                        UnackedPayload::Fin => {
+                            item.sent_at = now;
+                            item.retransmitted = true;
+                            item.retransmit_count = item.retransmit_count.saturating_add(1);
+                            resend_frames.push(Frame::TcpFin { stream_id, seq });
+                        }
                     }
                 }
             }
+            if Self::stream_window_blocked(st)
+                && st
+                    .last_zero_window_probe_at
+                    .is_none_or(|at| now.duration_since(at) >= ZERO_WINDOW_PROBE_INTERVAL)
+            {
+                st.last_zero_window_probe_at = Some(now);
+                probe_frames.push(Frame::TcpData {
+                    stream_id,
+                    seq: st.next_tx_seq,
+                    data: Vec::new(),
+                });
+            }
         }
 
+        for frame in window_updates {
+            let _ = self.send_frame(&frame).await;
+        }
         if !resend_frames.is_empty() {
             let count = resend_frames.len() as u64;
             for frame in resend_frames {
@@ -1582,6 +1984,22 @@ impl SessionWorker {
             }
             self.stats.write().await.retransmits += count;
         }
+        for frame in probe_frames {
+            let _ = self.send_frame(&frame).await;
+        }
+    }
+
+    fn stream_window_blocked(st: &StreamState) -> bool {
+        let pending_blocked = st.pending_writes.front().is_some_and(|(chunk, _)| {
+            st.in_flight_bytes
+                .checked_add(chunk.len())
+                .is_none_or(|total| total > st.peer_window)
+        });
+        let retransmit_blocked = st.unacked.values().any(|item| match &item.payload {
+            UnackedPayload::Data(d) => d.len() > st.peer_window,
+            UnackedPayload::Fin => false,
+        });
+        pending_blocked || retransmit_blocked
     }
 
     fn gc_stream(&mut self, stream_id: u32) {

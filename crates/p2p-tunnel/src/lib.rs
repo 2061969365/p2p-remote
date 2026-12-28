@@ -21,7 +21,8 @@ pub use forward::{
     parse_forward_spec, run_guest_forwarder, run_host_forwarder, ForwardProto, ForwardRule,
 };
 pub use session::{
-    IncomingStreamEvent, TunnelConfig, TunnelError, TunnelSession, TunnelStats, TunnelTcpStream,
+    IncomingStreamEvent, TunnelConfig, TunnelError, TunnelSession, TunnelStats, TunnelTcpReadHalf,
+    TunnelTcpStream, TunnelTcpWriteHalf,
 };
 pub use transport::{
     in_memory_pair, FaultConfig, InMemoryTransport, TunnelTransport, UdpTransport,

@@ -797,7 +797,15 @@ fn tune_plan_non_fidelity_recursive(plan: &mut ModePlan) {
         } else {
             SAFE_SPRAY_MODE_457_REPOST_MS
         };
-        plan.repost_ms = plan.repost_ms.max(min_repost_ms);
+        if matches!(plan.mode, 7..=9) {
+            // Legacy Mode 7/8/9 plans carry RETRY_LONG_MS (120s) as the repost interval.
+            // Real punch attempts only have a ~16s budget and responder plans
+            // (socket_count == 0) have no socket-rotation timer, so clamp to the safe
+            // 3s spray cadence to guarantee multiple scans inside the window.
+            plan.repost_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
+        } else {
+            plan.repost_ms = plan.repost_ms.max(min_repost_ms);
+        }
         if plan.retry_ms > 0 && plan.retry_ms < min_repost_ms {
             plan.retry_ms = min_repost_ms;
         }
@@ -867,6 +875,7 @@ fn is_public_ip_str(ip: &str) -> bool {
 /// - Controlled (`ice_role == 0`): 0 extra sockets with `500` unique ports built from a
 ///   bidirectional clustered neighbor window (`base - 64 ..= base + 192`) around observed STUN
 ///   ports plus random fill in `[1024..=65535]`.
+/// - Both roles use a `3000ms` repost interval so the 16s punch budget gets multiple scans.
 ///
 /// Legacy `build_mode_plan` and `fidelity == true` behavior are never altered.
 pub fn apply_non_fidelity_mode789_role_tuning(
@@ -904,7 +913,8 @@ pub fn apply_non_fidelity_mode789_role_tuning(
                 plan.targets
                     .truncate(NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS);
             }
-            plan.repost_ms = plan.repost_ms.max(SAFE_SPRAY_MODE_457_REPOST_MS);
+            // Keep periodic Mode 7/8/9 scans within the 16s punch budget.
+            plan.repost_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
             if plan.retry_ms > 0 && plan.retry_ms < SAFE_SPRAY_MODE_457_REPOST_MS {
                 plan.retry_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
             }
@@ -982,7 +992,8 @@ pub fn apply_non_fidelity_mode789_role_tuning(
             }
 
             plan.targets = targets;
-            plan.repost_ms = plan.repost_ms.max(SAFE_SPRAY_MODE_457_REPOST_MS);
+            // Keep periodic Mode 7/8/9 scans within the 16s punch budget.
+            plan.repost_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
             if plan.retry_ms > 0 && plan.retry_ms < SAFE_SPRAY_MODE_457_REPOST_MS {
                 plan.retry_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
             }
@@ -1102,5 +1113,69 @@ mod non_fidelity_tests {
         let fb = m2.fallback.as_ref().unwrap();
         assert_eq!(fb.sleep_before_ms, 0);
         assert!(fb.repost_ms >= SAFE_SPRAY_MODE_457_REPOST_MS);
+    }
+
+    #[test]
+    fn mode789_non_fidelity_plans_use_safe_3s_repost_for_both_roles_and_mode6_fallback() {
+        let remote = [("198.51.100.2".to_string(), 40000)];
+        for mode in 7..=9 {
+            for ice_role in [0, 1] {
+                let mut rng = StdPortRng::from_seed(1234);
+                let opts = PlanOptions {
+                    ice_role: Some(ice_role),
+                    ..PlanOptions::default()
+                };
+                let mut plan = build_mode_plan(
+                    mode,
+                    "192.0.2.1",
+                    &[
+                        ("198.51.100.2".to_string(), 40000),
+                        ("198.51.100.2".to_string(), 40004),
+                        ("198.51.100.2".to_string(), 40008),
+                    ],
+                    3,
+                    3,
+                    0,
+                    &mut rng,
+                    &opts,
+                );
+                assert_eq!(plan.repost_ms, RETRY_LONG_MS);
+                apply_non_fidelity_tuning(&mut plan, &remote);
+                apply_non_fidelity_mode789_role_tuning(&mut plan, &remote, ice_role, &mut rng);
+                assert_eq!(
+                    plan.repost_ms, SAFE_SPRAY_MODE_457_REPOST_MS,
+                    "mode={mode} role={ice_role}"
+                );
+                assert!(plan.repost_ms <= 4_000);
+            }
+        }
+
+        // Mode 6 falls back to Mode 7 and must inherit the same 3s cadence.
+        let mut rng = StdPortRng::from_seed(99);
+        let opts = PlanOptions {
+            ice_role: Some(0),
+            ..PlanOptions::default()
+        };
+        let mut m6 = build_mode_plan(
+            6,
+            "192.0.2.1",
+            &[
+                ("198.51.100.2".to_string(), 40000),
+                ("198.51.100.2".to_string(), 40004),
+                ("198.51.100.2".to_string(), 40008),
+            ],
+            2,
+            2,
+            0,
+            &mut rng,
+            &opts,
+        );
+        let fb = m6.fallback.as_ref().expect("mode 6 fallback");
+        assert_eq!(fb.mode, 7);
+        assert_eq!(fb.repost_ms, RETRY_LONG_MS);
+        apply_non_fidelity_tuning(&mut m6, &remote);
+        apply_non_fidelity_mode789_role_tuning(&mut m6, &remote, 0, &mut rng);
+        let fb = m6.fallback.as_ref().expect("mode 6 fallback");
+        assert_eq!(fb.repost_ms, SAFE_SPRAY_MODE_457_REPOST_MS);
     }
 }

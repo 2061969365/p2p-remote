@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -113,67 +114,173 @@ pub fn parse_forward_spec(spec: &str, rule_idx: u16) -> Result<ForwardRule, Stri
 
 async fn pump_tcp_bidirectional(
     local: TcpStream,
-    mut stream: TunnelTcpStream,
+    stream: TunnelTcpStream,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let _ = local.set_nodelay(true);
     let (mut local_read, mut local_write) = local.into_split();
+    let (mut tunnel_read, mut tunnel_write) = stream.split();
+    let (abort_tx, abort_rx) = watch::channel(false);
 
-    let mut buf = vec![0u8; TCP_COPY_BUF_SIZE];
-    let mut local_eof = false;
-    let mut tunnel_eof = false;
+    let mut up_shutdown = shutdown.clone();
+    let mut up_abort = abort_rx.clone();
+    let up = tokio::spawn(async move {
+        let mut buf = vec![0u8; TCP_COPY_BUF_SIZE];
+        loop {
+            if *up_shutdown.borrow() {
+                tunnel_write.close().await;
+                return Ok::<(), io::Error>(());
+            }
+            if *up_abort.borrow() {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "aborted"));
+            }
+            tokio::select! {
+                res = up_shutdown.changed() => {
+                    if res.is_err() || *up_shutdown.borrow() {
+                        tunnel_write.close().await;
+                        return Ok(());
+                    }
+                }
+                res = up_abort.changed() => {
+                    if res.is_err() || *up_abort.borrow() {
+                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "aborted"));
+                    }
+                }
+                read_res = local_read.read(&mut buf) => {
+                    match read_res {
+                        Ok(0) => {
+                            tunnel_write.close().await;
+                            return Ok(());
+                        }
+                        Ok(n) => {
+                            if let Err(err) = tunnel_write.send(&buf[..n]).await {
+                                debug!(error = %err, "tunnel TCP send failed");
+                                return Err(err);
+                            }
+                        }
+                        Err(err) => {
+                            debug!(error = %err, "local TCP read failed");
+                            tunnel_write.close().await;
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+    });
 
-    while !(local_eof && tunnel_eof) {
-        if *shutdown.borrow() {
-            let _ = stream.close().await;
+    let mut down_shutdown = shutdown.clone();
+    let mut down_abort = abort_rx;
+    let down = tokio::spawn(async move {
+        loop {
+            if *down_shutdown.borrow() {
+                let _ = local_write.shutdown().await;
+                return Ok::<(), io::Error>(());
+            }
+            if *down_abort.borrow() {
+                let _ = local_write.shutdown().await;
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "aborted"));
+            }
+            tokio::select! {
+                res = down_shutdown.changed() => {
+                    if res.is_err() || *down_shutdown.borrow() {
+                        let _ = local_write.shutdown().await;
+                        return Ok(());
+                    }
+                }
+                res = down_abort.changed() => {
+                    if res.is_err() || *down_abort.borrow() {
+                        let _ = local_write.shutdown().await;
+                        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "aborted"));
+                    }
+                }
+                recv_res = tunnel_read.recv() => {
+                    match recv_res {
+                        Some(data) => {
+                            if data.is_empty() {
+                                continue;
+                            }
+                            if let Err(err) = local_write.write_all(&data).await {
+                                debug!(error = %err, "local TCP write failed");
+                                let _ = local_write.shutdown().await;
+                                return Err(err);
+                            }
+                        }
+                        None => {
+                            let _ = local_write.shutdown().await;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut up = up;
+    let mut down = down;
+    let mut up_done = false;
+    let mut down_done = false;
+    loop {
+        if up_done && down_done {
             break;
         }
+        let shutting_down = *shutdown.borrow();
+        if shutting_down {
+            if !up_done {
+                if tokio::time::timeout(Duration::from_secs(2), &mut up)
+                    .await
+                    .is_err()
+                {
+                    up.abort();
+                    let _ = (&mut up).await;
+                }
+                up_done = true;
+            }
+            if !down_done {
+                if tokio::time::timeout(Duration::from_secs(2), &mut down)
+                    .await
+                    .is_err()
+                {
+                    down.abort();
+                    let _ = (&mut down).await;
+                }
+                down_done = true;
+            }
+            break;
+        }
+        let mut failed = false;
         tokio::select! {
             res = shutdown.changed() => {
                 if res.is_err() || *shutdown.borrow() {
-                    let _ = stream.close().await;
-                    break;
+                    continue;
                 }
             }
-            read_res = local_read.read(&mut buf), if !local_eof => {
-                match read_res {
-                    Ok(0) => {
-                        local_eof = true;
-                        stream.close().await;
-                    }
-                    Ok(n) => {
-                        if let Err(err) = stream.send(&buf[..n]).await {
-                            debug!(error = %err, "tunnel TCP send failed");
-                            let _ = local_write.shutdown().await;
-                            break;
-                        }
-                    }
-                    Err(err) => {
-                        debug!(error = %err, "local TCP read failed");
-                        local_eof = true;
-                        stream.close().await;
-                    }
+            res = &mut up, if !up_done => {
+                up_done = true;
+                if !matches!(res, Ok(Ok(()))) {
+                    failed = true;
                 }
             }
-            recv_res = stream.recv(), if !tunnel_eof => {
-                match recv_res {
-                    Some(data) => {
-                        if data.is_empty() {
-                            continue;
-                        }
-                        if let Err(err) = local_write.write_all(&data).await {
-                            debug!(error = %err, "local TCP write failed");
-                            stream.close().await;
-                            break;
-                        }
-                    }
-                    None => {
-                        tunnel_eof = true;
-                        let _ = local_write.shutdown().await;
-                    }
+            res = &mut down, if !down_done => {
+                down_done = true;
+                if !matches!(res, Ok(Ok(()))) {
+                    failed = true;
                 }
             }
         }
+        if failed {
+            let _ = abort_tx.send(true);
+            break;
+        }
+    }
+
+    if !up_done {
+        up.abort();
+        let _ = (&mut up).await;
+    }
+    if !down_done {
+        down.abort();
+        let _ = (&mut down).await;
     }
 }
 

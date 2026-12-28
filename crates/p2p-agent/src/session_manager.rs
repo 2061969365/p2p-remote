@@ -55,7 +55,7 @@ const PREBOUND_V4_SOCKETS_SYMMETRIC: usize = 3;
 const MAX_HANDOFF_UDP_PAIRS: usize = 8;
 const M13_PREDICT_WINDOW: usize = 20;
 const M13_DENSE_WINDOW_MIN: usize = 64;
-const M13_DENSE_WINDOW_MAX: usize = 160;
+const M13_DENSE_WINDOW_MAX: usize = 256;
 
 /// Errors produced by `SessionManager` operations.
 #[derive(Debug, Error)]
@@ -668,56 +668,89 @@ impl SessionManager {
         peer_endpoint: String,
     ) -> Arc<PeerSessionEntry> {
         let session = Arc::new(session);
-        let session_gen = self.next_session_gen.fetch_add(1, Ordering::Relaxed);
-        let event_task = self.spawn_event_loop(
-            peer_device_id.clone(),
-            Arc::clone(&session),
-            session_gen,
-            events_rx,
-        );
+
+        // Fast path: a healthy alive session must never be replaced by a late or
+        // duplicate handshake result. Check again atomically when inserting below.
+        {
+            let sessions = self.sessions.read().await;
+            if let Some(existing) = sessions.get(&peer_device_id) {
+                if existing.is_alive() {
+                    let existing = Arc::clone(existing);
+                    drop(sessions);
+                    info!(
+                        peer = %peer_device_id,
+                        kept_gen = existing.session_gen,
+                        "Refusing to replace alive peer session"
+                    );
+                    session.close().await;
+                    return existing;
+                }
+            }
+        }
 
         let attempt_count = {
-            let mut phases = self.peer_phases.write().await;
-            let attempt = phases
+            let phases = self.peer_phases.read().await;
+            phases
                 .get(&peer_device_id)
                 .map(|p| p.attempt_count.max(1))
-                .unwrap_or(1);
-            let detail = format!("connected via {}", path_kind_label(path_kind));
+                .unwrap_or(1)
+        };
+        let phase_detail = format!("connected via {}", path_kind_label(path_kind));
+
+        let (entry, previous) = {
+            let mut sessions = self.sessions.write().await;
+            if let Some(existing) = sessions.get(&peer_device_id) {
+                if existing.is_alive() {
+                    let existing = Arc::clone(existing);
+                    drop(sessions);
+                    info!(
+                        peer = %peer_device_id,
+                        kept_gen = existing.session_gen,
+                        "Refusing to replace alive peer session"
+                    );
+                    session.close().await;
+                    return existing;
+                }
+            }
+            let session_gen = self.next_session_gen.fetch_add(1, Ordering::Relaxed);
+            let event_task = self.spawn_event_loop(
+                peer_device_id.clone(),
+                Arc::clone(&session),
+                session_gen,
+                events_rx,
+            );
+            let entry = Arc::new(PeerSessionEntry {
+                peer_device_id: peer_device_id.clone(),
+                session,
+                session_gen,
+                path_kind,
+                peer_endpoint: peer_endpoint.clone(),
+                phase_detail: phase_detail.clone(),
+                attempt_count,
+                established_at_unix: now_unix(),
+                event_task,
+            });
+            let previous = sessions.insert(peer_device_id.clone(), Arc::clone(&entry));
+            (entry, previous)
+        };
+
+        {
+            let mut phases = self.peer_phases.write().await;
             phases.insert(
                 peer_device_id.clone(),
                 PeerPunchPhase {
                     state: "connected".to_string(),
                     path_kind,
-                    peer_endpoint: peer_endpoint.clone(),
-                    phase_detail: detail,
-                    attempt_count: attempt,
+                    peer_endpoint,
+                    phase_detail,
+                    attempt_count: entry.attempt_count,
                     updated_at_unix: now_unix(),
                     updated_instant: Instant::now(),
                 },
             );
-            attempt
-        };
-        let phase_detail = format!("connected via {}", path_kind_label(path_kind));
-
-        let entry = Arc::new(PeerSessionEntry {
-            peer_device_id: peer_device_id.clone(),
-            session,
-            session_gen,
-            path_kind,
-            peer_endpoint,
-            phase_detail,
-            attempt_count,
-            established_at_unix: now_unix(),
-            event_task,
-        });
-
-        let previous = self
-            .sessions
-            .write()
-            .await
-            .insert(peer_device_id.clone(), Arc::clone(&entry));
+        }
         if let Some(prev) = previous {
-            info!(peer = %peer_device_id, prev_gen = prev.session_gen, new_gen = session_gen, "Replaced existing peer session");
+            info!(peer = %peer_device_id, prev_gen = prev.session_gen, new_gen = entry.session_gen, "Replaced existing peer session");
             prev.abort_tasks();
             abort_host_udp_for_gen(
                 &self.host_udp_sockets,
@@ -965,6 +998,19 @@ impl SessionManager {
     ) {
         self.evict_dead_sessions().await;
 
+        if is_answer {
+            let has_alive = self
+                .sessions
+                .read()
+                .await
+                .get(&from_device_id)
+                .is_some_and(|e| e.is_alive());
+            if has_alive {
+                debug!(peer = %from_device_id, session_id = %session_id, "Ignoring PunchAnswer for already-connected alive peer");
+                return;
+            }
+        }
+
         if !is_answer {
             let has_alive = self
                 .sessions
@@ -1154,6 +1200,20 @@ impl SessionManager {
                 if let Some(selected) = matched {
                     selected
                 } else {
+                    let has_alive = self
+                        .sessions
+                        .read()
+                        .await
+                        .get(from_device_id)
+                        .is_some_and(|e| e.is_alive());
+                    if has_alive {
+                        debug!(
+                            peer = %from_device_id,
+                            session_id = %session_id,
+                            "Ignoring PunchAnswer fallback because peer session is already alive"
+                        );
+                        return;
+                    }
                     let Some((addr, bind, kind)) =
                         select_target_and_bind(prefer_ipv6, can_use_v6, offered_v6, offered_v4)
                     else {
@@ -4111,6 +4171,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn late_punch_answer_and_duplicate_register_keep_alive_session() {
+        let cfg = AgentConfig {
+            device_id: "guest-1".to_string(),
+            master_token: "tok".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        let tcfg = TunnelConfig {
+            psk: mgr.psk,
+            ..TunnelConfig::default()
+        };
+
+        let (a1, b1) = p2p_tunnel::in_memory_pair(
+            p2p_tunnel::FaultConfig::default(),
+            p2p_tunnel::FaultConfig::default(),
+        );
+        let (r1, r2) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(a1), tcfg.clone()),
+            TunnelSession::accept_responder(Arc::new(b1), tcfg.clone()),
+        );
+        let (s1, rx1) = r1.unwrap();
+        let (peer1, _prx1) = r2.unwrap();
+        let e1 = mgr
+            .register_session(
+                "host-1".to_string(),
+                s1,
+                rx1,
+                LinkPathKind::DirectIpv4,
+                "127.0.0.1:1".to_string(),
+            )
+            .await;
+        assert_eq!(e1.session_gen, 1);
+
+        // A late/duplicate PunchAnswer without a matching pending offer must be
+        // ignored immediately instead of restarting the live session.
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            mgr.handle_peer_candidates(
+                "host-1".to_string(),
+                "stale-answer".to_string(),
+                true,
+                vec!["127.0.0.1:9".to_string()],
+                Vec::new(),
+                "Cone".to_string(),
+                1,
+            ),
+        )
+        .await
+        .expect("late PunchAnswer must not wait for a fresh handshake");
+        let after_answer = mgr.get_peer("host-1").await.unwrap();
+        assert!(Arc::ptr_eq(&e1, &after_answer));
+        assert_eq!(after_answer.session_gen, 1);
+        assert!(e1.is_alive());
+        assert_eq!(mgr.next_session_gen.load(Ordering::Relaxed), 2);
+
+        // Even a direct duplicate register_session call must not replace it.
+        let (a2, b2) = p2p_tunnel::in_memory_pair(
+            p2p_tunnel::FaultConfig::default(),
+            p2p_tunnel::FaultConfig::default(),
+        );
+        let (r3, r4) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(a2), tcfg.clone()),
+            TunnelSession::accept_responder(Arc::new(b2), tcfg),
+        );
+        let (s2, rx2) = r3.unwrap();
+        let (peer2, _prx2) = r4.unwrap();
+        let duplicate = mgr
+            .register_session(
+                "host-1".to_string(),
+                s2,
+                rx2,
+                LinkPathKind::DirectIpv4,
+                "127.0.0.1:2".to_string(),
+            )
+            .await;
+        assert!(Arc::ptr_eq(&e1, &duplicate));
+        assert_eq!(duplicate.session_gen, 1);
+        assert!(e1.is_alive());
+        assert_eq!(mgr.next_session_gen.load(Ordering::Relaxed), 2);
+
+        peer2.close().await;
+        peer1.close().await;
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn ipv6_cooldown_blocks_ipv6_for_peer() {
         let cooldowns: Ipv6Cooldowns = Arc::new(RwLock::new(HashMap::new()));
         assert!(!is_ipv6_in_cooldown(&cooldowns, "peer-a").await);
@@ -4263,7 +4409,8 @@ mod tests {
         assert!(punch_cfg.learn_candidates);
         assert!(!punch_cfg.establish_on_request);
         assert_eq!(punch_cfg.predict_window, M13_PREDICT_WINDOW);
-        assert_eq!(punch_cfg.dense_large_step_window, M13_DENSE_WINDOW_MAX);
+        assert_eq!(M13_DENSE_WINDOW_MAX, 256);
+        assert_eq!(punch_cfg.dense_large_step_window, 256);
 
         let resp_cfg = build_ipv4_punch_config(vec![local], vec![wan], parsed, false, 1, 3, 1, 32);
         assert!(resp_cfg.establish_on_request);

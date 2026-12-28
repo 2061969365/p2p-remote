@@ -136,8 +136,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("  P2P_MASTER_TOKEN={token}");
     }
 
+    let public_url_explicit = cli
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
     let public_url = cli
         .public_url
+        .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| default_public_url(cli.listen));
     let web_dir = cli.web_dir.unwrap_or_else(default_web_dir);
 
@@ -171,7 +177,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         public_url.clone(),
         web_dir.clone(),
     )
-    .with_stun_public_addr(stun_public_addr.clone());
+    .with_stun_public_addr(stun_public_addr.clone())
+    .with_dynamic_public_url(!public_url_explicit);
     let shutdown_state = state.clone();
     let router = build_router(state).await;
 

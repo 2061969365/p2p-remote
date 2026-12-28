@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use p2p_tunnel::crypto::{decode_psk_base64, generate_psk_base64, CryptoError, HandshakeState};
+use p2p_tunnel::frame::MAX_STREAM_CHUNK;
 use p2p_tunnel::{
     in_memory_pair, run_guest_forwarder, run_host_forwarder, FaultConfig, ForwardProto,
     ForwardRule, IncomingStreamEvent, TunnelConfig, TunnelSession, TunnelTransport, UdpTransport,
@@ -179,7 +180,9 @@ async fn loopback_tcp_echo_and_1mib_sha256() {
         // Send and receive concurrently to avoid backpressure deadlock on full window.
         let mut received = Vec::with_capacity(send_data.len());
         let mut offset = 0usize;
-        let step = 32 * 1024;
+        // Keep send/recv roughly balanced so a finite receive window does not
+        // deadlock a single-stream echo application.
+        let step = MAX_STREAM_CHUNK;
         let mut closed = false;
         loop {
             if !closed && offset < send_data.len() {
@@ -243,6 +246,109 @@ async fn loopback_tcp_echo_and_1mib_sha256() {
     client_sess.close().await;
     server_sess.close().await;
     echo_task.abort();
+}
+
+#[tokio::test]
+async fn tcp_zero_window_backpressure_blocks_sender_until_app_consumes() {
+    let psk = test_psk(0x12);
+    let (a, b) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+    let t_a: Arc<dyn TunnelTransport> = Arc::new(a);
+    let t_b: Arc<dyn TunnelTransport> = Arc::new(b);
+
+    const WINDOW_CHUNKS: usize = 4;
+    const TOTAL_CHUNKS: usize = 16;
+    let window = MAX_STREAM_CHUNK * WINDOW_CHUNKS;
+    let cfg = TunnelConfig {
+        psk,
+        handshake_timeout: Duration::from_secs(5),
+        heartbeat_interval: Duration::from_secs(60),
+        idle_timeout: Duration::from_secs(30),
+        rto_ms: 40,
+        min_rto_ms: 20,
+        max_rto_ms: 3000,
+        send_window_bytes: window,
+        udp_fec_k: 0,
+    };
+    let (init_res, resp_res) = tokio::join!(
+        TunnelSession::connect_initiator(t_a, cfg.clone()),
+        TunnelSession::accept_responder(t_b, cfg),
+    );
+    let (client_sess, _client_rx) = init_res.expect("initiator handshake failed");
+    let (server_sess, mut server_rx) = resp_res.expect("responder handshake failed");
+
+    let payload: Vec<u8> = (0..MAX_STREAM_CHUNK * TOTAL_CHUNKS)
+        .map(|i| ((i * 13 + 7) % 251) as u8)
+        .collect();
+
+    let mut client_stream = client_sess.open_tcp(0).await.expect("open tcp stream");
+    let mut server_stream = match server_rx.recv().await {
+        Some(IncomingStreamEvent::TcpOpen { stream, .. }) => stream,
+        _ => panic!("expected TcpOpen event"),
+    };
+
+    let sent_chunks = Arc::new(AtomicUsize::new(0));
+    let sender_sent_chunks = sent_chunks.clone();
+    let sender_payload = payload.clone();
+    let sender = tokio::spawn(async move {
+        for (idx, chunk) in sender_payload.chunks(MAX_STREAM_CHUNK).enumerate() {
+            client_stream
+                .send(chunk)
+                .await
+                .expect("send chunk over tunnel");
+            sender_sent_chunks.store(idx + 1, Ordering::SeqCst);
+        }
+        client_stream.close().await;
+        client_stream
+    });
+
+    let fill_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while sent_chunks.load(Ordering::SeqCst) < WINDOW_CHUNKS
+        && tokio::time::Instant::now() < fill_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        sent_chunks.load(Ordering::SeqCst),
+        WINDOW_CHUNKS,
+        "sender should fill exactly the advertised receive window"
+    );
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        sent_chunks.load(Ordering::SeqCst),
+        WINDOW_CHUNKS,
+        "sender must stay blocked while receiver app consumes nothing"
+    );
+    assert!(
+        !sender.is_finished(),
+        "send task must not complete while zero-window backpressure holds"
+    );
+
+    let mut received = Vec::with_capacity(payload.len());
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while received.len() < payload.len() {
+        match tokio::time::timeout_at(drain_deadline, server_stream.recv()).await {
+            Ok(Some(chunk)) => received.extend_from_slice(&chunk),
+            Ok(None) => panic!(
+                "unexpected EOF after {} of {} bytes",
+                received.len(),
+                payload.len()
+            ),
+            Err(_) => panic!(
+                "timed out draining stream after {} of {} bytes",
+                received.len(),
+                payload.len()
+            ),
+        }
+    }
+    assert_eq!(received, payload, "backpressured payload must be intact");
+    let eof = tokio::time::timeout(Duration::from_secs(2), server_stream.recv())
+        .await
+        .expect("timed out waiting for EOF");
+    assert!(eof.is_none(), "expected EOF after FIN");
+
+    let _sender_stream = sender.await.expect("sender task panicked");
+    client_sess.close().await;
+    server_sess.close().await;
 }
 
 #[tokio::test]
@@ -945,6 +1051,105 @@ async fn udp_fec_improves_delivery_under_15pct_loss() {
     assert!(
         seen.len() >= 176,
         "expected >= 176/200 unique UDP packets (>= 88%), got {}",
+        seen.len()
+    );
+
+    client_sess.close().await;
+    server_sess.close().await;
+    recv_task.abort();
+}
+
+#[tokio::test]
+async fn udp_fec_recovers_1392b_fragments_under_5pct_loss() {
+    let psk = test_psk(0x9A);
+    let fault_ab = FaultConfig {
+        loss_rate: 0.05,
+        seed: 2028,
+        ..FaultConfig::default()
+    };
+    let (a, b) = in_memory_pair(fault_ab, FaultConfig::default());
+    let t_a: Arc<dyn TunnelTransport> = Arc::new(a);
+    let t_b: Arc<dyn TunnelTransport> = Arc::new(b);
+
+    let mut cfg_a = base_config(psk);
+    cfg_a.heartbeat_interval = Duration::from_secs(60);
+    cfg_a.udp_fec_k = 4;
+    let mut cfg_b = base_config(psk);
+    cfg_b.heartbeat_interval = Duration::from_secs(60);
+    cfg_b.udp_fec_k = 4;
+
+    let (init_res, resp_res) = tokio::join!(
+        TunnelSession::connect_initiator(t_a, cfg_a),
+        TunnelSession::accept_responder(t_b, cfg_b),
+    );
+    let (client_sess, _client_rx) = init_res.expect("initiator handshake failed");
+    let (server_sess, mut server_rx) = resp_res.expect("responder handshake failed");
+
+    const TOTAL_PACKETS: usize = 320;
+    const PACKET_LEN: usize = 1392;
+    const CHANNEL_ID: u16 = 11;
+
+    let (udp_tx, mut udp_rx) = mpsc::channel::<Vec<u8>>(512);
+    let recv_task = tokio::spawn(async move {
+        while let Some(event) = server_rx.recv().await {
+            if let IncomingStreamEvent::UdpData { channel_id, data } = event {
+                assert_eq!(channel_id, CHANNEL_ID);
+                let _ = udp_tx.send(data).await;
+            }
+        }
+    });
+
+    for i in 0..TOTAL_PACKETS {
+        let mut payload: Vec<u8> = (0..PACKET_LEN).map(|j| ((i * 7 + j) % 251) as u8).collect();
+        payload[..4].copy_from_slice(&(i as u32).to_be_bytes());
+        client_sess
+            .send_udp(CHANNEL_ID, &payload)
+            .await
+            .expect("send fragmented udp");
+        if i % 4 == 3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
+
+    let mut seen: HashSet<u32> = HashSet::new();
+    let mut deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while seen.len() < TOTAL_PACKETS {
+        match tokio::time::timeout_at(deadline, udp_rx.recv()).await {
+            Ok(Some(pkt)) => {
+                assert_eq!(pkt.len(), PACKET_LEN, "corrupted 1392B datagram length");
+                let idx = u32::from_be_bytes(pkt[..4].try_into().unwrap()) as usize;
+                assert!(idx < TOTAL_PACKETS, "unexpected datagram index {idx}");
+                let mut expected: Vec<u8> = (0..PACKET_LEN)
+                    .map(|j| ((idx * 7 + j) % 251) as u8)
+                    .collect();
+                expected[..4].copy_from_slice(&(idx as u32).to_be_bytes());
+                assert_eq!(pkt, expected, "payload mismatch for seq {idx}");
+                assert!(seen.insert(idx as u32), "duplicate datagram seq {idx}");
+                deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+            }
+            _ => break,
+        }
+    }
+
+    let tx_stats = client_sess.stats().await;
+    let rx_stats = server_sess.stats().await;
+    println!(
+        "udp_fec_recovers_1392b_fragments_under_5pct_loss: delivered={}/{TOTAL_PACKETS}, udp_fec_sent={}, udp_fec_recovered={}",
+        seen.len(),
+        tx_stats.udp_fec_sent,
+        rx_stats.udp_fec_recovered
+    );
+    assert!(
+        tx_stats.udp_fec_sent >= TOTAL_PACKETS as u64,
+        "expected one fragment parity frame per 1392B datagram"
+    );
+    assert!(
+        rx_stats.udp_fec_recovered > 0,
+        "expected fragment FEC to recover lost fragments under 5% loss"
+    );
+    assert!(
+        seen.len() >= 304,
+        "expected >= 304/320 (95%) 1392B datagrams with fragment FEC, got {}",
         seen.len()
     );
 

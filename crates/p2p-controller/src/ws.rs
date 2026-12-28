@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
+use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
@@ -15,6 +17,7 @@ use crate::state::{unix_now, AgentSender, AppState, FileProxyReply};
 
 const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+const ENDPOINT_BROADCAST_COOLDOWN: Duration = Duration::from_secs(3);
 
 fn device_snapshot_changed(prev: Option<&DeviceInfo>, current: &DeviceInfo) -> bool {
     let Some(prev) = prev else {
@@ -27,15 +30,66 @@ fn device_snapshot_changed(prev: Option<&DeviceInfo>, current: &DeviceInfo) -> b
     a != b
 }
 
-fn endpoint_snapshot_changed(prev: Option<&DeviceInfo>, current: &DeviceInfo) -> bool {
-    let Some(prev) = prev else {
-        return true;
-    };
-    prev.nat_type != current.nat_type
-        || prev.port_step != current.port_step
-        || prev.ipv4_candidates != current.ipv4_candidates
-        || prev.ipv6_candidates != current.ipv6_candidates
-        || prev.online != current.online
+fn is_public_candidate_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast())
+        }
+        IpAddr::V6(v6) => {
+            let segments = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (segments[0] & 0xffc0) == 0xfe80
+                || (segments[0] & 0xfe00) == 0xfc00)
+        }
+    }
+}
+
+/// Only the identity of a device's reachable endpoints matters for signaling.
+/// Candidate order, ephemeral warm-pool ports, and `port_step` are intentionally
+/// excluded so heartbeat churn does not amplify into ConfigPush broadcasts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EndpointFingerprint {
+    nat_type: String,
+    public_ips: Vec<IpAddr>,
+    online: bool,
+}
+
+fn endpoint_fingerprint(device: &DeviceInfo) -> EndpointFingerprint {
+    let mut ips = BTreeSet::new();
+    for raw in device
+        .ipv4_candidates
+        .iter()
+        .chain(device.ipv6_candidates.iter())
+    {
+        if let Ok(addr) = raw.trim().parse::<SocketAddr>() {
+            if is_public_candidate_ip(addr.ip()) {
+                ips.insert(addr.ip());
+            }
+        }
+    }
+    EndpointFingerprint {
+        nat_type: device.nat_type.trim().to_string(),
+        public_ips: ips.into_iter().collect(),
+        online: device.online,
+    }
+}
+
+fn endpoint_broadcast_allowed(
+    last_broadcast: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    match last_broadcast {
+        None => true,
+        Some(last) => now.saturating_duration_since(last) >= cooldown,
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -67,9 +121,10 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
 
     let conn_id = state.alloc_conn_id();
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (tx, mut control_rx, mut proxy_rx) = AgentSender::channel_pair();
+    let (tx, mut control_rx, mut proxy_rx, mut revoke_rx) = AgentSender::channel_pair_with_revoke();
+    let mut writer_revoke_rx = revoke_rx.clone();
 
-    let writer = tokio::spawn(async move {
+    let mut writer = tokio::spawn(async move {
         let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
         ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
         ping_interval.tick().await; // skip immediate first tick
@@ -77,6 +132,13 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
         loop {
             let next_msg = tokio::select! {
                 biased;
+                res = writer_revoke_rx.changed() => {
+                    if res.is_err() || *writer_revoke_rx.borrow() {
+                        let _ = ws_tx.send(Message::Close(None)).await;
+                        break;
+                    }
+                    continue;
+                }
                 msg = control_rx.recv() => match msg {
                     Some(m) => Some(m),
                     None => break,
@@ -110,6 +172,8 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
 
     let mut device_id: Option<String> = None;
     let mut last_device_snapshot: Option<DeviceInfo> = None;
+    let mut last_endpoint_fingerprint: Option<EndpointFingerprint> = None;
+    let mut last_endpoint_broadcast_at: Option<Instant> = None;
 
     loop {
         let frame = tokio::select! {
@@ -117,6 +181,13 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
             res = shutdown_rx.changed() => {
                 if res.is_err() || *shutdown_rx.borrow() {
                     debug!(conn_id, "controller shutting down; closing agent websocket");
+                    break;
+                }
+                continue;
+            }
+            res = revoke_rx.changed() => {
+                if res.is_err() || *revoke_rx.borrow() {
+                    debug!(conn_id, "agent websocket revoked; closing");
                     break;
                 }
                 continue;
@@ -165,6 +236,21 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
             }
         };
 
+        if let Some(registered_id) = device_id.as_deref() {
+            if !state.is_active_conn(registered_id, conn_id).await {
+                let _ = tx.try_send(ControllerToAgent::Error {
+                    code: "session_revoked".to_string(),
+                    message: "connection is no longer active for this device".to_string(),
+                });
+                debug!(
+                    conn_id,
+                    device_id = %registered_id,
+                    "rejecting frame from a revoked agent websocket"
+                );
+                break;
+            }
+        }
+
         match envelope {
             AgentToController::Register { mut device, token } => {
                 if !state.master_token.verify(&token) {
@@ -187,7 +273,10 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 device.online = true;
                 device.last_seen_unix = unix_now();
 
-                if let Err(err) = state.store.upsert_device(&device) {
+                if let Err(err) = state
+                    .register_agent_with_device(&device, conn_id, tx.clone())
+                    .await
+                {
                     warn!(device_id = %id, error = %err, "failed to persist device");
                     let _ = tx.try_send(ControllerToAgent::Error {
                         code: "store_error".to_string(),
@@ -196,15 +285,17 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                     continue;
                 }
 
-                if let Some(prev) = device_id.replace(id.clone()) {
+                let previous_device = device_id.replace(id.clone());
+                if let Some(prev) = previous_device {
                     if prev != id {
                         state.unregister_agent(&prev, conn_id).await;
                     }
                 }
-                state.register_agent(id.clone(), conn_id, tx.clone()).await;
 
                 let config = state.cached_network_config().await;
                 let stun_addr = state.stun_public_addr.clone();
+                last_endpoint_fingerprint = Some(endpoint_fingerprint(&device));
+                last_endpoint_broadcast_at = None;
                 last_device_snapshot = Some(device);
                 state.emit_event("devices");
 
@@ -244,16 +335,45 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 }
                 device.online = true;
                 device.last_seen_unix = unix_now();
-                if let Err(err) = state.store.upsert_device(&device) {
-                    warn!(device_id = %id, error = %err, "failed to update device heartbeat");
+                match state.heartbeat_device_if_owner(&device, conn_id).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        let _ = tx.try_send(ControllerToAgent::Error {
+                            code: "session_revoked".to_string(),
+                            message: "connection is no longer active for this device".to_string(),
+                        });
+                        debug!(
+                            device_id = %id,
+                            conn_id,
+                            "heartbeat rejected from a revoked agent websocket"
+                        );
+                        break;
+                    }
+                    Err(err) => {
+                        warn!(device_id = %id, error = %err, "failed to update device heartbeat");
+                    }
                 }
-                let ep_changed = endpoint_snapshot_changed(last_device_snapshot.as_ref(), &device);
+                let endpoint_now = endpoint_fingerprint(&device);
+                if last_endpoint_fingerprint.as_ref() != Some(&endpoint_now) {
+                    let now = Instant::now();
+                    if endpoint_broadcast_allowed(
+                        last_endpoint_broadcast_at,
+                        now,
+                        ENDPOINT_BROADCAST_COOLDOWN,
+                    ) {
+                        last_endpoint_fingerprint = Some(endpoint_now);
+                        last_endpoint_broadcast_at = Some(now);
+                        state.broadcast_peer_endpoints_except(Some(&id)).await;
+                    } else {
+                        debug!(
+                            device_id = %id,
+                            "suppressing endpoint broadcast during per-device cooldown"
+                        );
+                    }
+                }
                 if device_snapshot_changed(last_device_snapshot.as_ref(), &device) {
                     last_device_snapshot = Some(device);
                     state.emit_event("devices");
-                }
-                if ep_changed {
-                    state.broadcast_peer_endpoints_except(Some(&id)).await;
                 }
             }
 
@@ -398,6 +518,111 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
     }
 
     drop(tx);
-    writer.abort();
-    let _ = writer.await;
+    if tokio::time::timeout(Duration::from_millis(250), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+        let _ = writer.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p2p_proto::{DeviceCapabilities, DeviceOs};
+
+    fn test_device(nat: &str, ipv4: &[&str], ipv6: &[&str]) -> DeviceInfo {
+        DeviceInfo {
+            device_id: "dev".to_string(),
+            name: "dev".to_string(),
+            os: DeviceOs::Linux,
+            arch: "x86_64".to_string(),
+            version: "1".to_string(),
+            online: true,
+            nat_type: nat.to_string(),
+            port_step: 1,
+            ipv4_candidates: ipv4.iter().map(|s| s.to_string()).collect(),
+            ipv6_candidates: ipv6.iter().map(|s| s.to_string()).collect(),
+            virtual_ip: None,
+            last_seen_unix: 10,
+            capabilities: DeviceCapabilities::default(),
+        }
+    }
+
+    #[test]
+    fn endpoint_fingerprint_ignores_port_order_and_warm_pool_jitter() {
+        let base = test_device(
+            "Cone",
+            &["203.0.113.10:40000", "203.0.113.11:40000"],
+            &["[2001:db8::10]:40000"],
+        );
+        let mut jittered = test_device(
+            "Cone",
+            &["203.0.113.11:31000", "203.0.113.10:32000"],
+            &["[2001:db8::10]:45000"],
+        );
+        jittered.port_step = 9;
+        jittered.last_seen_unix = 999;
+        assert_eq!(endpoint_fingerprint(&base), endpoint_fingerprint(&jittered));
+
+        let private_only_churn = test_device(
+            "Cone",
+            &[
+                "203.0.113.10:40000",
+                "203.0.113.11:40000",
+                "192.168.1.20:12000",
+                "127.0.0.1:12001",
+            ],
+            &["[2001:db8::10]:40000", "[fe80::1]:1"],
+        );
+        assert_eq!(
+            endpoint_fingerprint(&base),
+            endpoint_fingerprint(&private_only_churn)
+        );
+
+        let different_nat = test_device(
+            "Symmetric",
+            &["203.0.113.10:40000", "203.0.113.11:40000"],
+            &["[2001:db8::10]:40000"],
+        );
+        assert_ne!(
+            endpoint_fingerprint(&base),
+            endpoint_fingerprint(&different_nat)
+        );
+
+        let different_public_ip = test_device(
+            "Cone",
+            &["203.0.113.10:40000", "203.0.113.12:40000"],
+            &["[2001:db8::10]:40000"],
+        );
+        assert_ne!(
+            endpoint_fingerprint(&base),
+            endpoint_fingerprint(&different_public_ip)
+        );
+
+        let mut offline = base.clone();
+        offline.online = false;
+        assert_ne!(endpoint_fingerprint(&base), endpoint_fingerprint(&offline));
+    }
+
+    #[test]
+    fn endpoint_broadcast_cooldown_enforces_three_seconds() {
+        let t0 = Instant::now();
+        assert!(endpoint_broadcast_allowed(
+            None,
+            t0,
+            ENDPOINT_BROADCAST_COOLDOWN
+        ));
+        assert!(!endpoint_broadcast_allowed(
+            Some(t0),
+            t0 + Duration::from_millis(1500),
+            ENDPOINT_BROADCAST_COOLDOWN
+        ));
+        assert!(endpoint_broadcast_allowed(
+            Some(t0),
+            t0 + Duration::from_secs(3),
+            ENDPOINT_BROADCAST_COOLDOWN
+        ));
+    }
 }

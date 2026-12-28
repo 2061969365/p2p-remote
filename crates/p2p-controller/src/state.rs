@@ -4,13 +4,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use p2p_proto::{ControllerToAgent, LinkStatus, NetworkConfig, PeerEndpointInfo, RpcData, RpcOp};
+use p2p_proto::{
+    ControllerToAgent, DeviceInfo, LinkStatus, NetworkConfig, PeerEndpointInfo, RpcData, RpcOp,
+};
 use thiserror::Error;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
 
 use crate::auth::MasterToken;
-use crate::store::Store;
+use crate::store::{Store, StoreError};
 
 /// Window in seconds after the last heartbeat during which a device is considered online
 /// if its control WebSocket is not currently tracked and it has not cleanly disconnected.
@@ -33,6 +35,7 @@ pub const AGENT_PROXY_QUEUE_CAP: usize = 64;
 pub struct AgentSender {
     pub control_tx: mpsc::Sender<ControllerToAgent>,
     pub proxy_tx: mpsc::Sender<ControllerToAgent>,
+    revoke_tx: watch::Sender<bool>,
 }
 
 /// Lightweight send failure returned by [`AgentSender::try_send`].
@@ -48,16 +51,34 @@ impl AgentSender {
         mpsc::Receiver<ControllerToAgent>,
         mpsc::Receiver<ControllerToAgent>,
     ) {
+        let (sender, control_rx, proxy_rx, _revoke_rx) = Self::channel_pair_with_revoke();
+        (sender, control_rx, proxy_rx)
+    }
+
+    pub fn channel_pair_with_revoke() -> (
+        Self,
+        mpsc::Receiver<ControllerToAgent>,
+        mpsc::Receiver<ControllerToAgent>,
+        watch::Receiver<bool>,
+    ) {
         let (control_tx, control_rx) = mpsc::channel(AGENT_CONTROL_QUEUE_CAP);
         let (proxy_tx, proxy_rx) = mpsc::channel(AGENT_PROXY_QUEUE_CAP);
+        let (revoke_tx, revoke_rx) = watch::channel(false);
         (
             Self {
                 control_tx,
                 proxy_tx,
+                revoke_tx,
             },
             control_rx,
             proxy_rx,
+            revoke_rx,
         )
+    }
+
+    /// Signals the WebSocket tasks that own this sender to close immediately.
+    pub fn revoke(&self) {
+        let _ = self.revoke_tx.send_replace(true);
     }
 
     pub fn try_send(&self, msg: ControllerToAgent) -> Result<(), AgentSendError> {
@@ -134,6 +155,7 @@ pub struct AppState {
     pub store: Store,
     pub master_token: MasterToken,
     pub public_url: String,
+    public_url_dynamic: bool,
     pub web_dir: PathBuf,
     pub stun_public_addr: Option<String>,
     pub events_tx: broadcast::Sender<String>,
@@ -162,6 +184,7 @@ impl AppState {
             store,
             master_token,
             public_url: public_url.trim_end_matches('/').to_string(),
+            public_url_dynamic: false,
             web_dir,
             stun_public_addr: None,
             events_tx,
@@ -179,6 +202,17 @@ impl AppState {
     pub fn with_stun_public_addr(mut self, stun_public_addr: Option<String>) -> Self {
         self.stun_public_addr = stun_public_addr;
         self
+    }
+
+    /// When enabled, request-scoped endpoint URLs derive from a validated `Host`
+    /// header and fall back to `public_url` only if the header is missing/invalid.
+    pub fn with_dynamic_public_url(mut self, enabled: bool) -> Self {
+        self.public_url_dynamic = enabled;
+        self
+    }
+
+    pub fn derives_public_url_from_host(&self) -> bool {
+        self.public_url_dynamic
     }
 
     /// Publishes a lightweight SSE notification (`{"kind":..., "ts":...}`).
@@ -222,17 +256,106 @@ impl AppState {
     }
 
     pub async fn register_agent(&self, device_id: String, conn_id: u64, tx: AgentSender) {
-        let replaced_conn_id = {
+        let replaced = {
             let mut agents = self.online_agents.write().await;
-            agents
-                .insert(device_id.clone(), ConnectedAgent { conn_id, tx })
-                .map(|prev| prev.conn_id)
+            agents.insert(device_id.clone(), ConnectedAgent { conn_id, tx })
         };
-        if let Some(old_conn_id) = replaced_conn_id {
-            if old_conn_id != conn_id {
-                self.cancel_pending_file_proxy_conn(&device_id, old_conn_id);
+        if let Some(prev) = replaced {
+            if prev.conn_id != conn_id {
+                prev.tx.revoke();
+                self.cancel_pending_file_proxy_conn(&device_id, prev.conn_id);
             }
         }
+    }
+
+    /// Registers a live agent and persists its device record while holding the
+    /// online-agent lock, so a concurrent delete can never be resurrected by a
+    /// stale connection's heartbeat. Replaced connections are revoked.
+    pub async fn register_agent_with_device(
+        &self,
+        device: &DeviceInfo,
+        conn_id: u64,
+        tx: AgentSender,
+    ) -> Result<(), StoreError> {
+        let device_id = device.device_id.clone();
+        let previous = {
+            let mut agents = self.online_agents.write().await;
+            let previous = agents.insert(device_id.clone(), ConnectedAgent { conn_id, tx });
+            if let Err(err) = self.store.upsert_device(device) {
+                match previous {
+                    Some(prev) => {
+                        agents.insert(device_id.clone(), prev);
+                    }
+                    None => {
+                        agents.remove(&device_id);
+                    }
+                }
+                return Err(err);
+            }
+            previous
+        };
+        if let Some(prev) = previous {
+            if prev.conn_id != conn_id {
+                prev.tx.revoke();
+                self.cancel_pending_file_proxy_conn(&device_id, prev.conn_id);
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn is_active_conn(&self, device_id: &str, conn_id: u64) -> bool {
+        self.online_agents
+            .read()
+            .await
+            .get(device_id)
+            .is_some_and(|agent| agent.conn_id == conn_id)
+    }
+
+    /// Persists a heartbeat only while `conn_id` is still the active owner of
+    /// `device.device_id`. The ownership check and upsert are serialized against
+    /// delete/replace via the online-agent lock.
+    pub async fn heartbeat_device_if_owner(
+        &self,
+        device: &DeviceInfo,
+        conn_id: u64,
+    ) -> Result<bool, StoreError> {
+        let agents = self.online_agents.read().await;
+        let owns = agents
+            .get(&device.device_id)
+            .is_some_and(|agent| agent.conn_id == conn_id);
+        if !owns {
+            return Ok(false);
+        }
+        self.store.upsert_device(device)?;
+        Ok(true)
+    }
+
+    /// Deletes a device from the store and revokes its live connection atomically
+    /// with respect to heartbeat ownership checks.
+    pub async fn delete_device_and_revoke(&self, device_id: &str) -> Result<bool, StoreError> {
+        let (deleted, removed) = {
+            let mut agents = self.online_agents.write().await;
+            let deleted = self.store.delete_device(device_id)?;
+            if !deleted {
+                return Ok(false);
+            }
+            (true, agents.remove(device_id))
+        };
+        if let Some(prev) = removed {
+            prev.tx.revoke();
+            self.cancel_pending_file_proxy_conn(device_id, prev.conn_id);
+        }
+        let links_changed = {
+            let mut links = self.links.write().await;
+            let before = links.len();
+            links.retain(|(from, to), _| from != device_id && to != device_id);
+            links.len() != before
+        };
+        self.cancel_pending_file_proxy(device_id);
+        if links_changed {
+            self.emit_event("links");
+        }
+        Ok(deleted)
     }
 
     /// Removes the live WS entry (and both outgoing and incoming link entries + pending
@@ -559,9 +682,13 @@ impl AppState {
     }
 
     pub async fn remove_device_runtime(&self, device_id: &str) {
-        {
+        let removed = {
             let mut agents = self.online_agents.write().await;
-            agents.remove(device_id);
+            agents.remove(device_id)
+        };
+        if let Some(prev) = removed {
+            prev.tx.revoke();
+            self.cancel_pending_file_proxy_conn(device_id, prev.conn_id);
         }
         let links_changed = {
             let mut links = self.links.write().await;
@@ -586,7 +713,7 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p2p_proto::LinkPathKind;
+    use p2p_proto::{DeviceCapabilities, DeviceOs, LinkPathKind};
 
     fn test_state() -> AppState {
         let store = Store::open_in_memory().expect("in-memory store");
@@ -596,6 +723,84 @@ mod tests {
             "http://127.0.0.1:18080".to_string(),
             PathBuf::from("web/dist"),
         )
+    }
+
+    fn test_device(id: &str) -> DeviceInfo {
+        DeviceInfo {
+            device_id: id.to_string(),
+            name: "Test Device".to_string(),
+            os: DeviceOs::Linux,
+            arch: "x86_64".to_string(),
+            version: "0.1.0".to_string(),
+            online: true,
+            nat_type: "cone".to_string(),
+            port_step: 1,
+            ipv4_candidates: vec!["203.0.113.10:40000".to_string()],
+            ipv6_candidates: vec![],
+            virtual_ip: None,
+            last_seen_unix: 0,
+            capabilities: DeviceCapabilities::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_revokes_old_conn_and_stale_heartbeat_cannot_resurrect() {
+        let state = test_state();
+        let (tx, _c, _p, revoke_rx) = AgentSender::channel_pair_with_revoke();
+        let _keep_sender = tx.clone();
+        let mut dev = test_device("dev-del");
+        state.register_agent_with_device(&dev, 7, tx).await.unwrap();
+        assert_eq!(state.store.list_devices().unwrap().len(), 1);
+
+        assert!(state.delete_device_and_revoke("dev-del").await.unwrap());
+        assert!(revoke_rx.has_changed().unwrap());
+        assert!(*revoke_rx.borrow());
+        assert!(state.store.list_devices().unwrap().is_empty());
+
+        // A heartbeat arriving on the revoked connection must neither recreate
+        // the row nor claim ownership.
+        dev.name = "resurrected".to_string();
+        assert!(!state.heartbeat_device_if_owner(&dev, 7).await.unwrap());
+        assert!(state.store.list_devices().unwrap().is_empty());
+        assert!(!state.is_active_conn("dev-del", 7).await);
+
+        // A fresh connection may re-register after deletion; the old conn still loses.
+        let (tx2, _c2, _p2, _revoke_rx2) = AgentSender::channel_pair_with_revoke();
+        let mut fresh = test_device("dev-del");
+        fresh.name = "fresh".to_string();
+        state
+            .register_agent_with_device(&fresh, 8, tx2)
+            .await
+            .unwrap();
+        assert!(!state.heartbeat_device_if_owner(&dev, 7).await.unwrap());
+        assert!(state.heartbeat_device_if_owner(&fresh, 8).await.unwrap());
+        let devices = state.store.list_devices().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].name, "fresh");
+    }
+
+    #[tokio::test]
+    async fn replacing_same_device_id_revokes_previous_ws_sender() {
+        let state = test_state();
+        let (tx1, _c1, _p1, revoke_rx1) = AgentSender::channel_pair_with_revoke();
+        let (tx2, _c2, _p2, revoke_rx2) = AgentSender::channel_pair_with_revoke();
+        let _keep_sender1 = tx1.clone();
+        let mut dev = test_device("dev-same");
+        state
+            .register_agent_with_device(&dev, 1, tx1)
+            .await
+            .unwrap();
+        dev.name = "Replacement".to_string();
+        state
+            .register_agent_with_device(&dev, 2, tx2)
+            .await
+            .unwrap();
+        assert!(revoke_rx1.has_changed().unwrap());
+        assert!(*revoke_rx1.borrow());
+        assert!(!revoke_rx2.has_changed().unwrap());
+        assert!(!*revoke_rx2.borrow());
+        assert!(!state.heartbeat_device_if_owner(&dev, 1).await.unwrap());
+        assert!(state.heartbeat_device_if_owner(&dev, 2).await.unwrap());
     }
 
     #[tokio::test]

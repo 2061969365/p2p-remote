@@ -919,3 +919,8 @@ test("Web Console UI enforces agentless pair labeling, 来源 → 目标 table h
   assert.ok(app.includes("attempt_count"), "Link table/badges must surface attempt_count");
   assert.ok(app.includes("evaluateSunshineTarget"), "setSelectedAsSunshineHost must use evaluateSunshineTarget");
 });
+
+test("styles.css enforces global [hidden] { display: none !important; }", async () => {
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  assert.match(css, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
+});

@@ -20,6 +20,8 @@ use crate::frame::{decode_frame, encode_frame, Frame, MAX_STREAM_CHUNK};
 use crate::transport::TunnelTransport;
 
 const HANDSHAKE_RETRY_INTERVAL: Duration = Duration::from_millis(150);
+const REQUEST_MAGIC: [u8; 4] = [0x05, 0x84, 0x95, 0x04];
+const RESPONSE_MAGIC: [u8; 4] = [0xFE, 0x73, 0xA4, 0xC6];
 const STREAM_RECV_CHANNEL_CAP: usize = 256;
 const MAX_REORDER_CHUNKS: usize = 1024;
 const EVENT_CHANNEL_CAP: usize = 512;
@@ -602,6 +604,24 @@ impl TunnelSession {
             let recv_res = tokio::time::timeout(wait, transport.recv_with_pair()).await;
             match recv_res {
                 Ok(Ok((pkt, addr, pair_idx))) => {
+                    if pkt == REQUEST_MAGIC {
+                        if let Some(a) = addr {
+                            let _ = transport.send_to_pair(&RESPONSE_MAGIC, a, pair_idx).await;
+                            let _ = transport.send_to_pair(&init_pkt, a, pair_idx).await;
+                        } else {
+                            let _ = transport.send(&RESPONSE_MAGIC).await;
+                            let _ = transport.send(&init_pkt).await;
+                        }
+                        continue;
+                    }
+                    if pkt == RESPONSE_MAGIC {
+                        if let Some(a) = addr {
+                            let _ = transport.send_to_pair(&init_pkt, a, pair_idx).await;
+                        } else {
+                            let _ = transport.send(&init_pkt).await;
+                        }
+                        continue;
+                    }
                     if !is_handshake_packet(&pkt) {
                         continue;
                     }
@@ -633,14 +653,11 @@ impl TunnelSession {
         let hs = HandshakeState::new_responder(config.psk);
         let deadline = Instant::now() + config.handshake_timeout;
 
-        const REQUEST_MAGIC: [u8; 4] = [0x05, 0x84, 0x95, 0x04];
-        const RESPONSE_MAGIC: [u8; 4] = [0xFE, 0x73, 0xA4, 0xC6];
-
         let (cipher, cached_init_resp) = loop {
             if Instant::now() >= deadline {
                 return Err(TunnelError::HandshakeTimeout);
             }
-            let _ = transport.send_all_pairs(&REQUEST_MAGIC).await;
+            let _ = transport.send_all_pairs(&RESPONSE_MAGIC).await;
 
             let remaining = deadline.saturating_duration_since(Instant::now());
             let wait = remaining.min(HANDSHAKE_RETRY_INTERVAL);
@@ -1661,14 +1678,17 @@ mod tests {
 
             client.send_udp(5, &p1392).await.unwrap();
             client.send_udp(5, &p4096).await.unwrap();
+            // Flush any final fragment held by FaultInjector when reorder_rate == 1.0.
+            client.send_udp(99, b"flush").await.unwrap();
 
             let mut received = Vec::new();
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             while received.len() < 2 && tokio::time::Instant::now() < deadline {
                 match tokio::time::timeout(Duration::from_millis(500), server_rx.recv()).await {
                     Ok(Some(IncomingStreamEvent::UdpData { channel_id, data })) => {
-                        assert_eq!(channel_id, 5);
-                        received.push(data);
+                        if channel_id == 5 {
+                            received.push(data);
+                        }
                     }
                     _ => break,
                 }
@@ -1777,9 +1797,6 @@ mod tests {
         use crate::transport::UdpTransport;
         use tokio::net::UdpSocket;
 
-        const REQUEST_MAGIC: [u8; 4] = [0x05, 0x84, 0x95, 0x04];
-        const RESPONSE_MAGIC: [u8; 4] = [0xFE, 0x73, 0xA4, 0xC6];
-
         // Initiator binds 2 sockets: pair 0 targets a dead port, pair 1 targets responder's active socket.
         let init_s0 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let init_s1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -1856,6 +1873,160 @@ mod tests {
 
         assert_eq!(init_transport.peer_addr(), Some(resp_s1_addr));
         init_sess.close().await;
+        resp_sess.close().await;
+    }
+
+    #[tokio::test]
+    async fn initiator_replies_response_magic_and_handshakes_on_request_magic_pair() {
+        use crate::transport::UdpTransport;
+        use tokio::net::UdpSocket;
+
+        // Initiator binds 2 sockets both initially targeting a dead sink so only
+        // the incoming REQUEST_MAGIC source on pair 1 can trigger the handshake.
+        let init_s0 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let init_s1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let init_s1_addr = init_s1.local_addr().unwrap();
+        let dead_sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_sink.local_addr().unwrap();
+
+        let resp_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let resp_addr = resp_sock.local_addr().unwrap();
+
+        let init_transport = Arc::new(
+            UdpTransport::new(vec![
+                (Arc::clone(&init_s0), dead_addr),
+                (Arc::clone(&init_s1), dead_addr),
+            ])
+            .unwrap(),
+        );
+
+        let psk = [0x88u8; 32];
+        let cfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(3),
+            ..TunnelConfig::default()
+        };
+
+        let init_transport_task = Arc::clone(&init_transport);
+        let init_task = tokio::spawn(async move {
+            TunnelSession::connect_initiator(init_transport_task, cfg).await
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        resp_sock
+            .send_to(&REQUEST_MAGIC, init_s1_addr)
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 2048];
+        let mut saw_resp_magic = false;
+        let mut init_pkt = None;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while (!saw_resp_magic || init_pkt.is_none()) && tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), resp_sock.recv_from(&mut buf))
+                .await
+            {
+                Ok(Ok((n, from))) if from == init_s1_addr => {
+                    let pkt = &buf[..n];
+                    if pkt == RESPONSE_MAGIC {
+                        saw_resp_magic = true;
+                    } else if is_handshake_packet(pkt) {
+                        init_pkt = Some(pkt.to_vec());
+                    }
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+
+        assert!(
+            saw_resp_magic,
+            "initiator must reply RESPONSE_MAGIC to incoming REQUEST_MAGIC"
+        );
+        let init_pkt = init_pkt.expect("initiator must immediately send init_pkt to magic sender");
+
+        let resp_hs = HandshakeState::new_responder(psk);
+        let (resp_pkt, _resp_cipher) = resp_hs
+            .handle_init(&init_pkt)
+            .expect("responder should accept init_pkt sent on REQUEST_MAGIC pair");
+        resp_sock.send_to(&resp_pkt, init_s1_addr).await.unwrap();
+
+        let (init_sess, _init_rx) = init_task
+            .await
+            .unwrap()
+            .expect("initiator handshake must complete on exact (pair_idx, addr)");
+        assert_eq!(init_transport.peer_addr(), Some(resp_addr));
+        init_sess.close().await;
+    }
+
+    #[tokio::test]
+    async fn responder_emits_response_magic_periodically_and_accepts_prflx_initiator() {
+        use crate::transport::UdpTransport;
+        use tokio::net::UdpSocket;
+
+        let resp_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let resp_addr = resp_sock.local_addr().unwrap();
+
+        // Initiator's primary socket receives periodic RESPONSE_MAGIC probes from responder.
+        let init_primary = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let init_primary_addr = init_primary.local_addr().unwrap();
+        // Initiator's alternate (prflx) socket completes the X25519 handshake.
+        let init_prflx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let init_prflx_addr = init_prflx.local_addr().unwrap();
+
+        let resp_transport = Arc::new(UdpTransport::single(resp_sock, init_primary_addr));
+
+        let psk = [0xABu8; 32];
+        let cfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(3),
+            ..TunnelConfig::default()
+        };
+
+        let resp_transport_task = Arc::clone(&resp_transport);
+        let resp_task =
+            tokio::spawn(
+                async move { TunnelSession::accept_responder(resp_transport_task, cfg).await },
+            );
+
+        let mut buf = [0u8; 2048];
+        let mut resp_magic_count = 0usize;
+        let probe_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while resp_magic_count < 2 && tokio::time::Instant::now() < probe_deadline {
+            match tokio::time::timeout(Duration::from_millis(300), init_primary.recv_from(&mut buf))
+                .await
+            {
+                Ok(Ok((n, from))) if from == resp_addr && buf[..n] == RESPONSE_MAGIC => {
+                    resp_magic_count += 1;
+                }
+                Ok(Ok(_)) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            resp_magic_count >= 2,
+            "responder must periodically emit RESPONSE_MAGIC (saw {resp_magic_count})"
+        );
+
+        let init_hs = HandshakeState::new_initiator(psk);
+        let init_pkt = init_hs.build_init();
+        init_prflx.send_to(&init_pkt, resp_addr).await.unwrap();
+
+        let (n, from) =
+            tokio::time::timeout(Duration::from_secs(1), init_prflx.recv_from(&mut buf))
+                .await
+                .expect("responder should reply to prflx init_pkt")
+                .unwrap();
+        assert_eq!(from, resp_addr);
+        let _init_cipher = init_hs
+            .handle_resp(&buf[..n])
+            .expect("prflx initiator must accept handshake response");
+
+        let (resp_sess, _resp_rx) = resp_task
+            .await
+            .unwrap()
+            .expect("responder handshake must succeed from prflx address");
+        assert_eq!(resp_transport.peer_addr(), Some(init_prflx_addr));
         resp_sess.close().await;
     }
 }

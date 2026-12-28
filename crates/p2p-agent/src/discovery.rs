@@ -18,6 +18,8 @@ use p2p_core::stun::{discover_mapped_concurrent, probe_nat_behavior_concurrent};
 use tokio::net::UdpSocket;
 use tracing::{debug, trace};
 
+use crate::warm_pool::{WarmUdpEntry, WarmUdpPool};
+
 const IPV6_PROBE_TARGETS: &[&str] = &["[2606:4700:4700::1111]:53", "[2400:3200::1]:53"];
 const IPV4_PROBE_TARGETS: &[&str] = &["223.5.5.5:53", "1.1.1.1:53", "8.8.8.8:53"];
 const STUN_PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -182,12 +184,33 @@ pub async fn discover_ipv4_nat_with_controller_stun(
     stun_servers: &[String],
     controller_stun_addr: Option<&str>,
 ) -> (String, i32, Vec<String>) {
-    let Ok(sock1) = UdpSocket::bind("0.0.0.0:0").await else {
-        return ("unknown".to_string(), 1, Vec::new());
-    };
-    let mut sockets = vec![Arc::new(sock1)];
-    if let Ok(sock2) = UdpSocket::bind("0.0.0.0:0").await {
-        sockets.push(Arc::new(sock2));
+    discover_ipv4_nat_with_pool(stun_servers, controller_stun_addr, None).await
+}
+
+/// Same as `discover_ipv4_nat_with_controller_stun`, reusing up to 2 sockets from
+/// `warm_pool` when available (and returning them back to the pool afterwards) so
+/// startup/periodic discovery does not burn and discard throwaway sockets.
+pub async fn discover_ipv4_nat_with_pool(
+    stun_servers: &[String],
+    controller_stun_addr: Option<&str>,
+    warm_pool: Option<&WarmUdpPool>,
+) -> (String, i32, Vec<String>) {
+    let checked_out: Vec<WarmUdpEntry> = warm_pool.map(|p| p.checkout(2)).unwrap_or_default();
+    let mut sockets: Vec<Arc<UdpSocket>> = checked_out
+        .iter()
+        .map(|entry| Arc::clone(&entry.socket))
+        .collect();
+    while sockets.len() < 2 {
+        match UdpSocket::bind("0.0.0.0:0").await {
+            Ok(sock) => sockets.push(Arc::new(sock)),
+            Err(_) if !sockets.is_empty() => break,
+            Err(_) => {
+                if let Some(pool) = warm_pool {
+                    pool.return_entries(checked_out);
+                }
+                return ("unknown".to_string(), 1, Vec::new());
+            }
+        }
     }
 
     let effective_servers = build_effective_stun_servers(stun_servers, controller_stun_addr);
@@ -200,12 +223,16 @@ pub async fn discover_ipv4_nat_with_controller_stun(
         "multi-first",
     );
 
-    let summary = match tokio::time::timeout(
-        STUN_PROBE_TOTAL_TIMEOUT + OUTER_TIMEOUT_MARGIN,
-        probe_fut,
-    )
-    .await
-    {
+    let summary_res =
+        tokio::time::timeout(STUN_PROBE_TOTAL_TIMEOUT + OUTER_TIMEOUT_MARGIN, probe_fut).await;
+
+    if let Some(pool) = warm_pool {
+        if !checked_out.is_empty() {
+            pool.return_entries(checked_out);
+        }
+    }
+
+    let summary = match summary_res {
         Ok(Ok(summary)) => summary,
         Ok(Err(e)) => {
             debug!(error = %e, "IPv4 STUN NAT probe failed");
@@ -323,6 +350,25 @@ pub async fn discover_candidates_with_controller_stun(
     disable_ipv6: bool,
     controller_stun_addr: Option<&str>,
 ) -> DiscoveredCandidates {
+    discover_candidates_with_pool(
+        controller_url,
+        stun_servers,
+        disable_ipv6,
+        controller_stun_addr,
+        None,
+    )
+    .await
+}
+
+/// Same as `discover_candidates_with_controller_stun`, reusing warm sockets from
+/// `warm_pool` when available.
+pub async fn discover_candidates_with_pool(
+    controller_url: &str,
+    stun_servers: &[String],
+    disable_ipv6: bool,
+    controller_stun_addr: Option<&str>,
+    warm_pool: Option<&WarmUdpPool>,
+) -> DiscoveredCandidates {
     if is_loopback_controller(controller_url) {
         return DiscoveredCandidates {
             nat_type: "cone".to_string(),
@@ -343,7 +389,7 @@ pub async fn discover_candidates_with_controller_stun(
                 .flatten()
         }
     };
-    let v4_fut = discover_ipv4_nat_with_controller_stun(stun_servers, controller_stun_addr);
+    let v4_fut = discover_ipv4_nat_with_pool(stun_servers, controller_stun_addr, warm_pool);
     let (v6_opt, (nat_type, port_step, ipv4_candidates)) = tokio::join!(v6_fut, v4_fut);
     let ipv6_candidates = v6_opt
         .map(|v6| vec![format!("[{v6}]:0")])

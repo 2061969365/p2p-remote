@@ -32,6 +32,11 @@ const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024; // 4 MiB best-effort SO_SNDBUF 
 const MAX_ESTABLISHED_PAIRS: usize = 16;
 const MAX_DRAIN_PER_SOCKET: usize = 256;
 const MAX_POLL_SLEEP: Duration = Duration::from_millis(2);
+const PACE_BATCH_SIZE: usize = 4;
+const PACE_INTERVAL_MS: u64 = 10;
+const MODE5_ROTATE_INTERVAL_MS: u64 = 6_000;
+const MAX_MODE4_SPRAY_SOCKETS: usize = 2;
+const MAX_MODE5_TARGETS: usize = 5;
 
 /// A live established UDP socket paired with the remote peer address.
 pub type EstablishedPair = (Arc<UdpSocket>, SocketAddr);
@@ -233,6 +238,9 @@ pub struct PunchEngine {
     first_send_at: Option<Instant>,
     fallback_at: Option<Instant>,
     next_fw_at: Option<Instant>,
+    next_pace_at: Option<Instant>,
+    next_rotate_at: Option<Instant>,
+    pace_queue: VecDeque<(Arc<UdpSocket>, SocketAddr)>,
     fw_handle: Option<JoinHandle<FirewallResult>>,
 
     // fidelity scheduler state
@@ -294,6 +302,9 @@ impl PunchEngine {
             first_send_at: None,
             fallback_at: None,
             next_fw_at: None,
+            next_pace_at: None,
+            next_rotate_at: None,
+            pace_queue: VecDeque::new(),
             fw_handle: None,
             fid_tasks: BinaryHeap::new(),
             fid_seq: 0,
@@ -668,6 +679,35 @@ impl PunchEngine {
     }
 
     fn merge_target_all_remote(&self, plan: &mut ModePlan) {
+        if !self.config.fidelity && plan.mode == 5 && plan.socket_count >= 50 {
+            let mut seen = HashSet::new();
+            let mut capped = Vec::with_capacity(MAX_MODE5_TARGETS);
+            let preferred = self
+                .config
+                .remote_candidates
+                .iter()
+                .filter(|a| a.port() != 0 && is_preferred_spray_candidate(a));
+            let others = self
+                .config
+                .remote_candidates
+                .iter()
+                .filter(|a| a.port() != 0 && !is_preferred_spray_candidate(a));
+            for addr in preferred.chain(others) {
+                let key = (addr.ip().to_string(), addr.port());
+                if seen.insert(key.clone()) {
+                    capped.push(key);
+                    if capped.len() >= MAX_MODE5_TARGETS {
+                        break;
+                    }
+                }
+            }
+            if !capped.is_empty() {
+                plan.targets = capped;
+            } else {
+                plan.targets.truncate(MAX_MODE5_TARGETS);
+            }
+            return;
+        }
         if !self.config.target_all_remote_candidates {
             return;
         }
@@ -685,14 +725,14 @@ impl PunchEngine {
 
     fn merge_dense_large_step_targets(&self, plan: &mut ModePlan) {
         let window = self.config.dense_large_step_window;
-        if window == 0 {
+        if window == 0 || plan.socket_count > 0 {
             return;
         }
         let remote_is_symmetric = matches!(
             self.remote_nat,
             Some(NAT_LINEAR_SYMMETRIC) | Some(NAT_RANDOM_SYMMETRIC)
         );
-        if self.port_step.unsigned_abs() < 3 && !remote_is_symmetric {
+        if !remote_is_symmetric {
             return;
         }
         let max_remote = self
@@ -823,6 +863,7 @@ impl PunchEngine {
     }
 
     async fn activate_plan(&mut self, plan: ModePlan, now: Instant, extra_delay_ms: u64) {
+        let mode = plan.mode;
         let socket_count = plan.socket_count;
         let delay_ms = plan.sleep_before_ms;
         let has_fallback = plan.fallback.is_some();
@@ -833,9 +874,16 @@ impl PunchEngine {
         self.fallback_at = None;
         self.next_send_at = None;
         self.first_send_at = None;
+        self.next_pace_at = None;
+        self.next_rotate_at = None;
+        self.pace_queue.clear();
         self.ensure_extra_sockets(socket_count, false).await;
 
         let total_lead = extra_delay_ms.saturating_add(delay_ms);
+        if !self.config.fidelity && !self.established && mode == 5 && socket_count > 0 {
+            self.next_rotate_at =
+                Some(now + self.scaled_ms(total_lead.saturating_add(MODE5_ROTATE_INTERVAL_MS)));
+        }
         if has_fallback {
             self.fallback_at =
                 Some(now + self.scaled_ms(total_lead.saturating_add(fallback_after_ms)));
@@ -881,36 +929,167 @@ impl PunchEngine {
         if self.stopped {
             return 0;
         }
-        let targets = match self.plan.as_ref() {
-            Some(plan) if !plan.targets.is_empty() => Self::parse_plan_targets(plan),
+        let (targets, plan_socket_count, is_fast) = match self.plan.as_ref() {
+            Some(plan) if !plan.targets.is_empty() => (
+                Self::parse_plan_targets(plan),
+                plan.socket_count,
+                is_fast_direct_plan(plan),
+            ),
             _ => return 0,
         };
         if targets.is_empty() {
             return 0;
         }
         let senders = self.ordered_senders();
-        let pace_burst = targets.len() >= 64;
-        let mut sent = 0u64;
-        for sock in &senders {
-            for &target in &targets {
-                match sock.try_send_to(&REQUEST_MAGIC, target) {
-                    Ok(_) => sent += 1,
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                        if sock.send_to(&REQUEST_MAGIC, target).await.is_ok() {
-                            sent += 1;
+        if senders.is_empty() {
+            return 0;
+        }
+
+        // Fast direct plans keep immediate sends for < 50ms LAN/Cone connects.
+        if is_fast || (targets.len() < 32 && senders.len() < 16) {
+            let mut sent = 0u64;
+            for sock in &senders {
+                for &target in &targets {
+                    match sock.try_send_to(&REQUEST_MAGIC, target) {
+                        Ok(_) => sent += 1,
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                            if sock.send_to(&REQUEST_MAGIC, target).await.is_ok() {
+                                sent += 1;
+                            }
+                        }
+                        Err(e) => {
+                            trace!(%target, error = %e, "punch send error");
                         }
                     }
-                    Err(e) => {
-                        trace!(%target, error = %e, "punch send error");
+                }
+            }
+            self.stats.sent_requests += sent;
+            return sent;
+        }
+
+        // Spraying/symmetric plans: enqueue into the non-blocking pace queue.
+        let now = Instant::now();
+        self.enqueue_spray_sends(plan_socket_count, &targets, &senders, now);
+        self.drain_pace_queue(now).await
+    }
+
+    fn enqueue_spray_sends(
+        &mut self,
+        plan_socket_count: usize,
+        targets: &[SocketAddr],
+        senders: &[Arc<UdpSocket>],
+        now: Instant,
+    ) {
+        if plan_socket_count == 0 && targets.len() >= 64 {
+            // Mode 4 / high-target single-socket plans: spray the full target list ONLY on
+            // up to 2 primary candidate sockets to eliminate 5x amplification.
+            let primary_pool: Vec<Arc<UdpSocket>> = if !self.candidate_sockets.is_empty() {
+                self.candidate_sockets
+                    .iter()
+                    .take(MAX_MODE4_SPRAY_SOCKETS)
+                    .cloned()
+                    .collect()
+            } else {
+                senders
+                    .iter()
+                    .take(MAX_MODE4_SPRAY_SOCKETS)
+                    .cloned()
+                    .collect()
+            };
+            let primary_ptrs: HashSet<*const UdpSocket> =
+                primary_pool.iter().map(Arc::as_ptr).collect();
+
+            for sock in &primary_pool {
+                for &target in targets {
+                    self.pace_queue.push_back((Arc::clone(sock), target));
+                }
+            }
+
+            // Still enqueue the small known remote_candidates across ALL candidate_sockets.
+            let target_set: HashSet<SocketAddr> = targets.iter().copied().collect();
+            for sock in &self.candidate_sockets {
+                let is_primary = primary_ptrs.contains(&Arc::as_ptr(sock));
+                for &addr in &self.config.remote_candidates {
+                    if addr.port() == 0 {
+                        continue;
+                    }
+                    if is_primary && target_set.contains(&addr) {
+                        continue;
+                    }
+                    self.pace_queue.push_back((Arc::clone(sock), addr));
+                }
+            }
+        } else {
+            for sock in senders {
+                for &target in targets {
+                    self.pace_queue.push_back((Arc::clone(sock), target));
+                }
+            }
+        }
+
+        if !self.pace_queue.is_empty() && self.next_pace_at.is_none() {
+            self.next_pace_at = Some(now);
+        }
+    }
+
+    async fn drain_pace_queue(&mut self, now: Instant) -> u64 {
+        if self.stopped || self.pace_queue.is_empty() {
+            self.next_pace_at = None;
+            return 0;
+        }
+        let mut sent = 0u64;
+        for _ in 0..PACE_BATCH_SIZE {
+            let Some((sock, target)) = self.pace_queue.pop_front() else {
+                break;
+            };
+            match sock.try_send_to(&REQUEST_MAGIC, target) {
+                Ok(_) => sent += 1,
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                    if sock.send_to(&REQUEST_MAGIC, target).await.is_ok() {
+                        sent += 1;
                     }
                 }
-                if pace_burst && sent > 0 && sent.is_multiple_of(32) {
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+                Err(e) => {
+                    trace!(%target, error = %e, "paced punch send error");
                 }
             }
         }
         self.stats.sent_requests += sent;
+        if self.pace_queue.is_empty() {
+            self.next_pace_at = None;
+        } else {
+            let interval = self
+                .scaled_ms(PACE_INTERVAL_MS)
+                .max(Duration::from_nanos(1));
+            self.next_pace_at = Some(now + interval);
+        }
         sent
+    }
+
+    async fn rotate_mode5_sockets(&mut self, now: Instant) {
+        if self.stopped || self.established {
+            self.next_rotate_at = None;
+            return;
+        }
+        let socket_count = match self.plan.as_ref() {
+            Some(plan) if plan.mode == 5 && plan.socket_count > 0 => plan.socket_count,
+            _ => {
+                self.next_rotate_at = None;
+                return;
+            }
+        };
+        let old_extra_ptrs: HashSet<usize> = self
+            .extras
+            .iter()
+            .map(|s| Arc::as_ptr(s) as usize)
+            .collect();
+        self.ensure_extra_sockets(socket_count, true).await;
+        self.pace_queue
+            .retain(|(sock, _)| !old_extra_ptrs.contains(&(Arc::as_ptr(sock) as usize)));
+        self.do_send().await;
+        if !self.stopped && !self.established {
+            self.next_rotate_at = Some(now + self.scaled_ms(MODE5_ROTATE_INTERVAL_MS));
+        }
     }
 
     async fn run_due_timers(&mut self, now: Instant) {
@@ -952,11 +1131,31 @@ impl PunchEngine {
             }
         }
 
-        // 3) Periodic resend
+        // 3) Mode 5 socket rotation
+        if let Some(due) = self.next_rotate_at {
+            if now >= due {
+                self.next_rotate_at = None;
+                self.rotate_mode5_sockets(now).await;
+                if self.stopped {
+                    return;
+                }
+            }
+        }
+
+        // 4) Non-blocking paced send queue drain
+        if let Some(due) = self.next_pace_at {
+            if now >= due {
+                self.drain_pace_queue(now).await;
+            }
+        }
+
+        // 5) Periodic resend
         if let Some(due) = self.next_send_at {
             if now >= due {
                 self.next_send_at = None;
-                self.do_send().await;
+                if self.pace_queue.is_empty() {
+                    self.do_send().await;
+                }
                 self.schedule_next_send(now);
             }
         }
@@ -964,9 +1163,15 @@ impl PunchEngine {
 
     fn next_timer_deadline(&self, hard_deadline: Instant) -> Instant {
         let mut min_due = hard_deadline;
-        for due in [self.next_send_at, self.fallback_at, self.next_fw_at]
-            .into_iter()
-            .flatten()
+        for due in [
+            self.next_send_at,
+            self.fallback_at,
+            self.next_fw_at,
+            self.next_pace_at,
+            self.next_rotate_at,
+        ]
+        .into_iter()
+        .flatten()
         {
             if due < min_due {
                 min_due = due;
@@ -1335,7 +1540,7 @@ impl PunchEngine {
         let key = (addr.ip().to_string(), addr.port());
         if let Some(ref mut plan) = self.plan {
             if !plan.targets.contains(&key) {
-                plan.targets.push(key);
+                plan.targets.insert(0, key);
             }
         }
         if self.config.fidelity {
@@ -1353,6 +1558,21 @@ impl PunchEngine {
                 if !exists {
                     self.fid_b_backup.push((addr, sock));
                 }
+            }
+        } else {
+            let senders = self.ordered_senders();
+            for sock in senders {
+                let ptr = Arc::as_ptr(&sock);
+                let exists = self
+                    .pace_queue
+                    .iter()
+                    .any(|(s, t)| Arc::as_ptr(s) == ptr && *t == addr);
+                if !exists {
+                    self.pace_queue.push_front((sock, addr));
+                }
+            }
+            if !self.pace_queue.is_empty() && self.next_pace_at.is_none() {
+                self.next_pace_at = Some(Instant::now());
             }
         }
     }
@@ -1476,6 +1696,7 @@ impl PunchEngine {
             self.peer_addr = Some(peer);
         }
         self.stats.established = true;
+        self.next_rotate_at = None;
     }
 
     fn request_stop(&mut self, reason: &str) {
@@ -1551,6 +1772,9 @@ impl PunchEngine {
         self.next_send_at = None;
         self.fallback_at = None;
         self.next_fw_at = None;
+        self.next_pace_at = None;
+        self.next_rotate_at = None;
+        self.pace_queue.clear();
         self.fid_tasks.clear();
         self.fid_a_backup.clear();
         self.fid_a_queue.clear();
@@ -1792,5 +2016,248 @@ mod tests {
         assert_eq!(engine.established_pairs[0].1, peer_a);
         assert_eq!(engine.established_pairs[1].1, peer_b);
         assert_eq!(engine.peer_addr, Some(peer_a));
+    }
+
+    #[test]
+    fn mode5_never_merges_dense_and_caps_targets_at_five() {
+        let remotes: Vec<SocketAddr> = vec![
+            "192.168.1.10:50001".parse().unwrap(),
+            "192.168.1.11:50002".parse().unwrap(),
+            "192.168.1.12:50003".parse().unwrap(),
+            "203.0.113.10:30001".parse().unwrap(),
+            "203.0.113.11:30002".parse().unwrap(),
+            "203.0.113.12:30003".parse().unwrap(),
+            "198.51.100.20:40001".parse().unwrap(),
+        ];
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "responder".to_string(),
+            local_candidates: vec!["0.0.0.0:40000".parse().unwrap()],
+            remote_candidates: remotes,
+            local_nat: Some(NAT_RANDOM_SYMMETRIC),
+            remote_nat: Some(crate::constants::NAT_CONE),
+            port_step: 4,
+            dense_large_step_window: 64,
+            target_all_remote_candidates: true,
+            fidelity: false,
+            ..PunchConfig::default()
+        });
+        engine.local_nat = Some(NAT_RANDOM_SYMMETRIC);
+        engine.remote_nat = Some(crate::constants::NAT_CONE);
+        engine.port_step = 4;
+
+        let mut plan = empty_mode_plan();
+        plan.mode = 5;
+        plan.socket_count = 150;
+        plan.remote_nat = crate::constants::NAT_CONE;
+        plan.targets = vec![("203.0.113.10".to_string(), 30001)];
+
+        engine.merge_target_all_remote(&mut plan);
+        engine.merge_dense_large_step_targets(&mut plan);
+
+        assert!(
+            plan.targets.len() <= 5,
+            "got {} targets",
+            plan.targets.len()
+        );
+        assert_eq!(plan.targets.len(), 5);
+        // Public/WAN candidates must be preferred before private LAN candidates.
+        assert_eq!(plan.targets[0], ("203.0.113.10".to_string(), 30001));
+        assert_eq!(plan.targets[1], ("203.0.113.11".to_string(), 30002));
+        assert_eq!(plan.targets[2], ("203.0.113.12".to_string(), 30003));
+        assert_eq!(plan.targets[3], ("198.51.100.20".to_string(), 40001));
+        assert_eq!(plan.targets[4], ("192.168.1.10".to_string(), 50001));
+        // Must NOT contain any dense neighbor ports.
+        assert!(!plan.targets.contains(&("203.0.113.10".to_string(), 30002)));
+        assert!(!plan.targets.contains(&("198.51.100.20".to_string(), 40002)));
+
+        // Also verify socket_count > 0 blocks dense expansion even when remote is Symmetric.
+        engine.remote_nat = Some(NAT_LINEAR_SYMMETRIC);
+        plan.remote_nat = NAT_LINEAR_SYMMETRIC;
+        let before = plan.targets.clone();
+        engine.merge_dense_large_step_targets(&mut plan);
+        assert_eq!(plan.targets, before);
+    }
+
+    #[tokio::test]
+    async fn mode4_spray_uses_at_most_two_primary_sockets_for_full_target_list() {
+        let mut candidate_sockets = Vec::new();
+        let mut local_candidates = Vec::new();
+        for _ in 0..5 {
+            let s = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            local_candidates.push(s.local_addr().unwrap());
+            candidate_sockets.push(s);
+        }
+        let known_remote: SocketAddr = "127.0.0.1:45000".parse().unwrap();
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates,
+            remote_candidates: vec![known_remote],
+            punch_all_candidates: true,
+            ..PunchConfig::default()
+        });
+        engine.candidate_sockets = candidate_sockets.clone();
+        engine.primary = Some(Arc::clone(&candidate_sockets[0]));
+        engine.rebuild_socket_list();
+
+        let targets: Vec<SocketAddr> = (50_000u16..50_500u16)
+            .map(|p| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), p))
+            .collect();
+        let senders = engine.ordered_senders();
+        let now = Instant::now();
+        engine.enqueue_spray_sends(0, &targets, &senders, now);
+
+        // Expect 2 * 500 = 1000 spray entries on primary 2 sockets + 5 known remote entries on all 5 sockets.
+        assert_eq!(engine.pace_queue.len(), 2 * 500 + 5);
+        assert!(engine.next_pace_at.is_some());
+
+        let mut per_sock_counts: HashMap<*const UdpSocket, usize> = HashMap::new();
+        for (sock, _) in &engine.pace_queue {
+            *per_sock_counts.entry(Arc::as_ptr(sock)).or_default() += 1;
+        }
+        assert_eq!(per_sock_counts[&Arc::as_ptr(&candidate_sockets[0])], 501);
+        assert_eq!(per_sock_counts[&Arc::as_ptr(&candidate_sockets[1])], 501);
+        for s in &candidate_sockets[2..] {
+            assert_eq!(per_sock_counts[&Arc::as_ptr(s)], 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn pace_queue_drains_four_packets_per_tick() {
+        let sender = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let receiver = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let recv_addr = receiver.local_addr().unwrap();
+
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec![sender.local_addr().unwrap()],
+            remote_candidates: vec![recv_addr],
+            time_scale: 1.0,
+            ..PunchConfig::default()
+        });
+        for _ in 0..10 {
+            engine
+                .pace_queue
+                .push_back((Arc::clone(&sender), recv_addr));
+        }
+
+        let t0 = Instant::now();
+        let sent1 = engine.drain_pace_queue(t0).await;
+        assert_eq!(sent1, 4);
+        assert_eq!(engine.pace_queue.len(), 6);
+        assert!(engine.next_pace_at.unwrap() >= t0 + Duration::from_millis(10));
+
+        let t1 = t0 + Duration::from_millis(10);
+        let sent2 = engine.drain_pace_queue(t1).await;
+        assert_eq!(sent2, 4);
+        assert_eq!(engine.pace_queue.len(), 2);
+
+        let t2 = t1 + Duration::from_millis(10);
+        let sent3 = engine.drain_pace_queue(t2).await;
+        assert_eq!(sent3, 2);
+        assert!(engine.pace_queue.is_empty());
+        assert!(engine.next_pace_at.is_none());
+        assert_eq!(engine.stats.sent_requests, 10);
+    }
+
+    #[tokio::test]
+    async fn mode5_rotates_extra_sockets_after_scaled_6s() {
+        let cand = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let remote: SocketAddr = "127.0.0.1:46000".parse().unwrap();
+
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "responder".to_string(),
+            local_candidates: vec![cand.local_addr().unwrap()],
+            remote_candidates: vec![remote],
+            time_scale: 0.005, // 6000ms -> 30ms
+            fidelity: false,
+            ..PunchConfig::default()
+        });
+        engine.candidate_sockets = vec![Arc::clone(&cand)];
+        engine.primary = Some(Arc::clone(&cand));
+        engine.established_pairs.push((Arc::clone(&cand), remote));
+        engine.rebuild_socket_list();
+
+        let mut plan = empty_mode_plan();
+        plan.mode = 5;
+        plan.socket_count = 4;
+        plan.targets = vec![("127.0.0.1".to_string(), 46000)];
+        plan.repost_ms = 60_000;
+
+        let t0 = Instant::now();
+        engine.activate_plan(plan, t0, 0).await;
+        assert_eq!(engine.extras.len(), 4);
+        assert!(engine.next_rotate_at.is_some());
+        let old_extra_ptrs: HashSet<*const UdpSocket> =
+            engine.extras.iter().map(Arc::as_ptr).collect();
+
+        // Seed a stale queued send on an old extra socket.
+        let stale_sock = Arc::clone(&engine.extras[0]);
+        engine.pace_queue.push_back((stale_sock, remote));
+
+        // Fire rotation timer.
+        let t_rotate = engine.next_rotate_at.unwrap();
+        engine.run_due_timers(t_rotate).await;
+
+        assert_eq!(engine.extras.len(), 4);
+        assert!(engine
+            .extras
+            .iter()
+            .all(|s| !old_extra_ptrs.contains(&Arc::as_ptr(s))));
+        assert!(engine
+            .pace_queue
+            .iter()
+            .all(|(s, _)| !old_extra_ptrs.contains(&Arc::as_ptr(s))));
+        // Candidate socket and established_pairs must remain intact.
+        assert_eq!(engine.candidate_sockets.len(), 1);
+        assert!(Arc::ptr_eq(&engine.candidate_sockets[0], &cand));
+        assert_eq!(engine.established_pairs.len(), 1);
+        assert!(engine.next_rotate_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn learned_target_inserted_at_front_of_targets_and_pace_queue() {
+        let sock = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let existing: SocketAddr = "127.0.0.1:47000".parse().unwrap();
+        let learned: SocketAddr = "127.0.0.1:47001".parse().unwrap();
+
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec![sock.local_addr().unwrap()],
+            remote_candidates: vec![existing],
+            fidelity: false,
+            ..PunchConfig::default()
+        });
+        engine.candidate_sockets = vec![Arc::clone(&sock)];
+        engine.primary = Some(Arc::clone(&sock));
+        engine.rebuild_socket_list();
+
+        let mut plan = empty_mode_plan();
+        plan.targets = vec![("127.0.0.1".to_string(), 47000)];
+        engine.plan = Some(plan);
+        engine.pace_queue.push_back((Arc::clone(&sock), existing));
+
+        engine.inject_learned_target(learned);
+        assert_eq!(
+            engine.plan.as_ref().unwrap().targets[0],
+            ("127.0.0.1".to_string(), 47001)
+        );
+        assert_eq!(engine.pace_queue.front().unwrap().1, learned);
+        assert_eq!(engine.pace_queue.len(), 2);
+        assert!(engine.next_pace_at.is_some());
+
+        // Injecting again must not duplicate.
+        engine.inject_learned_target(learned);
+        assert_eq!(engine.plan.as_ref().unwrap().targets.len(), 2);
+        assert_eq!(engine.pace_queue.len(), 2);
     }
 }

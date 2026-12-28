@@ -1,0 +1,442 @@
+//! Persistent pre-warmed IPv4 UDP socket pool for zero-STUN-wait P2P offers/answers.
+//!
+//! Keeps up to [`WARM_POOL_CAPACITY`] pre-bound IPv4 UDP sockets with active STUN
+//! mappings refreshed every [`WARM_POOL_KEEPALIVE_INTERVAL`] (matching Ghidra's
+//! `backup_connection_ping_interval = 25000ms`). When the controller URL is loopback,
+//! external STUN warming is skipped cleanly.
+
+use std::collections::VecDeque;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use tokio::net::UdpSocket;
+use tokio::sync::Notify;
+use tokio::task::AbortHandle;
+use tracing::{debug, trace};
+
+use crate::discovery;
+
+/// Maximum number of pre-bound IPv4 sockets held in the warm pool.
+pub const WARM_POOL_CAPACITY: usize = 3;
+
+/// Background STUN keepalive/refresh cadence (Ghidra `backup_connection_ping_interval = 25000ms`).
+pub const WARM_POOL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+
+/// Per-socket STUN timeout used during background warming and keepalive refreshes.
+const WARM_STUN_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// A pre-bound IPv4 UDP socket paired with its last observed STUN-mapped address.
+#[derive(Debug, Clone)]
+pub struct WarmUdpEntry {
+    pub socket: Arc<UdpSocket>,
+    pub mapped_addr: SocketAddr,
+    pub last_stun_at: Instant,
+}
+
+impl WarmUdpEntry {
+    pub fn as_tuple(&self) -> (Arc<UdpSocket>, SocketAddr, Instant) {
+        (
+            Arc::clone(&self.socket),
+            self.mapped_addr,
+            self.last_stun_at,
+        )
+    }
+}
+
+struct PoolState {
+    entries: VecDeque<WarmUdpEntry>,
+    controller_stun_addr: Option<String>,
+    stun_servers: Vec<String>,
+}
+
+struct WarmPoolInner {
+    loopback: bool,
+    capacity: usize,
+    keepalive_interval: Duration,
+    state: StdMutex<PoolState>,
+    refill_notify: Notify,
+    stopped: AtomicBool,
+    bg_abort: StdMutex<Option<AbortHandle>>,
+}
+
+impl Drop for WarmPoolInner {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.bg_abort.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+    }
+}
+
+/// Thread-safe handle to a persistent pre-warmed IPv4 UDP socket pool.
+#[derive(Clone)]
+pub struct WarmUdpPool {
+    inner: Arc<WarmPoolInner>,
+}
+
+impl WarmUdpPool {
+    /// Create a new warm pool for `controller_url` and default capacity/interval.
+    ///
+    /// When `controller_url` is loopback (`discovery::is_loopback_controller`), no
+    /// background STUN warming task is spawned. Otherwise, if called inside a Tokio
+    /// runtime, the background refill/keepalive task starts immediately.
+    pub fn new(controller_url: &str, stun_servers: Vec<String>) -> Self {
+        Self::with_options(
+            controller_url,
+            stun_servers,
+            WARM_POOL_CAPACITY,
+            WARM_POOL_KEEPALIVE_INTERVAL,
+        )
+    }
+
+    /// Create a warm pool with custom capacity and keepalive interval.
+    pub fn with_options(
+        controller_url: &str,
+        stun_servers: Vec<String>,
+        capacity: usize,
+        keepalive_interval: Duration,
+    ) -> Self {
+        let loopback = discovery::is_loopback_controller(controller_url);
+        let pool = Self {
+            inner: Arc::new(WarmPoolInner {
+                loopback,
+                capacity,
+                keepalive_interval,
+                state: StdMutex::new(PoolState {
+                    entries: VecDeque::with_capacity(capacity),
+                    controller_stun_addr: None,
+                    stun_servers,
+                }),
+                refill_notify: Notify::new(),
+                stopped: AtomicBool::new(false),
+                bg_abort: StdMutex::new(None),
+            }),
+        };
+        if !loopback && capacity > 0 {
+            pool.ensure_background_task();
+        }
+        pool
+    }
+
+    /// Returns `true` when external STUN warming is disabled due to a loopback controller.
+    pub fn is_loopback(&self) -> bool {
+        self.inner.loopback
+    }
+
+    /// Current number of ready warm entries in the pool.
+    pub fn len(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .map(|s| s.entries.len())
+            .unwrap_or(0)
+    }
+
+    /// Returns `true` when the pool has no ready entries.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns `true` if the background task has been stopped.
+    pub fn is_stopped(&self) -> bool {
+        self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    /// Update the controller-hosted STUN address used by warming/keepalive probes and
+    /// wake the background task to refill if depleted.
+    pub fn set_controller_stun_addr(&self, stun_addr: Option<String>) {
+        let normalized = stun_addr
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.controller_stun_addr = normalized;
+        }
+        if !self.inner.loopback && !self.is_stopped() {
+            self.ensure_background_task();
+            self.inner.refill_notify.notify_one();
+        }
+    }
+
+    /// Immediately check out up to `count` already-STUN-mapped warm IPv4 sockets (`0ms`).
+    ///
+    /// Never performs I/O or awaits STUN. Triggers a background refill when the pool
+    /// drops below capacity.
+    pub fn checkout(&self, count: usize) -> Vec<WarmUdpEntry> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let mut taken = Vec::with_capacity(count);
+        let needs_refill = if let Ok(mut state) = self.inner.state.lock() {
+            let take_n = count.min(state.entries.len());
+            for _ in 0..take_n {
+                if let Some(entry) = state.entries.pop_front() {
+                    taken.push(entry);
+                }
+            }
+            state.entries.len() < self.inner.capacity
+        } else {
+            false
+        };
+        if needs_refill && !self.inner.loopback && !self.is_stopped() {
+            self.inner.refill_notify.notify_one();
+        }
+        taken
+    }
+
+    /// Return warm entries back to the pool (e.g. after discovery reuses them without
+    /// consuming them for a session), keeping at most `capacity` entries.
+    pub fn return_entries(&self, entries: Vec<WarmUdpEntry>) {
+        if entries.is_empty() {
+            return;
+        }
+        if let Ok(mut state) = self.inner.state.lock() {
+            for entry in entries {
+                if state.entries.len() >= self.inner.capacity {
+                    break;
+                }
+                state.entries.push_back(entry);
+            }
+        }
+    }
+
+    /// Explicitly stop the background keepalive/refill task and clear pooled sockets.
+    pub fn stop(&self) {
+        self.inner.stopped.store(true, Ordering::Release);
+        if let Ok(mut guard) = self.inner.bg_abort.lock() {
+            if let Some(handle) = guard.take() {
+                handle.abort();
+            }
+        }
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.entries.clear();
+        }
+    }
+
+    /// Trigger an immediate background refill/refresh cycle if running.
+    pub fn trigger_refill(&self) {
+        if !self.inner.loopback && !self.is_stopped() {
+            self.ensure_background_task();
+            self.inner.refill_notify.notify_one();
+        }
+    }
+
+    /// Insert a pre-built entry directly into the pool (for unit tests).
+    #[doc(hidden)]
+    pub fn insert_for_test(&self, socket: Arc<UdpSocket>, mapped_addr: SocketAddr) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            if state.entries.len() < self.inner.capacity {
+                state.entries.push_back(WarmUdpEntry {
+                    socket,
+                    mapped_addr,
+                    last_stun_at: Instant::now(),
+                });
+            }
+        }
+    }
+
+    fn ensure_background_task(&self) {
+        if self.inner.loopback || self.is_stopped() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(mut abort_guard) = self.inner.bg_abort.lock() else {
+            return;
+        };
+        if abort_guard.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        let join = handle.spawn(async move {
+            let Some(initial) = weak.upgrade() else {
+                return;
+            };
+            let keepalive = initial.keepalive_interval;
+            drop(initial);
+
+            loop {
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                if inner.stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                refresh_and_refill(&inner).await;
+                let notify_fut = inner.refill_notify.notified();
+                tokio::pin!(notify_fut);
+                let sleep_fut = tokio::time::sleep(keepalive);
+                tokio::pin!(sleep_fut);
+                tokio::select! {
+                    _ = &mut notify_fut => {
+                        trace!("WarmUdpPool woken for immediate refill");
+                    }
+                    _ = &mut sleep_fut => {
+                        trace!("WarmUdpPool keepalive tick");
+                    }
+                }
+            }
+        });
+        *abort_guard = Some(join.abort_handle());
+    }
+}
+
+async fn refresh_and_refill(inner: &Arc<WarmPoolInner>) {
+    if inner.stopped.load(Ordering::Acquire) || inner.loopback {
+        return;
+    }
+
+    let (existing, stun_servers, controller_stun, capacity) = {
+        let Ok(mut state) = inner.state.lock() else {
+            return;
+        };
+        let existing: Vec<WarmUdpEntry> = state.entries.drain(..).collect();
+        (
+            existing,
+            state.stun_servers.clone(),
+            state.controller_stun_addr.clone(),
+            inner.capacity,
+        )
+    };
+
+    let mut refreshed = Vec::with_capacity(capacity);
+    for entry in existing {
+        if inner.stopped.load(Ordering::Acquire) {
+            return;
+        }
+        if entry.last_stun_at.elapsed() < inner.keepalive_interval {
+            refreshed.push(entry);
+            continue;
+        }
+        match tokio::time::timeout(
+            WARM_STUN_TIMEOUT,
+            discovery::resolve_socket_public_addr_with_controller_stun(
+                &entry.socket,
+                &stun_servers,
+                controller_stun.as_deref(),
+            ),
+        )
+        .await
+        {
+            Ok(Some(mapped)) if mapped.is_ipv4() => {
+                refreshed.push(WarmUdpEntry {
+                    socket: entry.socket,
+                    mapped_addr: mapped,
+                    last_stun_at: Instant::now(),
+                });
+            }
+            _ => {
+                debug!("WarmUdpPool dropped stale socket after STUN refresh failure");
+            }
+        }
+    }
+
+    let deficit = capacity.saturating_sub(refreshed.len());
+    if deficit > 0 && !inner.stopped.load(Ordering::Acquire) {
+        let futs = (0..deficit).map(|_| {
+            let stun_servers = stun_servers.clone();
+            let controller_stun = controller_stun.clone();
+            async move {
+                let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await.ok()?);
+                let mapped = tokio::time::timeout(
+                    WARM_STUN_TIMEOUT,
+                    discovery::resolve_socket_public_addr_with_controller_stun(
+                        &sock,
+                        &stun_servers,
+                        controller_stun.as_deref(),
+                    ),
+                )
+                .await
+                .ok()
+                .flatten()?;
+                if !mapped.is_ipv4() {
+                    return None;
+                }
+                Some(WarmUdpEntry {
+                    socket: sock,
+                    mapped_addr: mapped,
+                    last_stun_at: Instant::now(),
+                })
+            }
+        });
+        let newly_warmed = futures_util::future::join_all(futs).await;
+        for entry in newly_warmed.into_iter().flatten() {
+            refreshed.push(entry);
+        }
+    }
+
+    if inner.stopped.load(Ordering::Acquire) {
+        return;
+    }
+    if let Ok(mut state) = inner.state.lock() {
+        for entry in refreshed {
+            if state.entries.len() >= inner.capacity {
+                break;
+            }
+            state.entries.push_back(entry);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn warm_pool_loopback_skips_warming_and_stops_cleanly() {
+        let pool = WarmUdpPool::new("http://127.0.0.1:18080", Vec::new());
+        assert!(pool.is_loopback());
+        assert!(pool.is_empty());
+        assert!(pool.checkout(2).is_empty());
+        pool.set_controller_stun_addr(Some("127.0.0.1:3478".to_string()));
+        pool.trigger_refill();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(pool.is_empty());
+        pool.stop();
+        assert!(pool.is_stopped());
+    }
+
+    #[tokio::test]
+    async fn warm_pool_instant_checkout_and_return() {
+        let pool = WarmUdpPool::new("http://127.0.0.1:18080", Vec::new());
+        let s1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let s2 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let a1 = s1.local_addr().unwrap();
+        let a2 = s2.local_addr().unwrap();
+
+        pool.insert_for_test(Arc::clone(&s1), a1);
+        pool.insert_for_test(Arc::clone(&s2), a2);
+        assert_eq!(pool.len(), 2);
+
+        let start = Instant::now();
+        let out = pool.checkout(3);
+        let elapsed = start.elapsed();
+        assert!(elapsed < Duration::from_millis(50));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].mapped_addr, a1);
+        assert_eq!(out[1].mapped_addr, a2);
+        assert!(pool.is_empty());
+
+        pool.return_entries(out);
+        assert_eq!(pool.len(), 2);
+        pool.stop();
+        assert!(pool.is_empty());
+    }
+
+    #[tokio::test]
+    async fn warm_pool_drop_aborts_background_task() {
+        let pool = WarmUdpPool::with_options(
+            "https://controller.invalid",
+            vec!["127.0.0.1:1".to_string()],
+            2,
+            Duration::from_secs(25),
+        );
+        assert!(!pool.is_loopback());
+        pool.stop();
+        assert!(pool.is_stopped());
+    }
+}

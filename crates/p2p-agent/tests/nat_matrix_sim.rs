@@ -267,6 +267,24 @@ async fn recv_app_datagram(sock: &UdpSocket) -> (Vec<u8>, SocketAddr) {
     }
 }
 
+fn drain_pending_datagrams(sock: &UdpSocket) {
+    let mut buf = [0u8; 2048];
+    loop {
+        match sock.try_recv_from(&mut buf) {
+            Ok(_) => continue,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+    }
+}
+
 async fn assert_bidirectional_ping(
     a_pairs: &[(Arc<UdpSocket>, SocketAddr)],
     b_pairs: &[(Arc<UdpSocket>, SocketAddr)],
@@ -275,6 +293,10 @@ async fn assert_bidirectional_ping(
     let (sock_b, _) = b_pairs.first().expect("B retained a live socket pair");
     let a_addr = sock_a.local_addr().expect("A local addr");
     let b_addr = sock_b.local_addr().expect("B local addr");
+
+    // Clear stale hole-punch magic datagrams so Linux SO_RCVBUF doesn't drop the test ping.
+    drain_pending_datagrams(sock_a);
+    drain_pending_datagrams(sock_b);
 
     let ping = b"wave20-nat-sim-a-to-b";
     sock_a

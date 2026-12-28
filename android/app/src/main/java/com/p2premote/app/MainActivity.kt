@@ -351,7 +351,7 @@ private fun P2pRemoteApp(
     }
 
     val activeSunshineTargetId = remember(networkConfig, selfDeviceId) {
-        BindUriParser.activeSunshineTarget(networkConfig, selfDeviceId)
+        BindUriParser.activeSunshineTarget(networkConfig, selfDeviceId).orEmpty()
     }
     val activeSunshineHostName = remember(hostDevices, activeSunshineTargetId) {
         if (activeSunshineTargetId.isBlank()) {

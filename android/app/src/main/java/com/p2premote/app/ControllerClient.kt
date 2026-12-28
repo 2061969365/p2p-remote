@@ -131,6 +131,71 @@ object ControllerClient {
         }
     }
 
+    suspend fun deleteDevice(
+        controllerUrl: String,
+        token: String,
+        deviceId: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanId = deviceId.trim()
+            require(cleanId.isNotEmpty()) { "deviceId must not be blank" }
+            val (code, body) = executeRequest(
+                method = "DELETE",
+                baseUrl = controllerUrl,
+                path = "/api/v1/devices/${encodeQuery(cleanId)}",
+                token = token
+            )
+            requireSuccess(code, body)
+        }
+    }
+
+    suspend fun pruneOfflineDevices(
+        controllerUrl: String,
+        token: String,
+        fallbackOfflineIds: List<String> = emptyList()
+    ): Result<Int> = withContext(Dispatchers.IO) {
+        runCatching {
+            val (code, body) = executeRequest(
+                method = "POST",
+                baseUrl = controllerUrl,
+                path = "/api/v1/devices/prune-offline",
+                token = token,
+                jsonBody = "{}"
+            )
+            if (code in 200..299) {
+                return@runCatching parsePruneDeletedCount(body)
+            }
+            if (code != HttpURLConnection.HTTP_NOT_FOUND && code != 405) {
+                requireSuccess(code, body)
+                throw IOException("HTTP $code")
+            }
+
+            val ids = fallbackOfflineIds
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+            var deletedCount = 0
+            var lastError: Throwable? = null
+            for (id in ids) {
+                deleteDevice(controllerUrl, token, id)
+                    .onSuccess { deletedCount += 1 }
+                    .onFailure { lastError = it }
+            }
+            if (ids.isNotEmpty() && deletedCount == 0 && lastError != null) {
+                throw lastError!!
+            }
+            deletedCount
+        }
+    }
+
+    private fun parsePruneDeletedCount(body: String): Int {
+        val obj = runCatching { JSONObject(body) }.getOrNull() ?: return 0
+        if (obj.has("deleted_count")) {
+            return obj.optInt("deleted_count", 0).coerceAtLeast(0)
+        }
+        return obj.optJSONArray("deleted")?.length() ?: 0
+    }
+
     suspend fun probeLocalSunshine(): Result<Boolean> =
         withContext(Dispatchers.IO) {
             runCatching {

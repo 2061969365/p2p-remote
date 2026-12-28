@@ -307,6 +307,8 @@ private fun P2pRemoteApp(
     var isSwitchingHost by remember { mutableStateOf(false) }
     var isReconnecting by remember { mutableStateOf(false) }
     var isRefreshingMetrics by remember { mutableStateOf(false) }
+    var isPruningOffline by remember { mutableStateOf(false) }
+    var deletingHostId by remember { mutableStateOf<String?>(null) }
     var hasAllFilesPermission by remember { mutableStateOf(hasAllFilesAccess(context)) }
     var sharedRoots by remember { mutableStateOf(computeAndroidFsAllowedRoots(context)) }
     var keepaliveState by remember { mutableStateOf(KeepaliveHelper.readState(context)) }
@@ -547,6 +549,75 @@ private fun P2pRemoteApp(
                     bannerMessage = "连接控制中心失败：${UserFacingMessages.failureToChinese(err)}" to true
                 }
                 isSyncing = false
+            }
+        }
+    }
+
+    val pruneOfflineDevices: () -> Unit = {
+        val url = bindStore.controllerUrl
+        val tok = bindStore.masterToken
+        if (url.isBlank() || tok.isBlank()) {
+            bannerMessage = "请先绑定控制中心" to true
+        } else if (!isPruningOffline) {
+            scope.launch {
+                isPruningOffline = true
+                try {
+                    val offlineIds = hostDevices.filterNot { it.online }.map { it.deviceId }
+                    if (offlineIds.isEmpty()) {
+                        bannerMessage = "当前没有离线设备" to true
+                        return@launch
+                    }
+                    ControllerClient.pruneOfflineDevices(url, tok, offlineIds)
+                        .onSuccess { count ->
+                            bannerMessage = if (count > 0) {
+                                "已清除 $count 台离线设备" to false
+                            } else {
+                                "未清除任何离线设备" to true
+                            }
+                            if (showHostDetailId != null && offlineIds.contains(showHostDetailId)) {
+                                showHostDetailId = null
+                            }
+                            syncFromController()
+                        }
+                        .onFailure { err ->
+                            bannerMessage = "清除离线设备失败：${UserFacingMessages.failureToChinese(err.message)}" to true
+                        }
+                } finally {
+                    isPruningOffline = false
+                }
+            }
+        }
+    }
+
+    val removeOfflineHost: (DeviceItem) -> Unit = { host ->
+        val url = bindStore.controllerUrl
+        val tok = bindStore.masterToken
+        if (url.isBlank() || tok.isBlank()) {
+            bannerMessage = "请先绑定控制中心" to true
+        } else if (deletingHostId == null) {
+            scope.launch {
+                deletingHostId = host.deviceId
+                try {
+                    ControllerClient.deleteDevice(url, tok, host.deviceId)
+                        .onSuccess {
+                            bannerMessage = "已移除设备「${host.name.ifBlank { host.deviceId }}」" to false
+                            if (showHostDetailId == host.deviceId) {
+                                showHostDetailId = null
+                            }
+                            if (activeHostId == host.deviceId) {
+                                activeHostId = ""
+                            }
+                            if (transferHostId == host.deviceId) {
+                                transferHostId = ""
+                            }
+                            syncFromController()
+                        }
+                        .onFailure { err ->
+                            bannerMessage = "移除设备失败：${UserFacingMessages.failureToChinese(err.message)}" to true
+                        }
+                } finally {
+                    deletingHostId = null
+                }
             }
         }
     }
@@ -895,6 +966,8 @@ private fun P2pRemoteApp(
                             showHostDetailId = null
                             selectedTab = 1
                         },
+                        isRemovingHost = deletingHostId == detailHost.deviceId,
+                        onRemoveHost = { removeOfflineHost(detailHost) },
                         onPowerFeedback = { msg, err ->
                             bannerMessage = msg to err
                         }
@@ -926,6 +999,8 @@ private fun P2pRemoteApp(
                                 }
                             },
                             onSelectHost = { host -> showHostDetailId = host.deviceId },
+                            isPruningOffline = isPruningOffline,
+                            onPruneOffline = pruneOfflineDevices,
                             onError = { msg -> bannerMessage = msg to true }
                         )
 
@@ -1279,12 +1354,15 @@ private fun DevicesTab(
     onPasteBind: (BindPayload) -> Unit,
     onRefresh: () -> Unit,
     onSelectHost: (DeviceItem) -> Unit,
+    isPruningOffline: Boolean,
+    onPruneOffline: () -> Unit,
     onError: (String) -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     val onlineHosts = remember(hosts) { hosts.filter { it.online } }
     val offlineHosts = remember(hosts) { hosts.filterNot { it.online } }
     var offlineExpanded by remember { mutableStateOf(false) }
+    var showPruneConfirm by remember { mutableStateOf(false) }
 
     Column(modifier = Modifier.fillMaxSize()) {
         // Top Header Bar
@@ -1464,25 +1542,69 @@ private fun DevicesTab(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { offlineExpanded = !offlineExpanded }
-                                .padding(horizontal = 4.dp, vertical = 6.dp),
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = "离线 (${offlineHosts.size})",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = D1InkMuted,
-                                style = TnumStyle,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Icon(
-                                imageVector = if (offlineExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                                contentDescription = null,
-                                tint = D1InkMuted,
-                                modifier = Modifier.size(20.dp)
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { offlineExpanded = !offlineExpanded }
+                                    .padding(vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "离线 (${offlineHosts.size})",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = D1InkMuted,
+                                    style = TnumStyle,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Icon(
+                                    imageVector = if (offlineExpanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = null,
+                                    tint = D1InkMuted,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = D1DangerSoft,
+                                border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .clickable(enabled = !isPruningOffline) { showPruneConfirm = true }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    if (isPruningOffline) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(12.dp),
+                                            strokeWidth = 1.8.dp,
+                                            color = D1Danger
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = null,
+                                            tint = D1Danger,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = if (isPruningOffline) "清除中..." else "清除离线",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = D1Danger,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                     }
                     if (offlineExpanded) {
@@ -1498,6 +1620,49 @@ private fun DevicesTab(
                     }
                 }
             }
+        }
+
+        if (showPruneConfirm) {
+            val previewNames = offlineHosts.take(3).joinToString("、") {
+                it.name.ifBlank { it.deviceId }
+            }
+            val suffix = if (offlineHosts.size > 3) " 等 ${offlineHosts.size} 台" else ""
+            AlertDialog(
+                onDismissRequest = {
+                    if (!isPruningOffline) {
+                        showPruneConfirm = false
+                    }
+                },
+                containerColor = D1Card,
+                title = { Text("清除离线设备？", fontWeight = FontWeight.Bold, color = D1InkPrimary) },
+                text = {
+                    Text(
+                        text = "将移除 ${offlineHosts.size} 台离线设备（$previewNames$suffix）。此操作不可撤销。",
+                        fontSize = 13.sp,
+                        color = D1InkSecondary,
+                        lineHeight = 18.sp
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showPruneConfirm = false
+                            onPruneOffline()
+                        },
+                        enabled = !isPruningOffline
+                    ) {
+                        Text("确认清除", color = D1Danger, fontWeight = FontWeight.SemiBold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = { showPruneConfirm = false },
+                        enabled = !isPruningOffline
+                    ) {
+                        Text("取消", color = D1InkSecondary)
+                    }
+                }
+            )
         }
     }
 }
@@ -1774,6 +1939,8 @@ private fun HostDetailScreen(
     onRetryDirect: () -> Unit,
     onProbeSunshine: () -> Unit,
     onOpenFiles: () -> Unit,
+    isRemovingHost: Boolean,
+    onRemoveHost: () -> Unit,
     onPowerFeedback: (String, Boolean) -> Unit
 ) {
     val context = LocalContext.current
@@ -1783,6 +1950,7 @@ private fun HostDetailScreen(
     var pendingPowerAction by remember { mutableStateOf<String?>(null) }
     var detectedMoonlights by remember { mutableStateOf<List<MoonlightClientInfo>>(emptyList()) }
     var pendingSunshineSwitch by remember(host.deviceId) { mutableStateOf(false) }
+    var showRemoveDialog by remember(host.deviceId) { mutableStateOf(false) }
 
     LaunchedEffect(host.deviceId) {
         detectedMoonlights = withContext(Dispatchers.IO) { detectInstalledMoonlightApps(context) }
@@ -2338,6 +2506,44 @@ private fun HostDetailScreen(
                     }
                 }
             }
+
+            if (!host.online) {
+                item {
+                    OutlinedButton(
+                        onClick = { showRemoveDialog = true },
+                        enabled = !isRemovingHost,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = D1DangerSoft,
+                            contentColor = D1Danger
+                        )
+                    ) {
+                        if (isRemovingHost) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = D1Danger
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (isRemovingHost) "正在移除..." else "移除设备",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -2492,6 +2698,45 @@ private fun HostDetailScreen(
             },
             dismissButton = {
                 TextButton(onClick = { pendingPowerAction = null }) {
+                    Text("取消", color = D1InkSecondary)
+                }
+            }
+        )
+    }
+
+    if (showRemoveDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!isRemovingHost) {
+                    showRemoveDialog = false
+                }
+            },
+            containerColor = D1Card,
+            title = { Text("移除离线设备？", fontWeight = FontWeight.Bold, color = D1InkPrimary) },
+            text = {
+                Text(
+                    text = "确定从控制中心移除设备「${host.name.ifBlank { host.deviceId }}」吗？此操作不可撤销。",
+                    fontSize = 13.sp,
+                    color = D1InkSecondary,
+                    lineHeight = 18.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showRemoveDialog = false
+                        onRemoveHost()
+                    },
+                    enabled = !isRemovingHost
+                ) {
+                    Text("确认移除", color = D1Danger, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showRemoveDialog = false },
+                    enabled = !isRemovingHost
+                ) {
                     Text("取消", color = D1InkSecondary)
                 }
             }

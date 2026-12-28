@@ -961,6 +961,55 @@ async function refreshLinks() {
   }
 }
 
+async function refreshNetwork() {
+  try {
+    const res = await api.getNetwork();
+    if (state.networkDirty) return;
+    const cfg = unwrapNetworkResponse(res);
+    if (!cfg) return;
+    state.network = buildNetworkPayload(cfg);
+    state.savedAllowFileProxy = Boolean(state.network.allow_file_proxy);
+    renderHome();
+    renderNetwork();
+    updateFileChannelUi();
+  } catch (err) {
+    if (err.status !== 401) toast(humanizeError(err, "刷新组网失败"), "error");
+  }
+}
+
+async function pruneOfflineDevices(triggerBtn = null) {
+  const offline = state.devices.filter((d) => !d.online);
+  if (!offline.length) {
+    toast("当前没有离线设备可清除", "warn");
+    return;
+  }
+  const offlineIds = offline.map((d) => d.device_id);
+  const labels = offline.map((d) => d.name || d.device_id);
+  const preview = `${labels.slice(0, 3).join("、")}${labels.length > 3 ? ` 等 ${labels.length} 台` : ""}`;
+  if (!window.confirm(`确定清除 ${offline.length} 台离线设备吗？（${preview}）此操作不可撤销。`)) return;
+
+  await withButtonLoading(triggerBtn, "清除中…", async () => {
+    try {
+      const res = await api.pruneOfflineDevices(offlineIds);
+      const deleted = Array.isArray(res?.deleted) ? res.deleted : [];
+      const parsedCount = Number(res?.deleted_count);
+      const deletedCount = Number.isFinite(parsedCount) ? Math.max(0, parsedCount) : deleted.length;
+      const selectedBefore = state.selectedDeviceId;
+      const selectedWasOffline = offlineIds.includes(selectedBefore);
+      if (selectedWasOffline && (deleted.includes(selectedBefore) || deletedCount >= offline.length)) {
+        state.selectedDeviceId = "";
+      }
+      toast(
+        deletedCount > 0 ? `已清除 ${deletedCount} 台离线设备` : "未清除任何设备",
+        deletedCount > 0 ? "success" : "warn",
+      );
+      await Promise.all([refreshDevices(), refreshLinks(), refreshNetwork()]);
+    } catch (err) {
+      if (err.status !== 401) toast(humanizeError(err, "清除离线设备失败"), "error");
+    }
+  });
+}
+
 async function reconnectDevices(deviceIds, triggerBtn = null) {
   const uniqueIds = Array.from(new Set((Array.isArray(deviceIds) ? deviceIds : [deviceIds]).filter(Boolean)));
   if (!uniqueIds.length) {
@@ -1090,7 +1139,7 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
     html += `<div class="rail-list">${onlineList.map(renderItem).join("")}</div>`;
   }
   if (offlineList.length) {
-    html += `<div class="rail-group-label" style="margin-top:8px;"><span>离线</span><span class="tabular">${offlineList.length}</span></div>`;
+    html += `<div class="rail-group-label rail-group-label--offline" style="margin-top:8px;"><span class="rail-group-caption"><span>离线</span><span class="tabular">${offlineList.length}</span></span><button type="button" class="rail-prune-btn" data-prune-offline title="清除全部离线设备">清除离线</button></div>`;
     html += `<div class="rail-list">${offlineList.map(renderItem).join("")}</div>`;
   }
   setHtmlPreservingFocus(railEl, html);
@@ -2757,6 +2806,13 @@ function bindEvents() {
 
   // Device Rail selection
   $("deviceRailList").addEventListener("click", (e) => {
+    const pruneBtn = e.target.closest("[data-prune-offline]");
+    if (pruneBtn) {
+      e.preventDefault();
+      e.stopPropagation();
+      pruneOfflineDevices(pruneBtn);
+      return;
+    }
     const btn = e.target.closest("[data-select-device]");
     if (!btn) return;
     state.selectedDeviceId = btn.dataset.selectDevice;
@@ -2802,7 +2858,7 @@ function bindEvents() {
         await api.deleteDevice(dev.device_id);
         toast("设备已移除");
         state.selectedDeviceId = "";
-        await Promise.all([refreshDevices(), refreshLinks()]);
+        await Promise.all([refreshDevices(), refreshLinks(), refreshNetwork()]);
       } catch (err) {
         if (err.status !== 401) toast(humanizeError(err, "移除设备失败"), "error");
       }

@@ -1192,6 +1192,42 @@ export class ConsoleApi {
     });
   }
 
+  async pruneOfflineDevices(fallbackOfflineIds = []) {
+    try {
+      return await this.request("/api/v1/devices/prune-offline", {
+        method: "POST",
+      });
+    } catch (err) {
+      const status = Number(err?.status);
+      if (status !== 404 && status !== 405) {
+        throw err;
+      }
+    }
+
+    const ids = Array.from(
+      new Set(
+        (Array.isArray(fallbackOfflineIds) ? fallbackOfflineIds : [])
+          .map((id) => String(id ?? "").trim())
+          .filter(Boolean),
+      ),
+    );
+    const deleted = [];
+    let firstError = null;
+    for (const id of ids) {
+      try {
+        await this.deleteDevice(id);
+        deleted.push(id);
+      } catch (err) {
+        if (err?.status === 401) throw err;
+        if (!firstError) firstError = err;
+      }
+    }
+    if (ids.length && !deleted.length && firstError) {
+      throw firstError;
+    }
+    return { ok: true, deleted, deleted_count: deleted.length };
+  }
+
   triggerReconnect(deviceId) {
     return this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}/reconnect`, {
       method: "POST",

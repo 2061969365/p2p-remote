@@ -267,6 +267,33 @@ pub async fn delete_device(
     }
 }
 
+/// `POST /api/v1/devices/prune-offline`
+pub async fn prune_offline_devices(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+
+    match state.prune_offline_devices().await {
+        Ok(deleted) => {
+            let deleted_count = deleted.len();
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "ok": true,
+                    "deleted": deleted,
+                    "deleted_count": deleted_count,
+                })),
+            )
+                .into_response()
+        }
+        Err(err) => internal_error(err.to_string()),
+    }
+}
+
 /// `POST /api/v1/devices/:id/reconnect`
 pub async fn reconnect_device(
     State(state): State<AppState>,

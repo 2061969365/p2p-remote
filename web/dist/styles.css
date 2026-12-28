@@ -404,6 +404,45 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.rail-group-caption {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.rail-group-label--offline {
+  gap: 6px;
+}
+
+.rail-prune-btn {
+  flex-shrink: 0;
+  border: 1px solid var(--danger-border);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--danger);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  padding: 2px 8px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.rail-prune-btn:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+
+.rail-prune-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
 }
 
 .rail-list {
@@ -2579,6 +2618,14 @@ tbody tr:last-child td {
 @media (max-width: 900px) {
   .topbar {
     grid-template-columns: minmax(0, 1fr) minmax(0, auto);
+  }
+  .rail-group-label {
+    display: inline-flex;
+    flex-shrink: 0;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 4px;
+    white-space: nowrap;
   }
   .brand {
     min-width: 0;

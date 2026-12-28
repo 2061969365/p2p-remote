@@ -47,6 +47,10 @@ pub async fn build_router(state: AppState) -> Router {
         .route("/api/v1/overview", get(api::get_overview))
         .route("/api/v1/events", get(api::sse_events))
         .route("/api/v1/devices", get(api::list_devices))
+        .route(
+            "/api/v1/devices/prune-offline",
+            post(api::prune_offline_devices),
+        )
         .route("/api/v1/devices/:id", delete(api::delete_device))
         .route("/api/v1/devices/:id/reconnect", post(api::reconnect_device))
         .route(

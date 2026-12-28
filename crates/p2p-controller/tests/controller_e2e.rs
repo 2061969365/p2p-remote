@@ -4,7 +4,8 @@ use futures_util::{SinkExt, StreamExt};
 use p2p_controller::ControllerHandle;
 use p2p_proto::{
     AgentToController, ControllerToAgent, DeviceCapabilities, DeviceInfo, DeviceOs, LinkPathKind,
-    LinkStatus, NetworkConfig, NetworkMode, ReleaseArtifact, PROTOCOL_VERSION,
+    LinkStatus, MappingProto, MemberConfig, NetworkConfig, NetworkMode, PortMappingRule,
+    ReleaseArtifact, PROTOCOL_VERSION,
 };
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -69,6 +70,30 @@ async fn connect_and_register(handle: &ControllerHandle, dev: DeviceInfo) -> Age
         other => panic!("expected Welcome, got {other:?}"),
     }
     ws
+}
+
+fn member(id: &str) -> MemberConfig {
+    MemberConfig {
+        device_id: id.to_string(),
+        name: id.to_string(),
+        virtual_ip: None,
+        shared_routes: Vec::new(),
+        role_hint: None,
+    }
+}
+
+fn mapping(id: &str, source: &str, target: &str, listen: &str) -> PortMappingRule {
+    PortMappingRule {
+        id: id.to_string(),
+        name: id.to_string(),
+        preset: None,
+        source_device_id: source.to_string(),
+        target_device_id: target.to_string(),
+        proto: MappingProto::Tcp,
+        listen_addr: listen.to_string(),
+        target_addr: "127.0.0.1:22".to_string(),
+        enabled: true,
+    }
 }
 
 async fn recv_c2a(ws: &mut AgentWs) -> ControllerToAgent {
@@ -1198,6 +1223,228 @@ async fn deleting_device_broadcasts_offline_tombstone_to_remaining_agents() {
     assert_eq!(peers.len(), 2, "tombstone keeps deleted peer as offline");
     assert_peer_online(&peers, "peer-a", true);
     assert_peer_online(&peers, "peer-b", false);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn delete_device_cascades_network_members_and_port_mappings() {
+    let handle = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+    let client = reqwest::Client::new();
+    let base = handle.url();
+
+    let mut ws_keep =
+        connect_and_register(&handle, sample_device("dev-keep", "Keep", DeviceOs::Linux)).await;
+    let mut ws_drop = connect_and_register(
+        &handle,
+        sample_device("dev-drop", "Drop", DeviceOs::Windows),
+    )
+    .await;
+    let _ = recv_config_push(&mut ws_keep).await;
+    let _ = recv_config_push(&mut ws_drop).await;
+
+    let cfg = NetworkConfig {
+        members: vec![member("dev-keep"), member("dev-drop")],
+        port_mappings: vec![
+            mapping("rm-source", "dev-drop", "dev-keep", "127.0.0.1:18081"),
+            mapping("rm-target", "dev-keep", "dev-drop", "127.0.0.1:18082"),
+            mapping("keep", "dev-keep", "dev-keep", "127.0.0.1:18083"),
+        ],
+        ..NetworkConfig::default()
+    };
+    let resp = client
+        .put(format!("{base}/api/v1/network"))
+        .bearer_auth(&handle.master_token)
+        .json(&cfg)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = recv_config_push(&mut ws_keep).await;
+
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/dev-drop"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let deleted: Value = resp.json().await.unwrap();
+    assert_eq!(deleted["ok"], true);
+    assert_eq!(deleted["deleted"], "dev-drop");
+    expect_ws_closed(&mut ws_drop).await;
+
+    let peers = recv_config_push(&mut ws_keep).await;
+    assert_peer_online(&peers, "dev-keep", true);
+    assert_peer_online(&peers, "dev-drop", false);
+
+    let network: Value = client
+        .get(format!("{base}/api/v1/network"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let members = network["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1, "members: {members:?}");
+    assert_eq!(members[0]["device_id"], "dev-keep");
+    let mappings = network["port_mappings"].as_array().unwrap();
+    assert_eq!(mappings.len(), 1, "port_mappings: {mappings:?}");
+    assert_eq!(mappings[0]["id"], "keep");
+
+    let devices: Vec<DeviceInfo> = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].device_id, "dev-keep");
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn prune_offline_devices_endpoint_removes_only_offline_devices() {
+    let handle = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+    let client = reqwest::Client::new();
+    let base = handle.url();
+
+    // The endpoint requires the master token.
+    let resp = client
+        .post(format!("{base}/api/v1/devices/prune-offline"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+
+    let mut ws_online = connect_and_register(
+        &handle,
+        sample_device("dev-online", "Online", DeviceOs::Linux),
+    )
+    .await;
+    let mut ws_offline = connect_and_register(
+        &handle,
+        sample_device("dev-offline", "Offline", DeviceOs::Windows),
+    )
+    .await;
+    let _ = recv_config_push(&mut ws_online).await;
+    let _ = recv_config_push(&mut ws_offline).await;
+
+    // Fresh heartbeat without a live WS: still online inside the grace window.
+    let mut grace = sample_device("dev-grace", "Grace", DeviceOs::Android);
+    grace.online = true;
+    grace.last_seen_unix = p2p_controller::state::unix_now();
+    handle.state.store.upsert_device(&grace).unwrap();
+
+    ws_offline.close(None).await.unwrap();
+    drop(ws_offline);
+    let peers = recv_config_push(&mut ws_online).await;
+    assert_peer_online(&peers, "dev-offline", false);
+
+    let cfg = NetworkConfig {
+        members: vec![
+            member("dev-online"),
+            member("dev-grace"),
+            member("dev-offline"),
+        ],
+        port_mappings: vec![
+            mapping("rm-source", "dev-offline", "dev-online", "127.0.0.1:18081"),
+            mapping("rm-target", "dev-online", "dev-offline", "127.0.0.1:18082"),
+            mapping("keep", "dev-online", "dev-grace", "127.0.0.1:18083"),
+        ],
+        ..NetworkConfig::default()
+    };
+    let resp = client
+        .put(format!("{base}/api/v1/network"))
+        .bearer_auth(&handle.master_token)
+        .json(&cfg)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let _ = recv_config_push(&mut ws_online).await;
+
+    let resp = client
+        .post(format!("{base}/api/v1/devices/prune-offline"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["deleted"], serde_json::json!(["dev-offline"]));
+    assert_eq!(body["deleted_count"], 1);
+
+    let peers = recv_config_push(&mut ws_online).await;
+    assert_peer_online(&peers, "dev-online", true);
+    assert_peer_online(&peers, "dev-grace", true);
+    assert_peer_online(&peers, "dev-offline", false);
+
+    let network: Value = client
+        .get(format!("{base}/api/v1/network"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let member_ids: Vec<&str> = network["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["device_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(member_ids, vec!["dev-online", "dev-grace"]);
+    let rule_ids: Vec<&str> = network["port_mappings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(rule_ids, vec!["keep"]);
+
+    let devices: Vec<DeviceInfo> = client
+        .get(format!("{base}/api/v1/devices"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let device_ids: Vec<&str> = devices.iter().map(|d| d.device_id.as_str()).collect();
+    assert_eq!(device_ids, vec!["dev-grace", "dev-online"]);
+    assert!(devices.iter().all(|d| d.online));
+
+    // With no offline devices left the endpoint reports zero and emits no push.
+    let resp = client
+        .post(format!("{base}/api/v1/devices/prune-offline"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["deleted"], serde_json::json!([]));
+    assert_eq!(body["deleted_count"], 0);
+    let unexpected = timeout(Duration::from_millis(300), ws_online.next()).await;
+    assert!(
+        unexpected.is_err(),
+        "no ConfigPush expected when nothing is pruned, got {unexpected:?}"
+    );
 
     handle.shutdown().await;
 }

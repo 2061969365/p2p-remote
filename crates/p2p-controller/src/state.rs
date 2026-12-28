@@ -167,6 +167,29 @@ fn peer_endpoint_from_device(device: DeviceInfo, online: bool) -> PeerEndpointIn
     }
 }
 
+fn device_is_online(online_flag: bool, last_seen_unix: u64, has_live_ws: bool, now: u64) -> bool {
+    has_live_ws
+        || (online_flag
+            && last_seen_unix > 0
+            && now.saturating_sub(last_seen_unix) <= HEARTBEAT_ONLINE_SECS)
+}
+
+fn prune_removed_devices_from_network(
+    config: &mut NetworkConfig,
+    removed_ids: &HashSet<String>,
+) -> bool {
+    let members_before = config.members.len();
+    let mappings_before = config.port_mappings.len();
+    config
+        .members
+        .retain(|member| !removed_ids.contains(&member.device_id));
+    config.port_mappings.retain(|rule| {
+        !removed_ids.contains(&rule.source_device_id)
+            && !removed_ids.contains(&rule.target_device_id)
+    });
+    config.members.len() != members_before || config.port_mappings.len() != mappings_before
+}
+
 /// Shared control-plane state. Holds metadata, signaling channels, and transient in-memory
 /// request/response waiters for the opt-in emergency file proxy (zero disk writes).
 #[derive(Clone)]
@@ -350,7 +373,8 @@ impl AppState {
     }
 
     /// Deletes a device from the store and revokes its live connection atomically
-    /// with respect to heartbeat ownership checks.
+    /// with respect to heartbeat ownership checks. Links, network members, and port
+    /// mappings that reference the device are cascaded away as well.
     pub async fn delete_device_and_revoke(&self, device_id: &str) -> Result<bool, StoreError> {
         let (removed, tombstone) = {
             let mut agents = self.online_agents.write().await;
@@ -379,13 +403,118 @@ impl AppState {
         if links_changed {
             self.emit_event("links");
         }
+
+        let mut removed_ids = HashSet::new();
+        removed_ids.insert(device_id.to_string());
+        let network_result = self.prune_network_config_for_devices(&removed_ids).await;
+        if matches!(&network_result, Ok(true)) {
+            self.emit_event("network");
+        }
+
         let extra_offline: Vec<PeerEndpointInfo> = tombstone
             .into_iter()
             .map(|device| peer_endpoint_from_device(device, false))
             .collect();
         self.broadcast_peer_endpoints_except_with_extra(None, &extra_offline)
             .await;
+        network_result?;
         Ok(true)
+    }
+
+    async fn prune_network_config_for_devices(
+        &self,
+        removed_ids: &HashSet<String>,
+    ) -> Result<bool, StoreError> {
+        if removed_ids.is_empty() {
+            return Ok(false);
+        }
+        let mut config = self.store.get_network_config()?;
+        if !prune_removed_devices_from_network(&mut config, removed_ids) {
+            return Ok(false);
+        }
+        config.updated_at_unix = unix_now();
+        self.store.set_network_config(&config)?;
+        self.set_cached_network_config(config).await;
+        Ok(true)
+    }
+
+    /// Deletes every genuinely offline device (no live WS and outside the heartbeat
+    /// grace window), cascading through links, network members, and port mappings.
+    /// Returns the IDs of the devices that were actually removed.
+    pub async fn prune_offline_devices(&self) -> Result<Vec<String>, StoreError> {
+        let snapshot = self.store.list_devices()?;
+        let mut candidates = HashSet::new();
+        for device in snapshot {
+            if !self
+                .is_device_online(&device.device_id, device.online, device.last_seen_unix)
+                .await
+            {
+                candidates.insert(device.device_id);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now = unix_now();
+        let mut deleted = Vec::new();
+        let mut tombstones = Vec::new();
+        {
+            // Re-check under the online-agent write lock so a concurrent
+            // register/heartbeat can never be misclassified from an older snapshot.
+            let agents = self.online_agents.write().await;
+            let devices = self.store.list_devices()?;
+            for device in devices {
+                if !candidates.contains(&device.device_id) {
+                    continue;
+                }
+                if device_is_online(
+                    device.online,
+                    device.last_seen_unix,
+                    agents.contains_key(&device.device_id),
+                    now,
+                ) {
+                    continue;
+                }
+                if self.store.delete_device(&device.device_id)? {
+                    deleted.push(device.device_id.clone());
+                    tombstones.push(device);
+                }
+            }
+        }
+        if deleted.is_empty() {
+            return Ok(deleted);
+        }
+
+        for device_id in &deleted {
+            self.cancel_pending_file_proxy(device_id);
+        }
+
+        let removed_ids: HashSet<String> = deleted.iter().cloned().collect();
+        let links_changed = {
+            let mut links = self.links.write().await;
+            let before = links.len();
+            links.retain(|(from, to), _| !removed_ids.contains(from) && !removed_ids.contains(to));
+            links.len() != before
+        };
+        if links_changed {
+            self.emit_event("links");
+        }
+
+        let network_result = self.prune_network_config_for_devices(&removed_ids).await;
+        if matches!(&network_result, Ok(true)) {
+            self.emit_event("network");
+        }
+
+        self.emit_event("devices");
+        let extra_offline: Vec<PeerEndpointInfo> = tombstones
+            .into_iter()
+            .map(|device| peer_endpoint_from_device(device, false))
+            .collect();
+        self.broadcast_peer_endpoints_except_with_extra(None, &extra_offline)
+            .await;
+        network_result?;
+        Ok(deleted)
     }
 
     /// Removes the live WS entry (and both outgoing and incoming link entries + pending
@@ -559,14 +688,8 @@ impl AppState {
         online_flag: bool,
         last_seen_unix: u64,
     ) -> bool {
-        if self.has_live_ws(device_id).await {
-            return true;
-        }
-        if !online_flag {
-            return false;
-        }
-        let now = unix_now();
-        last_seen_unix > 0 && now.saturating_sub(last_seen_unix) <= HEARTBEAT_ONLINE_SECS
+        let has_live_ws = self.has_live_ws(device_id).await;
+        device_is_online(online_flag, last_seen_unix, has_live_ws, unix_now())
     }
 
     pub async fn send_to_device(&self, device_id: &str, msg: ControllerToAgent) -> bool {
@@ -762,7 +885,9 @@ pub fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use p2p_proto::{DeviceCapabilities, DeviceOs, LinkPathKind};
+    use p2p_proto::{
+        DeviceCapabilities, DeviceOs, LinkPathKind, MappingProto, MemberConfig, PortMappingRule,
+    };
 
     fn test_state() -> AppState {
         let store = Store::open_in_memory().expect("in-memory store");
@@ -789,6 +914,50 @@ mod tests {
             virtual_ip: None,
             last_seen_unix: 0,
             capabilities: DeviceCapabilities::default(),
+        }
+    }
+
+    fn test_member(id: &str) -> MemberConfig {
+        MemberConfig {
+            device_id: id.to_string(),
+            name: id.to_string(),
+            virtual_ip: None,
+            shared_routes: Vec::new(),
+            role_hint: None,
+        }
+    }
+
+    fn test_mapping(id: &str, source: &str, target: &str, listen: &str) -> PortMappingRule {
+        PortMappingRule {
+            id: id.to_string(),
+            name: id.to_string(),
+            preset: None,
+            source_device_id: source.to_string(),
+            target_device_id: target.to_string(),
+            proto: MappingProto::Tcp,
+            listen_addr: listen.to_string(),
+            target_addr: "127.0.0.1:22".to_string(),
+            enabled: true,
+        }
+    }
+
+    fn test_link(from: &str, to: &str) -> LinkStatus {
+        LinkStatus {
+            from_device_id: from.to_string(),
+            to_device_id: to.to_string(),
+            state: "connected".to_string(),
+            path_kind: LinkPathKind::DirectLan,
+            peer_endpoint: "127.0.0.1:1".to_string(),
+            rtt_ms: 1.0,
+            loss_pct: 0.0,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            retransmits: 0,
+            udp_fec_sent: 0,
+            udp_fec_recovered: 0,
+            updated_at_unix: 0,
+            phase_detail: String::new(),
+            attempt_count: 1,
         }
     }
 
@@ -1122,5 +1291,274 @@ mod tests {
             rx_b.try_recv().is_err(),
             "disconnected agent must be excluded from broadcast"
         );
+    }
+
+    fn collect_event_kinds(events: &mut broadcast::Receiver<String>) -> Vec<String> {
+        let mut kinds = Vec::new();
+        while let Ok(payload) = events.try_recv() {
+            let value: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            kinds.push(value["kind"].as_str().unwrap().to_string());
+        }
+        kinds
+    }
+
+    #[tokio::test]
+    async fn delete_device_cascades_network_members_and_port_mappings() {
+        let state = test_state();
+        let (tx_a, _rx_a, _pa) = AgentSender::channel_pair();
+        let (tx_b, mut rx_b, _pb) = AgentSender::channel_pair();
+        let (tx_c, _rx_c, _pc) = AgentSender::channel_pair();
+        state
+            .register_agent_with_device(&test_device("dev-a"), 1, tx_a)
+            .await
+            .unwrap();
+        state
+            .register_agent_with_device(&test_device("dev-b"), 2, tx_b)
+            .await
+            .unwrap();
+        state
+            .register_agent_with_device(&test_device("dev-c"), 3, tx_c)
+            .await
+            .unwrap();
+
+        let config = NetworkConfig {
+            members: vec![
+                test_member("dev-a"),
+                test_member("dev-b"),
+                test_member("dev-c"),
+            ],
+            port_mappings: vec![
+                test_mapping("rule-a-b", "dev-a", "dev-b", "127.0.0.1:18081"),
+                test_mapping("rule-b-a", "dev-b", "dev-a", "127.0.0.1:18082"),
+                test_mapping("rule-b-c", "dev-b", "dev-c", "127.0.0.1:18083"),
+            ],
+            ..NetworkConfig::default()
+        };
+        state.store.set_network_config(&config).unwrap();
+        state.set_cached_network_config(config).await;
+
+        state
+            .replace_links_for_device("dev-a", vec![test_link("dev-a", "dev-b")])
+            .await;
+        state
+            .replace_links_for_device(
+                "dev-b",
+                vec![test_link("dev-b", "dev-a"), test_link("dev-b", "dev-c")],
+            )
+            .await;
+
+        let mut events = state.subscribe_events();
+        assert!(state.delete_device_and_revoke("dev-a").await.unwrap());
+
+        let stored = state.store.get_network_config().unwrap();
+        let member_ids: Vec<&str> = stored
+            .members
+            .iter()
+            .map(|m| m.device_id.as_str())
+            .collect();
+        assert_eq!(member_ids, vec!["dev-b", "dev-c"]);
+        let rule_ids: Vec<&str> = stored.port_mappings.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(rule_ids, vec!["rule-b-c"]);
+        let cached = state.cached_network_config().await;
+        assert_eq!(cached.members, stored.members);
+        assert_eq!(cached.port_mappings, stored.port_mappings);
+
+        let links = state.list_links().await;
+        let pairs: Vec<(&str, &str)> = links
+            .iter()
+            .map(|l| (l.from_device_id.as_str(), l.to_device_id.as_str()))
+            .collect();
+        assert_eq!(pairs, vec![("dev-b", "dev-c")]);
+
+        let kinds = collect_event_kinds(&mut events);
+        assert!(
+            kinds.iter().any(|k| k == "network"),
+            "expected network event, got {kinds:?}"
+        );
+        assert!(
+            kinds.iter().any(|k| k == "links"),
+            "expected links event, got {kinds:?}"
+        );
+
+        match rx_b
+            .try_recv()
+            .expect("remaining agent receives ConfigPush")
+        {
+            ControllerToAgent::ConfigPush {
+                config,
+                peer_endpoints,
+            } => {
+                assert_eq!(config.members, stored.members);
+                assert_eq!(config.port_mappings, stored.port_mappings);
+                let tombstone = peer_endpoints
+                    .iter()
+                    .find(|p| p.device_id == "dev-a")
+                    .expect("deleted device tombstone");
+                assert!(!tombstone.online);
+            }
+            other => panic!("expected ConfigPush, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn prune_offline_devices_only_removes_offline_and_cleans_zombie_config() {
+        let state = test_state();
+        let (tx_online, mut rx_online, _p_online) = AgentSender::channel_pair();
+        state
+            .register_agent_with_device(&test_device("dev-online"), 1, tx_online)
+            .await
+            .unwrap();
+
+        // Recently reported heartbeat without a live WS is still inside the grace
+        // window and must be treated as online.
+        let mut grace = test_device("dev-grace");
+        grace.last_seen_unix = unix_now();
+        state.store.upsert_device(&grace).unwrap();
+
+        // Cleanly disconnected device.
+        let (tx_offline, _rx_offline, _p_offline) = AgentSender::channel_pair();
+        state
+            .register_agent_with_device(&test_device("dev-offline"), 2, tx_offline)
+            .await
+            .unwrap();
+        assert!(state.unregister_agent("dev-offline", 2).await);
+
+        // Stale heartbeat that still claims `online: true`.
+        let mut stale = test_device("dev-stale");
+        stale.online = true;
+        stale.last_seen_unix = unix_now().saturating_sub(HEARTBEAT_ONLINE_SECS + 1);
+        state.store.upsert_device(&stale).unwrap();
+
+        let config = NetworkConfig {
+            members: vec![
+                test_member("dev-online"),
+                test_member("dev-grace"),
+                test_member("dev-offline"),
+                test_member("dev-stale"),
+            ],
+            port_mappings: vec![
+                test_mapping(
+                    "rule-off-online",
+                    "dev-offline",
+                    "dev-online",
+                    "127.0.0.1:18081",
+                ),
+                test_mapping(
+                    "rule-online-off",
+                    "dev-online",
+                    "dev-offline",
+                    "127.0.0.1:18082",
+                ),
+                test_mapping(
+                    "rule-stale-online",
+                    "dev-stale",
+                    "dev-online",
+                    "127.0.0.1:18083",
+                ),
+                test_mapping(
+                    "rule-online-grace",
+                    "dev-online",
+                    "dev-grace",
+                    "127.0.0.1:18084",
+                ),
+                test_mapping(
+                    "rule-grace-online",
+                    "dev-grace",
+                    "dev-online",
+                    "127.0.0.1:18085",
+                ),
+            ],
+            ..NetworkConfig::default()
+        };
+        state.store.set_network_config(&config).unwrap();
+        state.set_cached_network_config(config).await;
+
+        state
+            .replace_links_for_device(
+                "dev-online",
+                vec![
+                    test_link("dev-online", "dev-offline"),
+                    test_link("dev-online", "dev-stale"),
+                    test_link("dev-online", "dev-grace"),
+                ],
+            )
+            .await;
+
+        let mut events = state.subscribe_events();
+        let deleted = state.prune_offline_devices().await.unwrap();
+        assert_eq!(deleted, vec!["dev-offline", "dev-stale"]);
+
+        let remaining: Vec<String> = state
+            .store
+            .list_devices()
+            .unwrap()
+            .into_iter()
+            .map(|d| d.device_id)
+            .collect();
+        assert_eq!(remaining, vec!["dev-grace", "dev-online"]);
+
+        let stored = state.store.get_network_config().unwrap();
+        let member_ids: Vec<&str> = stored
+            .members
+            .iter()
+            .map(|m| m.device_id.as_str())
+            .collect();
+        assert_eq!(member_ids, vec!["dev-online", "dev-grace"]);
+        let rule_ids: Vec<&str> = stored.port_mappings.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(rule_ids, vec!["rule-online-grace", "rule-grace-online"]);
+        let cached = state.cached_network_config().await;
+        assert_eq!(cached.members, stored.members);
+        assert_eq!(cached.port_mappings, stored.port_mappings);
+
+        let links = state.list_links().await;
+        let pairs: Vec<(&str, &str)> = links
+            .iter()
+            .map(|l| (l.from_device_id.as_str(), l.to_device_id.as_str()))
+            .collect();
+        assert_eq!(pairs, vec![("dev-online", "dev-grace")]);
+
+        let kinds = collect_event_kinds(&mut events);
+        for expected in ["devices", "links", "network"] {
+            assert!(
+                kinds.iter().any(|k| k == expected),
+                "expected {expected} event, got {kinds:?}"
+            );
+        }
+
+        match rx_online
+            .try_recv()
+            .expect("online agent receives ConfigPush")
+        {
+            ControllerToAgent::ConfigPush {
+                config,
+                peer_endpoints,
+            } => {
+                assert_eq!(config.members, stored.members);
+                assert_eq!(config.port_mappings, stored.port_mappings);
+                let online = peer_endpoints
+                    .iter()
+                    .find(|p| p.device_id == "dev-online")
+                    .expect("online peer");
+                assert!(online.online);
+                let grace = peer_endpoints
+                    .iter()
+                    .find(|p| p.device_id == "dev-grace")
+                    .expect("grace peer");
+                assert!(grace.online);
+                for removed in ["dev-offline", "dev-stale"] {
+                    let tombstone = peer_endpoints
+                        .iter()
+                        .find(|p| p.device_id == removed)
+                        .expect("removed device tombstone");
+                    assert!(!tombstone.online);
+                }
+            }
+            other => panic!("expected ConfigPush, got {other:?}"),
+        }
+
+        // Nothing left to prune: no further events or broadcasts.
+        assert!(state.prune_offline_devices().await.unwrap().is_empty());
+        assert!(collect_event_kinds(&mut events).is_empty());
+        assert!(rx_online.try_recv().is_err());
     }
 }

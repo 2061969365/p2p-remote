@@ -796,6 +796,102 @@ test("ConsoleApi eventsUrl and triggerReconnect hit expected endpoints", async (
   }
 });
 
+test("ConsoleApi pruneOfflineDevices posts prune endpoint, sends Bearer auth, and returns deleted count", async () => {
+  const origFetch = globalThis.fetch;
+  const calls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    calls.push({ url: String(url), init });
+    return new Response(
+      JSON.stringify({ ok: true, deleted: ["dev-1", "dev-2"], deleted_count: 2 }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+
+  try {
+    const api = new ConsoleApi({ baseUrl: "http://controller.example" });
+    api.setToken("prune-master-token");
+
+    const res = await api.pruneOfflineDevices(["dev-1", "dev-2"]);
+    assert.deepEqual(res, { ok: true, deleted: ["dev-1", "dev-2"], deleted_count: 2 });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, "http://controller.example/api/v1/devices/prune-offline");
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(new Headers(calls[0].init.headers).get("Authorization"), "Bearer prune-master-token");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("ConsoleApi pruneOfflineDevices falls back to per-device DELETE on HTTP 404 and 405", async (t) => {
+  for (const status of [404, 405]) {
+    await t.test(`HTTP ${status}`, async () => {
+      const origFetch = globalThis.fetch;
+      const calls = [];
+      globalThis.fetch = async (url, init = {}) => {
+        const urlText = String(url);
+        calls.push({ url: urlText, init });
+        if (urlText.endsWith("/api/v1/devices/prune-offline")) {
+          return new Response(JSON.stringify({ error: "not supported" }), {
+            status,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      };
+
+      try {
+        const api = new ConsoleApi({ baseUrl: "http://controller.example" });
+        api.setToken("fallback-master-token");
+        const res = await api.pruneOfflineDevices(["dev 1", "dev-2", "dev 1"]);
+
+        assert.deepEqual(res, { ok: true, deleted: ["dev 1", "dev-2"], deleted_count: 2 });
+        assert.equal(calls.length, 3);
+        assert.equal(calls[0].init.method, "POST");
+        assert.equal(calls[0].url, "http://controller.example/api/v1/devices/prune-offline");
+        assert.equal(calls[1].init.method, "DELETE");
+        assert.equal(calls[1].url, "http://controller.example/api/v1/devices/dev%201");
+        assert.equal(calls[2].init.method, "DELETE");
+        assert.equal(calls[2].url, "http://controller.example/api/v1/devices/dev-2");
+        for (const call of calls) {
+          assert.equal(
+            new Headers(call.init.headers).get("Authorization"),
+            "Bearer fallback-master-token",
+          );
+        }
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  }
+});
+
+test("Wave 22 offline cleanup UI exposes prune control, confirms, and refreshes devices/links/network", async () => {
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  assert.ok(app.includes('data-prune-offline'), "Offline group header must expose a prune button");
+  assert.ok(app.includes("清除离线"), "Prune button label missing");
+  assert.ok(app.includes("async function pruneOfflineDevices"), "Missing pruneOfflineDevices UI flow");
+  assert.ok(app.includes("async function refreshNetwork"), "Missing refreshNetwork helper");
+  assert.ok(app.includes("确定清除 ${offline.length} 台离线设备吗？"), "Missing prune confirm text");
+  const refreshCalls = app.match(
+    /Promise\.all\(\[refreshDevices\(\), refreshLinks\(\), refreshNetwork\(\)\]\)/g,
+  ) || [];
+  assert.ok(
+    refreshCalls.length >= 2,
+    "Both prune-offline and single-device remove must refresh devices, links, and network",
+  );
+  assert.ok(css.includes(".rail-prune-btn"), "Missing prune button styles");
+  assert.ok(css.includes("white-space: nowrap"), "Prune button must not wrap/overlap on narrow screens");
+  assert.ok(
+    /@media \(max-width: 900px\) \{[\s\S]*?\.rail-group-label \{\s*display: inline-flex;[\s\S]*?flex-shrink: 0;/.test(css),
+    "Narrow layout must keep the prune control visible without squeezing",
+  );
+});
+
 test("shouldAutoFallbackToProxy handles network errors and HTTP 502 when allow_file_proxy is true", () => {
   assert.equal(shouldAutoFallbackToProxy(new TypeError("Failed to fetch"), true), true);
   assert.equal(shouldAutoFallbackToProxy({ status: 502, message: "Bad Gateway" }, true), true);

@@ -569,14 +569,28 @@ async fn campus_rfc1918_prioritization_and_fast_loopback_connect() {
 
     let (ordered, same_lan) = prioritize_lan_candidates(
         vec![unrelated_lan, wan, campus_peer],
-        &[],
+        &["203.0.113.5".parse().unwrap()],
         Some("10.23.128.229".parse().unwrap()),
     );
     assert!(
         same_lan,
-        "10.22.x.x <-> 10.23.x.x must share the campus LAN path"
+        "10.22.x.x <-> 10.23.x.x sharing public WAN must share the campus LAN path"
     );
     assert_eq!(ordered, vec![campus_peer, wan, unrelated_lan]);
+
+    // 5G CGNAT (10.2.71.203, WAN 14.31.160.35) vs campus (10.23.128.229, WAN 203.0.113.5)
+    let five_g_lan: SocketAddr = "10.2.71.203:45000".parse().unwrap();
+    let five_g_wan: SocketAddr = "14.31.160.35:51000".parse().unwrap();
+    let (ordered_5g, same_lan_5g) = prioritize_lan_candidates(
+        vec![five_g_lan, five_g_wan],
+        &["203.0.113.5".parse().unwrap()],
+        Some("10.23.128.229".parse().unwrap()),
+    );
+    assert!(
+        !same_lan_5g,
+        "5G 10.2.x.x with different public WAN must NOT be classified as campus LAN"
+    );
+    assert_eq!(ordered_5g, vec![five_g_wan, five_g_lan]);
 
     let race = run_loopback_race("campus-guest", "campus-host", false).await;
     assert!(

@@ -1615,51 +1615,21 @@ impl SessionManager {
                 (None, bound_sockets, local_advertised, addr, kind, loopback)
             };
 
-        // True 3-way parallel path racing: LAN (0ms) + IPv6 (0ms if allowed) + WAN IPv4
-        // (150ms headstart when LAN/IPv6 is racing, 0ms otherwise).
-        let lan_candidate = if same_lan_24 {
-            offered_v4_all.iter().copied().find(|a| is_lan_ipv4(a.ip()))
-        } else {
-            None
-        };
-        let has_distinct_wan = offered_v4_all.iter().any(|a| !is_lan_ipv4(a.ip()));
-        let should_race_three_way = race_v6_pair.is_some()
-            || (path_kind == LinkPathKind::DirectIpv4
-                && lan_candidate.is_some()
-                && has_distinct_wan);
-
-        if should_race_three_way {
-            let has_v6 = race_v6_pair.is_some();
-            let has_lan = lan_candidate.is_some();
-            let wan_headstart = if has_v6 || has_lan {
-                HAPPY_EYEBALLS_WAN_HEADSTART
-            } else {
-                Duration::ZERO
-            };
-            let target_is_lan = match (target_addr.ip(), local_lan_ip) {
-                (IpAddr::V4(v4), Some(local)) if v4.is_private() || v4.is_link_local() => {
-                    same_rfc1918_block(v4, local) || (v4.is_link_local() && local.is_link_local())
-                }
-                _ => false,
-            };
+        // Happy-Eyeballs parallel path racing on DISJOINT socket families ONLY:
+        // - `v6_fut` uses its own `v6_sock` (`[::]:port`, 0ms start).
+        // - `v4_fut` uses `v4_sockets` (`0.0.0.0:port`) with ALL `offered_v4_all` targets
+        //   (LAN candidates already prioritized FIRST when `same_lan_24` is true).
+        // Never share `v4_sockets[0]` across two concurrent `recv_from` futures.
+        if let Some((v6_sock, v6_target)) = race_v6_pair {
+            let wan_headstart = HAPPY_EYEBALLS_WAN_HEADSTART;
+            let target_is_lan = same_lan_24 && is_lan_ipv4(target_addr.ip());
             self.set_peer_phase(
                 from_device_id,
-                if has_v6 {
-                    "punching_ipv6"
-                } else {
-                    "punching_lan"
-                },
-                if has_v6 {
-                    LinkPathKind::DirectIpv6
-                } else {
-                    LinkPathKind::DirectLan
-                },
-                race_v6_pair
-                    .as_ref()
-                    .map(|(_, a)| a.to_string())
-                    .unwrap_or_else(|| target_addr.to_string()),
+                "punching_ipv6",
+                LinkPathKind::DirectIpv6,
+                v6_target.to_string(),
                 format!(
-                    "3-way Happy-Eyeballs race (lan={has_lan}, v6={has_v6}, wan_headstart={}ms)",
+                    "Happy-Eyeballs racing IPv6 {v6_target} vs IPv4 {target_addr} (v4_headstart={}ms)",
                     wan_headstart.as_millis()
                 ),
                 false,
@@ -1669,7 +1639,7 @@ impl SessionManager {
             let psk = self.psk;
             let udp_fec_k = net.udp_fec_k;
 
-            let v6_fut = race_v6_pair.map(|(v6_sock, v6_target)| async move {
+            let v6_fut = Some(async move {
                 let transport: Arc<dyn TunnelTransport> =
                     Arc::new(UdpTransport::single(v6_sock, v6_target));
                 let tcfg = TunnelConfig {
@@ -1686,28 +1656,6 @@ impl SessionManager {
                     TunnelSession::accept_responder(transport, tcfg).await
                 };
                 res.map(|(sess, rx)| (sess, rx, LinkPathKind::DirectIpv6, v6_target))
-            });
-
-            let lan_fut = lan_candidate.map(|lan_target| {
-                let lan_sock = Arc::clone(&v4_sockets[0]);
-                async move {
-                    let transport: Arc<dyn TunnelTransport> =
-                        Arc::new(UdpTransport::single(lan_sock, lan_target));
-                    let tcfg = TunnelConfig {
-                        psk,
-                        handshake_timeout: IPV4_HANDSHAKE_TIMEOUT,
-                        heartbeat_interval: TUNNEL_HEARTBEAT_INTERVAL,
-                        idle_timeout: TUNNEL_IDLE_TIMEOUT,
-                        udp_fec_k,
-                        ..TunnelConfig::default()
-                    };
-                    let res = if is_answer {
-                        TunnelSession::connect_initiator(transport, tcfg).await
-                    } else {
-                        TunnelSession::accept_responder(transport, tcfg).await
-                    };
-                    res.map(|(sess, rx)| (sess, rx, LinkPathKind::DirectLan, lan_target))
-                }
             });
 
             let (local_nat, remote_nat) = if (same_lan_24 && target_is_lan) || is_loopback {
@@ -1727,19 +1675,13 @@ impl SessionManager {
                     effective_nat_for_punch(&nat_type),
                 )
             };
-            let wan_targets: Vec<SocketAddr> = if has_distinct_wan {
-                offered_v4_all
-                    .iter()
-                    .copied()
-                    .filter(|a| !is_lan_ipv4(a.ip()))
-                    .collect()
-            } else if offered_v4_all.is_empty() {
+            let v4_targets: Vec<SocketAddr> = if offered_v4_all.is_empty() {
                 vec![target_addr]
             } else {
                 offered_v4_all.clone()
             };
-            let wan_fut = if !wan_targets.is_empty() {
-                let wan_primary = wan_targets[0];
+            let v4_fut = if !v4_targets.is_empty() {
+                let v4_primary = v4_targets[0];
                 Some(async move {
                     if !wan_headstart.is_zero() {
                         tokio::time::sleep(wan_headstart).await;
@@ -1748,7 +1690,7 @@ impl SessionManager {
                         let res = run_ipv4_punch(
                             v4_sockets,
                             local_v4_advertised,
-                            wan_targets,
+                            v4_targets,
                             is_answer,
                             local_nat,
                             remote_nat,
@@ -1764,7 +1706,7 @@ impl SessionManager {
                         }
                         res
                     } else {
-                        (vec![(Arc::clone(&v4_sockets[0]), wan_primary)], false)
+                        (vec![(Arc::clone(&v4_sockets[0]), v4_primary)], false)
                     };
                     let final_peer = final_pairs[0].1;
                     let established_kind =
@@ -1797,7 +1739,14 @@ impl SessionManager {
                 None
             };
 
-            let race_res = race_three_way(lan_fut, v6_fut, wan_fut).await;
+            type RaceOutcome = (
+                TunnelSession,
+                mpsc::Receiver<IncomingStreamEvent>,
+                LinkPathKind,
+                SocketAddr,
+            );
+            let no_lan_fut: Option<std::future::Pending<Result<RaceOutcome, TunnelError>>> = None;
+            let race_res = race_three_way(no_lan_fut, v6_fut, v4_fut).await;
             match race_res {
                 Ok((session, events_rx, established_kind, final_peer, v6_failed_or_lost)) => {
                     if v6_failed_or_lost {
@@ -1809,7 +1758,7 @@ impl SessionManager {
                         debug!(
                             peer = %from_device_id,
                             cooldown_secs = IPV6_FAILURE_COOLDOWN.as_secs(),
-                            "IPv6 lost or failed in 3-way Happy-Eyeballs race; cooldown recorded"
+                            "IPv6 lost or failed in Happy-Eyeballs race; cooldown recorded"
                         );
                     }
                     self.register_session(
@@ -1822,23 +1771,21 @@ impl SessionManager {
                     .await;
                 }
                 Err(e) => {
-                    if has_v6 {
-                        let until = Instant::now() + IPV6_FAILURE_COOLDOWN;
-                        self.ipv6_failed_until
-                            .write()
-                            .await
-                            .insert(from_device_id.to_string(), until);
-                    }
+                    let until = Instant::now() + IPV6_FAILURE_COOLDOWN;
+                    self.ipv6_failed_until
+                        .write()
+                        .await
+                        .insert(from_device_id.to_string(), until);
                     self.set_peer_phase(
                         from_device_id,
                         "failed",
                         LinkPathKind::Unknown,
                         target_addr.to_string(),
-                        format!("3-way Happy-Eyeballs race failed: {e}"),
+                        format!("Happy-Eyeballs race failed: {e}"),
                         false,
                     )
                     .await;
-                    warn!(peer = %from_device_id, error = %e, "3-way Happy-Eyeballs race failed");
+                    warn!(peer = %from_device_id, error = %e, "Happy-Eyeballs race failed");
                 }
             }
             return;
@@ -3161,14 +3108,22 @@ pub fn prioritize_lan_candidates(
             _ => public_v4.push(addr),
         }
     }
+    let same_lan = same_24 || (same_rfc1918 && shares_wan);
     let mut out = Vec::with_capacity(
         same_subnet.len() + same_private_block.len() + public_v4.len() + other_private.len(),
     );
-    out.extend(same_subnet);
-    out.extend(same_private_block);
-    out.extend(public_v4);
-    out.extend(other_private);
-    (out, same_24 || same_rfc1918)
+    if same_lan {
+        out.extend(same_subnet);
+        out.extend(same_private_block);
+        out.extend(public_v4);
+        out.extend(other_private);
+    } else {
+        out.extend(same_subnet);
+        out.extend(public_v4);
+        out.extend(same_private_block);
+        out.extend(other_private);
+    }
+    (out, same_lan)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4350,13 +4305,14 @@ mod tests {
         assert!(!same_24_wan);
         assert_eq!(reordered_wan, vec![wan, other_lan]);
 
-        // Campus multi-subnet LAN: 10.23.128.229 prioritizes 10.22.200.185 ahead of WAN,
-        // and puts mismatched 192.168.1.2 AFTER WAN. same_lan is true so campus LAN takes 0ms fast path.
+        // Campus multi-subnet LAN with shared public WAN: 10.23.128.229 prioritizes
+        // 10.22.200.185 ahead of WAN, puts mismatched 192.168.1.2 AFTER WAN, and returns
+        // same_lan = true so campus LAN takes the 0ms fast path.
         let campus_peer: SocketAddr = "10.22.200.185:42000".parse().unwrap();
         let onecloud_lan: SocketAddr = "192.168.1.2:42000".parse().unwrap();
         let (reordered_campus, same_24_campus) = prioritize_lan_candidates(
             vec![onecloud_lan, wan, campus_peer],
-            &[],
+            &["203.0.113.5".parse().unwrap()],
             Some("10.23.128.229".parse().unwrap()),
         );
         assert!(same_24_campus);
@@ -4807,5 +4763,39 @@ mod tests {
         let indices = assign_rule_indices(&rules);
         assert_eq!(indices.get("wave20-direct-38259"), Some(&0));
         assert_eq!(indices.get("wave20-direct-41399"), Some(&1));
+    }
+
+    #[test]
+    fn wave20b_cgnat_5g_does_not_misclassify_as_campus_lan() {
+        // 5G carrier CGNAT (10.2.71.203, WAN 14.31.160.35) vs Campus Wi-Fi
+        // (10.23.128.229, WAN 203.0.113.5): different public WANs MUST NOT be treated
+        // as same_lan, and public WAN 14.31.160.35 MUST come FIRST.
+        let five_g_lan: SocketAddr = "10.2.71.203:45000".parse().unwrap();
+        let five_g_wan: SocketAddr = "14.31.160.35:51000".parse().unwrap();
+        let (ordered_5g, same_lan_5g) = prioritize_lan_candidates(
+            vec![five_g_lan, five_g_wan],
+            &["203.0.113.5".parse().unwrap()],
+            Some("10.23.128.229".parse().unwrap()),
+        );
+        assert!(
+            !same_lan_5g,
+            "5G 10.2.x.x with different public WAN must not be classified as same_lan"
+        );
+        assert_eq!(ordered_5g, vec![five_g_wan, five_g_lan]);
+
+        // Real campus multi-subnet LAN (10.22.200.185 vs 10.23.128.229) with SHARED
+        // public WAN (203.0.113.5) MUST be classified as same_lan with LAN FIRST.
+        let campus_peer: SocketAddr = "10.22.200.185:42000".parse().unwrap();
+        let campus_wan: SocketAddr = "203.0.113.5:52000".parse().unwrap();
+        let (ordered_campus, same_lan_campus) = prioritize_lan_candidates(
+            vec![campus_wan, campus_peer],
+            &["203.0.113.5".parse().unwrap()],
+            Some("10.23.128.229".parse().unwrap()),
+        );
+        assert!(
+            same_lan_campus,
+            "campus 10.22.x.x <-> 10.23.x.x sharing public WAN must be same_lan"
+        );
+        assert_eq!(ordered_campus, vec![campus_peer, campus_wan]);
     }
 }

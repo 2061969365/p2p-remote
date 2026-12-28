@@ -284,6 +284,9 @@ private fun P2pRemoteApp(
     val bindStore = remember { BindStore(context) }
     val status by P2pForegroundService.statusFlow.collectAsState()
     val isThirdPartyVpnActive by P2pForegroundService.isThirdPartyVpnActive.collectAsState()
+    val isWakeLockHeld by P2pForegroundService.isWakeLockHeldFlow.collectAsState()
+    val isWifiLockHeld by P2pForegroundService.isWifiLockHeldFlow.collectAsState()
+    val isWifiLockLowLatency by P2pForegroundService.isWifiLockLowLatencyFlow.collectAsState()
     val deepLinkBind by pendingDeepLinkBind.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -319,11 +322,42 @@ private fun P2pRemoteApp(
     var isRefreshingMetrics by remember { mutableStateOf(false) }
     var hasAllFilesPermission by remember { mutableStateOf(hasAllFilesAccess(context)) }
     var sharedRoots by remember { mutableStateOf(computeAndroidFsAllowedRoots(context)) }
+    var keepaliveState by remember { mutableStateOf(KeepaliveHelper.readState(context)) }
+    var hasPromptedNotifications by remember { mutableStateOf(false) }
     val networkWriteMutex = remember { Mutex() }
 
     val selfDeviceId = remember { bindStore.deviceId }
     val clipboard = LocalClipboardManager.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    var isResumed by remember {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        keepaliveState = KeepaliveHelper.readState(context)
+    }
+
+    val requestNotificationPermissionOrSettings: () -> Unit = {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !KeepaliveHelper.hasNotificationPermission(context) &&
+            !hasPromptedNotifications
+        ) {
+            hasPromptedNotifications = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            KeepaliveHelper.openNotificationSettings(context)
+        }
+    }
+
+    val handleQuickKeepaliveSetup: () -> Unit = {
+        when {
+            !keepaliveState.notificationsEnabled -> requestNotificationPermissionOrSettings()
+            !keepaliveState.batteryOptimizationIgnored -> KeepaliveHelper.requestIgnoreBatteryOptimizations(context)
+            else -> KeepaliveHelper.openOemBackgroundSettings(context)
+        }
+    }
 
     val hostDevices = remember(devices, selfDeviceId) {
         devices.filterNot { it.deviceId == selfDeviceId && it.os.equals("android", ignoreCase = true) }
@@ -427,6 +461,13 @@ private fun P2pRemoteApp(
             context.startForegroundService(intent)
         } else {
             context.startService(intent)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !KeepaliveHelper.hasNotificationPermission(context) &&
+            !hasPromptedNotifications
+        ) {
+            hasPromptedNotifications = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (enableVpnMode) {
             val prepare = VpnService.prepare(context)
@@ -566,27 +607,36 @@ private fun P2pRemoteApp(
     }
 
     val stopTunnel: () -> Unit = {
-        context.startService(
-            Intent(context, P2pForegroundService::class.java).apply {
-                action = P2pForegroundService.ACTION_STOP
-            }
-        )
-        context.startService(
-            Intent(context, P2pVpnService::class.java).apply {
-                action = P2pVpnService.ACTION_STOP_VPN
-            }
-        )
+        runCatching {
+            context.startService(
+                Intent(context, P2pForegroundService::class.java).apply {
+                    action = P2pForegroundService.ACTION_STOP
+                }
+            )
+        }
+        runCatching {
+            context.startService(
+                Intent(context, P2pVpnService::class.java).apply {
+                    action = P2pVpnService.ACTION_STOP_VPN
+                }
+            )
+        }
         sunshineReachable = false
     }
 
     val openMoonlightApp: (String) -> Unit = { _ ->
-        val detected = detectInstalledMoonlightApps(context)
-        val targetClient = detected.firstOrNull()
-        val launch = targetClient?.let { context.packageManager.getLaunchIntentForPackage(it.packageName) }
-        if (launch != null) {
-            context.startActivity(launch)
-        } else {
-            bannerMessage = "未检测到 Moonlight / Artemis，请先安装后再手动添加 127.0.0.1:47989" to true
+        scope.launch {
+            val detected = withContext(Dispatchers.IO) { detectInstalledMoonlightApps(context) }
+            val targetClient = detected.firstOrNull()
+            val launch = targetClient?.let { context.packageManager.getLaunchIntentForPackage(it.packageName) }
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                runCatching { context.startActivity(launch) }.onFailure { err ->
+                    bannerMessage = "启动 Moonlight 失败: ${err.message}" to true
+                }
+            } else {
+                bannerMessage = "未检测到 Moonlight / Artemis，请先安装后再手动添加 127.0.0.1:47989" to true
+            }
         }
     }
 
@@ -671,15 +721,23 @@ private fun P2pRemoteApp(
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                val nowGranted = hasAllFilesAccess(context)
-                val nowRoots = computeAndroidFsAllowedRoots(context)
-                val changed = nowGranted != hasAllFilesPermission || nowRoots != sharedRoots
-                hasAllFilesPermission = nowGranted
-                sharedRoots = nowRoots
-                if (changed && P2pForegroundService.isEngineActive()) {
-                    startTunnel(null, activeHostId, null)
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    isResumed = true
+                    keepaliveState = KeepaliveHelper.readState(context)
+                    val nowGranted = hasAllFilesAccess(context)
+                    val nowRoots = computeAndroidFsAllowedRoots(context)
+                    val changed = nowGranted != hasAllFilesPermission || nowRoots != sharedRoots
+                    hasAllFilesPermission = nowGranted
+                    sharedRoots = nowRoots
+                    if (changed && P2pForegroundService.isEngineActive()) {
+                        startTunnel(null, activeHostId, null)
+                    }
                 }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    isResumed = false
+                }
+                else -> {}
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -692,30 +750,28 @@ private fun P2pRemoteApp(
         }
     }
 
-    LaunchedEffect(controllerUrl, masterToken) {
-        if (controllerUrl.isNotBlank() && masterToken.isNotBlank()) {
-            var tick = 0
-            while (true) {
-                val latest = withContext(Dispatchers.IO) {
-                    P2pForegroundService.refreshStatus()
-                }
-                val peerConnected = activeHostId.isNotBlank() && latest.isPeerConnected(activeHostId)
-                val shouldProbe = peerConnected && (showHostDetailId != null || tick % 2 == 0)
-                if (shouldProbe) {
-                    probeSunshine()
-                } else if (!peerConnected) {
-                    sunshineReachable = false
-                }
-                tick += 1
-                delay(3_000L)
-            }
-        }
-    }
+    // Foreground-only Sunshine probe (never hammers 127.0.0.1:47989 while backgrounded in Moonlight).
+    // Background status polling and auto-heal are owned by P2pForegroundService.
+    val observedTargetId = showHostDetailId ?: activeHostId
+    val isObservedPeerConnected = observedTargetId.isNotBlank() && status.isPeerConnected(observedTargetId)
 
-    LaunchedEffect(status.links, showHostDetailId, activeHostId) {
-        val targetId = showHostDetailId ?: activeHostId
-        if (targetId.isNotBlank() && status.isPeerConnected(targetId)) {
+    LaunchedEffect(controllerUrl, masterToken, isResumed, observedTargetId, isObservedPeerConnected) {
+        if (!isResumed) return@LaunchedEffect
+        val latest = withContext(Dispatchers.IO) {
+            P2pForegroundService.refreshStatus()
+        }
+        if (observedTargetId.isNotBlank() && latest.isPeerConnected(observedTargetId)) {
             probeSunshine()
+            if (controllerUrl.isNotBlank() && masterToken.isNotBlank()) {
+                while (true) {
+                    delay(15_000L)
+                    if (P2pForegroundService.statusFlow.value.isPeerConnected(observedTargetId)) {
+                        probeSunshine()
+                    } else {
+                        sunshineReachable = false
+                    }
+                }
+            }
         } else {
             sunshineReachable = false
         }
@@ -828,6 +884,8 @@ private fun P2pRemoteApp(
                         isSwitchingHost = isSwitchingHost,
                         isReconnecting = isReconnecting,
                         isThirdPartyVpnActive = isThirdPartyVpnActive,
+                        keepaliveState = keepaliveState,
+                        onSetupKeepalive = handleQuickKeepaliveSetup,
                         isActiveSunshine = detailHost.deviceId == activeSunshineTargetId || detailHost.deviceId == activeHostId,
                         onBack = { showHostDetailId = null },
                         onEnsureSunshineProvisioned = {
@@ -877,6 +935,8 @@ private fun P2pRemoteApp(
                             isBoundVerified = isBoundVerified,
                             isSyncing = isSyncing,
                             isThirdPartyVpnActive = isThirdPartyVpnActive,
+                            keepaliveState = keepaliveState,
+                            onSetupKeepalive = handleQuickKeepaliveSetup,
                             activeSunshineHostId = activeSunshineTargetId ?: activeHostId,
                             onScanBind = {
                                 qrBindError = null
@@ -978,6 +1038,13 @@ private fun P2pRemoteApp(
                             hasAllFilesPermission = hasAllFilesPermission,
                             sharedRoots = sharedRoots,
                             onOpenStoragePermissionSettings = { openAllFilesAccessSettings(context) },
+                            keepaliveState = keepaliveState,
+                            isWakeLockHeld = isWakeLockHeld,
+                            isWifiLockHeld = isWifiLockHeld,
+                            isWifiLockLowLatency = isWifiLockLowLatency,
+                            onRequestBatteryExemption = { KeepaliveHelper.requestIgnoreBatteryOptimizations(context) },
+                            onRequestNotificationPermission = requestNotificationPermissionOrSettings,
+                            onOpenOemBackgroundSettings = { KeepaliveHelper.openOemBackgroundSettings(context) },
                             isRefreshingMetrics = isRefreshingMetrics,
                             isReconnecting = isReconnecting,
                             onScanBind = {
@@ -1026,12 +1093,17 @@ private fun P2pRemoteApp(
     }
 
     moonlightGuideHost?.let { target ->
-        val detectedClients = remember(target.deviceId) { detectInstalledMoonlightApps(context) }
+        var detectedClients by remember(target.deviceId) { mutableStateOf<List<MoonlightClientInfo>>(emptyList()) }
+        LaunchedEffect(target.deviceId) {
+            detectedClients = withContext(Dispatchers.IO) { detectInstalledMoonlightApps(context) }
+        }
         MoonlightAddressDialog(
             hostName = target.name.ifBlank { target.deviceId },
             isDirectConnected = status.isPeerConnected(target.deviceId),
             sunshineReachable = sunshineReachable,
             detectedClient = detectedClients.firstOrNull(),
+            keepaliveState = keepaliveState,
+            onSetupKeepalive = handleQuickKeepaliveSetup,
             onCopyAddress = {
                 clipboard.setText(AnnotatedString("127.0.0.1:47989"))
                 bannerMessage = "已复制 127.0.0.1:47989，请在 Moonlight 点右上角「+」手动添加" to false
@@ -1145,6 +1217,69 @@ private fun ThirdPartyVpnNoticeBanner() {
     }
 }
 
+@Composable
+private fun KeepaliveWarningBanner(
+    state: KeepaliveState,
+    onSetup: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val missingItems = buildList {
+        if (!state.batteryOptimizationIgnored) add("电池优化白名单")
+        if (!state.notificationsEnabled) add("前台保活通知")
+    }
+    if (missingItems.isEmpty()) return
+
+    Surface(
+        color = D1AmberSoft,
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, Color(0xFFFDE68A))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = D1Amber,
+                modifier = Modifier.size(18.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "未开启后台保活，切到 Moonlight 容易被系统断连",
+                    color = D1Amber,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    lineHeight = 16.sp
+                )
+                Text(
+                    text = "待开启：${missingItems.joinToString("、")}",
+                    color = Color(0xFF92400E),
+                    fontSize = 11.sp,
+                    lineHeight = 14.sp
+                )
+            }
+            Surface(
+                shape = RoundedCornerShape(8.dp),
+                color = D1Amber,
+                modifier = Modifier.clickable(onClick = onSetup)
+            ) {
+                Text(
+                    text = "一键设置",
+                    color = Color.White,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
+        }
+    }
+}
+
 // ============================================================
 // Tab 1 — 设备 (可控设备)
 // ============================================================
@@ -1158,6 +1293,8 @@ private fun DevicesTab(
     isBoundVerified: Boolean,
     isSyncing: Boolean,
     isThirdPartyVpnActive: Boolean,
+    keepaliveState: KeepaliveState,
+    onSetupKeepalive: () -> Unit,
     activeSunshineHostId: String,
     onScanBind: () -> Unit,
     onManualBind: () -> Unit,
@@ -1256,6 +1393,13 @@ private fun DevicesTab(
 
         if (isThirdPartyVpnActive) {
             ThirdPartyVpnNoticeBanner()
+        }
+
+        if (isBound && !keepaliveState.isFullyConfigured) {
+            KeepaliveWarningBanner(
+                state = keepaliveState,
+                onSetup = onSetupKeepalive
+            )
         }
 
         LazyColumn(
@@ -1641,6 +1785,8 @@ private fun HostDetailScreen(
     isSwitchingHost: Boolean,
     isReconnecting: Boolean,
     isThirdPartyVpnActive: Boolean,
+    keepaliveState: KeepaliveState,
+    onSetupKeepalive: () -> Unit,
     isActiveSunshine: Boolean,
     onBack: () -> Unit,
     onEnsureSunshineProvisioned: () -> Unit,
@@ -1657,17 +1803,19 @@ private fun HostDetailScreen(
     val scope = rememberCoroutineScope()
     var showPortsDialog by remember { mutableStateOf(false) }
     var pendingPowerAction by remember { mutableStateOf<String?>(null) }
-    var detectedMoonlights by remember { mutableStateOf(detectInstalledMoonlightApps(context)) }
+    var detectedMoonlights by remember { mutableStateOf<List<MoonlightClientInfo>>(emptyList()) }
 
     LaunchedEffect(host.deviceId) {
-        detectedMoonlights = detectInstalledMoonlightApps(context)
+        detectedMoonlights = withContext(Dispatchers.IO) { detectInstalledMoonlightApps(context) }
         onEnsureSunshineProvisioned()
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                detectedMoonlights = detectInstalledMoonlightApps(context)
+                scope.launch {
+                    detectedMoonlights = withContext(Dispatchers.IO) { detectInstalledMoonlightApps(context) }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -1727,6 +1875,13 @@ private fun HostDetailScreen(
 
         if (isThirdPartyVpnActive) {
             ThirdPartyVpnNoticeBanner()
+        }
+
+        if (!keepaliveState.isFullyConfigured) {
+            KeepaliveWarningBanner(
+                state = keepaliveState,
+                onSetup = onSetupKeepalive
+            )
         }
 
         LazyColumn(
@@ -4016,6 +4171,13 @@ private fun ProfileTab(
     hasAllFilesPermission: Boolean,
     sharedRoots: List<String>,
     onOpenStoragePermissionSettings: () -> Unit,
+    keepaliveState: KeepaliveState,
+    isWakeLockHeld: Boolean,
+    isWifiLockHeld: Boolean,
+    isWifiLockLowLatency: Boolean,
+    onRequestBatteryExemption: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenOemBackgroundSettings: () -> Unit,
     isRefreshingMetrics: Boolean,
     isReconnecting: Boolean,
     onScanBind: () -> Unit,
@@ -4156,6 +4318,19 @@ private fun ProfileTab(
                     }
                 }
             }
+        }
+
+        // Background Keepalive & Anti-Kill Card
+        item {
+            KeepaliveSettingsCard(
+                state = keepaliveState,
+                isWakeLockHeld = isWakeLockHeld,
+                isWifiLockHeld = isWifiLockHeld,
+                isWifiLockLowLatency = isWifiLockLowLatency,
+                onRequestBatteryExemption = onRequestBatteryExemption,
+                onRequestNotificationPermission = onRequestNotificationPermission,
+                onOpenOemBackgroundSettings = onOpenOemBackgroundSettings
+            )
         }
 
         // Mobile File Sharing Card (for Web / Desktop Download)
@@ -4481,16 +4656,20 @@ private fun ProfileTab(
                         Text("错误: $err", color = D1Danger, fontSize = 12.sp)
                     }
 
+                    val isTunnelRunning = P2pForegroundService.isEngineActive() ||
+                        status.state == "connected" ||
+                        status.state == "connecting" ||
+                        status.state == "awaiting_peer"
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Button(
-                            onClick = if (status.state == "connected") onStopTunnel else onConnectTunnel,
+                            onClick = if (isTunnelRunning) onStopTunnel else onConnectTunnel,
                             modifier = Modifier.weight(1f),
                             shape = RoundedCornerShape(12.dp),
                             colors = ButtonDefaults.buttonColors(
-                                containerColor = if (status.state == "connected") D1Danger else D1Cobalt
+                                containerColor = if (isTunnelRunning) D1Danger else D1Cobalt
                             )
                         ) {
-                            Text(if (status.state == "connected") "断开" else "启动", fontSize = 12.sp)
+                            Text(if (isTunnelRunning) "断开" else "启动", fontSize = 12.sp)
                         }
                         OutlinedButton(
                             onClick = onTriggerReconnect,
@@ -4569,11 +4748,197 @@ private fun ProfileTab(
 }
 
 @Composable
+private fun KeepaliveSettingsCard(
+    state: KeepaliveState,
+    isWakeLockHeld: Boolean,
+    isWifiLockHeld: Boolean,
+    isWifiLockLowLatency: Boolean,
+    onRequestBatteryExemption: () -> Unit,
+    onRequestNotificationPermission: () -> Unit,
+    onOpenOemBackgroundSettings: () -> Unit
+) {
+    D1SurfaceCard {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (state.isFullyConfigured) D1GreenSoft else D1AmberSoft,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shield,
+                            contentDescription = null,
+                            tint = if (state.isFullyConfigured) D1Green else D1Amber,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "后台保活与防断连",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = D1InkPrimary
+                    )
+                    Text(
+                        text = if (state.isFullyConfigured) {
+                            "已就绪 · 切到 Moonlight 可稳定保持直连"
+                        } else {
+                            "建议全部开启，防止切到 Moonlight 后超时断连"
+                        },
+                        fontSize = 12.sp,
+                        color = if (state.isFullyConfigured) D1Green else D1Amber
+                    )
+                }
+            }
+
+            KeepaliveStatusPillRow(
+                label = "电池优化白名单",
+                statusText = if (state.batteryOptimizationIgnored) "已豁免" else "未豁免",
+                isOk = state.batteryOptimizationIgnored,
+                actionText = if (state.batteryOptimizationIgnored) null else "去开启",
+                onAction = onRequestBatteryExemption
+            )
+            KeepaliveStatusPillRow(
+                label = "前台保活通知",
+                statusText = if (state.notificationsEnabled) "已开启" else "未开启",
+                isOk = state.notificationsEnabled,
+                actionText = if (state.notificationsEnabled) null else "去开启",
+                onAction = onRequestNotificationPermission
+            )
+            val lockStatus = when {
+                isWifiLockHeld && isWifiLockLowLatency && isWakeLockHeld -> "低延迟锁定中"
+                isWifiLockHeld && isWakeLockHeld -> "高性能锁定中"
+                state.lowLatencyWifiLockSupported -> "支持低延迟（待机）"
+                else -> "兼容模式（待机）"
+            }
+            KeepaliveStatusPillRow(
+                label = "Wi-Fi 低延迟锁 & WakeLock",
+                statusText = lockStatus,
+                isOk = (isWifiLockHeld && isWakeLockHeld) || state.lowLatencyWifiLockSupported,
+                actionText = null,
+                onAction = {}
+            )
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = D1Canvas,
+                border = BorderStroke(0.5.dp, D1Border),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = "${state.oemInfo.displayName} · 后台提示",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = D1InkPrimary
+                    )
+                    Text(
+                        text = state.oemInfo.guideSteps,
+                        fontSize = 11.sp,
+                        color = D1InkSecondary,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = onRequestBatteryExemption,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, if (state.batteryOptimizationIgnored) D1Border else D1Cobalt)
+                ) {
+                    Text(
+                        text = if (state.batteryOptimizationIgnored) "电池策略" else "豁免电池优化",
+                        fontSize = 12.sp,
+                        color = if (state.batteryOptimizationIgnored) D1InkPrimary else D1Cobalt,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                OutlinedButton(
+                    onClick = onOpenOemBackgroundSettings,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, D1Border)
+                ) {
+                    Text(
+                        text = "系统后台设置",
+                        fontSize = 12.sp,
+                        color = D1InkPrimary,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun KeepaliveStatusPillRow(
+    label: String,
+    statusText: String,
+    isOk: Boolean,
+    actionText: String?,
+    onAction: () -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            color = D1InkSecondary,
+            modifier = Modifier.weight(1f)
+        )
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = if (isOk) D1GreenSoft else D1AmberSoft
+        ) {
+            Text(
+                text = statusText,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = if (isOk) D1Green else D1Amber,
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+            )
+        }
+        if (actionText != null) {
+            Text(
+                text = actionText,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = D1Cobalt,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .clickable(onClick = onAction)
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            )
+        }
+    }
+}
+
+@Composable
 private fun MoonlightAddressDialog(
     hostName: String,
     isDirectConnected: Boolean,
     sunshineReachable: Boolean?,
     detectedClient: MoonlightClientInfo?,
+    keepaliveState: KeepaliveState,
+    onSetupKeepalive: () -> Unit,
     onCopyAddress: () -> Unit,
     onOpenMoonlight: () -> Unit,
     onDismiss: () -> Unit
@@ -4630,6 +4995,37 @@ private fun MoonlightAddressDialog(
                     fontSize = 12.sp,
                     color = if (isDirectConnected && sunshineReachable == true) D1Green else D1InkSecondary
                 )
+                if (!keepaliveState.isFullyConfigured) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = D1AmberSoft,
+                        border = BorderStroke(1.dp, Color(0xFFFDE68A)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onSetupKeepalive)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.WarningAmber,
+                                contentDescription = null,
+                                tint = D1Amber,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = "未开启后台保活，切到 Moonlight 容易断连 → 点此一键设置",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = D1Amber,
+                                lineHeight = 15.sp,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
                 Text(
                     text = "提示：在 Moonlight 点右上角「+」手动输入 127.0.0.1:47989（自动发现不支持本机回环地址），首次配对需在电脑 Sunshine 输入 4 位 PIN。",
                     fontSize = 11.sp,

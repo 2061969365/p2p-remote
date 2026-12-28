@@ -1,0 +1,365 @@
+package com.p2premote.app
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import java.util.Locale
+
+data class OemBackgroundInfo(
+    val brandKey: String,
+    val displayName: String,
+    val shortTip: String,
+    val guideSteps: String
+)
+
+data class KeepaliveNotificationContent(
+    val title: String,
+    val text: String
+)
+
+data class KeepaliveState(
+    val batteryOptimizationIgnored: Boolean,
+    val notificationsEnabled: Boolean,
+    val notificationPermissionRequired: Boolean,
+    val lowLatencyWifiLockSupported: Boolean,
+    val oemInfo: OemBackgroundInfo
+) {
+    val isFullyConfigured: Boolean
+        get() = batteryOptimizationIgnored && notificationsEnabled
+}
+
+/**
+ * Pure-Kotlin keepalive decision logic so fast JVM unit tests run without Robolectric.
+ */
+object KeepaliveAdvisor {
+
+    const val DEFAULT_RECONNECT_COOLDOWN_MS = 15_000L
+
+    fun detectOem(manufacturer: String, brand: String = ""): OemBackgroundInfo {
+        val combined = "${manufacturer.trim()} ${brand.trim()}".lowercase(Locale.US)
+        return when {
+            combined.contains("xiaomi") || combined.contains("redmi") || combined.contains("poco") -> {
+                OemBackgroundInfo(
+                    brandKey = "xiaomi",
+                    displayName = "小米 / HyperOS / MIUI",
+                    shortTip = "建议开启「自启动」并设为「无限制」省电策略",
+                    guideSteps = "应用详情 → 省电策略 → 选择「无限制」；同时开启「自启动」，并在多任务界面锁定本应用。"
+                )
+            }
+            combined.contains("oppo") || combined.contains("oneplus") || combined.contains("realme") -> {
+                OemBackgroundInfo(
+                    brandKey = "oppo",
+                    displayName = "OPPO / 一加 / ColorOS",
+                    shortTip = "建议允许「完全后台行为」与「自启动」",
+                    guideSteps = "应用详情 → 耗电管理 → 开启「允许完全后台行为」及「允许自启动」，并在最近任务界面上锁。"
+                )
+            }
+            combined.contains("vivo") || combined.contains("iqoo") -> {
+                OemBackgroundInfo(
+                    brandKey = "vivo",
+                    displayName = "vivo / iQOO / OriginOS",
+                    shortTip = "建议允许「后台高耗电」与「自启动」",
+                    guideSteps = "应用详情 → 电池 → 后台耗电管理 → 选择「允许后台高耗电」，并开启「自启动」。"
+                )
+            }
+            combined.contains("huawei") || combined.contains("honor") -> {
+                OemBackgroundInfo(
+                    brandKey = "huawei",
+                    displayName = "华为 / 荣耀 / HarmonyOS",
+                    shortTip = "建议在「应用启动管理」中改为手动并全开",
+                    guideSteps = "应用启动管理 → 关闭「自动管理」，同时开启「允许自启动」「允许关联启动」「允许后台活动」。"
+                )
+            }
+            combined.contains("samsung") -> {
+                OemBackgroundInfo(
+                    brandKey = "samsung",
+                    displayName = "三星 / One UI",
+                    shortTip = "建议将电池设为「不受限制」并移出深度休眠",
+                    guideSteps = "应用详情 → 电池 → 选择「不受限制」；确保本应用不在「休眠/深度休眠应用」列表中。"
+                )
+            }
+            else -> {
+                OemBackgroundInfo(
+                    brandKey = "generic",
+                    displayName = "原生安卓 / 其他机型",
+                    shortTip = "建议将电池优化设为「不受限制」以防后台断连",
+                    guideSteps = "应用详情 → 电池 → 选择「不受限制 / 不优化」，确保切到 Moonlight 时隧道不被系统暂停。"
+                )
+            }
+        }
+    }
+
+    fun formatNotificationText(
+        status: P2pStatus,
+        engineActive: Boolean,
+        isReconnecting: Boolean = false
+    ): KeepaliveNotificationContent {
+        val title = "P2P Remote · 零中继保活"
+        if (!engineActive) {
+            return KeepaliveNotificationContent(
+                title = title,
+                text = "直连隧道已停止"
+            )
+        }
+
+        val connectedLinks = status.links.filter { it.isConnected }
+        if (connectedLinks.isNotEmpty()) {
+            val count = connectedLinks.size
+            val primary = connectedLinks.first()
+            val rtt = primary.rttMs?.takeIf { it > 0.0 && it.isFinite() }
+                ?: status.stats?.rttMs?.takeIf { it > 0.0 && it.isFinite() }
+            val rttText = rtt?.let { String.format(Locale.US, " · %.0f ms", it) } ?: ""
+            val pathTag = when (primary.pathKind.lowercase(Locale.US)) {
+                "direct_lan" -> " · 局域网"
+                "direct_ipv6" -> " · IPv6"
+                "punch_ipv4" -> " · IPv4 打洞"
+                "direct_ipv4" -> " · IPv4"
+                else -> ""
+            }
+            val detail = if (rttText.isNotEmpty()) rttText else pathTag
+            return KeepaliveNotificationContent(
+                title = title,
+                text = "已直连 $count 台主机$detail（零中继）"
+            )
+        }
+
+        if (isReconnecting) {
+            return KeepaliveNotificationContent(
+                title = title,
+                text = "正在后台重连…"
+            )
+        }
+
+        val punchingLink = status.links.firstOrNull { it.isPunching }
+        if (punchingLink != null) {
+            val phase = when {
+                punchingLink.state.equals("punching_ipv6", ignoreCase = true) ||
+                    punchingLink.pathKind.contains("ipv6", ignoreCase = true) -> "正在后台 IPv6 探测…"
+                punchingLink.state.equals("punching_ipv4", ignoreCase = true) ||
+                    punchingLink.pathKind.contains("ipv4", ignoreCase = true) -> "正在后台 IPv4 打洞…"
+                else -> "正在后台打洞直连…"
+            }
+            return KeepaliveNotificationContent(
+                title = title,
+                text = phase
+            )
+        }
+
+        if (status.state.equals("error", ignoreCase = true) && !status.lastError.isNullOrBlank()) {
+            val concise = status.lastError.replace('\n', ' ').trim().take(48)
+            return KeepaliveNotificationContent(
+                title = title,
+                text = "连接异常：$concise"
+            )
+        }
+
+        if (status.controllerConnected) {
+            return KeepaliveNotificationContent(
+                title = title,
+                text = "信令在线 · 等待主机上线"
+            )
+        }
+
+        return KeepaliveNotificationContent(
+            title = title,
+            text = "正在建立零中继直连隧道…"
+        )
+    }
+
+    /**
+     * Returns true ONLY when the service should gently invoke `nativeReconnect`
+     * to recover a disconnected controller/tunnel without disrupting a healthy peer.
+     */
+    fun shouldAutoReconnect(
+        status: P2pStatus,
+        engineActive: Boolean,
+        explicitlyStopped: Boolean,
+        lastReconnectMs: Long,
+        nowMs: Long,
+        cooldownMs: Long = DEFAULT_RECONNECT_COOLDOWN_MS
+    ): Boolean {
+        if (explicitlyStopped || !engineActive) return false
+        if (nowMs - lastReconnectMs < cooldownMs) return false
+        val hasConnectedPeer = status.links.any { it.isConnected } || status.connectedPeers.isNotEmpty()
+        val hasPunchingPeer = status.links.any { it.isPunching }
+        if (hasConnectedPeer && status.controllerConnected) return false
+        if (hasConnectedPeer) return false
+        if (hasPunchingPeer && status.controllerConnected) return false
+        return !status.controllerConnected || status.state.equals("error", ignoreCase = true) ||
+            (!hasConnectedPeer && !hasPunchingPeer)
+    }
+
+    /**
+     * Determines whether a `NetworkCallback` event represents a real underlying network
+     * change worth triggering a debounced reconnect for.
+     */
+    fun isMeaningfulNetworkChange(
+        previousSig: String?,
+        nextSig: String,
+        prevIsVpnOnly: Boolean,
+        nextIsVpnOnly: Boolean
+    ): Boolean {
+        if (previousSig.isNullOrBlank()) return false
+        if (nextSig.isBlank() || nextSig.endsWith(":unknown")) return false
+        if (previousSig == nextSig) return false
+        if (nextIsVpnOnly || prevIsVpnOnly) {
+            val prevHandle = previousSig.substringBefore(':')
+            val nextHandle = nextSig.substringBefore(':')
+            if (prevHandle == nextHandle) return false
+            // Pure VPN-only overlay appearance/disappearance without a new physical handle.
+            if (nextIsVpnOnly) return false
+        }
+        return true
+    }
+
+    /**
+     * Whether a `START_STICKY` null-intent restart or watchdog tick should restore the engine.
+     */
+    fun shouldRestorePersistedEngine(
+        explicitlyStopped: Boolean,
+        persistedConfigJson: String?
+    ): Boolean {
+        return !explicitlyStopped && !persistedConfigJson.isNullOrBlank()
+    }
+}
+
+object KeepaliveHelper {
+
+    fun isIgnoringBatteryOptimizations(context: Context): Boolean {
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return false
+        return runCatching { pm.isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(false)
+    }
+
+    fun isNotificationPermissionRequired(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+    }
+
+    fun hasNotificationPermission(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    fun areNotificationsEnabled(context: Context): Boolean {
+        if (!hasNotificationPermission(context)) return false
+        return runCatching {
+            NotificationManagerCompat.from(context).areNotificationsEnabled()
+        }.getOrDefault(true)
+    }
+
+    fun readState(context: Context): KeepaliveState {
+        return KeepaliveState(
+            batteryOptimizationIgnored = isIgnoringBatteryOptimizations(context),
+            notificationsEnabled = areNotificationsEnabled(context),
+            notificationPermissionRequired = isNotificationPermissionRequired(),
+            lowLatencyWifiLockSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
+            oemInfo = KeepaliveAdvisor.detectOem(Build.MANUFACTURER.orEmpty(), Build.BRAND.orEmpty())
+        )
+    }
+
+    @SuppressLint("BatteryLife")
+    fun requestIgnoreBatteryOptimizations(context: Context) {
+        if (isIgnoringBatteryOptimizations(context)) {
+            openBatteryOptimizationListOrDetails(context)
+            return
+        }
+        val directIntent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:${context.packageName}")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (tryStartActivity(context, directIntent)) return
+        openBatteryOptimizationListOrDetails(context)
+    }
+
+    private fun openBatteryOptimizationListOrDetails(context: Context) {
+        val listIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        if (tryStartActivity(context, listIntent)) return
+        openAppDetailsSettings(context)
+    }
+
+    fun openNotificationSettings(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(context, intent)) return
+        }
+        openAppDetailsSettings(context)
+    }
+
+    fun openOemBackgroundSettings(context: Context) {
+        val oem = KeepaliveAdvisor.detectOem(Build.MANUFACTURER.orEmpty(), Build.BRAND.orEmpty())
+        val candidates = when (oem.brandKey) {
+            "xiaomi" -> listOf(
+                ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+                ComponentName("com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity")
+            )
+            "oppo" -> listOf(
+                ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+                ComponentName("com.oplus.battery", "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity"),
+                ComponentName("com.coloros.oppoguardelf", "com.coloros.powermanager.fuelgaue.PowerUsageModelActivity")
+            )
+            "vivo" -> listOf(
+                ComponentName("com.iqoo.secure", "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"),
+                ComponentName("com.vivo.permissionmanager", "com.vivo.permissionmanager.activity.BgStartUpManagerActivity"),
+                ComponentName("com.iqoo.powersaving", "com.iqoo.powersaving.PowerSavingManagerActivity")
+            )
+            "huawei" -> listOf(
+                ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+                ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.appcontrol.activity.StartupAppControlActivity"),
+                ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.optimize.process.ProtectActivity")
+            )
+            "samsung" -> listOf(
+                ComponentName("com.samsung.android.lool", "com.samsung.android.sm.ui.battery.BatteryActivity"),
+                ComponentName("com.samsung.android.sm", "com.samsung.android.sm.ui.battery.BatteryActivity")
+            )
+            else -> emptyList()
+        }
+
+        for (component in candidates) {
+            val intent = Intent().apply {
+                this.component = component
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            if (tryStartActivity(context, intent)) return
+        }
+
+        openBatteryOptimizationListOrDetails(context)
+    }
+
+    fun openAppDetailsSettings(context: Context) {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        tryStartActivity(context, intent)
+    }
+
+    private fun tryStartActivity(context: Context, intent: Intent): Boolean {
+        // Do not gate on intent.resolveActivity(pm): on Android 11+ package visibility
+        // hides OEM settings packages from queries even when startActivity() succeeds.
+        return runCatching {
+            context.startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+}

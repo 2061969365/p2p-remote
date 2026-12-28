@@ -1,8 +1,14 @@
 package com.p2premote.app
 
+import android.app.Notification
+import android.app.PendingIntent
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.VpnService
+import android.os.Build
 import android.os.ParcelFileDescriptor
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -27,14 +33,22 @@ class P2pVpnService : VpnService() {
     var lastFecEnabled: Boolean = true
         private set
 
+    override fun onCreate() {
+        super.onCreate()
+        P2pForegroundService.createNotificationChannel(this)
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
+            startForegroundCompat("P2P Remote 虚拟网卡已停止")
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             closeTun()
             stopSelf(startId)
             return START_NOT_STICKY
         }
         when (intent.action) {
             ACTION_STOP_VPN -> {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 closeTun()
                 stopSelf(startId)
                 return START_NOT_STICKY
@@ -45,18 +59,78 @@ class P2pVpnService : VpnService() {
                 val prefix = intent.getIntExtra(EXTRA_PREFIX, DEFAULT_PREFIX)
                 val enableFec = intent.getBooleanExtra(EXTRA_ENABLE_FEC, true)
                 lastFecEnabled = enableFec
+                startForegroundCompat("虚拟网卡 VPN 模式运行中 ($address)")
                 scope.launch {
                     establishAndAttach(address, prefix, mtu)
                 }
             }
+            else -> {
+                startForegroundCompat("虚拟网卡 VPN 模式待命")
+            }
         }
         return START_STICKY
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep optional VPN tunnel alive when task is swiped away.
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onTimeout(startId: Int) {
+        super.onTimeout(startId)
     }
 
     override fun onDestroy() {
         scope.cancel()
         closeTun()
         super.onDestroy()
+    }
+
+    private fun startForegroundCompat(text: String) {
+        val notification = buildNotification(text)
+        val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            0
+        }
+        runCatching {
+            ServiceCompat.startForeground(this, VPN_NOTIFICATION_ID, notification, fgsType)
+        }.onFailure {
+            runCatching { startForeground(VPN_NOTIFICATION_ID, notification) }
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openAppPending = PendingIntent.getActivity(
+            this,
+            10,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = Intent(this, P2pVpnService::class.java).apply {
+            action = ACTION_STOP_VPN
+        }
+        val stopPending = PendingIntent.getService(
+            this,
+            11,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, P2pForegroundService.CHANNEL_ID)
+            .setContentTitle("P2P Remote · 虚拟网卡")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .setContentIntent(openAppPending)
+            .addAction(0, "停止 VPN", stopPending)
+            .build()
     }
 
     private fun establishAndAttach(address: String, prefix: Int, mtu: Int) {
@@ -97,5 +171,6 @@ class P2pVpnService : VpnService() {
         const val DEFAULT_MTU = 1360
         const val DEFAULT_ADDRESS = "10.88.0.2"
         const val DEFAULT_PREFIX = 24
+        private const val VPN_NOTIFICATION_ID = 1002
     }
 }

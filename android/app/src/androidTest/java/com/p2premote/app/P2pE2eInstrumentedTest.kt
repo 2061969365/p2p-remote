@@ -3,6 +3,7 @@ package com.p2premote.app
 import android.content.Intent
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
 import androidx.core.content.ContextCompat
@@ -206,6 +207,105 @@ class P2pE2eInstrumentedTest {
         assertTrue("TCP probe failed while backgrounded: $tcp", tcp.optBoolean("ok", false))
         val udp = probeUdpEcho(udpPort)
         assertTrue("UDP probe failed while backgrounded: $udp", udp.optBoolean("ok", false))
+    }
+
+    /**
+     * Full background/Doze/Wi-Fi lifecycle in one instrumentation process.
+     *
+     * `am instrument` force-stops the target package when it exits, so every shell
+     * assertion must run while this test is still alive.  Shell commands are issued
+     * through UiAutomation (shell UID), not from the workflow after instrumentation.
+     */
+    @Test
+    fun backgroundDozeKeepaliveTest() {
+        val args = InstrumentationRegistry.getArguments()
+        Assume.assumeTrue(
+            "Skipping backgroundDozeKeepaliveTest: background_doze_e2e != true",
+            args.getString("background_doze_e2e") == "true"
+        )
+        val peerAddr = args.getString("peer_addr")?.trim().orEmpty()
+        val pskB64 = args.getString("psk_b64")?.trim().orEmpty()
+        val tcpPort = args.getString("probe_tcp_port")?.trim()?.toIntOrNull() ?: 47989
+        val udpPort = args.getString("probe_udp_port")?.trim()?.toIntOrNull() ?: 47999
+        assertTrue("peer_addr must be provided", peerAddr.isNotBlank())
+        assertTrue("psk_b64 must be provided", pskB64.isNotBlank())
+
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val cfg = P2pConfig(
+            pskB64 = pskB64,
+            peerAddr = peerAddr,
+            role = "initiator",
+            // Rule indices 0 and 1 match the two host rules provisioned by
+            // scripts/ci/android_e2e_provision.py.
+            forwards = listOf(
+                "tcp:47989=127.0.0.1:47989",
+                "udp:47999=127.0.0.1:47999"
+            ),
+            allowRelay = false,
+            enableTun = false,
+            fsEnabled = true,
+            fsAllowedRoots = listOf(context.filesDir.absolutePath)
+        )
+        val intent = Intent(context, P2pForegroundService::class.java).apply {
+            action = P2pForegroundService.ACTION_START
+            putExtra(P2pForegroundService.EXTRA_CONFIG_JSON, cfg.toJson())
+        }
+        ContextCompat.startForegroundService(context, intent)
+
+        val lastState = waitForServiceConnected()
+        assertTrue(
+            "Direct P2P foreground service did not reach connected state (state=$lastState)",
+            P2pForegroundService.isEngineActive() && lastState == "connected"
+        )
+
+        assertForegroundService("before-home")
+        val pidBefore = currentAppPid()
+        assertTrue("P2P Remote process is not running after service start", pidBefore.isNotBlank())
+
+        // 1) Switch to the launcher (as if switching to Moonlight) and hold 20s.
+        runShell("am start -a android.intent.action.MAIN -c android.intent.category.HOME")
+        Thread.sleep(20_000L)
+        assertForegroundService("after-home-20s")
+        assertEquals("P2P Remote PID changed after HOME", pidBefore, currentAppPid())
+
+        // 2) Simulated Doze idle; the foreground service and PID must survive.
+        runShell("dumpsys battery unplug")
+        runShell("dumpsys deviceidle force-idle")
+        Thread.sleep(5_000L)
+        assertForegroundService("doze-idle")
+        assertEquals("P2P Remote PID changed in Doze", pidBefore, currentAppPid())
+
+        // 3) Real TCP + UDP loopback probe through the backgrounded encrypted tunnel.
+        val tcp = probeTcpEcho(tcpPort)
+        assertTrue("TCP probe failed while backgrounded/Doze: $tcp", tcp.optBoolean("ok", false))
+        val udp = probeUdpEcho(udpPort)
+        assertTrue("UDP probe failed while backgrounded/Doze: $udp", udp.optBoolean("ok", false))
+        val status = P2pForegroundService.refreshStatus()
+        assertTrue(
+            "P2P foreground service engine is not active while backgrounded/Doze",
+            P2pForegroundService.isEngineActive()
+        )
+        assertTrue(
+            "P2P tunnel is not connected while backgrounded/Doze (state=${status.state})",
+            status.state == "connected" || status.stats?.established == true
+        )
+
+        // 4) Restore battery and device-idle state.
+        runShell("dumpsys deviceidle unforce")
+        runShell("dumpsys battery reset")
+
+        // 5) Wi-Fi drop/restore; the service must stay foreground with the same PID.
+        runShell("svc wifi disable")
+        Thread.sleep(2_000L)
+        runShell("svc wifi enable")
+        Thread.sleep(10_000L)
+        assertForegroundService("after-wifi-toggle")
+        assertEquals("P2P Remote PID changed after Wi-Fi toggle", pidBefore, currentAppPid())
+        assertTrue(
+            "P2P foreground service engine stopped after Wi-Fi toggle",
+            P2pForegroundService.isEngineActive()
+        )
     }
 
     @Test
@@ -1256,6 +1356,48 @@ class P2pE2eInstrumentedTest {
             httpStatus = 0,
             latencyMs = System.currentTimeMillis() - started,
             error = lastErr ?: "sunshine_probe_failed"
+        )
+    }
+
+    private fun waitForServiceConnected(timeoutMs: Long = 45_000L): String {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        var lastState = "unknown"
+        while (System.currentTimeMillis() < deadline) {
+            lastState = P2pForegroundService.statusFlow.value.state
+            if (P2pForegroundService.isEngineActive() && lastState == "connected") {
+                return lastState
+            }
+            Thread.sleep(500L)
+        }
+        return lastState
+    }
+
+    private fun runShell(command: String): String {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val pfd = instrumentation.uiAutomation.executeShellCommand(command)
+        return ParcelFileDescriptor.AutoCloseInputStream(pfd)
+            .bufferedReader(Charsets.UTF_8)
+            .use { it.readText() }
+    }
+
+    private fun currentAppPid(): String =
+        runShell("pidof com.p2premote.app")
+            .trim()
+            .split(Regex("\\s+"))
+            .firstOrNull { it.isNotBlank() }
+            .orEmpty()
+
+    private fun assertForegroundService(label: String) {
+        val dump = runShell("dumpsys activity services com.p2premote.app/.P2pForegroundService")
+        Log.i("P2pBackgroundDoze", "FGS dump [$label]:\n$dump")
+        assertTrue(
+            "P2pForegroundService is not foreground ($label): $dump",
+            dump.contains("isForeground=true")
+        )
+        val fgsType = Regex("foregroundServiceType=(specialUse|0x[1-9a-fA-F][0-9a-fA-F]*|[1-9][0-9]*)")
+        assertTrue(
+            "P2pForegroundService has no non-zero foregroundServiceType ($label): $dump",
+            fgsType.containsMatchIn(dump)
         )
     }
 

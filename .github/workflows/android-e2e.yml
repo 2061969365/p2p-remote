@@ -143,27 +143,6 @@ jobs:
             fi
           }
 
-          assert_fgs() {
-            local label="$1"
-            local dump
-            dump="$(adb shell dumpsys activity services com.p2premote.app/.P2pForegroundService)"
-            echo "$dump" > "${E2E_LOG_DIR}/fgs-${label}.txt"
-            echo "$dump" | grep -q "isForeground=true" || {
-              echo "P2pForegroundService is not foreground (${label})" >&2
-              cat "${E2E_LOG_DIR}/fgs-${label}.txt" >&2 || true
-              exit 1
-            }
-            if ! echo "$dump" | grep -Eq "foregroundServiceType=(specialUse|0x[1-9a-fA-F][0-9a-fA-F]*|[1-9][0-9]*)"; then
-              echo "P2pForegroundService has no non-zero foregroundServiceType (${label})" >&2
-              cat "${E2E_LOG_DIR}/fgs-${label}.txt" >&2 || true
-              exit 1
-            fi
-          }
-
-          current_pid() {
-            adb shell pidof com.p2premote.app | tr -d '\r' | awk '{print $1}'
-          }
-
           start_host_agent() {
             nohup ./target/release/p2p-agent \
               --controller "http://127.0.0.1:${CONTROLLER_PORT}" \
@@ -236,71 +215,21 @@ jobs:
           adb shell am start -n com.p2premote.app/.MainActivity >/dev/null
           sleep 2
 
-          # Start the real foreground service in direct-peer mode.
+          # One instrumentation process owns the whole lifecycle: start the FGS,
+          # HOME hold, Doze, live TCP/UDP probe, restore, and Wi-Fi toggle.  The
+          # assertions run inside the app process while the service stays alive;
+          # am instrument force-stops the package only after the test finishes.
           adb shell am instrument -w \
-            -e class com.p2premote.app.P2pE2eInstrumentedTest#startDirectServiceForBackgroundTest \
-            -e background_service_start true \
+            -e class com.p2premote.app.P2pE2eInstrumentedTest#backgroundDozeKeepaliveTest \
+            -e background_doze_e2e true \
             -e peer_addr "10.0.2.2:${HOST_DIRECT_PORT}" \
             -e psk_b64 "${P2P_TEST_PSK}" \
-            com.p2premote.app.test/androidx.test.runner.AndroidJUnitRunner \
-            | tee "${E2E_LOG_DIR}/service-start.log"
-          check_instrument "${E2E_LOG_DIR}/service-start.log" "foreground service start"
-
-          assert_fgs "before-home"
-          PID_BEFORE="$(current_pid)"
-          if [ -z "${PID_BEFORE}" ]; then
-            echo "P2P Remote process is not running after service start" >&2
-            exit 1
-          fi
-
-          # 1) Switch to the launcher (as if switching to Moonlight) and hold 20s.
-          adb shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null
-          sleep 20
-          assert_fgs "after-home-20s"
-          PID_AFTER_HOME="$(current_pid)"
-          if [ "${PID_AFTER_HOME}" != "${PID_BEFORE}" ]; then
-            echo "P2P Remote PID changed after HOME: ${PID_BEFORE} -> ${PID_AFTER_HOME}" >&2
-            exit 1
-          fi
-
-          # 2) Simulated Doze idle; the foreground service and PID must survive.
-          adb shell dumpsys battery unplug >/dev/null
-          adb shell dumpsys deviceidle force-idle >/dev/null
-          sleep 5
-          assert_fgs "doze-idle"
-          PID_DOZE="$(current_pid)"
-          if [ "${PID_DOZE}" != "${PID_BEFORE}" ]; then
-            echo "P2P Remote PID changed in Doze: ${PID_BEFORE} -> ${PID_DOZE}" >&2
-            exit 1
-          fi
-
-          # 3) Real TCP + UDP loopback probe through the backgrounded encrypted tunnel.
-          adb shell am instrument -w \
-            -e class com.p2premote.app.P2pE2eInstrumentedTest#backgroundKeepaliveProbe \
-            -e background_probe true \
             -e probe_tcp_port "${PROBE_TCP_PORT}" \
             -e probe_udp_port "${PROBE_UDP_PORT}" \
             com.p2premote.app.test/androidx.test.runner.AndroidJUnitRunner \
-            | tee "${E2E_LOG_DIR}/background-probe.log"
-          check_instrument "${E2E_LOG_DIR}/background-probe.log" "background TCP/UDP probe"
-
-          # 4) Restore battery and device-idle state.
-          adb shell dumpsys deviceidle unforce >/dev/null 2>&1 || true
-          adb shell dumpsys battery reset >/dev/null 2>&1 || true
-
-          # 5) Wi-Fi drop/restore; the service must still be foreground and the same PID.
-          adb shell svc wifi disable >/dev/null 2>&1 || true
-          sleep 2
-          adb shell svc wifi enable >/dev/null 2>&1 || true
-          sleep 10
-          assert_fgs "after-wifi-toggle"
-          PID_WIFI="$(current_pid)"
-          if [ "${PID_WIFI}" != "${PID_BEFORE}" ]; then
-            echo "P2P Remote PID changed after Wi-Fi toggle: ${PID_BEFORE} -> ${PID_WIFI}" >&2
-            exit 1
-          fi
-
-          echo "background/Doze E2E passed (pid=${PID_BEFORE})"
+            | tee "${E2E_LOG_DIR}/background-doze.log"
+          check_instrument "${E2E_LOG_DIR}/background-doze.log" "background/Doze keepalive"
+          adb logcat -d -v time > "${E2E_LOG_DIR}/logcat.txt" || true
           EOF
           chmod +x /tmp/run-android-e2e.sh
 
@@ -337,7 +266,6 @@ jobs:
             /tmp/p2p-e2e-logs/am-instrument.log
             /tmp/p2p-e2e-logs/mock-sunshine.log
             /tmp/p2p-e2e-logs/provision.log
-            /tmp/p2p-e2e-logs/service-start.log
-            /tmp/p2p-e2e-logs/background-probe.log
-            /tmp/p2p-e2e-logs/fgs-*.txt
+            /tmp/p2p-e2e-logs/background-doze.log
+            /tmp/p2p-e2e-logs/logcat.txt
             /tmp/p2p-e2e-logs/health.json

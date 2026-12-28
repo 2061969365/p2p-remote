@@ -1394,7 +1394,9 @@ class P2pE2eInstrumentedTest {
             "P2pForegroundService is not foreground ($label): $dump",
             dump.contains("isForeground=true")
         )
-        val fgsType = Regex("foregroundServiceType=(specialUse|0x[1-9a-fA-F][0-9a-fA-F]*|[1-9][0-9]*)")
+        // API 34 dumpsys prints the bitmask as `types=40000000` (hex, no 0x);
+        // older/other builds may print `foregroundServiceType=...`.
+        val fgsType = Regex("(?:foregroundServiceType|types)=(specialUse|0x[1-9a-fA-F][0-9a-fA-F]*|[1-9][0-9]*)")
         assertTrue(
             "P2pForegroundService has no non-zero foregroundServiceType ($label): $dump",
             fgsType.containsMatchIn(dump)

@@ -14,7 +14,7 @@ use crate::store::Store;
 
 /// Window in seconds after the last heartbeat during which a device is considered online
 /// if its control WebSocket is not currently tracked and it has not cleanly disconnected.
-pub const HEARTBEAT_ONLINE_SECS: u64 = 30;
+pub const HEARTBEAT_ONLINE_SECS: u64 = 45;
 
 /// Maximum age in seconds of a reported link before it is pruned as stale.
 pub const LINK_STALE_SECS: u64 = 15;

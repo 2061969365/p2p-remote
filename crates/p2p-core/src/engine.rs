@@ -23,8 +23,8 @@ use crate::constants::{
 use crate::firewall::{run_firewall_probe, FirewallResult};
 use crate::magic::{is_request, is_response, response_for};
 use crate::modes::{
-    apply_non_fidelity_tuning, build_mode_plan, select_mode, ModePlan, PlanOptions, StdPortRng,
-    FAST_PROBE_EARLY_MS, FAST_PROBE_STEADY_MS,
+    apply_non_fidelity_tuning, build_mode_plan, is_fast_direct_plan, select_mode, ModePlan,
+    PlanOptions, StdPortRng, FAST_PROBE_EARLY_MS, FAST_PROBE_STEADY_MS,
 };
 use crate::nat::classify_candidates;
 
@@ -857,7 +857,7 @@ impl PunchEngine {
         }
         if let Some(ref plan) = self.plan {
             if !plan.targets.is_empty() {
-                let repost_ms = if !self.config.fidelity {
+                let repost_ms = if !self.config.fidelity && is_fast_direct_plan(plan) {
                     let first = *self.first_send_at.get_or_insert(now);
                     let elapsed = now.saturating_duration_since(first);
                     let early_window = self.scaled_ms(2_000);
@@ -889,6 +889,7 @@ impl PunchEngine {
             return 0;
         }
         let senders = self.ordered_senders();
+        let pace_burst = targets.len() >= 64;
         let mut sent = 0u64;
         for sock in &senders {
             for &target in &targets {
@@ -902,6 +903,9 @@ impl PunchEngine {
                     Err(e) => {
                         trace!(%target, error = %e, "punch send error");
                     }
+                }
+                if pace_burst && sent > 0 && sent.is_multiple_of(32) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
                 }
             }
         }
@@ -1394,15 +1398,21 @@ impl PunchEngine {
             self.stats.received_requests += 1;
             self.record_established_pair(sock, peer);
             if let Some(reply) = response_for(data) {
-                match sock.try_send_to(&reply, peer) {
-                    Ok(_) => self.stats.sent_responses += 1,
-                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                        if sock.send_to(&reply, peer).await.is_ok() {
-                            self.stats.sent_responses += 1;
-                        }
+                let burst_count = if self.config.fidelity { 1 } else { 3 };
+                for i in 0..burst_count {
+                    if i > 0 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
                     }
-                    Err(e) => {
-                        trace!(%peer, error = %e, "response send error");
+                    match sock.try_send_to(&reply, peer) {
+                        Ok(_) => self.stats.sent_responses += 1,
+                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                            if sock.send_to(&reply, peer).await.is_ok() {
+                                self.stats.sent_responses += 1;
+                            }
+                        }
+                        Err(e) => {
+                            trace!(%peer, error = %e, "response send error");
+                        }
                     }
                 }
             }

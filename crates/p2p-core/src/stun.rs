@@ -20,7 +20,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout_at;
 
 use crate::constants::{
-    DEFAULT_STUN_SERVERS, DOMESTIC_STUN_SERVERS, MULTI_STUN_SERVERS, NAT_CONE, NAT_NONE,
+    DEFAULT_STUN_SERVERS, DOMESTIC_STUN_SERVERS, MULTI_STUN_SERVERS, NAT_NONE, NAT_UNCLASSIFIED,
 };
 use crate::nat::classify_nat_with_multi_stun;
 
@@ -1496,8 +1496,9 @@ pub async fn probe_nat_behavior_concurrent(
             classify_nat_with_multi_stun(&primary_ports_i32, Some(&same_socket_i32), true)
         } else if !primary_ports.is_empty() {
             // Fewer than 2 distinct STUN servers answered on the same socket, so port delta
-            // cannot be measured reliably; fall back to Cone (Mode 1/2 punch capable).
-            (NAT_CONE, 0, "single_stun_cone_fallback")
+            // cannot be measured reliably; return NAT_UNCLASSIFIED so callers treat it
+            // conservatively (e.g. Symmetric spraying protection instead of Cone-only).
+            (NAT_UNCLASSIFIED, 0, "insufficient_stun_unclassified")
         } else {
             (NAT_NONE, 0, "no_stun_responses")
         };
@@ -1577,7 +1578,7 @@ mod concurrent_tests {
     }
 
     #[tokio::test]
-    async fn concurrent_single_stun_response_falls_back_to_cone() {
+    async fn concurrent_single_stun_response_returns_unclassified() {
         let s1 = mock_stun(Ipv4Addr::new(203, 0, 113, 55), 51234).await;
         let s_dead = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let dead_str = format_server(
@@ -1598,8 +1599,11 @@ mod concurrent_tests {
         .await
         .unwrap();
 
-        assert_eq!(summary.inferred_nat_type, NAT_CONE);
-        assert_eq!(summary.classification_reason, "single_stun_cone_fallback");
+        assert_eq!(summary.inferred_nat_type, NAT_UNCLASSIFIED);
+        assert_eq!(
+            summary.classification_reason,
+            "insufficient_stun_unclassified"
+        );
     }
 
     #[tokio::test]
@@ -1643,7 +1647,7 @@ mod concurrent_tests {
         .await
         .unwrap();
 
-        assert_eq!(summary.inferred_nat_type, NAT_CONE);
+        assert_eq!(summary.inferred_nat_type, crate::constants::NAT_CONE);
         assert!(
             start.elapsed() < Duration::from_millis(800),
             "probe_nat_behavior_concurrent should early-stop after 2 responses + grace, took {:?}",

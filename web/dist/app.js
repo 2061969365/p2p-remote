@@ -9,7 +9,10 @@ import {
   buildRdpPreset,
   buildSshPreset,
   buildSunshinePreset,
+  evaluateSunshineTarget,
   findActiveRoot,
+  findOtherLinks,
+  findSelfLink,
   formatBytes,
   formatDateTime,
   formatLinkPhase,
@@ -17,10 +20,12 @@ import {
   formatRelativeTime,
   formatRtt,
   formatSpeed,
+  formatTopbarFleetSummary,
   isLocalAgentUnreachable,
   isSafeHttpUrl,
   joinRemotePath,
   parentRemotePath,
+  peerDeviceIdForLink,
   shouldAutoFallbackToProxy,
   splitBreadcrumbs,
   unwrapNetworkResponse,
@@ -42,6 +47,7 @@ const state = {
   devices: [],
   links: [],
   localDeviceId: "",
+  selfDeviceId: "",
   localAgentReachable: null,
   localAgentCheckedAt: 0,
   localAgentCheckedOrigin: "",
@@ -258,29 +264,28 @@ function activeSunshineTargetId() {
   return best;
 }
 
-function devicePrimaryLink(deviceId) {
-  if (!deviceId || !state.links.length) return null;
-  const related = state.links.filter(
-    (l) => l.from_device_id === deviceId || l.to_device_id === deviceId,
-  );
-  if (!related.length) return null;
-  const rank = (l) => {
-    const phase = formatLinkPhase(l);
-    const kind = String(l.path_kind || "").toLowerCase();
-    if (phase.connected) {
-      if (kind === "direct_lan") return 40;
-      if (kind === "direct_ipv6") return 30;
-      if (kind === "punch_ipv4") return 20;
-      return 15;
+function deviceSelfLink(deviceId) {
+  return findSelfLink(state.links, state.selfDeviceId, deviceId);
+}
+
+function deviceOtherLinks(deviceId) {
+  return findOtherLinks(state.links, state.selfDeviceId, deviceId);
+}
+
+function countConnectedOtherPeers(otherLinks, deviceId) {
+  const peers = new Set();
+  for (const l of otherLinks) {
+    if (formatLinkPhase(l).connected) {
+      const peerId = peerDeviceIdForLink(l, deviceId);
+      if (peerId) peers.add(peerId);
     }
-    if (phase.isActive) return 10;
-    return 1;
-  };
-  return related.sort((a, b) => {
-    const rd = rank(b) - rank(a);
-    if (rd !== 0) return rd;
-    return (Number(a.rtt_ms) || Infinity) - (Number(b.rtt_ms) || Infinity);
-  })[0];
+  }
+  return peers.size;
+}
+
+function formatAttemptText(link) {
+  const n = Number(link?.attempt_count);
+  return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 1;
 }
 
 function ensureSelectedDevice() {
@@ -329,7 +334,7 @@ function defaultPeerPair() {
 }
 
 function annotateSelfDevices(devices) {
-  return (Array.isArray(devices) ? devices : []).map((d) => {
+  const annotated = (Array.isArray(devices) ? devices : []).map((d) => {
     const serverSelf = typeof d._server_is_self === "boolean" ? d._server_is_self : Boolean(d.is_self);
     return {
       ...d,
@@ -337,6 +342,9 @@ function annotateSelfDevices(devices) {
       is_self: serverSelf || Boolean(state.localDeviceId && d.device_id === state.localDeviceId),
     };
   });
+  const selfDev = annotated.find((d) => Boolean(d.is_self));
+  state.selfDeviceId = selfDev ? selfDev.device_id : state.localDeviceId || "";
+  return annotated;
 }
 
 function recordLocalAgentProbe(reachable, deviceId = "") {
@@ -346,6 +354,8 @@ function recordLocalAgentProbe(reachable, deviceId = "") {
   state.localDeviceId = reachable ? String(deviceId || "").trim() : "";
   if (state.devices.length) {
     state.devices = annotateSelfDevices(state.devices);
+  } else {
+    state.selfDeviceId = state.localDeviceId;
   }
 }
 
@@ -414,42 +424,8 @@ function phaseTonePillClass(tone) {
 
 function updateTopbarConnStatus() {
   if (!api.token || state.unauthorizedHandled) return;
-  const rankLink = (l) => {
-    const p = formatLinkPhase(l);
-    const kind = String(l.path_kind || "").toLowerCase();
-    if (p.connected) {
-      if (kind === "direct_lan") return 40;
-      if (kind === "direct_ipv6") return 30;
-      if (kind === "punch_ipv4") return 20;
-      return 15;
-    }
-    if (p.isActive) return 10;
-    if (p.isFailed) return 2;
-    return 1;
-  };
-  const best = state.links.length
-    ? [...state.links].sort((a, b) => rankLink(b) - rankLink(a))[0]
-    : null;
-  if (best) {
-    const phase = formatLinkPhase(best);
-    if (phase.connected) {
-      setConnStatus(`${phase.label} · 零中继`, "");
-      return;
-    }
-    if (phase.isActive) {
-      setConnStatus(phase.label, "is-warn");
-      return;
-    }
-    if (state.devices.some((d) => d.online)) {
-      setConnStatus("已连接", "");
-      return;
-    }
-    if (phase.isFailed) {
-      setConnStatus(phase.label, "is-danger");
-      return;
-    }
-  }
-  setConnStatus("已连接", "");
+  const summary = formatTopbarFleetSummary(state.links);
+  setConnStatus(summary.text, summary.cls);
 }
 
 function openModal(id) {
@@ -838,36 +814,66 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
   const renderItem = (dev) => {
     const isActive = selectedDev && dev.device_id === selectedDev.device_id;
     const isSunshine = sunshineTargetId && dev.device_id === sunshineTargetId;
-    const link = devicePrimaryLink(dev.device_id);
-    const phase = link ? formatLinkPhase(link) : null;
     const nat = formatNatBadge(dev.nat_type, dev.online);
-    const pathText = !dev.online
-      ? "离线"
-      : phase
-        ? phase.label
-        : dev.is_self
-          ? "本机"
-          : dev.os || "在线";
-    const dotCls = !dev.online
-      ? "offline"
-      : phase
-        ? phase.tone === "online"
-          ? ""
-          : phase.tone === "info"
-            ? "ipv4"
-            : phase.tone === "warn"
-              ? "warn"
-              : phase.tone === "danger"
-                ? "danger"
-                : "offline"
-        : "";
-    const subRight = dev.online
-      ? link && phase
-        ? phase.connected
-          ? `<span class="device-rtt tabular">${escapeHtml(formatRtt(link.rtt_ms))}</span>`
-          : `<span>—</span>`
-        : `<span>${dev.is_self ? "就绪" : "待直连"}</span>`
-      : `<span class="tabular">${escapeHtml(formatRelativeTime(dev.last_seen_unix))}</span>`;
+    const hasSelf = Boolean(state.selfDeviceId);
+    const isSelfDev = hasSelf && dev.device_id === state.selfDeviceId;
+
+    let dotCls = "offline";
+    let subHtml = "";
+    let extraMetaHtml = "";
+
+    if (!dev.online) {
+      dotCls = "offline";
+      subHtml = `<span>离线</span><span>·</span><span class="tabular">${escapeHtml(formatRelativeTime(dev.last_seen_unix))}</span>`;
+    } else if (isSelfDev) {
+      dotCls = "";
+      subHtml = `<span>本机</span><span>·</span><span>就绪</span>`;
+    } else if (hasSelf) {
+      const selfLink = deviceSelfLink(dev.device_id);
+      const otherLinks = deviceOtherLinks(dev.device_id);
+      const otherConnectedCount = countConnectedOtherPeers(otherLinks, dev.device_id);
+      const selfPhase = selfLink ? formatLinkPhase(selfLink) : null;
+
+      if (selfLink && selfPhase && selfPhase.connected) {
+        dotCls = selfPhase.tone === "online" ? "" : "ipv4";
+        subHtml = `<span>直连 · ${escapeHtml(selfPhase.label)} ·</span><span class="device-rtt tabular">${escapeHtml(formatRtt(selfLink.rtt_ms))}</span>`;
+      } else if (selfLink && selfPhase && selfPhase.isActive) {
+        dotCls = "warn";
+        subHtml = `<span>${escapeHtml(selfPhase.label)} (第 ${formatAttemptText(selfLink)} 次)…</span>`;
+      } else if (selfLink && selfPhase && selfPhase.isFailed) {
+        dotCls = "danger";
+        subHtml = `<span>${escapeHtml(selfPhase.label)}</span>`;
+        if (otherConnectedCount > 0) {
+          extraMetaHtml = `<span class="device-other-meta">已与其他 ${otherConnectedCount} 台互联</span>`;
+        }
+      } else {
+        dotCls = "offline";
+        subHtml = `<span>本机未直连</span>`;
+        if (otherConnectedCount > 0) {
+          extraMetaHtml = `<span class="device-other-meta">已与其他 ${otherConnectedCount} 台互联</span>`;
+        }
+      }
+    } else {
+      // Agentless browser: explicitly label which peer pair each link belongs to.
+      const otherLinks = deviceOtherLinks(dev.device_id);
+      const primary = otherLinks[0] || null;
+      const phase = primary ? formatLinkPhase(primary) : null;
+      const peerId = primary ? peerDeviceIdForLink(primary, dev.device_id) : "";
+      const peerName = peerId ? deviceLabel(peerId) : "未知对端";
+      if (primary && phase && phase.connected) {
+        dotCls = phase.tone === "online" ? "" : "ipv4";
+        subHtml = `<span>↔ ${escapeHtml(peerName)} · ${escapeHtml(phase.label)} ·</span><span class="device-rtt tabular">${escapeHtml(formatRtt(primary.rtt_ms))}</span>`;
+      } else if (primary && phase && phase.isActive) {
+        dotCls = "warn";
+        subHtml = `<span>↔ ${escapeHtml(peerName)} · ${escapeHtml(phase.label)} (第 ${formatAttemptText(primary)} 次)…</span>`;
+      } else if (primary && phase && phase.isFailed) {
+        dotCls = "danger";
+        subHtml = `<span>↔ ${escapeHtml(peerName)} · ${escapeHtml(phase.label)}</span>`;
+      } else {
+        dotCls = "offline";
+        subHtml = `<span>${escapeHtml(dev.os || "在线")}</span><span>·</span><span>待直连</span>`;
+      }
+    }
 
     return `
       <button type="button" class="device-item ${isActive ? "active" : ""} ${dev.online ? "" : "offline"}" data-select-device="${escapeHtml(dev.device_id)}">
@@ -879,10 +885,9 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
           </span>
           <span class="device-sub">
             <span class="mini-dot ${dotCls}"></span>
-            <span>${escapeHtml(pathText)}</span>
-            <span>·</span>
-            ${subRight}
+            ${subHtml}
           </span>
+          ${extraMetaHtml}
         </span>
       </button>
     `;
@@ -965,14 +970,25 @@ function renderHostStage(dev, sunshineTargetId) {
     return;
   }
 
-  const link = devicePrimaryLink(dev.device_id);
-  const phase = link ? formatLinkPhase(link) : null;
+  const hasSelf = Boolean(state.selfDeviceId);
+  const isSelfDev = hasSelf && dev.device_id === state.selfDeviceId;
+  const selfLink = hasSelf && !isSelfDev ? deviceSelfLink(dev.device_id) : null;
+  const otherLinks = deviceOtherLinks(dev.device_id);
+  const otherConnectedCount = countConnectedOtherPeers(otherLinks, dev.device_id);
+  const displayLink = hasSelf ? selfLink : otherLinks[0] || null;
+  const phase = displayLink ? formatLinkPhase(displayLink) : null;
+  const displayPeerName = !hasSelf && displayLink
+    ? deviceLabel(peerDeviceIdForLink(displayLink, dev.device_id))
+    : "";
   const nat = formatNatBadge(dev.nat_type, dev.online);
   const isSunshineActive = sunshineTargetId && dev.device_id === sunshineTargetId;
   const specParts = [
     String(dev.os || "").toUpperCase(),
     dev.virtual_ip || null,
-    dev.is_self ? "本机" : null,
+    isSelfDev ? "本机" : null,
+    hasSelf && !isSelfDev && (!selfLink || !phase?.connected) && otherConnectedCount > 0
+      ? `已与其他 ${otherConnectedCount} 台互联`
+      : null,
   ].filter(Boolean);
 
   $("stageHostTitle").textContent = dev.name || dev.device_id;
@@ -989,7 +1005,35 @@ function renderHostStage(dev, sunshineTargetId) {
   if (!dev.online) {
     $("heroLiveDot").className = "hero-live-dot is-offline";
     $("heroLiveText").textContent = `离线 · 上次在线 ${formatRelativeTime(dev.last_seen_unix)}`;
-  } else if (phase) {
+  } else if (isSelfDev) {
+    $("heroLiveDot").className = "hero-live-dot";
+    $("heroLiveText").textContent = "在线 · 本机节点";
+  } else if (hasSelf) {
+    if (displayLink && phase) {
+      const dotCls = phase.tone === "online"
+        ? "hero-live-dot"
+        : phase.tone === "info"
+          ? "hero-live-dot is-ipv4"
+          : phase.tone === "warn"
+            ? "hero-live-dot is-warn"
+            : phase.tone === "danger"
+              ? "hero-live-dot is-danger"
+              : "hero-live-dot is-offline";
+      $("heroLiveDot").className = dotCls;
+      if (phase.connected) {
+        $("heroLiveText").textContent = `直连 · ${phase.label} · ${formatRtt(displayLink.rtt_ms)}`;
+      } else if (phase.isActive) {
+        $("heroLiveText").textContent = `${phase.label} (第 ${formatAttemptText(displayLink)} 次)…`;
+      } else {
+        $("heroLiveText").textContent = `本机未直连 · ${phase.label}`;
+      }
+    } else {
+      $("heroLiveDot").className = "hero-live-dot is-offline";
+      $("heroLiveText").textContent = otherConnectedCount > 0
+        ? `本机未直连 · 已与其他 ${otherConnectedCount} 台互联`
+        : "本机未直连";
+    }
+  } else if (displayLink && phase) {
     const dotCls = phase.tone === "online"
       ? "hero-live-dot"
       : phase.tone === "info"
@@ -1000,17 +1044,34 @@ function renderHostStage(dev, sunshineTargetId) {
             ? "hero-live-dot is-danger"
             : "hero-live-dot is-offline";
     $("heroLiveDot").className = dotCls;
-    $("heroLiveText").textContent = `在线 · ${phase.label}`;
+    if (phase.connected) {
+      $("heroLiveText").textContent = `↔ ${displayPeerName} · ${phase.label} · ${formatRtt(displayLink.rtt_ms)}`;
+    } else if (phase.isActive) {
+      $("heroLiveText").textContent = `↔ ${displayPeerName} · ${phase.label} (第 ${formatAttemptText(displayLink)} 次)…`;
+    } else {
+      $("heroLiveText").textContent = `↔ ${displayPeerName} · ${phase.label}`;
+    }
   } else {
-    $("heroLiveDot").className = "hero-live-dot";
-    $("heroLiveText").textContent = dev.is_self ? "在线 · 本机节点" : "在线 · 等待直连";
+    $("heroLiveDot").className = "hero-live-dot is-offline";
+    $("heroLiveText").textContent = "在线 · 等待直连";
   }
 
-  const heroRightInfo = link && phase
-    ? phase.connected
-      ? formatRtt(link.rtt_ms)
-      : phase.label
-    : "就绪";
+  let heroRightInfo = "就绪";
+  if (isSelfDev) {
+    heroRightInfo = "本机";
+  } else if (displayLink && phase) {
+    if (phase.connected) {
+      heroRightInfo = hasSelf
+        ? formatRtt(displayLink.rtt_ms)
+        : `↔ ${displayPeerName} · ${formatRtt(displayLink.rtt_ms)}`;
+    } else if (phase.isActive) {
+      heroRightInfo = `${phase.label} (第 ${formatAttemptText(displayLink)} 次)…`;
+    } else {
+      heroRightInfo = hasSelf ? "本机未直连" : phase.label;
+    }
+  } else if (hasSelf && dev.online) {
+    heroRightInfo = "本机未直连";
+  }
   $("heroStreamTag").textContent = isSunshineActive
     ? "当前串流主机 · Sunshine"
     : `${dev.os || "P2P"} · ${heroRightInfo}`;
@@ -1032,10 +1093,10 @@ function renderHostStage(dev, sunshineTargetId) {
   $("toolShutdown").disabled = !canPower;
   $("toolShutdown").title = canPower ? "远程关机" : "设备未声明电源控制能力";
 
-  // Telemetry strip (single datum per slot; NEVER show stale RTT when not connected)
-  if (link && phase) {
+  // Telemetry strip (single datum per slot; NEVER show another pair's or stale RTT)
+  if (displayLink && phase) {
     if (phase.connected) {
-      const rttNum = Number(link.rtt_ms);
+      const rttNum = Number(displayLink.rtt_ms);
       if (Number.isFinite(rttNum) && rttNum >= 0) {
         $("metricRtt").innerHTML = rttNum === 0
           ? `<span>&lt;0.1</span><span class="metric-unit">ms</span>`
@@ -1045,9 +1106,9 @@ function renderHostStage(dev, sunshineTargetId) {
         $("metricRtt").innerHTML = "—";
         $("metricRttDot").className = "metric-dot idle";
       }
-      const lossVal = Number.isFinite(Number(link.loss_pct)) ? Number(link.loss_pct).toFixed(2) : "0.00";
+      const lossVal = Number.isFinite(Number(displayLink.loss_pct)) ? Number(displayLink.loss_pct).toFixed(2) : "0.00";
       $("metricLoss").innerHTML = `<span>${escapeHtml(lossVal)}</span><span class="metric-unit">%</span>`;
-      $("metricFec").innerHTML = `<span>${escapeHtml(String(link.udp_fec_recovered ?? 0))}</span><span class="metric-unit">包</span>`;
+      $("metricFec").innerHTML = `<span>${escapeHtml(String(displayLink.udp_fec_recovered ?? 0))}</span><span class="metric-unit">包</span>`;
     } else {
       $("metricRtt").innerHTML = "—";
       $("metricRttDot").className = phase.isFailed
@@ -1067,13 +1128,16 @@ function renderHostStage(dev, sunshineTargetId) {
           : phase.tone === "danger"
             ? "var(--danger)"
             : "var(--ink-secondary)";
-    $("metricPath").innerHTML = `<span style="color:${pathColor};">${escapeHtml(phase.label)}</span>`;
+    const pathText = hasSelf
+      ? (phase.connected ? phase.label : phase.isActive ? `${phase.label} (第 ${formatAttemptText(displayLink)} 次)` : `本机未直连`)
+      : `↔ ${displayPeerName} · ${phase.label}`;
+    $("metricPath").innerHTML = `<span style="color:${pathColor};">${escapeHtml(pathText)}</span>`;
   } else {
     $("metricRtt").innerHTML = "—";
     $("metricRttDot").className = "metric-dot idle";
     $("metricLoss").innerHTML = "—";
     $("metricFec").innerHTML = "—";
-    $("metricPath").textContent = dev.online ? (dev.is_self ? "本机" : "待直连") : "离线";
+    $("metricPath").textContent = !dev.online ? "离线" : isSelfDev ? "本机" : hasSelf ? "本机未直连" : "待直连";
   }
 
   // Collapsible details panel
@@ -1135,7 +1199,7 @@ function renderLinksTable(tbody) {
     .map((link) => {
       const phase = formatLinkPhase(link);
       const pillCls = phaseTonePillClass(phase.tone);
-      const stateBadge = `<span class="pill ${pillCls}">${escapeHtml(phase.stateLabel)}</span>`;
+      const phasePill = `<span class="pill ${pillCls}">${escapeHtml(phase.label)}</span>`;
       const pathBadge = phase.pathLabel === "—"
         ? `<span class="muted">—</span>`
         : `<span class="pill ${pillCls}">${escapeHtml(phase.pathLabel)}</span>`;
@@ -1143,16 +1207,20 @@ function renderLinksTable(tbody) {
       const rttText = phase.connected ? formatRtt(link.rtt_ms) : "—";
       const loss = Number.isFinite(Number(link.loss_pct)) ? `${Number(link.loss_pct).toFixed(2)}%` : "0.00%";
       const fecText = `${link.udp_fec_sent ?? 0} / ${link.udp_fec_recovered ?? 0}`;
+      const attemptNum = Number(link.attempt_count);
+      const attemptHtml = Number.isFinite(attemptNum) && attemptNum > 0
+        ? `<span class="link-attempt-tag tabular">第 ${Math.trunc(attemptNum)} 次</span>`
+        : "";
       const detailHtml = phase.detail
         ? `<div class="link-phase-detail">${escapeHtml(phase.detail)}</div>`
         : "";
       return `
         <tr>
           <td>
-            <div><strong>${escapeHtml(deviceLabel(link.from_device_id))}</strong> ↔ <strong>${escapeHtml(deviceLabel(link.to_device_id))}</strong></div>
+            <div><strong>${escapeHtml(deviceLabel(link.from_device_id))}</strong> → <strong>${escapeHtml(deviceLabel(link.to_device_id))}</strong>${attemptHtml}</div>
             ${detailHtml}
           </td>
-          <td>${stateBadge}</td>
+          <td>${phasePill}</td>
           <td>${pathBadge}</td>
           <td class="mono tabular">${escapeHtml(rttText)}</td>
           <td class="mono tabular">${escapeHtml(loss)}</td>
@@ -1265,8 +1333,9 @@ function renderTransferQueues() {
 async function setSelectedAsSunshineHost(dev) {
   if (!dev) return;
   const srcId = pickSourceForTarget(dev.device_id);
-  if (!srcId || srcId === dev.device_id) {
-    toast("无法将设备映射到自身，请先接入至少 2 台设备", "warn");
+  const check = evaluateSunshineTarget(srcId, dev);
+  if (!check.allowed) {
+    toast(check.reason, "warn");
     return;
   }
   const existingNonSunshine = state.network.port_mappings.filter((r) => !isSunshineRule(r));
@@ -1284,10 +1353,13 @@ async function setSelectedAsSunshineHost(dev) {
       state.networkDirty = false;
       renderHome();
       renderNetwork();
-      if (typeof saved?.pushed_to === "number") {
-        toast(`已将「${dev.name || dev.device_id}」设为当前串流主机，并下发至 ${saved.pushed_to} 台设备`);
+      const baseMsg = typeof saved?.pushed_to === "number"
+        ? `已将「${dev.name || dev.device_id}」设为当前串流主机，并下发至 ${saved.pushed_to} 台设备`
+        : `已将「${dev.name || dev.device_id}」设为当前串流主机`;
+      if (check.warnNonWindows) {
+        toast(`${baseMsg}（注意：${check.reason}）`, "warn");
       } else {
-        toast(`已将「${dev.name || dev.device_id}」设为当前串流主机`);
+        toast(baseMsg);
       }
     } catch (err) {
       if (err.status !== 401) {

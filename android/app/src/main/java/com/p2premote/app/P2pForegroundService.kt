@@ -1,5 +1,6 @@
 package com.p2premote.app
 
+import android.app.ActivityManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -16,11 +17,14 @@ import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.util.concurrent.locks.ReentrantReadWriteLock
 
 /**
@@ -35,6 +39,7 @@ class P2pForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var reconnectDebounceJob: Job? = null
 
     @Volatile
     private var lastConfigJson: String? = null
@@ -75,7 +80,13 @@ class P2pForegroundService : Service() {
             ACTION_START -> {
                 val cfg = intent.getStringExtra(EXTRA_CONFIG_JSON)
                 if (!cfg.isNullOrBlank()) {
+                    val sig = buildConfigSignature(cfg)
                     lastConfigJson = cfg
+                    if (sig == lastConfigSignature && isEngineActive()) {
+                        startForeground(NOTIFICATION_ID, buildNotification("已连接直连隧道 (No-VPN)"))
+                        scope.launch { refreshStatus() }
+                        return START_STICKY
+                    }
                     startForeground(NOTIFICATION_ID, buildNotification("正在连接直连隧道…"))
                     scope.launch {
                         startEngine(cfg)
@@ -94,6 +105,8 @@ class P2pForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        reconnectDebounceJob?.cancel()
+        reconnectDebounceJob = null
         unregisterNetworkCallback()
         scope.cancel()
         // Stop native handle off the Main thread so onDestroy never ANRs.
@@ -109,6 +122,12 @@ class P2pForegroundService : Service() {
 
     private fun startEngine(configJson: String) {
         synchronized(engineLock) {
+            val sig = buildConfigSignature(configJson)
+            if (sig == lastConfigSignature && isEngineActive()) {
+                refreshStatus()
+                updateNotification("已连接直连隧道 (No-VPN)")
+                return
+            }
             stopEngineLocked()
             val handle = P2pNative.nativeCreate(configJson)
             if (handle == 0L) {
@@ -127,6 +146,7 @@ class P2pForegroundService : Service() {
             handleLock.writeLock().lock()
             try {
                 activeHandle = handle
+                lastConfigSignature = sig
             } finally {
                 handleLock.writeLock().unlock()
             }
@@ -158,35 +178,44 @@ class P2pForegroundService : Service() {
 
     private fun registerNetworkCallback() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val initialCaps = runCatching { cm.getNetworkCapabilities(cm.activeNetwork) }.getOrNull()
+        updateThirdPartyVpnState(initialCaps)
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 val cfg = lastConfigJson ?: return
+                val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                updateThirdPartyVpnState(caps)
                 val sig = buildTransportSignature(cm, network)
-                val changed = lastTransportSignature != null && lastTransportSignature != sig
+                val prev = lastTransportSignature
                 lastTransportSignature = sig
-                scope.launch {
-                    if (!isEngineActive()) {
+                if (!isEngineActive()) {
+                    scope.launch {
                         startEngine(cfg)
-                    } else if (changed || sig.isNotEmpty()) {
-                        withActiveHandle { h -> P2pNative.nativeReconnect(h) }
-                        refreshStatus()
                     }
+                } else if (prev != null && prev != sig) {
+                    scheduleDebouncedReconnect()
                 }
             }
 
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                updateThirdPartyVpnState(caps)
                 val sig = "${network.networkHandle}:${transportLabel(caps)}"
                 val prev = lastTransportSignature
-                lastTransportSignature = sig
-                if (prev != null && prev != sig) {
-                    scope.launch {
-                        withActiveHandle { h -> P2pNative.nativeReconnect(h) }
-                        refreshStatus()
-                    }
+                if (prev == null) {
+                    lastTransportSignature = sig
+                    return
                 }
+                if (prev == sig) {
+                    // Ignore noisy signal-strength / bandwidth capability updates.
+                    return
+                }
+                lastTransportSignature = sig
+                scheduleDebouncedReconnect()
             }
 
             override fun onLost(network: Network) {
+                val activeCaps = runCatching { cm.getNetworkCapabilities(cm.activeNetwork) }.getOrNull()
+                updateThirdPartyVpnState(activeCaps)
                 scope.launch {
                     refreshStatus()
                 }
@@ -196,6 +225,35 @@ class P2pForegroundService : Service() {
         runCatching { cm.registerDefaultNetworkCallback(cb) }
     }
 
+    private fun scheduleDebouncedReconnect() {
+        reconnectDebounceJob?.cancel()
+        reconnectDebounceJob = scope.launch {
+            delay(RECONNECT_DEBOUNCE_MS)
+            if (!isEngineActive()) {
+                val cfg = lastConfigJson ?: return@launch
+                startEngine(cfg)
+            } else {
+                withActiveHandle { h -> P2pNative.nativeReconnect(h) }
+                refreshStatus()
+            }
+        }
+    }
+
+    private fun updateThirdPartyVpnState(caps: NetworkCapabilities?) {
+        val hasVpn = caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        _isThirdPartyVpnActive.value = hasVpn && !isOwnVpnServiceActive()
+    }
+
+    private fun isOwnVpnServiceActive(): Boolean {
+        val st = _statusFlow.value
+        if (st.tunAttached || st.enableTun) return true
+        val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return false
+        @Suppress("DEPRECATION")
+        return runCatching {
+            am.getRunningServices(50).any { it.service.className == P2pVpnService::class.java.name }
+        }.getOrDefault(false)
+    }
+
     private fun buildTransportSignature(cm: ConnectivityManager, network: Network): String {
         val caps = cm.getNetworkCapabilities(network) ?: return network.networkHandle.toString()
         return "${network.networkHandle}:${transportLabel(caps)}"
@@ -203,6 +261,7 @@ class P2pForegroundService : Service() {
 
     private fun transportLabel(caps: NetworkCapabilities): String {
         return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "vpn"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "wifi"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cell"
             caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "eth"
@@ -249,6 +308,7 @@ class P2pForegroundService : Service() {
         const val EXTRA_CONFIG_JSON = "config_json"
         private const val CHANNEL_ID = "p2p_remote_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val RECONNECT_DEBOUNCE_MS = 1500L
 
         private val engineLock = Any()
         private val handleLock = ReentrantReadWriteLock()
@@ -257,8 +317,53 @@ class P2pForegroundService : Service() {
         var activeHandle: Long = 0L
             private set
 
+        @Volatile
+        private var lastConfigSignature: String? = null
+
         private val _statusFlow = MutableStateFlow(P2pStatus())
         val statusFlow: StateFlow<P2pStatus> = _statusFlow
+
+        private val _isThirdPartyVpnActive = MutableStateFlow(false)
+        val isThirdPartyVpnActive: StateFlow<Boolean> = _isThirdPartyVpnActive
+
+        internal fun buildConfigSignature(configJson: String): String {
+            return runCatching {
+                val obj = JSONObject(configJson)
+                val signalingUrl = obj.optString("signaling_url").trim()
+                    .ifBlank { obj.optString("controller_url").trim() }
+                val masterToken = obj.optString("master_token").trim()
+                val deviceId = obj.optString("device_id").trim()
+                val disableIpv6 = obj.optBoolean("disable_ipv6", false)
+                val fsEnabled = obj.optBoolean("fs_enabled", true)
+                val rootsArr = obj.optJSONArray("fs_allowed_roots")
+                val fsAllowedRoots = buildList {
+                    if (rootsArr != null) {
+                        for (i in 0 until rootsArr.length()) {
+                            val r = rootsArr.optString(i).trim()
+                            if (r.isNotEmpty()) add(r)
+                        }
+                    }
+                }.sorted().joinToString(",")
+                val enableFec = if (obj.has("enable_fec")) {
+                    obj.optBoolean("enable_fec", false)
+                } else {
+                    obj.optInt("udp_fec_k", 0) > 0
+                }
+                val peerAddr = obj.optString("peer_addr").trim()
+                listOf(
+                    "sig=$signalingUrl",
+                    "tok=$masterToken",
+                    "dev=$deviceId",
+                    "no6=$disableIpv6",
+                    "fs=$fsEnabled",
+                    "roots=$fsAllowedRoots",
+                    "fec=$enableFec",
+                    "peer=$peerAddr"
+                ).joinToString("|")
+            }.getOrElse {
+                configJson.trim()
+            }
+        }
 
         fun isEngineActive(): Boolean {
             handleLock.readLock().lock()
@@ -295,6 +400,7 @@ class P2pForegroundService : Service() {
             try {
                 val h = activeHandle
                 activeHandle = 0L
+                lastConfigSignature = null
                 if (h != 0L) {
                     runCatching { P2pNative.nativeStop(h) }
                     runCatching { P2pNative.nativeDestroy(h) }

@@ -505,6 +505,175 @@ export function formatLinkPhase(link) {
   };
 }
 
+function linkPairRank(link) {
+  const phase = formatLinkPhase(link);
+  const kind = String(link?.path_kind || "").toLowerCase();
+  if (phase.connected) {
+    if (kind === "direct_lan") return 40;
+    if (kind === "direct_ipv6") return 30;
+    if (kind === "punch_ipv4") return 20;
+    return 15;
+  }
+  if (phase.isActive) return 10;
+  if (phase.isFailed) return 2;
+  return 1;
+}
+
+function sortLinksByQuality(list) {
+  return [...list].sort((a, b) => {
+    const rd = linkPairRank(b) - linkPairRank(a);
+    if (rd !== 0) return rd;
+    return (Number(a?.rtt_ms) || Infinity) - (Number(b?.rtt_ms) || Infinity);
+  });
+}
+
+/**
+ * Returns the peer device ID opposite `deviceId` in `link`, or "".
+ */
+export function peerDeviceIdForLink(link, deviceId) {
+  if (!link || !deviceId) return "";
+  if (link.from_device_id === deviceId) return String(link.to_device_id || "");
+  if (link.to_device_id === deviceId) return String(link.from_device_id || "");
+  return "";
+}
+
+/**
+ * Returns ONLY the link between `selfDeviceId` and `deviceId`, or null if unknown/absent.
+ */
+export function findSelfLink(links, selfDeviceId, deviceId) {
+  const selfId = String(selfDeviceId || "").trim();
+  const devId = String(deviceId || "").trim();
+  if (!selfId || !devId || selfId === devId || !Array.isArray(links) || !links.length) {
+    return null;
+  }
+  const matches = links.filter(
+    (l) =>
+      (l.from_device_id === selfId && l.to_device_id === devId) ||
+      (l.from_device_id === devId && l.to_device_id === selfId),
+  );
+  if (!matches.length) return null;
+  return sortLinksByQuality(matches)[0];
+}
+
+/**
+ * Returns links involving `deviceId` and OTHER devices (excluding `selfDeviceId` when known).
+ */
+export function findOtherLinks(links, selfDeviceId, deviceId) {
+  const selfId = String(selfDeviceId || "").trim();
+  const devId = String(deviceId || "").trim();
+  if (!devId || !Array.isArray(links) || !links.length) {
+    return [];
+  }
+  const related = links.filter((l) => {
+    const involvesDev = l.from_device_id === devId || l.to_device_id === devId;
+    if (!involvesDev) return false;
+    if (selfId) {
+      return l.from_device_id !== selfId && l.to_device_id !== selfId;
+    }
+    return true;
+  });
+  return sortLinksByQuality(related);
+}
+
+/**
+ * Computes the truthful fleet-wide Topbar summary from all reported links.
+ */
+export function formatTopbarFleetSummary(links = []) {
+  const seen = new Map();
+  for (const l of Array.isArray(links) ? links : []) {
+    if (!l || typeof l !== "object") continue;
+    const a = String(l.from_device_id || "").trim();
+    const b = String(l.to_device_id || "").trim();
+    const key = a && b ? (a < b ? `${a}\0${b}` : `${b}\0${a}`) : `${a}\0${b}\0${seen.size}`;
+    const prev = seen.get(key);
+    if (!prev || linkPairRank(l) > linkPairRank(prev)) {
+      seen.set(key, l);
+    }
+  }
+
+  let connectedPairs = 0;
+  let punchingCount = 0;
+  let failedCount = 0;
+
+  for (const l of seen.values()) {
+    const phase = formatLinkPhase(l);
+    if (phase.connected) {
+      connectedPairs += 1;
+    } else if (phase.isActive) {
+      punchingCount += 1;
+    } else if (phase.isFailed) {
+      failedCount += 1;
+    }
+  }
+
+  if (connectedPairs > 0) {
+    const parts = [`${connectedPairs} 条直连`];
+    if (punchingCount > 0) {
+      parts.push(`${punchingCount} 条打洞中`);
+    }
+    parts.push("零中继");
+    return {
+      text: parts.join(" · "),
+      cls: "",
+      connectedPairs,
+      punchingCount,
+      failedCount,
+    };
+  }
+
+  if (punchingCount > 0) {
+    return {
+      text: `${punchingCount} 条打洞中`,
+      cls: "is-warn",
+      connectedPairs,
+      punchingCount,
+      failedCount,
+    };
+  }
+
+  if (failedCount > 0) {
+    return {
+      text: "暂无直连隧道",
+      cls: "is-danger",
+      connectedPairs,
+      punchingCount,
+      failedCount,
+    };
+  }
+
+  return {
+    text: "暂无直连隧道",
+    cls: "is-wait",
+    connectedPairs,
+    punchingCount,
+    failedCount,
+  };
+}
+
+/**
+ * Validates a Sunshine target choice to prevent same-device rules and warn on non-Windows targets.
+ */
+export function evaluateSunshineTarget(sourceDeviceId, targetDev) {
+  const srcId = String(sourceDeviceId || "").trim();
+  const targetId = String(targetDev?.device_id || "").trim();
+  if (!srcId || !targetId || srcId === targetId) {
+    return {
+      allowed: false,
+      warnNonWindows: false,
+      reason: "无法将设备映射到自身，请先接入至少 2 台设备",
+    };
+  }
+  const osKey = String(targetDev?.os || "").trim().toLowerCase();
+  const warnNonWindows = osKey !== "windows";
+  return {
+    allowed: true,
+    warnNonWindows,
+    reason: warnNonWindows
+      ? `目标设备系统为 ${targetDev?.os || "未知"}，并非 Windows，Sunshine 串流通常需部署在 Windows 主机`
+      : "",
+  };
+}
+
 export function isLocalAgentUnreachable(err) {
   if (!err) return true;
   if (err.name === "AbortError" || err.name === "TimeoutError") return true;

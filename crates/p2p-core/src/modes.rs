@@ -754,17 +754,51 @@ pub const FAST_PROBE_EARLY_MS: u64 = 150;
 pub const FAST_PROBE_STEADY_MS: u64 = 500;
 /// Maximum fallback delay in non-fidelity product mode.
 pub const FAST_FALLBACK_AFTER_MAX_MS: u64 = 2_000;
+/// Minimum safe probe interval for linear/hybrid spraying modes (Mode 2/3/6).
+pub const SAFE_SPRAY_MODE_236_REPOST_MS: u64 = 2_000;
+/// Minimum safe probe interval for heavy random spraying modes (Mode 4/5/7+).
+pub const SAFE_SPRAY_MODE_457_REPOST_MS: u64 = 3_000;
+/// Safe pre-send delay for Mode 5 responder so Initiator receives `PunchAnswer` first.
+pub const SAFE_MODE5_SLEEP_BEFORE_MS: u64 = 300;
+/// Maximum target count considered a "direct low-target" mode for fast 150ms/500ms probing.
+pub const FAST_PROBE_MAX_TARGETS: usize = 8;
+
+/// Returns `true` when `plan` is a direct low-target Cone/none plan safe for fast probing.
+pub fn is_fast_direct_plan(plan: &ModePlan) -> bool {
+    matches!(plan.mode, 0 | 1) && plan.targets.len() <= FAST_PROBE_MAX_TARGETS
+}
 
 fn tune_plan_non_fidelity_recursive(plan: &mut ModePlan) {
-    plan.sleep_before_ms = 0;
-    if let Some(ref mut after_ms) = plan.fallback_after_ms {
-        *after_ms = (*after_ms).min(FAST_FALLBACK_AFTER_MAX_MS);
-    }
-    if plan.repost_ms >= RETRY_SHORT_MS {
-        plan.repost_ms = FAST_PROBE_EARLY_MS;
-    }
-    if plan.retry_ms >= RETRY_SHORT_MS {
-        plan.retry_ms = FAST_PROBE_STEADY_MS;
+    if is_fast_direct_plan(plan) {
+        plan.sleep_before_ms = 0;
+        if let Some(ref mut after_ms) = plan.fallback_after_ms {
+            *after_ms = (*after_ms).min(FAST_FALLBACK_AFTER_MAX_MS);
+        }
+        if plan.repost_ms >= RETRY_SHORT_MS {
+            plan.repost_ms = FAST_PROBE_EARLY_MS;
+        }
+        if plan.retry_ms >= RETRY_SHORT_MS {
+            plan.retry_ms = FAST_PROBE_STEADY_MS;
+        }
+    } else {
+        // Spraying / symmetric modes (2..=9): NEVER apply 150ms bursts to hundreds of targets.
+        let min_repost_ms = if matches!(plan.mode, 2 | 3 | 6) {
+            SAFE_SPRAY_MODE_236_REPOST_MS
+        } else {
+            SAFE_SPRAY_MODE_457_REPOST_MS
+        };
+        plan.repost_ms = plan.repost_ms.max(min_repost_ms);
+        if plan.retry_ms > 0 && plan.retry_ms < min_repost_ms {
+            plan.retry_ms = min_repost_ms;
+        }
+        if plan.mode == 5 {
+            plan.sleep_before_ms = SAFE_MODE5_SLEEP_BEFORE_MS;
+        } else if plan.mode != 3 {
+            plan.sleep_before_ms = 0;
+        }
+        if let Some(ref mut after_ms) = plan.fallback_after_ms {
+            *after_ms = (*after_ms).min(FAST_FALLBACK_AFTER_MAX_MS);
+        }
     }
     if let Some(ref mut fb) = plan.fallback {
         tune_plan_non_fidelity_recursive(fb);
@@ -775,8 +809,10 @@ fn tune_plan_non_fidelity_recursive(plan: &mut ModePlan) {
 /// - For Cone<->Cone / direct modes (`mode 0 | 1`), avoid spawning 300 extra sockets
 ///   and send directly to the peer's candidate addresses so Initiator and Responder
 ///   never race on a closed ephemeral `extra_k` socket.
-/// - Lower `5s`/`120s` resend intervals to fast probes (`150ms` early, `500ms` steady).
-/// - Zero `sleep_before_ms` and cap `fallback_after_ms` at `2_000ms`.
+/// - Lower `5s`/`120s` resend intervals to fast probes (`150ms` early, `500ms` steady)
+///   ONLY for direct low-target modes (`mode 0 | 1` with `<= 8` targets).
+/// - Preserve sane M13-grade pacing for spraying/symmetric modes (`>= 2_000ms` for Mode 2/3/6,
+///   `>= 3_000ms` for Mode 4/5/7+) and keep Mode 5 `sleep_before_ms = 300ms`.
 ///
 /// Legacy `build_mode_plan` remains untouched so golden-vector / fidelity tests stay exact.
 pub fn apply_non_fidelity_tuning(plan: &mut ModePlan, remote_candidates: &[(String, u16)]) {
@@ -831,14 +867,35 @@ mod non_fidelity_tests {
     }
 
     #[test]
-    fn non_fidelity_zeros_sleep_before_and_caps_fallback_after() {
+    fn mode4_and_mode5_non_fidelity_preserve_safe_spray_pacing() {
         let mut rng = StdPortRng::from_seed(7);
         let opts = PlanOptions {
             ice_role: Some(1),
             predict_window: 16,
             ..PlanOptions::default()
         };
-        // Mode 5 has PRE_SLEEP_MS (2000ms) by default.
+        // Mode 4 has 500 random targets; must NOT drop to 150ms fast probes.
+        let mut m4 = build_mode_plan(
+            4,
+            "192.0.2.1",
+            &[("198.51.100.2".to_string(), 40000)],
+            1,
+            3,
+            0,
+            &mut rng,
+            &opts,
+        );
+        apply_non_fidelity_tuning(&mut m4, &[("198.51.100.2".to_string(), 40000)]);
+        assert!(
+            m4.repost_ms >= SAFE_SPRAY_MODE_457_REPOST_MS,
+            "mode 4 repost_ms {} must be >= {}",
+            m4.repost_ms,
+            SAFE_SPRAY_MODE_457_REPOST_MS
+        );
+        assert!(m4.retry_ms >= SAFE_SPRAY_MODE_457_REPOST_MS);
+
+        // Mode 5 has PRE_SLEEP_MS (2000ms) by default; non-fidelity keeps 300ms lead
+        // and safe >= 3000ms repost interval.
         let mut m5 = build_mode_plan(
             5,
             "192.0.2.1",
@@ -851,9 +908,15 @@ mod non_fidelity_tests {
         );
         assert_eq!(m5.sleep_before_ms, crate::constants::PRE_SLEEP_MS);
         apply_non_fidelity_tuning(&mut m5, &[("198.51.100.2".to_string(), 40000)]);
-        assert_eq!(m5.sleep_before_ms, 0);
+        assert_eq!(m5.sleep_before_ms, SAFE_MODE5_SLEEP_BEFORE_MS);
+        assert!(
+            m5.repost_ms >= SAFE_SPRAY_MODE_457_REPOST_MS,
+            "mode 5 repost_ms {} must be >= {}",
+            m5.repost_ms,
+            SAFE_SPRAY_MODE_457_REPOST_MS
+        );
 
-        // Mode 2 has MODE2_FALLBACK_MS (5000ms) by default.
+        // Mode 2 has MODE2_FALLBACK_MS (5000ms) by default and falls back to Mode 4.
         let mut m2 = build_mode_plan(
             2,
             "192.0.2.1",
@@ -873,7 +936,10 @@ mod non_fidelity_tests {
         );
         apply_non_fidelity_tuning(&mut m2, &[("198.51.100.2".to_string(), 40000)]);
         assert_eq!(m2.sleep_before_ms, 0);
+        assert!(m2.repost_ms >= SAFE_SPRAY_MODE_236_REPOST_MS);
         assert_eq!(m2.fallback_after_ms, Some(FAST_FALLBACK_AFTER_MAX_MS));
-        assert_eq!(m2.fallback.as_ref().unwrap().sleep_before_ms, 0);
+        let fb = m2.fallback.as_ref().unwrap();
+        assert_eq!(fb.sleep_before_ms, 0);
+        assert!(fb.repost_ms >= SAFE_SPRAY_MODE_457_REPOST_MS);
     }
 }

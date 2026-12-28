@@ -13,17 +13,22 @@ import {
   buildSshPreset,
   buildRdpPreset,
   buildNetworkPayload,
+  evaluateSunshineTarget,
   findActiveRoot,
+  findOtherLinks,
+  findSelfLink,
   formatBytes,
   formatLinkPhase,
   formatNatBadge,
   formatRtt,
   formatSpeed,
+  formatTopbarFleetSummary,
   isLocalAgentUnreachable,
   isRootActive,
   isSafeHttpUrl,
   joinRemotePath,
   parentRemotePath,
+  peerDeviceIdForLink,
   shouldAutoFallbackToProxy,
   splitBreadcrumbs,
   unwrapNetworkResponse,
@@ -813,4 +818,104 @@ test("Console UI includes 127.0.0.1:47989 endpoint, SSE/polling, progress UI, an
   assert.ok(app.includes("Number(err?.status) === 502"));
   assert.ok(app.includes("shouldAutoFallbackToProxy"));
   assert.ok(app.includes("[未开启文件共享]"));
+});
+
+test("findSelfLink and findOtherLinks strictly separate local pairwise links from third-party links", async () => {
+  const links = [
+    { from_device_id: "win-home-host", to_device_id: "onecloud", state: "connected", path_kind: "direct_lan", rtt_ms: 1.2 },
+    { from_device_id: "android-local", to_device_id: "onecloud", state: "punching_ipv4", attempt_count: 3, rtt_ms: 99 },
+    { from_device_id: "win-home-host", to_device_id: "laptop-b", state: "connected", path_kind: "direct_ipv6", rtt_ms: 14 },
+  ];
+
+  // When selfDeviceId is known, win-home-host has NO self link with android-local.
+  assert.equal(findSelfLink(links, "android-local", "win-home-host"), null);
+  const winOthers = findOtherLinks(links, "android-local", "win-home-host");
+  assert.equal(winOthers.length, 2);
+
+  // android-local ↔ onecloud returns the punching self link ONLY.
+  const onecloudSelf = findSelfLink(links, "android-local", "onecloud");
+  assert.ok(onecloudSelf);
+  assert.equal(onecloudSelf.state, "punching_ipv4");
+  assert.equal(onecloudSelf.attempt_count, 3);
+  const onecloudOthers = findOtherLinks(links, "android-local", "onecloud");
+  assert.equal(onecloudOthers.length, 1);
+  assert.equal(onecloudOthers[0].from_device_id, "win-home-host");
+
+  // Self-to-self never returns a link.
+  assert.equal(findSelfLink(links, "android-local", "android-local"), null);
+
+  // Agentless mode (empty selfDeviceId): findSelfLink returns null, findOtherLinks returns all related links.
+  assert.equal(findSelfLink(links, "", "win-home-host"), null);
+  assert.equal(findOtherLinks(links, "", "win-home-host").length, 2);
+  assert.equal(peerDeviceIdForLink(links[0], "win-home-host"), "onecloud");
+  assert.equal(peerDeviceIdForLink(links[0], "onecloud"), "win-home-host");
+
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+  assert.ok(app.includes("function deviceSelfLink(deviceId)"));
+  assert.ok(app.includes("function deviceOtherLinks(deviceId)"));
+  assert.ok(app.includes("本机未直连"));
+  assert.ok(app.includes("已与其他 ${otherConnectedCount} 台互联"));
+});
+
+test("formatTopbarFleetSummary computes accurate counts across connected, punching, and failed pairs", () => {
+  assert.deepEqual(formatTopbarFleetSummary([]), {
+    text: "暂无直连隧道",
+    cls: "is-wait",
+    connectedPairs: 0,
+    punchingCount: 0,
+    failedCount: 0,
+  });
+
+  // Bidirectional entries for the same pair count as 1 pair.
+  const dupConnected = [
+    { from_device_id: "a", to_device_id: "b", state: "connected", path_kind: "direct_lan" },
+    { from_device_id: "b", to_device_id: "a", state: "connected", path_kind: "direct_lan" },
+  ];
+  assert.equal(formatTopbarFleetSummary(dupConnected).text, "1 条直连 · 零中继");
+  assert.equal(formatTopbarFleetSummary(dupConnected).cls, "");
+
+  const mixed = [
+    { from_device_id: "a", to_device_id: "b", state: "connected", path_kind: "direct_ipv6" },
+    { from_device_id: "a", to_device_id: "c", state: "connected", path_kind: "punch_ipv4" },
+    { from_device_id: "b", to_device_id: "c", state: "punching_ipv4" },
+  ];
+  assert.equal(formatTopbarFleetSummary(mixed).text, "2 条直连 · 1 条打洞中 · 零中继");
+  assert.equal(formatTopbarFleetSummary(mixed).cls, "");
+
+  const onlyPunching = [{ from_device_id: "a", to_device_id: "b", state: "punching_ipv4" }];
+  assert.equal(formatTopbarFleetSummary(onlyPunching).text, "1 条打洞中");
+  assert.equal(formatTopbarFleetSummary(onlyPunching).cls, "is-warn");
+
+  const onlyFailed = [{ from_device_id: "a", to_device_id: "b", state: "failed" }];
+  assert.equal(formatTopbarFleetSummary(onlyFailed).text, "暂无直连隧道");
+  assert.equal(formatTopbarFleetSummary(onlyFailed).cls, "is-danger");
+});
+
+test("evaluateSunshineTarget blocks self-mapping and warns on non-Windows targets", () => {
+  const selfCheck = evaluateSunshineTarget("dev-1", { device_id: "dev-1", os: "windows" });
+  assert.equal(selfCheck.allowed, false);
+  assert.equal(selfCheck.warnNonWindows, false);
+
+  const emptySrc = evaluateSunshineTarget("", { device_id: "dev-1", os: "windows" });
+  assert.equal(emptySrc.allowed, false);
+
+  const winOk = evaluateSunshineTarget("laptop", { device_id: "win-host", os: "Windows" });
+  assert.equal(winOk.allowed, true);
+  assert.equal(winOk.warnNonWindows, false);
+
+  const linuxWarn = evaluateSunshineTarget("laptop", { device_id: "onecloud", os: "linux" });
+  assert.equal(linuxWarn.allowed, true);
+  assert.equal(linuxWarn.warnNonWindows, true);
+  assert.ok(linuxWarn.reason.includes("Windows"));
+});
+
+test("Web Console UI enforces agentless pair labeling, 来源 → 目标 table headers, and attempt_count display", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  assert.equal((html.match(/<th>来源 → 目标<\/th>/g) || []).length, 2, "Both link tables must use 来源 → 目标 header");
+  assert.ok(app.includes("↔ ${escapeHtml(peerName)} · ${escapeHtml(phase.label)}"), "Agentless rail must label peer pair with ↔");
+  assert.ok(app.includes("↔ ${displayPeerName} · ${phase.label}"), "Agentless stage must label peer pair with ↔");
+  assert.ok(app.includes("attempt_count"), "Link table/badges must surface attempt_count");
+  assert.ok(app.includes("evaluateSunshineTarget"), "setSelectedAsSunshineHost must use evaluateSunshineTarget");
 });

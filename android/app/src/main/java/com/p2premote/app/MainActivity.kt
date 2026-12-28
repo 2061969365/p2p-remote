@@ -283,6 +283,7 @@ private fun P2pRemoteApp(
     val scope = rememberCoroutineScope()
     val bindStore = remember { BindStore(context) }
     val status by P2pForegroundService.statusFlow.collectAsState()
+    val isThirdPartyVpnActive by P2pForegroundService.isThirdPartyVpnActive.collectAsState()
     val deepLinkBind by pendingDeepLinkBind.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
@@ -491,7 +492,9 @@ private fun P2pRemoteApp(
                         // Auto-start controller-managed P2P service (no manual PSK/peerAddr required).
                         val resolvedTarget = availableHosts.firstOrNull { it.deviceId == activeHostId }
                         val key = "$url|$activeHostId"
-                        if (autoStartKey != key && !P2pForegroundService.isEngineActive()) {
+                        if (P2pForegroundService.isEngineActive()) {
+                            autoStartKey = key
+                        } else if (autoStartKey != key) {
                             autoStartKey = key
                             startTunnel(resolvedTarget?.preferredPeerAddr, activeHostId, null)
                         }
@@ -824,6 +827,7 @@ private fun P2pRemoteApp(
                         isProbingSunshine = isProbingSunshine,
                         isSwitchingHost = isSwitchingHost,
                         isReconnecting = isReconnecting,
+                        isThirdPartyVpnActive = isThirdPartyVpnActive,
                         isActiveSunshine = detailHost.deviceId == activeSunshineTargetId || detailHost.deviceId == activeHostId,
                         onBack = { showHostDetailId = null },
                         onEnsureSunshineProvisioned = {
@@ -872,6 +876,7 @@ private fun P2pRemoteApp(
                             isBound = bindStore.isBound(),
                             isBoundVerified = isBoundVerified,
                             isSyncing = isSyncing,
+                            isThirdPartyVpnActive = isThirdPartyVpnActive,
                             activeSunshineHostId = activeSunshineTargetId ?: activeHostId,
                             onScanBind = {
                                 qrBindError = null
@@ -1107,6 +1112,39 @@ private fun StatusBanner(
     }
 }
 
+@Composable
+private fun ThirdPartyVpnNoticeBanner() {
+    Surface(
+        color = D1AmberSoft,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, Color(0xFFFDE68A))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = D1Amber,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = "检测到系统 VPN/代理正在运行，可能导致 STUN 出口变为代理服务器 IP 并影响 P2P 直连打洞，建议将本应用加入分流白名单或临时关闭代理",
+                color = D1Amber,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
 // ============================================================
 // Tab 1 — 设备 (可控设备)
 // ============================================================
@@ -1119,6 +1157,7 @@ private fun DevicesTab(
     isBound: Boolean,
     isBoundVerified: Boolean,
     isSyncing: Boolean,
+    isThirdPartyVpnActive: Boolean,
     activeSunshineHostId: String,
     onScanBind: () -> Unit,
     onManualBind: () -> Unit,
@@ -1213,6 +1252,10 @@ private fun DevicesTab(
                     )
                 }
             }
+        }
+
+        if (isThirdPartyVpnActive) {
+            ThirdPartyVpnNoticeBanner()
         }
 
         LazyColumn(
@@ -1550,14 +1593,14 @@ private fun HostCard(
                         )
                     }
                 }
-                if (badge.isPunching && (badge.phaseDetail.isNotBlank() || badge.attemptCount > 0)) {
+                if (!badge.isConnected && (badge.isPunching || badge.phaseDetail.isNotBlank() || badge.attemptCount > 0)) {
                     val attemptText = if (badge.attemptCount > 0) "第 ${badge.attemptCount} 次" else ""
                     val detailLine = listOf(attemptText, badge.phaseDetail).filter { it.isNotBlank() }.joinToString(" · ")
                     Text(
                         text = detailLine,
                         fontSize = 11.sp,
-                        color = D1Amber,
-                        maxLines = 1,
+                        color = if (badge.isPunching) D1Amber else D1Danger,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         style = TnumStyle
                     )
@@ -1597,6 +1640,7 @@ private fun HostDetailScreen(
     isProbingSunshine: Boolean,
     isSwitchingHost: Boolean,
     isReconnecting: Boolean,
+    isThirdPartyVpnActive: Boolean,
     isActiveSunshine: Boolean,
     onBack: () -> Unit,
     onEnsureSunshineProvisioned: () -> Unit,
@@ -1679,6 +1723,10 @@ private fun HostDetailScreen(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                 )
             }
+        }
+
+        if (isThirdPartyVpnActive) {
+            ThirdPartyVpnNoticeBanner()
         }
 
         LazyColumn(
@@ -1802,13 +1850,13 @@ private fun HostDetailScreen(
                                     color = statusAccent,
                                     style = TnumStyle
                                 )
-                                if (badge.isPunching && (badge.phaseDetail.isNotBlank() || badge.attemptCount > 0)) {
+                                if (!badge.isConnected && (badge.isPunching || badge.phaseDetail.isNotBlank() || badge.attemptCount > 0)) {
                                     val attemptText = if (badge.attemptCount > 0) "第 ${badge.attemptCount} 次探测" else ""
                                     val sub = listOf(attemptText, badge.phaseDetail).filter { it.isNotBlank() }.joinToString(" · ")
                                     Text(
                                         text = sub,
                                         fontSize = 11.sp,
-                                        color = D1InkSecondary,
+                                        color = if (badge.isPunching) D1InkSecondary else D1Danger,
                                         style = TnumStyle
                                     )
                                 }
@@ -4878,10 +4926,17 @@ private fun resolveHostLinkDisplay(
         )
     }
 
+    val fallbackDetail = statusLink?.phaseDetail?.takeIf { it.isNotBlank() }
+        ?: controllerLink?.phaseDetail?.takeIf { it.isNotBlank() }
+        ?: ""
+    val fallbackAttempts = statusLink?.attemptCount ?: controllerLink?.attemptCount ?: 0
+
     return HostLinkBadge(
         label = "仅控制中心在线（未直连）",
         isConnected = false,
         isPunching = false,
+        phaseDetail = fallbackDetail,
+        attemptCount = fallbackAttempts,
         tone = BadgeTone.BLUE_MUTED
     )
 }

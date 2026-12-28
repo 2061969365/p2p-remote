@@ -13,8 +13,8 @@ use tracing::{debug, info, warn};
 use crate::auth::is_authorized;
 use crate::state::{unix_now, AgentSender, AppState, FileProxyReply};
 
-const WS_PING_INTERVAL: Duration = Duration::from_secs(10);
-const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(25);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(15);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn device_snapshot_changed(prev: Option<&DeviceInfo>, current: &DeviceInfo) -> bool {
     let Some(prev) = prev else {

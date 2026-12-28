@@ -1,0 +1,343 @@
+name: Android Emulator E2E
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-emulator-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_ABI: x86_64
+  CONTROLLER_PORT: "18080"
+  HOST_DIRECT_PORT: "47500"
+  HOST_LOCAL_API_PORT: "18800"
+  PROBE_TCP_PORT: "47989"
+  PROBE_UDP_PORT: "47999"
+  E2E_LOG_DIR: /tmp/p2p-e2e-logs
+  E2E_REMOTE_DIR: /tmp/p2p-e2e-remote
+
+jobs:
+  emulator-e2e:
+    name: API 34 x86_64 Direct Tunnel E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable KVM permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK & NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools"
+
+      - name: Install NDK for cargo-ndk
+        run: |
+          sdkmanager --install "ndk;27.2.12479018"
+          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      - name: Set up Gradle 8.10.2
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build Linux host binaries
+        run: cargo build --release -p p2p-controller -p p2p-agent
+
+      - name: Build Android x86_64 native library (p2p-ffi)
+        run: cargo ndk -t x86_64 -o android/app/src/main/jniLibs build --release -p p2p-ffi
+
+      - name: Run Android JVM unit tests
+        run: gradle -p android :app:testDebugUnitTest --no-daemon
+
+      - name: Start p2p-controller
+        run: |
+          set -euo pipefail
+          mkdir -p "${E2E_LOG_DIR}" "${E2E_REMOTE_DIR}"
+
+          CONTROLLER_TOKEN="$(openssl rand -hex 24)"
+          P2P_TEST_PSK="$(openssl rand -base64 32 | tr -d '\n')"
+          echo "::add-mask::${CONTROLLER_TOKEN}"
+          echo "::add-mask::${P2P_TEST_PSK}"
+          echo "P2P_MASTER_TOKEN=${CONTROLLER_TOKEN}" >> "$GITHUB_ENV"
+          echo "P2P_TEST_PSK=${P2P_TEST_PSK}" >> "$GITHUB_ENV"
+
+          nohup ./target/release/p2p-controller \
+            --listen "0.0.0.0:${CONTROLLER_PORT}" \
+            --db "${E2E_LOG_DIR}/controller.db" \
+            --master-token "${CONTROLLER_TOKEN}" \
+            --public-url "http://10.0.2.2:${CONTROLLER_PORT}" \
+            >"${E2E_LOG_DIR}/controller.log" 2>&1 &
+          echo "CONTROLLER_PID=$!" >> "$GITHUB_ENV"
+
+          for i in $(seq 1 30); do
+            if curl -fsS "http://127.0.0.1:${CONTROLLER_PORT}/api/v1/health" > "${E2E_LOG_DIR}/health.json"; then
+              echo "Controller is healthy:"
+              cat "${E2E_LOG_DIR}/health.json"
+              echo
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "Controller failed to become healthy" >&2
+              cat "${E2E_LOG_DIR}/controller.log" >&2 || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+      - name: Write Android E2E runner script
+        run: |
+          cat > /tmp/run-android-e2e.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          gradle -p android :app:assembleDebug :app:assembleDebugAndroidTest --no-daemon
+          adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+          adb install -r android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          adb shell pm grant com.p2premote.app android.permission.POST_NOTIFICATIONS >/dev/null 2>&1 || true
+
+          AGENT_PID=""
+          MOCK_PID=""
+          cleanup() {
+            if [ -n "${AGENT_PID}" ]; then kill "${AGENT_PID}" 2>/dev/null || true; fi
+            if [ -n "${MOCK_PID}" ]; then kill "${MOCK_PID}" 2>/dev/null || true; fi
+          }
+          trap cleanup EXIT
+
+          check_instrument() {
+            local log="$1"
+            local label="$2"
+            if grep -q "FAILURES!!!" "$log" || ! grep -q "OK (" "$log"; then
+              echo "Android instrumented test failed: ${label}" >&2
+              cat "$log" >&2 || true
+              exit 1
+            fi
+          }
+
+          assert_fgs() {
+            local label="$1"
+            local dump
+            dump="$(adb shell dumpsys activity services com.p2premote.app/.P2pForegroundService)"
+            echo "$dump" > "${E2E_LOG_DIR}/fgs-${label}.txt"
+            echo "$dump" | grep -q "isForeground=true" || {
+              echo "P2pForegroundService is not foreground (${label})" >&2
+              cat "${E2E_LOG_DIR}/fgs-${label}.txt" >&2 || true
+              exit 1
+            }
+            if ! echo "$dump" | grep -Eq "foregroundServiceType=(specialUse|0x[1-9a-fA-F][0-9a-fA-F]*|[1-9][0-9]*)"; then
+              echo "P2pForegroundService has no non-zero foregroundServiceType (${label})" >&2
+              cat "${E2E_LOG_DIR}/fgs-${label}.txt" >&2 || true
+              exit 1
+            fi
+          }
+
+          current_pid() {
+            adb shell pidof com.p2premote.app | tr -d '\r' | awk '{print $1}'
+          }
+
+          start_host_agent() {
+            nohup ./target/release/p2p-agent \
+              --controller "http://127.0.0.1:${CONTROLLER_PORT}" \
+              --token "${P2P_MASTER_TOKEN}" \
+              --device-id "ci-linux-host" \
+              --name "ci-linux-host" \
+              --role host \
+              --local-api "127.0.0.1:${HOST_LOCAL_API_PORT}" \
+              --power-dry-run \
+              --fs-root "${E2E_REMOTE_DIR}" \
+              --direct-role host \
+              --direct-bind "0.0.0.0:${HOST_DIRECT_PORT}" \
+              --psk "${P2P_TEST_PSK}" \
+              --disable-ipv6 \
+              >>"${E2E_LOG_DIR}/agent-host.log" 2>&1 &
+            AGENT_PID=$!
+            sleep 1
+            if ! kill -0 "$AGENT_PID" 2>/dev/null; then
+              echo "p2p-agent exited prematurely" >&2
+              cat "${E2E_LOG_DIR}/agent-host.log" >&2 || true
+              exit 1
+            fi
+          }
+
+          stop_host_agent() {
+            if [ -n "${AGENT_PID}" ]; then
+              kill "${AGENT_PID}" 2>/dev/null || true
+              wait "${AGENT_PID}" 2>/dev/null || true
+              AGENT_PID=""
+            fi
+          }
+
+          nohup python3 scripts/ci/mock_sunshine.py >"${E2E_LOG_DIR}/mock-sunshine.log" 2>&1 &
+          MOCK_PID=$!
+          sleep 1
+          if ! kill -0 "$MOCK_PID" 2>/dev/null; then
+            echo "mock Sunshine server exited prematurely" >&2
+            cat "${E2E_LOG_DIR}/mock-sunshine.log" >&2 || true
+            exit 1
+          fi
+
+          start_host_agent
+
+          # Keep the existing direct-tunnel / file-manager / power-dry-run coverage.
+          adb shell am instrument -w \
+            -e peer_addr "10.0.2.2:${HOST_DIRECT_PORT}" \
+            -e psk_b64 "${P2P_TEST_PSK}" \
+            -e remote_dir "${E2E_REMOTE_DIR}" \
+            com.p2premote.app.test/androidx.test.runner.AndroidJUnitRunner \
+            | tee "${E2E_LOG_DIR}/am-instrument.log"
+          check_instrument "${E2E_LOG_DIR}/am-instrument.log" "existing direct-tunnel tests"
+
+          # A direct host listener accepts one peer, so restart the host agent for the
+          # background-service scenario.  The second instance gets the self-rules that
+          # map direct forwarder indices 0/1 to the mock Sunshine TCP/UDP ports.
+          stop_host_agent
+          sleep 1
+          start_host_agent
+          sleep 2
+
+          CONTROLLER_URL="http://127.0.0.1:${CONTROLLER_PORT}" \
+          MASTER_TOKEN="${P2P_MASTER_TOKEN}" \
+          HOST_DEVICE_ID="ci-linux-host" \
+          python3 scripts/ci/android_e2e_provision.py \
+            | tee "${E2E_LOG_DIR}/provision.log"
+
+          # Android 12+ only allows an app to start a foreground service while it
+          # is in a foreground-eligible state.  Put the real activity on screen
+          # before the instrumentation helper starts P2pForegroundService.
+          adb shell am start -n com.p2premote.app/.MainActivity >/dev/null
+          sleep 2
+
+          # Start the real foreground service in direct-peer mode.
+          adb shell am instrument -w \
+            -e class com.p2premote.app.P2pE2eInstrumentedTest#startDirectServiceForBackgroundTest \
+            -e background_service_start true \
+            -e peer_addr "10.0.2.2:${HOST_DIRECT_PORT}" \
+            -e psk_b64 "${P2P_TEST_PSK}" \
+            com.p2premote.app.test/androidx.test.runner.AndroidJUnitRunner \
+            | tee "${E2E_LOG_DIR}/service-start.log"
+          check_instrument "${E2E_LOG_DIR}/service-start.log" "foreground service start"
+
+          assert_fgs "before-home"
+          PID_BEFORE="$(current_pid)"
+          if [ -z "${PID_BEFORE}" ]; then
+            echo "P2P Remote process is not running after service start" >&2
+            exit 1
+          fi
+
+          # 1) Switch to the launcher (as if switching to Moonlight) and hold 20s.
+          adb shell am start -a android.intent.action.MAIN -c android.intent.category.HOME >/dev/null
+          sleep 20
+          assert_fgs "after-home-20s"
+          PID_AFTER_HOME="$(current_pid)"
+          if [ "${PID_AFTER_HOME}" != "${PID_BEFORE}" ]; then
+            echo "P2P Remote PID changed after HOME: ${PID_BEFORE} -> ${PID_AFTER_HOME}" >&2
+            exit 1
+          fi
+
+          # 2) Simulated Doze idle; the foreground service and PID must survive.
+          adb shell dumpsys battery unplug >/dev/null
+          adb shell dumpsys deviceidle force-idle >/dev/null
+          sleep 5
+          assert_fgs "doze-idle"
+          PID_DOZE="$(current_pid)"
+          if [ "${PID_DOZE}" != "${PID_BEFORE}" ]; then
+            echo "P2P Remote PID changed in Doze: ${PID_BEFORE} -> ${PID_DOZE}" >&2
+            exit 1
+          fi
+
+          # 3) Real TCP + UDP loopback probe through the backgrounded encrypted tunnel.
+          adb shell am instrument -w \
+            -e class com.p2premote.app.P2pE2eInstrumentedTest#backgroundKeepaliveProbe \
+            -e background_probe true \
+            -e probe_tcp_port "${PROBE_TCP_PORT}" \
+            -e probe_udp_port "${PROBE_UDP_PORT}" \
+            com.p2premote.app.test/androidx.test.runner.AndroidJUnitRunner \
+            | tee "${E2E_LOG_DIR}/background-probe.log"
+          check_instrument "${E2E_LOG_DIR}/background-probe.log" "background TCP/UDP probe"
+
+          # 4) Restore battery and device-idle state.
+          adb shell dumpsys deviceidle unforce >/dev/null 2>&1 || true
+          adb shell dumpsys battery reset >/dev/null 2>&1 || true
+
+          # 5) Wi-Fi drop/restore; the service must still be foreground and the same PID.
+          adb shell svc wifi disable >/dev/null 2>&1 || true
+          sleep 2
+          adb shell svc wifi enable >/dev/null 2>&1 || true
+          sleep 10
+          assert_fgs "after-wifi-toggle"
+          PID_WIFI="$(current_pid)"
+          if [ "${PID_WIFI}" != "${PID_BEFORE}" ]; then
+            echo "P2P Remote PID changed after Wi-Fi toggle: ${PID_BEFORE} -> ${PID_WIFI}" >&2
+            exit 1
+          fi
+
+          echo "background/Doze E2E passed (pid=${PID_BEFORE})"
+          EOF
+          chmod +x /tmp/run-android-e2e.sh
+
+      - name: Run instrumented E2E tests on Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
+          script: bash /tmp/run-android-e2e.sh
+
+      - name: Stop background services
+        if: always()
+        run: |
+          if [ -n "${AGENT_PID:-}" ]; then kill "${AGENT_PID}" 2>/dev/null || true; fi
+          if [ -n "${CONTROLLER_PID:-}" ]; then kill "${CONTROLLER_PID}" 2>/dev/null || true; fi
+          sleep 1
+          echo "=== agent-host.log ==="
+          cat "${E2E_LOG_DIR}/agent-host.log" || true
+
+      - name: Upload Android test reports and runner logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-e2e-reports
+          if-no-files-found: warn
+          path: |
+            android/app/build/reports/androidTests/
+            /tmp/p2p-e2e-logs/controller.log
+            /tmp/p2p-e2e-logs/agent-host.log
+            /tmp/p2p-e2e-logs/am-instrument.log
+            /tmp/p2p-e2e-logs/mock-sunshine.log
+            /tmp/p2p-e2e-logs/provision.log
+            /tmp/p2p-e2e-logs/service-start.log
+            /tmp/p2p-e2e-logs/background-probe.log
+            /tmp/p2p-e2e-logs/fgs-*.txt
+            /tmp/p2p-e2e-logs/health.json

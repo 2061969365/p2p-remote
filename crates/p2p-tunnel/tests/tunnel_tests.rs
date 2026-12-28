@@ -252,6 +252,7 @@ async fn tcp_and_udp_under_15pct_loss_reorder_dup() {
         reorder_rate: 0.10,
         dup_rate: 0.10,
         delay_ms: 2,
+        jitter_ms: 0,
         seed: 42,
     };
     let fault_ba = FaultConfig {
@@ -259,6 +260,7 @@ async fn tcp_and_udp_under_15pct_loss_reorder_dup() {
         reorder_rate: 0.10,
         dup_rate: 0.10,
         delay_ms: 2,
+        jitter_ms: 0,
         seed: 99,
     };
 

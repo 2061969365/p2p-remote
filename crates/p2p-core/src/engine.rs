@@ -18,10 +18,11 @@ use tracing::{debug, trace};
 use crate::constants::{
     role_to_ice_role, FIREWALL_DELAY_MS, FIREWALL_TARGETS, FIREWALL_TIMEOUT_MS,
     MODE2_FALLBACK_RETRY_MS, MODE3_FALLBACK_RETRY_MS, NAT_LINEAR_SYMMETRIC, NAT_RANDOM_SYMMETRIC,
-    REQUEST_MAGIC, RESEND_MS, RETRY_LONG_MS, RETRY_SHORT_MS, ROUND_PERIOD_MS, START_DELAY_MS,
+    REQUEST_MAGIC, RESEND_MS, RESPONSE_MAGIC, RETRY_LONG_MS, RETRY_SHORT_MS, ROUND_PERIOD_MS,
+    START_DELAY_MS,
 };
 use crate::firewall::{run_firewall_probe, FirewallResult};
-use crate::magic::{is_request, is_response, response_for};
+use crate::magic::{is_request, is_response};
 use crate::modes::{
     apply_non_fidelity_mode789_role_tuning, apply_non_fidelity_tuning, build_mode_plan,
     is_fast_direct_plan, select_mode, ModePlan, PlanOptions, StdPortRng, FAST_PROBE_EARLY_MS,
@@ -834,6 +835,14 @@ impl PunchEngine {
                 self.ice_role,
                 &mut self.rng,
             );
+            // Honor an explicit caller socket cap (used by deterministic NAT
+            // simulators and resource-constrained hosts) while leaving the
+            // production default at NON_FIDELITY_MODE789_INITIATOR_SOCKETS.
+            if matches!(plan.mode, 7..=9) {
+                if let Some(cap) = self.config.extra_sockets {
+                    plan.socket_count = plan.socket_count.min(cap);
+                }
+            }
             self.merge_target_all_remote(&mut plan);
             self.merge_dense_large_step_targets(&mut plan);
         }
@@ -1640,29 +1649,31 @@ impl PunchEngine {
     }
 
     // ------------------------------------------------------------------ packet handling
+    async fn send_response_burst(&mut self, sock: &Arc<UdpSocket>, peer: SocketAddr) {
+        let burst_count = if self.config.fidelity { 1 } else { 3 };
+        for i in 0..burst_count {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            match sock.try_send_to(&RESPONSE_MAGIC, peer) {
+                Ok(_) => self.stats.sent_responses += 1,
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                    if sock.send_to(&RESPONSE_MAGIC, peer).await.is_ok() {
+                        self.stats.sent_responses += 1;
+                    }
+                }
+                Err(e) => {
+                    trace!(%peer, error = %e, "response send error");
+                }
+            }
+        }
+    }
+
     async fn handle_packet(&mut self, sock: &Arc<UdpSocket>, data: &[u8], peer: SocketAddr) {
         if is_request(data) {
             self.stats.received_requests += 1;
             self.record_established_pair(sock, peer);
-            if let Some(reply) = response_for(data) {
-                let burst_count = if self.config.fidelity { 1 } else { 3 };
-                for i in 0..burst_count {
-                    if i > 0 {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                    match sock.try_send_to(&reply, peer) {
-                        Ok(_) => self.stats.sent_responses += 1,
-                        Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
-                            if sock.send_to(&reply, peer).await.is_ok() {
-                                self.stats.sent_responses += 1;
-                            }
-                        }
-                        Err(e) => {
-                            trace!(%peer, error = %e, "response send error");
-                        }
-                    }
-                }
-            }
+            self.send_response_burst(sock, peer).await;
             if self.config.learn_candidates {
                 self.add_learned_remote_candidate(peer, Some(sock)).await;
             }
@@ -1678,11 +1689,20 @@ impl PunchEngine {
             self.stats.received_responses += 1;
             self.promote_established_pair(sock, peer);
             self.peer_addr = Some(peer);
+            let newly_established = !self.established;
             if self.config.learn_candidates {
                 self.add_learned_remote_candidate(peer, Some(sock)).await;
             }
             if !self.established {
                 self.set_established(peer);
+            }
+            // The passive side can win the asymmetric race by receiving the
+            // initiator's RESPONSE first.  In that case it has not yet answered
+            // the initiator's REQUEST, so echo a RESPONSE back before stopping;
+            // otherwise the initiator can time out after the passive side is
+            // already gone (observed with Mode 7/8/9 birthday-paradox).
+            if newly_established && self.config.establish_on_request {
+                self.send_response_burst(sock, peer).await;
             }
             if self.config.stop_on_established {
                 self.request_stop("established");
@@ -1909,6 +1929,7 @@ fn is_preferred_spray_candidate(addr: &SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::magic::response_for;
 
     fn empty_mode_plan() -> ModePlan {
         ModePlan {

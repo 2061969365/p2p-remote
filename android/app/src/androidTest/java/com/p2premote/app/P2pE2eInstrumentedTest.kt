@@ -1,9 +1,11 @@
 package com.p2premote.app
 
+import android.content.Intent
 import android.graphics.Rect
 import android.os.Bundle
 import android.util.Log
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.core.content.ContextCompat
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.runBlocking
@@ -121,6 +123,89 @@ class P2pE2eInstrumentedTest {
             srcFile.delete()
             dstFile.delete()
         }
+    }
+
+    /**
+     * Starts the real [P2pForegroundService] in direct-peer mode so the workflow can
+     * background the app, force Doze, and probe the tunnel through adb.  The service is
+     * intentionally left running after this test returns.
+     */
+    @Test
+    fun startDirectServiceForBackgroundTest() {
+        val args = InstrumentationRegistry.getArguments()
+        Assume.assumeTrue(
+            "Skipping startDirectServiceForBackgroundTest: background_service_start != true",
+            args.getString("background_service_start") == "true"
+        )
+        val peerAddr = args.getString("peer_addr")?.trim().orEmpty()
+        val pskB64 = args.getString("psk_b64")?.trim().orEmpty()
+        assertTrue("peer_addr must be provided", peerAddr.isNotBlank())
+        assertTrue("psk_b64 must be provided", pskB64.isNotBlank())
+
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val context = instrumentation.targetContext
+        val cfg = P2pConfig(
+            pskB64 = pskB64,
+            peerAddr = peerAddr,
+            role = "initiator",
+            // Rule indices 0 and 1 match the two host rules provisioned by
+            // scripts/ci/android_e2e_provision.py.
+            forwards = listOf(
+                "tcp:47989=127.0.0.1:47989",
+                "udp:47999=127.0.0.1:47999"
+            ),
+            allowRelay = false,
+            enableTun = false,
+            fsEnabled = true,
+            fsAllowedRoots = listOf(context.filesDir.absolutePath)
+        )
+        val intent = Intent(context, P2pForegroundService::class.java).apply {
+            action = P2pForegroundService.ACTION_START
+            putExtra(P2pForegroundService.EXTRA_CONFIG_JSON, cfg.toJson())
+        }
+        ContextCompat.startForegroundService(context, intent)
+
+        val deadline = System.currentTimeMillis() + 45_000L
+        var lastState = "unknown"
+        while (System.currentTimeMillis() < deadline) {
+            lastState = P2pForegroundService.statusFlow.value.state
+            if (P2pForegroundService.isEngineActive() && lastState == "connected") break
+            Thread.sleep(500L)
+        }
+        assertTrue(
+            "Direct P2P foreground service did not reach connected state (state=$lastState)",
+            P2pForegroundService.isEngineActive() && lastState == "connected"
+        )
+    }
+
+    /**
+     * Runs in the app process after the workflow backgrounds the app and forces Doze.
+     * A successful TCP + UDP echo proves the foreground service and its tunnel are
+     * still forwarding while the UI is not in the foreground.
+     */
+    @Test
+    fun backgroundKeepaliveProbe() {
+        val args = InstrumentationRegistry.getArguments()
+        Assume.assumeTrue(
+            "Skipping backgroundKeepaliveProbe: background_probe != true",
+            args.getString("background_probe") == "true"
+        )
+        val tcpPort = args.getString("probe_tcp_port")?.trim()?.toIntOrNull() ?: 47989
+        val udpPort = args.getString("probe_udp_port")?.trim()?.toIntOrNull() ?: 47999
+
+        val status = P2pForegroundService.refreshStatus()
+        assertTrue(
+            "P2P foreground service engine is not active while backgrounded",
+            P2pForegroundService.isEngineActive()
+        )
+        assertTrue(
+            "P2P tunnel is not connected while backgrounded (state=${status.state})",
+            status.state == "connected" || status.stats?.established == true
+        )
+        val tcp = probeTcpEcho(tcpPort)
+        assertTrue("TCP probe failed while backgrounded: $tcp", tcp.optBoolean("ok", false))
+        val udp = probeUdpEcho(udpPort)
+        assertTrue("UDP probe failed while backgrounded: $udp", udp.optBoolean("ok", false))
     }
 
     @Test

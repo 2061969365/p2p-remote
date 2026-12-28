@@ -257,6 +257,8 @@ pub struct FaultConfig {
     pub reorder_rate: f64,
     pub dup_rate: f64,
     pub delay_ms: u64,
+    /// Additional per-send delay in `0..=jitter_ms` (milliseconds).
+    pub jitter_ms: u64,
     pub seed: u64,
 }
 
@@ -274,6 +276,15 @@ impl FaultInjector {
             rng,
             held_packet: None,
         }
+    }
+
+    fn next_delay_ms(&mut self) -> u64 {
+        let jitter = if self.config.jitter_ms > 0 {
+            self.rng.gen_range(0..=self.config.jitter_ms)
+        } else {
+            0
+        };
+        self.config.delay_ms.saturating_add(jitter)
     }
 
     fn apply(&mut self, data: &[u8]) -> Vec<Vec<u8>> {
@@ -312,16 +323,12 @@ pub struct InMemoryTransport {
 
 impl TunnelTransport for InMemoryTransport {
     fn send<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, IoResult<()>> {
-        let to_send = {
+        let (to_send, delay_ms) = {
             let mut injector = self.fault.lock().expect("fault lock poisoned");
-            injector.apply(data)
+            let to_send = injector.apply(data);
+            let delay_ms = injector.next_delay_ms();
+            (to_send, delay_ms)
         };
-        let delay_ms = self
-            .fault
-            .lock()
-            .expect("fault lock poisoned")
-            .config
-            .delay_ms;
 
         Box::pin(async move {
             if delay_ms > 0 {

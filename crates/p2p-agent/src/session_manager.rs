@@ -399,6 +399,51 @@ impl SessionManager {
         tx.send(msg).await.is_ok()
     }
 
+    /// Test-only inspection hook for pending offer session IDs.
+    #[doc(hidden)]
+    pub async fn pending_offer_session_ids_for_test(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.pending_offers.read().await.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Test-only inspection hook for `(peer_id, session_id)` in-flight punch entries.
+    #[doc(hidden)]
+    pub async fn in_flight_session_ids_for_test(&self) -> Vec<(String, String)> {
+        let mut entries: Vec<(String, String)> = self
+            .in_flight_peers
+            .read()
+            .await
+            .iter()
+            .map(|(peer, (session_id, _))| (peer.clone(), session_id.clone()))
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// Test-only inspection hook for active guest forwarder rule IDs.
+    #[doc(hidden)]
+    pub async fn guest_forwarder_rule_ids_for_test(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.guest_forwarders.read().await.keys().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Test-only inspection hook for rule IDs suppressed after bind conflicts.
+    #[doc(hidden)]
+    pub async fn failed_forwarder_bind_rule_ids_for_test(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .failed_forwarder_binds
+            .read()
+            .await
+            .keys()
+            .map(|key| key.rule_id.clone())
+            .collect();
+        ids.sort();
+        ids.dedup();
+        ids
+    }
+
     /// Force-refresh candidate discovery (using `controller_stun_addr`) and return a `DeviceInfo`.
     pub async fn refresh_discovery_now(&self) -> DeviceInfo {
         let disable_ipv6 = self.config.disable_ipv6_discovery
@@ -3060,7 +3105,7 @@ async fn cached_wan_ipv4s(cache: &Arc<RwLock<Option<DiscoveredCandidates>>>) -> 
 /// the same RFC1918 private block (e.g. campus `10.22.x.x` <-> `10.23.x.x`), or
 /// public WAN IPv4. Mismatched-subnet private IPs (e.g. `192.168.1.2` seen from
 /// `10.22.x.x`) are placed after public WAN candidates.
-fn prioritize_lan_candidates(
+pub fn prioritize_lan_candidates(
     candidates: Vec<SocketAddr>,
     local_wan_ips: &[IpAddr],
     local_lan_ip: Option<Ipv4Addr>,
@@ -4729,5 +4774,38 @@ mod tests {
         resp_handle.await.unwrap();
         init_mgr.shutdown().await;
         resp_mgr.shutdown().await;
+    }
+
+    #[test]
+    fn wave20_direct_service_rule_ids_map_to_forwarder_indices_zero_and_one() {
+        // scripts/ci/android_e2e_provision.py relies on these exact IDs so the
+        // Android direct-service guest forwarders (rule_idx 0/1) match host_rule_map.
+        let rules = vec![
+            PortMappingRule {
+                id: "wave20-direct-38259".to_string(),
+                name: "wave20 background TCP probe".to_string(),
+                preset: None,
+                source_device_id: "ci-linux-host".to_string(),
+                target_device_id: "ci-linux-host".to_string(),
+                proto: MappingProto::Tcp,
+                listen_addr: "127.0.0.1:47989".to_string(),
+                target_addr: "127.0.0.1:47989".to_string(),
+                enabled: true,
+            },
+            PortMappingRule {
+                id: "wave20-direct-41399".to_string(),
+                name: "wave20 background UDP probe".to_string(),
+                preset: None,
+                source_device_id: "ci-linux-host".to_string(),
+                target_device_id: "ci-linux-host".to_string(),
+                proto: MappingProto::Udp,
+                listen_addr: "127.0.0.1:47999".to_string(),
+                target_addr: "127.0.0.1:47999".to_string(),
+                enabled: true,
+            },
+        ];
+        let indices = assign_rule_indices(&rules);
+        assert_eq!(indices.get("wave20-direct-38259"), Some(&0));
+        assert_eq!(indices.get("wave20-direct-41399"), Some(&1));
     }
 }

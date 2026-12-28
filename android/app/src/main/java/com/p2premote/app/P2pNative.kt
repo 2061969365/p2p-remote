@@ -43,6 +43,7 @@ object P2pNative {
 
     external fun nativeAttachTunFd(handle: Long, fd: Int, mtu: Int): Int
     external fun nativeReconnect(handle: Long): Int
+    external fun nativeNetworkChanged(handle: Long): Int
 
     external fun nativeFsListPeer(handle: Long, peerDeviceId: String, path: String): String
     external fun nativeFsUploadPeer(

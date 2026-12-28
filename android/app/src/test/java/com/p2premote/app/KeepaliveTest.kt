@@ -173,6 +173,67 @@ class KeepaliveTest {
     }
 
     @Test
+    fun linkAddressSignatureNormalizesFiltersAndDeduplicatesAddresses() {
+        val sig = KeepaliveAdvisor.linkAddressSignature(
+            listOf(
+                "fe80::1%wlan0",
+                "FE80::ABCD",
+                "::1",
+                "127.0.0.1",
+                "169.254.10.20",
+                "192.168.1.5",
+                "192.168.1.5",
+                "2001:0DB8::1"
+            )
+        )
+        assertEquals("v4:192.168.1.5,v6:2001:db8:0:0:0:0:0:1", sig)
+        assertFalse(sig.contains("fe80"))
+        assertFalse(sig.contains("127.0.0.1"))
+        assertFalse(sig.contains("::1"))
+        assertFalse(sig.contains("169.254"))
+
+        // Order, duplicates, zone-id/uppercase noise and expanded IPv6 forms are stable.
+        val reordered = KeepaliveAdvisor.linkAddressSignature(
+            listOf("2001:db8:0:0:0:0:0:1", "192.168.1.5", "[192.168.1.5]")
+        )
+        assertEquals(sig, reordered)
+
+        assertEquals("", KeepaliveAdvisor.linkAddressSignature(null))
+        assertEquals("", KeepaliveAdvisor.linkAddressSignature(emptyList()))
+        assertEquals(
+            "",
+            KeepaliveAdvisor.linkAddressSignature(listOf("fe80::1", "127.0.0.1", "::1", "not-an-ip"))
+        )
+    }
+
+    @Test
+    fun linkAddressChangeDetectsAddressFamilyAppearanceDisappearanceAndIpChange() {
+        val v4Only = KeepaliveAdvisor.linkAddressSignature(listOf("192.168.1.5"))
+        val v4AndV6 = KeepaliveAdvisor.linkAddressSignature(listOf("192.168.1.5", "2001:db8::1"))
+        val v4Renumbered = KeepaliveAdvisor.linkAddressSignature(listOf("192.168.1.6"))
+        val cellular = KeepaliveAdvisor.linkAddressSignature(listOf("10.20.30.40", "2001:db8::9"))
+        val v4WithLinkLocal = KeepaliveAdvisor.linkAddressSignature(
+            listOf("192.168.1.5", "fe80::2", "169.254.1.2")
+        )
+
+        // First observation only records a baseline.
+        assertFalse(KeepaliveAdvisor.isMeaningfulAddressChange(null, v4Only))
+        assertFalse(KeepaliveAdvisor.isMeaningfulAddressChange("", v4Only))
+        // Same routable address set with link-local churn is not a real change.
+        assertFalse(KeepaliveAdvisor.isMeaningfulAddressChange(v4Only, v4Only))
+        assertFalse(KeepaliveAdvisor.isMeaningfulAddressChange(v4Only, v4WithLinkLocal))
+        // IPv6 appears / disappears on the same interface.
+        assertTrue(KeepaliveAdvisor.isMeaningfulAddressChange(v4Only, v4AndV6))
+        assertTrue(KeepaliveAdvisor.isMeaningfulAddressChange(v4AndV6, v4Only))
+        // IPv4 renumbering.
+        assertTrue(KeepaliveAdvisor.isMeaningfulAddressChange(v4Only, v4Renumbered))
+        // Wi-Fi -> cellular address switch.
+        assertTrue(KeepaliveAdvisor.isMeaningfulAddressChange(v4AndV6, cellular))
+        // Empty follow-up is baseline noise, not a real family/IP change.
+        assertFalse(KeepaliveAdvisor.isMeaningfulAddressChange(v4Only, ""))
+    }
+
+    @Test
     fun persistedEngineRecoveryPredicate() {
         assertTrue(KeepaliveAdvisor.shouldRestorePersistedEngine(explicitlyStopped = false, persistedConfigJson = "{\"a\":1}"))
         assertFalse(KeepaliveAdvisor.shouldRestorePersistedEngine(explicitlyStopped = true, persistedConfigJson = "{\"a\":1}"))

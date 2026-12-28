@@ -930,14 +930,40 @@ impl P2pHandle {
             (inner.agent_controller.clone(), inner.agent_manager.clone())
         };
 
-        if let Some(c) = ctrl {
-            c.trigger_reconnect();
-        }
-        if let Some(m) = manager {
-            self.runtime.block_on(async move {
+        self.runtime.block_on(async move {
+            if let Some(m) = manager.as_ref() {
+                m.clear_all_in_flight_peers().await;
+            }
+            if let Some(c) = ctrl {
+                c.trigger_reconnect();
+            }
+            if let Some(m) = manager {
                 m.reconcile_peers().await;
-            });
-        }
+            }
+        });
+        P2pErrorCode::Ok
+    }
+
+    pub fn network_changed(&self) -> P2pErrorCode {
+        let (ctrl, manager) = {
+            let inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return P2pErrorCode::RuntimeError,
+            };
+            if !inner.started {
+                return P2pErrorCode::NotStarted;
+            }
+            (inner.agent_controller.clone(), inner.agent_manager.clone())
+        };
+
+        self.runtime.block_on(async move {
+            if let Some(m) = manager {
+                m.handle_network_change().await;
+            }
+            if let Some(c) = ctrl {
+                c.trigger_reconnect();
+            }
+        });
         P2pErrorCode::Ok
     }
 
@@ -1548,6 +1574,22 @@ pub unsafe extern "C" fn p2p_reconnect(handle: *mut P2pHandle) -> P2pErrorCode {
         return P2pErrorCode::NullPointer;
     }
     (*handle).reconnect()
+}
+
+/// Notify the engine that the Android device's underlying network changed.
+///
+/// Unlike [`p2p_reconnect`], this drops dead sessions and the stale STUN pool
+/// before forcing the controller reconnect, so old Wi-Fi/5G paths are not reused.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer returned by [`p2p_create`].
+#[no_mangle]
+pub unsafe extern "C" fn p2p_network_changed(handle: *mut P2pHandle) -> P2pErrorCode {
+    if handle.is_null() {
+        return P2pErrorCode::NullPointer;
+    }
+    (*handle).network_changed()
 }
 
 /// List a remote directory on an explicit `peer_device_id` (no silent fallback to other peers).
@@ -2177,6 +2219,32 @@ mod tests {
                 PathBuf::from("/sdcard/DCIM")
             ]
         );
+    }
+
+    #[test]
+    fn p2p_network_changed_handles_null_pointer_and_unstarted_handle() {
+        assert_eq!(
+            unsafe { p2p_network_changed(ptr::null_mut()) },
+            P2pErrorCode::NullPointer
+        );
+
+        let cfg = serde_json::json!({
+            "controller_url": "http://127.0.0.1:9",
+            "master_token": "tok-123",
+            "device_id": "android-1"
+        });
+        let c_cfg = CString::new(cfg.to_string()).unwrap();
+        let mut handle: *mut P2pHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { p2p_create(c_cfg.as_ptr(), &mut handle) },
+            P2pErrorCode::Ok
+        );
+        assert!(!handle.is_null());
+        assert_eq!(
+            unsafe { p2p_network_changed(handle) },
+            P2pErrorCode::NotStarted
+        );
+        unsafe { p2p_destroy(handle) };
     }
 
     #[test]

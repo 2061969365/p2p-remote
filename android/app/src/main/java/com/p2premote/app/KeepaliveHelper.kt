@@ -255,6 +255,120 @@ object KeepaliveAdvisor {
     ): Boolean {
         return !explicitlyStopped && !persistedConfigJson.isNullOrBlank()
     }
+
+    /**
+     * Builds a stable fingerprint from routable IPv4/IPv6 link addresses.
+     *
+     * Link-local (`fe80::/10`, `169.254.0.0/16`) and loopback (`::1`, `127.0.0.0/8`)
+     * addresses are ignored. Remaining addresses are canonicalized, deduplicated,
+     * and sorted so callback ordering or equivalent IPv6 spellings cannot churn
+     * the fingerprint. Family prefixes (`v4:`/`v6:`) make family loss/appearance
+     * an explicit signature difference.
+     */
+    fun linkAddressSignature(addresses: List<String>?): String {
+        if (addresses.isNullOrEmpty()) return ""
+        return addresses.asSequence()
+            .mapNotNull { normalizeLinkAddress(it) }
+            .distinct()
+            .sorted()
+            .joinToString(",")
+    }
+
+    /**
+     * Whether [nextSig] is a real address-family/IP change relative to [previousSig].
+     * The first observation (`previousSig == null`) only establishes the baseline.
+     */
+    fun isMeaningfulAddressChange(previousSig: String?, nextSig: String): Boolean {
+        if (previousSig.isNullOrBlank()) return false
+        if (nextSig.isBlank()) return false
+        return previousSig != nextSig
+    }
+
+    private fun normalizeLinkAddress(raw: String): String? {
+        val trimmed = raw.trim().trim('[', ']')
+        if (trimmed.isEmpty()) return null
+        val withoutZone = trimmed.substringBefore('%').trim()
+        if (withoutZone.isEmpty()) return null
+        return if (withoutZone.contains(':')) {
+            normalizeIpv6(withoutZone)?.let { "v6:$it" }
+        } else {
+            normalizeIpv4(withoutZone)?.let { "v4:$it" }
+        }
+    }
+
+    private fun parseIpv4Octets(raw: String): IntArray? {
+        val parts = raw.split('.')
+        if (parts.size != 4) return null
+        val octets = IntArray(4)
+        for (index in parts.indices) {
+            val part = parts[index]
+            if (part.isEmpty() || part.length > 3) return null
+            if (part.any { it !in '0'..'9' }) return null
+            val value = part.toIntOrNull() ?: return null
+            if (value !in 0..255) return null
+            octets[index] = value
+        }
+        return octets
+    }
+
+    private fun normalizeIpv4(raw: String): String? {
+        val octets = parseIpv4Octets(raw) ?: return null
+        val isLoopback = octets[0] == 127
+        val isLinkLocal = octets[0] == 169 && octets[1] == 254
+        if (isLoopback || isLinkLocal) return null
+        return octets.joinToString(".")
+    }
+
+    private fun normalizeIpv6(raw: String): String? {
+        var text = raw.lowercase(Locale.US)
+        if (text.contains('.')) {
+            val lastColon = text.lastIndexOf(':')
+            if (lastColon < 0) return null
+            val v4 = parseIpv4Octets(text.substring(lastColon + 1)) ?: return null
+            val hi = ((v4[0] shl 8) or v4[1]).toString(16)
+            val lo = ((v4[2] shl 8) or v4[3]).toString(16)
+            text = text.substring(0, lastColon + 1) + "$hi:$lo"
+        }
+        if (text.count { it == ':' } < 2) return null
+        val doubleColonParts = text.split("::")
+        if (doubleColonParts.size > 2) return null
+        val head = if (doubleColonParts[0].isEmpty()) {
+            emptyList()
+        } else {
+            doubleColonParts[0].split(':')
+        }
+        val tail = if (doubleColonParts.size == 2 && doubleColonParts[1].isNotEmpty()) {
+            doubleColonParts[1].split(':')
+        } else {
+            emptyList()
+        }
+        val explicitGroups = head + tail
+        val invalidGroup = explicitGroups.any { group ->
+            group.isEmpty() || group.length > 4 ||
+                group.any { c -> c !in '0'..'9' && c !in 'a'..'f' }
+        }
+        if (invalidGroup) return null
+        if (doubleColonParts.size == 2) {
+            if (explicitGroups.size > 7) return null
+        } else if (explicitGroups.size != 8) {
+            return null
+        }
+        val groups = IntArray(8)
+        var index = 0
+        for (group in head) {
+            groups[index++] = group.toInt(16)
+        }
+        index += 8 - explicitGroups.size
+        for (group in tail) {
+            if (index >= 8) return null
+            groups[index++] = group.toInt(16)
+        }
+        if (index != 8) return null
+        val isLoopback = (0..6).all { groups[it] == 0 } && groups[7] == 1
+        val isLinkLocal = (groups[0] and 0xffc0) == 0xfe80
+        if (isLoopback || isLinkLocal) return null
+        return groups.joinToString(":") { it.toString(16) }
+    }
 }
 
 object KeepaliveHelper {

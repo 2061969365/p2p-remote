@@ -10,6 +10,7 @@ use p2p_proto::{
 use thiserror::Error;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
+use tracing::warn;
 
 use crate::auth::MasterToken;
 use crate::store::{Store, StoreError};
@@ -146,6 +147,24 @@ impl Drop for PendingProxyGuard {
 struct ConnectedAgent {
     conn_id: u64,
     tx: AgentSender,
+}
+
+fn peer_endpoint_online(device: &DeviceInfo, live_ids: &HashSet<String>, now: u64) -> bool {
+    live_ids.contains(&device.device_id)
+        || (device.online
+            && device.last_seen_unix > 0
+            && now.saturating_sub(device.last_seen_unix) <= HEARTBEAT_ONLINE_SECS)
+}
+
+fn peer_endpoint_from_device(device: DeviceInfo, online: bool) -> PeerEndpointInfo {
+    PeerEndpointInfo {
+        device_id: device.device_id,
+        nat_type: device.nat_type,
+        port_step: device.port_step,
+        ipv4_candidates: device.ipv4_candidates,
+        ipv6_candidates: device.ipv6_candidates,
+        online,
+    }
 }
 
 /// Shared control-plane state. Holds metadata, signaling channels, and transient in-memory
@@ -333,13 +352,18 @@ impl AppState {
     /// Deletes a device from the store and revokes its live connection atomically
     /// with respect to heartbeat ownership checks.
     pub async fn delete_device_and_revoke(&self, device_id: &str) -> Result<bool, StoreError> {
-        let (deleted, removed) = {
+        let (removed, tombstone) = {
             let mut agents = self.online_agents.write().await;
+            let tombstone = self
+                .store
+                .list_devices()
+                .ok()
+                .and_then(|devices| devices.into_iter().find(|d| d.device_id == device_id));
             let deleted = self.store.delete_device(device_id)?;
             if !deleted {
                 return Ok(false);
             }
-            (true, agents.remove(device_id))
+            (agents.remove(device_id), tombstone)
         };
         if let Some(prev) = removed {
             prev.tx.revoke();
@@ -355,7 +379,13 @@ impl AppState {
         if links_changed {
             self.emit_event("links");
         }
-        Ok(deleted)
+        let extra_offline: Vec<PeerEndpointInfo> = tombstone
+            .into_iter()
+            .map(|device| peer_endpoint_from_device(device, false))
+            .collect();
+        self.broadcast_peer_endpoints_except_with_extra(None, &extra_offline)
+            .await;
+        Ok(true)
     }
 
     /// Removes the live WS entry (and both outgoing and incoming link entries + pending
@@ -376,6 +406,9 @@ impl AppState {
             }
         };
         if removed {
+            if let Err(err) = self.store.set_device_online(device_id, false) {
+                warn!(device_id = %device_id, error = %err, "failed to mark device offline");
+            }
             let links_changed = {
                 let mut links = self.links.write().await;
                 let before = links.len();
@@ -547,7 +580,9 @@ impl AppState {
         }
     }
 
-    /// Snapshot endpoint profiles for all currently known online devices.
+    /// Snapshot endpoint profiles for every registered device, including offline
+    /// devices with `online: false`, so agents stop punching at peers that went
+    /// offline instead of relying on stale positive state.
     pub async fn build_peer_endpoints(&self) -> Vec<PeerEndpointInfo> {
         let live_ids: HashSet<String> = {
             let agents = self.online_agents.read().await;
@@ -559,19 +594,9 @@ impl AppState {
         let now = unix_now();
         devices
             .into_iter()
-            .filter(|d| {
-                live_ids.contains(&d.device_id)
-                    || (d.online
-                        && d.last_seen_unix > 0
-                        && now.saturating_sub(d.last_seen_unix) <= HEARTBEAT_ONLINE_SECS)
-            })
-            .map(|d| PeerEndpointInfo {
-                device_id: d.device_id,
-                nat_type: d.nat_type,
-                port_step: d.port_step,
-                ipv4_candidates: d.ipv4_candidates,
-                ipv6_candidates: d.ipv6_candidates,
-                online: true,
+            .map(|d| {
+                let online = peer_endpoint_online(&d, &live_ids, now);
+                peer_endpoint_from_device(d, online)
             })
             .collect()
     }
@@ -600,8 +625,27 @@ impl AppState {
     /// Push refreshed `peer_endpoints` inside a `ConfigPush` to connected agents
     /// (optionally excluding the device that triggered the update).
     pub async fn broadcast_peer_endpoints_except(&self, exclude_device_id: Option<&str>) -> usize {
+        self.broadcast_peer_endpoints_except_with_extra(exclude_device_id, &[])
+            .await
+    }
+
+    async fn broadcast_peer_endpoints_except_with_extra(
+        &self,
+        exclude_device_id: Option<&str>,
+        extra_offline: &[PeerEndpointInfo],
+    ) -> usize {
         let config = self.cached_network_config().await;
-        let peer_endpoints = self.build_peer_endpoints().await;
+        let mut peer_endpoints = self.build_peer_endpoints().await;
+        for extra in extra_offline {
+            if let Some(existing) = peer_endpoints
+                .iter_mut()
+                .find(|endpoint| endpoint.device_id == extra.device_id)
+            {
+                existing.online = false;
+            } else {
+                peer_endpoints.push(extra.clone());
+            }
+        }
         let senders: Vec<AgentSender> = {
             let agents = self.online_agents.read().await;
             agents
@@ -689,6 +733,11 @@ impl AppState {
         if let Some(prev) = removed {
             prev.tx.revoke();
             self.cancel_pending_file_proxy_conn(device_id, prev.conn_id);
+            if let Err(err) = self.store.set_device_online(device_id, false) {
+                warn!(device_id = %device_id, error = %err, "failed to mark device offline");
+            }
+            self.emit_event("devices");
+            self.broadcast_peer_endpoints_except(Some(device_id)).await;
         }
         let links_changed = {
             let mut links = self.links.write().await;
@@ -989,5 +1038,89 @@ mod tests {
             .map(|l| (l.from_device_id.as_str(), l.to_device_id.as_str()))
             .collect();
         assert_eq!(after_pairs, vec![("b", "c"), ("c", "b")]);
+    }
+
+    #[tokio::test]
+    async fn build_peer_endpoints_keeps_offline_devices_with_real_online_flag() {
+        let state = test_state();
+        let (tx_a, _ca, _pa) = AgentSender::channel_pair();
+        let (tx_b, _cb, _pb) = AgentSender::channel_pair();
+        let dev_a = test_device("dev-a");
+        let mut dev_b = test_device("dev-b");
+        dev_b.nat_type = "symmetric".to_string();
+        dev_b.ipv4_candidates = vec!["203.0.113.20:41000".to_string()];
+        state
+            .register_agent_with_device(&dev_a, 1, tx_a)
+            .await
+            .unwrap();
+        state
+            .register_agent_with_device(&dev_b, 2, tx_b)
+            .await
+            .unwrap();
+
+        assert!(state.unregister_agent("dev-b", 2).await);
+
+        let endpoints = state.build_peer_endpoints().await;
+        assert_eq!(
+            endpoints.len(),
+            2,
+            "offline devices must not be filtered out"
+        );
+        let a = endpoints
+            .iter()
+            .find(|p| p.device_id == "dev-a")
+            .expect("dev-a endpoint");
+        assert!(a.online);
+        let b = endpoints
+            .iter()
+            .find(|p| p.device_id == "dev-b")
+            .expect("offline dev-b endpoint");
+        assert!(!b.online);
+        assert_eq!(b.nat_type, "symmetric");
+        assert_eq!(b.ipv4_candidates, vec!["203.0.113.20:41000"]);
+    }
+
+    #[tokio::test]
+    async fn broadcast_after_unregister_reports_offline_peer_to_remaining_agents() {
+        let state = test_state();
+        let (tx_a, mut rx_a, _pa) = AgentSender::channel_pair();
+        let (tx_b, mut rx_b, _pb) = AgentSender::channel_pair();
+        let dev_a = test_device("dev-a");
+        let dev_b = test_device("dev-b");
+        state
+            .register_agent_with_device(&dev_a, 1, tx_a)
+            .await
+            .unwrap();
+        state
+            .register_agent_with_device(&dev_b, 2, tx_b)
+            .await
+            .unwrap();
+
+        assert!(state.unregister_agent("dev-b", 2).await);
+        let delivered = state.broadcast_peer_endpoints_except(Some("dev-b")).await;
+        assert_eq!(delivered, 1);
+
+        let msg = rx_a
+            .try_recv()
+            .expect("remaining agent receives ConfigPush");
+        match msg {
+            ControllerToAgent::ConfigPush { peer_endpoints, .. } => {
+                let b = peer_endpoints
+                    .iter()
+                    .find(|p| p.device_id == "dev-b")
+                    .expect("offline peer must be included");
+                assert!(!b.online);
+                let a = peer_endpoints
+                    .iter()
+                    .find(|p| p.device_id == "dev-a")
+                    .expect("online peer must be included");
+                assert!(a.online);
+            }
+            other => panic!("expected ConfigPush, got {other:?}"),
+        }
+        assert!(
+            rx_b.try_recv().is_err(),
+            "disconnected agent must be excluded from broadcast"
+        );
     }
 }

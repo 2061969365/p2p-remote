@@ -18,7 +18,8 @@ use p2p_core::constants::{
 };
 use p2p_core::{select_mode, PunchConfig, PunchEngine, PunchResult};
 use p2p_proto::{
-    AgentToController, LinkPathKind, MemberConfig, NetworkConfig, TransportPreference,
+    AgentToController, LinkPathKind, MemberConfig, NetworkConfig, PeerEndpointInfo,
+    TransportPreference,
 };
 use p2p_tunnel::{
     in_memory_pair, FaultConfig, IncomingStreamEvent, TunnelConfig, TunnelSession, TunnelTransport,
@@ -924,4 +925,88 @@ async fn overlapping_offers_do_not_stomp_pending_or_flap_an_alive_session() {
 
     host.shutdown().await;
     guest.shutdown().await;
+}
+
+#[tokio::test]
+async fn wave22_network_change_and_offline_push_clear_inflight_and_pending_offers() {
+    let _serial = TEST_LOCK.lock().await;
+    let manager =
+        SessionManager::new(test_config("a-netchange", "http://127.0.0.1:18080")).expect("manager");
+    let (tx, mut rx) = mpsc::channel(8);
+    manager.set_ws_sender(Some(tx)).await;
+    manager
+        .set_known_peer_nat("z-peer".to_string(), "cone".to_string())
+        .await;
+    manager
+        .apply_network_config(NetworkConfig {
+            transport_pref: TransportPreference::Ipv4Only,
+            members: vec![member("z-peer")],
+            ..NetworkConfig::default()
+        })
+        .await
+        .expect("apply network config");
+
+    manager.reconcile_peers().await;
+    assert_eq!(manager.pending_offer_session_ids_for_test().await.len(), 1);
+    assert_eq!(manager.in_flight_session_ids_for_test().await.len(), 1);
+    let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("first PunchOffer emitted")
+        .expect("WS channel open");
+    assert!(matches!(first, AgentToController::PunchOffer { .. }));
+
+    manager.handle_network_change().await;
+    assert!(
+        manager
+            .pending_offer_session_ids_for_test()
+            .await
+            .is_empty(),
+        "network change must drop stale pending offers"
+    );
+    assert!(
+        manager.in_flight_session_ids_for_test().await.is_empty(),
+        "network change must clear in-flight peers"
+    );
+
+    manager.reconcile_peers().await;
+    assert_eq!(
+        manager.pending_offer_session_ids_for_test().await.len(),
+        1,
+        "fresh offer must be possible immediately after network reset"
+    );
+    let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("second PunchOffer emitted after reset")
+        .expect("WS channel open");
+    assert!(matches!(second, AgentToController::PunchOffer { .. }));
+
+    manager
+        .update_peer_endpoints(vec![PeerEndpointInfo {
+            device_id: "z-peer".to_string(),
+            nat_type: "Cone".to_string(),
+            port_step: 1,
+            ipv4_candidates: vec!["203.0.113.9:40000".to_string()],
+            ipv6_candidates: Vec::new(),
+            online: false,
+        }])
+        .await;
+    assert!(
+        manager
+            .pending_offer_session_ids_for_test()
+            .await
+            .is_empty(),
+        "offline push must drop pending offers for that peer"
+    );
+    assert!(
+        manager.in_flight_session_ids_for_test().await.is_empty(),
+        "offline push must clear in-flight peer state"
+    );
+    manager.reconcile_peers().await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .is_err(),
+        "offline peer must not be re-offered after network reset"
+    );
+    manager.shutdown().await;
 }

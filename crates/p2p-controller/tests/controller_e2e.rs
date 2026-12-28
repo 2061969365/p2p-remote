@@ -1117,3 +1117,87 @@ async fn delete_device_and_duplicate_registration_revoke_old_websockets() {
 
     handle.shutdown().await;
 }
+
+async fn recv_config_push(ws: &mut AgentWs) -> Vec<p2p_proto::PeerEndpointInfo> {
+    loop {
+        match recv_c2a(ws).await {
+            ControllerToAgent::ConfigPush { peer_endpoints, .. } => return peer_endpoints,
+            _ => continue,
+        }
+    }
+}
+
+fn assert_peer_online(peer_endpoints: &[p2p_proto::PeerEndpointInfo], id: &str, expected: bool) {
+    let peer = peer_endpoints
+        .iter()
+        .find(|p| p.device_id == id)
+        .unwrap_or_else(|| panic!("peer {id} must be present in peer_endpoints"));
+    assert_eq!(peer.online, expected, "unexpected online flag for {id}");
+}
+
+#[tokio::test]
+async fn disconnect_broadcasts_offline_peer_endpoint_to_remaining_agents() {
+    let handle = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+
+    let dev_a = sample_device("peer-a", "Peer A", DeviceOs::Windows);
+    let dev_b = sample_device("peer-b", "Peer B", DeviceOs::Linux);
+    let mut ws_a = connect_and_register(&handle, dev_a).await;
+    let mut ws_b = connect_and_register(&handle, dev_b).await;
+    for ws in [&mut ws_a, &mut ws_b] {
+        let peers = recv_config_push(ws).await;
+        assert_eq!(peers.len(), 2);
+        assert_peer_online(&peers, "peer-a", true);
+        assert_peer_online(&peers, "peer-b", true);
+    }
+
+    // Active disconnect of peer-b must immediately notify peer-a with online: false.
+    ws_b.send(WsMessage::Close(None)).await.unwrap();
+    let peers = recv_config_push(&mut ws_a).await;
+    assert_eq!(
+        peers.len(),
+        2,
+        "offline devices must stay in peer_endpoints"
+    );
+    assert_peer_online(&peers, "peer-a", true);
+    assert_peer_online(&peers, "peer-b", false);
+
+    let snapshot = handle.state.build_peer_endpoints().await;
+    assert_eq!(snapshot.len(), 2);
+    assert_peer_online(&snapshot, "peer-b", false);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn deleting_device_broadcasts_offline_tombstone_to_remaining_agents() {
+    let handle = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+    let client = reqwest::Client::new();
+    let base = handle.url();
+
+    let dev_a = sample_device("peer-a", "Peer A", DeviceOs::Windows);
+    let dev_b = sample_device("peer-b", "Peer B", DeviceOs::Linux);
+    let mut ws_a = connect_and_register(&handle, dev_a).await;
+    let mut ws_b = connect_and_register(&handle, dev_b).await;
+    let _ = recv_config_push(&mut ws_a).await;
+    let _ = recv_config_push(&mut ws_b).await;
+
+    let resp = client
+        .delete(format!("{base}/api/v1/devices/peer-b"))
+        .bearer_auth(&handle.master_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    expect_ws_closed(&mut ws_b).await;
+
+    let peers = recv_config_push(&mut ws_a).await;
+    assert_eq!(peers.len(), 2, "tombstone keeps deleted peer as offline");
+    assert_peer_online(&peers, "peer-a", true);
+    assert_peer_online(&peers, "peer-b", false);
+
+    handle.shutdown().await;
+}

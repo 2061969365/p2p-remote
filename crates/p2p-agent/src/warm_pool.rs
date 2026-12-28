@@ -32,6 +32,10 @@ pub struct WarmUdpEntry {
     pub socket: Arc<UdpSocket>,
     pub mapped_addr: SocketAddr,
     pub last_stun_at: Instant,
+    /// Network epoch this socket was bound/refreshed for; stale epochs are dropped
+    /// instead of re-entering the pool after a network change.
+    #[doc(hidden)]
+    pub network_epoch: u64,
 }
 
 impl WarmUdpEntry {
@@ -48,6 +52,7 @@ struct PoolState {
     entries: VecDeque<WarmUdpEntry>,
     controller_stun_addr: Option<String>,
     stun_servers: Vec<String>,
+    network_epoch: u64,
 }
 
 struct WarmPoolInner {
@@ -109,6 +114,7 @@ impl WarmUdpPool {
                     entries: VecDeque::with_capacity(capacity),
                     controller_stun_addr: None,
                     stun_servers,
+                    network_epoch: 0,
                 }),
                 refill_notify: Notify::new(),
                 stopped: AtomicBool::new(false),
@@ -203,6 +209,10 @@ impl WarmUdpPool {
         }
         if let Ok(mut state) = self.inner.state.lock() {
             for entry in entries {
+                if entry.network_epoch != state.network_epoch {
+                    debug!("WarmUdpPool dropped a socket bound for a previous network");
+                    continue;
+                }
                 if state.entries.len() >= self.inner.capacity {
                     break;
                 }
@@ -224,6 +234,21 @@ impl WarmUdpPool {
         }
     }
 
+    /// Discard every socket cached for the previous network interface and wake the
+    /// background task to immediately re-warm `capacity` fresh IPv4 STUN sockets in
+    /// parallel. Safe no-op for loopback controllers and already-stopped pools.
+    pub fn reset_for_network_change(&self) {
+        if let Ok(mut state) = self.inner.state.lock() {
+            state.entries.clear();
+            state.network_epoch = state.network_epoch.wrapping_add(1);
+        }
+        if self.inner.loopback || self.is_stopped() {
+            return;
+        }
+        self.ensure_background_task();
+        self.inner.refill_notify.notify_one();
+    }
+
     /// Trigger an immediate background refill/refresh cycle if running.
     pub fn trigger_refill(&self) {
         if !self.inner.loopback && !self.is_stopped() {
@@ -236,11 +261,13 @@ impl WarmUdpPool {
     #[doc(hidden)]
     pub fn insert_for_test(&self, socket: Arc<UdpSocket>, mapped_addr: SocketAddr) {
         if let Ok(mut state) = self.inner.state.lock() {
+            let network_epoch = state.network_epoch;
             if state.entries.len() < self.inner.capacity {
                 state.entries.push_back(WarmUdpEntry {
                     socket,
                     mapped_addr,
                     last_stun_at: Instant::now(),
+                    network_epoch,
                 });
             }
         }
@@ -298,16 +325,18 @@ async fn refresh_and_refill(inner: &Arc<WarmPoolInner>) {
         return;
     }
 
-    let (existing, stun_servers, controller_stun, capacity) = {
+    let (existing, stun_servers, controller_stun, capacity, epoch) = {
         let Ok(mut state) = inner.state.lock() else {
             return;
         };
+        let epoch = state.network_epoch;
         let existing: Vec<WarmUdpEntry> = state.entries.drain(..).collect();
         (
             existing,
             state.stun_servers.clone(),
             state.controller_stun_addr.clone(),
             inner.capacity,
+            epoch,
         )
     };
 
@@ -315,6 +344,9 @@ async fn refresh_and_refill(inner: &Arc<WarmPoolInner>) {
     for entry in existing {
         if inner.stopped.load(Ordering::Acquire) {
             return;
+        }
+        if entry.network_epoch != epoch {
+            continue;
         }
         if entry.last_stun_at.elapsed() < inner.keepalive_interval {
             refreshed.push(entry);
@@ -335,6 +367,7 @@ async fn refresh_and_refill(inner: &Arc<WarmPoolInner>) {
                     socket: entry.socket,
                     mapped_addr: mapped,
                     last_stun_at: Instant::now(),
+                    network_epoch: epoch,
                 });
             }
             _ => {
@@ -368,6 +401,7 @@ async fn refresh_and_refill(inner: &Arc<WarmPoolInner>) {
                     socket: sock,
                     mapped_addr: mapped,
                     last_stun_at: Instant::now(),
+                    network_epoch: epoch,
                 })
             }
         });
@@ -381,6 +415,10 @@ async fn refresh_and_refill(inner: &Arc<WarmPoolInner>) {
         return;
     }
     if let Ok(mut state) = inner.state.lock() {
+        if state.network_epoch != epoch {
+            debug!("WarmUdpPool discarded sockets warmed for a previous network");
+            return;
+        }
         for entry in refreshed {
             if state.entries.len() >= inner.capacity {
                 break;
@@ -449,5 +487,48 @@ mod tests {
         assert!(!pool.is_loopback());
         pool.stop();
         assert!(pool.is_stopped());
+    }
+
+    #[tokio::test]
+    async fn reset_for_network_change_clears_old_entries_when_loopback_or_stopped() {
+        let pool = WarmUdpPool::new("http://127.0.0.1:18080", Vec::new());
+        let s1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let s2 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let a1 = s1.local_addr().unwrap();
+        let a2 = s2.local_addr().unwrap();
+        pool.insert_for_test(Arc::clone(&s1), a1);
+        pool.insert_for_test(Arc::clone(&s2), a2);
+        assert_eq!(pool.len(), 2);
+
+        pool.reset_for_network_change();
+        assert!(pool.is_empty(), "old network sockets must be cleared");
+        assert!(pool.checkout(3).is_empty());
+        pool.reset_for_network_change();
+        assert!(pool.is_empty());
+
+        let s3 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let a3 = s3.local_addr().unwrap();
+        pool.insert_for_test(Arc::clone(&s3), a3);
+        let checked_out = pool.checkout(1);
+        assert_eq!(checked_out.len(), 1);
+        pool.insert_for_test(Arc::clone(&s1), a1);
+        pool.reset_for_network_change();
+        assert!(pool.is_empty());
+        pool.return_entries(checked_out);
+        assert!(
+            pool.is_empty(),
+            "sockets checked out before the network change must not return"
+        );
+
+        let stopped = WarmUdpPool::with_options(
+            "https://controller.invalid",
+            vec!["127.0.0.1:1".to_string()],
+            2,
+            Duration::from_secs(25),
+        );
+        stopped.stop();
+        stopped.reset_for_network_change();
+        assert!(stopped.is_stopped());
+        assert!(stopped.is_empty());
     }
 }

@@ -1,16 +1,22 @@
 //! Controller WebSocket signaling client with exponential backoff reconnect.
 //!
+//! A 35-second server-read liveness watchdog drops half-open TCP connections
+//! (the controller pings every 15 seconds), and a 2-second local routing-table
+//! fingerprint monitor resets networking state after interface/IP changes.
+//!
 //! Existing direct P2P `TunnelSession`s are deliberately independent of the
 //! controller WebSocket connection and MUST survive controller disconnects.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use p2p_proto::{AgentToController, ControllerToAgent, RpcOp};
 use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinHandle;
+use tokio::time::MissedTickBehavior;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -18,12 +24,54 @@ use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
+use crate::discovery;
 use crate::session_manager::SessionManager;
 
 const CTRL_CHANNEL_CAP: usize = 128;
 const PROXY_CHANNEL_CAP: usize = 64;
 const PONG_CHANNEL_CAP: usize = 16;
 const MAX_CONCURRENT_FILE_PROXY: usize = 8;
+
+/// Maximum silence tolerated from the controller before the WebSocket is declared
+/// half-open and torn down for a fresh reconnect. The controller pings every 15s
+/// and sends periodic frames, so 35s means at least two missed liveness signals.
+pub const WS_READ_LIVENESS_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Cadence of the client-side read-liveness watchdog.
+pub const WS_READ_LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Cadence of the local routing-table network fingerprint monitor.
+pub const LOCAL_NETWORK_MONITOR_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct LocalNetworkFingerprint {
+    ipv4: Option<Ipv4Addr>,
+    ipv6: Option<Ipv6Addr>,
+}
+
+impl LocalNetworkFingerprint {
+    /// Probe the local routing table only (no packets are sent) off the async worker.
+    async fn capture() -> Self {
+        tokio::task::spawn_blocking(Self::capture_blocking)
+            .await
+            .unwrap_or_default()
+    }
+
+    fn capture_blocking() -> Self {
+        Self {
+            ipv4: discovery::discover_local_ipv4(),
+            ipv6: discovery::discover_global_ipv6(),
+        }
+    }
+}
+
+fn network_monitor_enabled(ws_url: &str) -> bool {
+    !discovery::is_loopback_controller(ws_url)
+}
+
+fn read_liveness_expired(last_server_rx: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(last_server_rx) >= WS_READ_LIVENESS_TIMEOUT
+}
 
 /// Control handle for a running controller WebSocket client loop.
 #[derive(Clone)]
@@ -261,6 +309,10 @@ async fn connect_once(
     let mut heartbeat_tick = tokio::time::interval(Duration::from_secs(heartbeat_secs));
     let mut link_tick = tokio::time::interval(Duration::from_secs(link_report_secs));
     let mut reconcile_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut liveness_tick = tokio::time::interval(WS_READ_LIVENESS_CHECK_INTERVAL);
+    let mut network_tick = tokio::time::interval(LOCAL_NETWORK_MONITOR_INTERVAL);
+    liveness_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    network_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let link_notify = manager.link_report_notify();
     let hb_notify = manager.heartbeat_notify();
     let mut had_links = false;
@@ -268,6 +320,16 @@ async fn connect_once(
     // (Welcome triggers reconcile upon arrival).
     heartbeat_tick.tick().await;
     reconcile_tick.tick().await;
+    liveness_tick.tick().await;
+    network_tick.tick().await;
+
+    let mut last_server_rx = Instant::now();
+    let monitor_network = network_monitor_enabled(ws_url);
+    let mut last_network = if monitor_network {
+        Some(LocalNetworkFingerprint::capture().await)
+    } else {
+        None
+    };
 
     let exit = loop {
         if writer_task.is_finished() {
@@ -347,18 +409,67 @@ async fn connect_once(
                     }
                 }
             }
+            _ = liveness_tick.tick() => {
+                let now = Instant::now();
+                if read_liveness_expired(last_server_rx, now) {
+                    warn!(
+                        idle_secs = now.saturating_duration_since(last_server_rx).as_secs(),
+                        "Controller WebSocket read liveness timeout; dropping half-open connection"
+                    );
+                    break SessionExit::Disconnected { was_connected: true };
+                }
+            }
+            _ = network_tick.tick(), if monitor_network => {
+                let current = LocalNetworkFingerprint::capture().await;
+                if last_network != Some(current) {
+                    let previous = last_network.replace(current);
+                    info!(
+                        ipv4_changed = previous.and_then(|p| p.ipv4) != current.ipv4,
+                        ipv6_changed = previous.and_then(|p| p.ipv6) != current.ipv6,
+                        "Local network fingerprint changed; resetting sessions and reporting fresh heartbeat"
+                    );
+                    manager.handle_network_change().await;
+                    let mgr = Arc::clone(manager);
+                    let ctrl = ctrl_tx.clone();
+                    tokio::spawn(async move {
+                        let dev = mgr.refresh_discovery_now().await;
+                        let _ = ctrl.try_send(AgentToController::Heartbeat { device: dev });
+                        // Wake whichever WS loop is active once fresh candidates land, so a
+                        // reconnect triggered by the network change still reports them.
+                        mgr.heartbeat_notify().notify_one();
+                    });
+                    // Force a fresh WebSocket over the new interface immediately so a TCP
+                    // connection bound to the old source address cannot linger half-open.
+                    reconnect_notify.notify_one();
+                }
+            }
             incoming = ws_rx.next() => {
                 match incoming {
-                    Some(Ok(Message::Text(text))) => {
-                        handle_server_message(manager, &ctrl_tx, &proxy_tx, &proxy_sem, &text).await;
+                    Some(Ok(message)) => {
+                        last_server_rx = Instant::now();
+                        match message {
+                            Message::Text(text) => {
+                                handle_server_message(
+                                    manager,
+                                    &ctrl_tx,
+                                    &proxy_tx,
+                                    &proxy_sem,
+                                    &text,
+                                )
+                                .await;
+                            }
+                            Message::Ping(payload) => {
+                                let _ = pong_tx.try_send(payload);
+                            }
+                            Message::Close(_) => {
+                                break SessionExit::Disconnected { was_connected: true };
+                            }
+                            _ => {}
+                        }
                     }
-                    Some(Ok(Message::Ping(payload))) => {
-                        let _ = pong_tx.try_send(payload);
-                    }
-                    Some(Ok(Message::Close(_))) | None => {
+                    None => {
                         break SessionExit::Disconnected { was_connected: true };
                     }
-                    Some(Ok(_)) => {}
                     Some(Err(e)) => {
                         debug!(error = %e, "Controller WebSocket read error");
                         break SessionExit::Disconnected { was_connected: true };
@@ -561,6 +672,73 @@ mod tests {
                 .get(AUTHORIZATION)
                 .and_then(|v| v.to_str().ok()),
             Some("Bearer my-secret")
+        );
+    }
+
+    #[test]
+    fn read_liveness_timeout_constants_and_boundary() {
+        assert_eq!(WS_READ_LIVENESS_TIMEOUT, Duration::from_secs(35));
+        assert_eq!(WS_READ_LIVENESS_CHECK_INTERVAL, Duration::from_secs(10));
+        assert_eq!(LOCAL_NETWORK_MONITOR_INTERVAL, Duration::from_secs(2));
+
+        let t0 = Instant::now();
+        assert!(!read_liveness_expired(t0, t0));
+        assert!(!read_liveness_expired(
+            t0,
+            t0 + Duration::from_millis(34_999)
+        ));
+        assert!(read_liveness_expired(t0, t0 + Duration::from_secs(35)));
+        assert!(read_liveness_expired(t0, t0 + Duration::from_secs(45)));
+
+        let refreshed = t0 + Duration::from_secs(10);
+        assert!(!read_liveness_expired(
+            refreshed,
+            refreshed + Duration::from_secs(34)
+        ));
+        assert!(read_liveness_expired(
+            refreshed,
+            refreshed + Duration::from_secs(35)
+        ));
+    }
+
+    #[test]
+    fn network_monitor_only_runs_for_non_loopback_controllers() {
+        assert!(!network_monitor_enabled("ws://127.0.0.1:18080/ws/agent"));
+        assert!(!network_monitor_enabled("ws://[::1]:18080/ws/agent"));
+        assert!(!network_monitor_enabled(
+            "ws://localhost:18080/ws/agent?token=secret"
+        ));
+        assert!(network_monitor_enabled(
+            "wss://controller.example.com/ws/agent"
+        ));
+        assert!(network_monitor_enabled("ws://192.0.2.10:18080/ws/agent"));
+    }
+
+    #[test]
+    fn network_fingerprint_detects_ipv4_and_ipv6_changes() {
+        let base = LocalNetworkFingerprint::default();
+        assert_ne!(
+            base,
+            LocalNetworkFingerprint {
+                ipv4: Some(Ipv4Addr::new(192, 0, 2, 10)),
+                ipv6: None,
+            }
+        );
+        let v4_only = LocalNetworkFingerprint {
+            ipv4: Some(Ipv4Addr::new(192, 0, 2, 10)),
+            ipv6: None,
+        };
+        let dual_stack = LocalNetworkFingerprint {
+            ipv4: Some(Ipv4Addr::new(192, 0, 2, 10)),
+            ipv6: Some("2001:db8::10".parse().unwrap()),
+        };
+        assert_ne!(v4_only, dual_stack);
+        assert_eq!(
+            dual_stack,
+            LocalNetworkFingerprint {
+                ipv4: Some(Ipv4Addr::new(192, 0, 2, 10)),
+                ipv6: Some("2001:db8::10".parse().unwrap()),
+            }
         );
     }
 }

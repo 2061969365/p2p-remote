@@ -11,9 +11,9 @@ use jni::JNIEnv;
 use crate::{
     p2p_attach_tun_fd, p2p_create, p2p_destroy, p2p_fs_delete, p2p_fs_delete_peer, p2p_fs_download,
     p2p_fs_download_peer, p2p_fs_list, p2p_fs_list_peer, p2p_fs_mkdir, p2p_fs_mkdir_peer,
-    p2p_fs_rename, p2p_fs_rename_peer, p2p_fs_upload, p2p_fs_upload_peer, p2p_power_action,
-    p2p_power_action_peer, p2p_reconnect, p2p_start, p2p_status_json, p2p_stop, p2p_string_free,
-    p2p_version, P2pErrorCode, P2pHandle,
+    p2p_fs_rename, p2p_fs_rename_peer, p2p_fs_upload, p2p_fs_upload_peer, p2p_network_changed,
+    p2p_power_action, p2p_power_action_peer, p2p_reconnect, p2p_start, p2p_status_json, p2p_stop,
+    p2p_string_free, p2p_version, P2pErrorCode, P2pHandle,
 };
 
 fn jstring_to_cstring(env: &mut JNIEnv, input: &JString) -> Option<CString> {
@@ -323,6 +323,15 @@ pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeReconnect(
     handle: jlong,
 ) -> jint {
     unsafe { p2p_reconnect(handle as *mut P2pHandle) as jint }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeNetworkChanged(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) -> jint {
+    unsafe { p2p_network_changed(handle as *mut P2pHandle) as jint }
 }
 
 #[no_mangle]

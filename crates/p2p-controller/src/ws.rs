@@ -287,8 +287,9 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
 
                 let previous_device = device_id.replace(id.clone());
                 if let Some(prev) = previous_device {
-                    if prev != id {
-                        state.unregister_agent(&prev, conn_id).await;
+                    if prev != id && state.unregister_agent(&prev, conn_id).await {
+                        state.emit_event("devices");
+                        state.broadcast_peer_endpoints_except(Some(&id)).await;
                     }
                 }
 
@@ -509,11 +510,14 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
 
     if let Some(id) = device_id {
         if state.unregister_agent(&id, conn_id).await {
-            if let Err(err) = state.store.set_device_online(&id, false) {
-                warn!(device_id = %id, error = %err, "failed to mark device offline");
-            }
             state.emit_event("devices");
-            info!(device_id = %id, conn_id, "agent disconnected");
+            let notified = state.broadcast_peer_endpoints_except(Some(&id)).await;
+            info!(
+                device_id = %id,
+                conn_id,
+                notified,
+                "agent disconnected; offline state broadcast"
+            );
         }
     }
 

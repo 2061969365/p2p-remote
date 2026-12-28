@@ -12,6 +12,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
@@ -61,6 +62,9 @@ class P2pForegroundService : Service() {
 
     @Volatile
     private var lastTransportSignature: String? = null
+
+    @Volatile
+    private var lastLinkAddressSignature: String? = null
 
     @Volatile
     private var lastNetworkIsVpnOnly: Boolean = false
@@ -510,6 +514,12 @@ class P2pForegroundService : Service() {
                 lastNetworkIsVpnOnly = vpnOnly
             }
         }
+        val initialLinkProperties = initialNet?.let {
+            runCatching { cm.getLinkProperties(it) }.getOrNull()
+        }
+        lastLinkAddressSignature = KeepaliveAdvisor.linkAddressSignature(
+            linkAddressesOf(initialLinkProperties)
+        )
 
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
@@ -525,6 +535,9 @@ class P2pForegroundService : Service() {
                 if (!vpnOnly || prevSig == null) {
                     lastTransportSignature = nextSig
                     lastNetworkIsVpnOnly = vpnOnly
+                    lastLinkAddressSignature = KeepaliveAdvisor.linkAddressSignature(
+                        linkAddressesOf(runCatching { cm.getLinkProperties(network) }.getOrNull())
+                    )
                 }
                 if (!isEngineActive() && !explicitlyStopped) {
                     scope.launch { startEngine(cfg) }
@@ -543,6 +556,9 @@ class P2pForegroundService : Service() {
                 if (prevSig == null) {
                     lastTransportSignature = nextSig
                     lastNetworkIsVpnOnly = vpnOnly
+                    lastLinkAddressSignature = KeepaliveAdvisor.linkAddressSignature(
+                        linkAddressesOf(runCatching { cm.getLinkProperties(network) }.getOrNull())
+                    )
                     return
                 }
                 if (!KeepaliveAdvisor.isMeaningfulNetworkChange(prevSig, nextSig, prevVpnOnly, vpnOnly)) {
@@ -551,6 +567,30 @@ class P2pForegroundService : Service() {
                 }
                 lastTransportSignature = nextSig
                 lastNetworkIsVpnOnly = vpnOnly
+                lastLinkAddressSignature = KeepaliveAdvisor.linkAddressSignature(
+                    linkAddressesOf(runCatching { cm.getLinkProperties(network) }.getOrNull())
+                )
+                if (!explicitlyStopped) {
+                    scheduleDebouncedReconnect(reasonNetworkSwitch = true)
+                }
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                val caps = runCatching { cm.getNetworkCapabilities(network) }.getOrNull()
+                updateThirdPartyVpnState(caps)
+                if (caps != null) {
+                    val (label, vpnOnly) = underlyingTransportInfo(caps)
+                    if (vpnOnly && label == "vpn") {
+                        // Pure VPN overlay address churn must not tear down a healthy tunnel.
+                        return
+                    }
+                }
+                val nextAddrSig = KeepaliveAdvisor.linkAddressSignature(linkAddressesOf(linkProperties))
+                val prevAddrSig = lastLinkAddressSignature
+                lastLinkAddressSignature = nextAddrSig
+                if (!KeepaliveAdvisor.isMeaningfulAddressChange(prevAddrSig, nextAddrSig)) {
+                    return
+                }
                 if (!explicitlyStopped) {
                     scheduleDebouncedReconnect(reasonNetworkSwitch = true)
                 }
@@ -596,13 +636,24 @@ class P2pForegroundService : Service() {
             }
             if (shouldRun) {
                 lastAutoReconnectMs = nowMs
-                withActiveHandle { h -> runCatching { P2pNative.nativeReconnect(h) } }
+                if (reasonNetworkSwitch) {
+                    withActiveHandle { h -> runCatching { P2pNative.nativeNetworkChanged(h) } }
+                } else {
+                    withActiveHandle { h -> runCatching { P2pNative.nativeReconnect(h) } }
+                }
                 val after = refreshStatus()
                 updateNotificationIfChanged(
                     KeepaliveAdvisor.formatNotificationText(after, true)
                 )
             }
         }
+    }
+
+    private fun linkAddressesOf(linkProperties: LinkProperties?): List<String> {
+        if (linkProperties == null) return emptyList()
+        return runCatching {
+            linkProperties.linkAddresses.mapNotNull { linkAddress -> linkAddress.address?.hostAddress }
+        }.getOrDefault(emptyList())
     }
 
     private fun updateThirdPartyVpnState(caps: NetworkCapabilities?) {
@@ -706,8 +757,8 @@ class P2pForegroundService : Service() {
         private const val PREFS_SERVICE_STATE = "p2p_service_state"
         private const val KEY_PERSISTED_CONFIG = "active_config_json"
         private const val KEY_EXPLICITLY_STOPPED = "explicitly_stopped"
-        private const val RECONNECT_DEBOUNCE_MS = 1500L
-        private const val NETWORK_RECONNECT_MIN_INTERVAL_MS = 4_000L
+        private const val RECONNECT_DEBOUNCE_MS = 350L
+        private const val NETWORK_RECONNECT_MIN_INTERVAL_MS = 1_000L
         private const val WATCHDOG_ACTIVE_INTERVAL_MS = 2_500L
         private const val WATCHDOG_IDLE_INTERVAL_MS = 4_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L

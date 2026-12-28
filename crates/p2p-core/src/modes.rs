@@ -762,6 +762,16 @@ pub const SAFE_SPRAY_MODE_457_REPOST_MS: u64 = 3_000;
 pub const SAFE_MODE5_SLEEP_BEFORE_MS: u64 = 300;
 /// Maximum target count considered a "direct low-target" mode for fast 150ms/500ms probing.
 pub const FAST_PROBE_MAX_TARGETS: usize = 8;
+/// Non-fidelity Mode 7/8/9 controller ephemeral socket count for clustered symmetric NAT.
+pub const NON_FIDELITY_MODE789_INITIATOR_SOCKETS: usize = 150;
+/// Max focused targets kept for Mode 7/8/9 controller (never dense-expanded across 150 sockets).
+pub const NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS: usize = 5;
+/// Total unique target budget for Mode 7/8/9 responder.
+pub const NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT: usize = 500;
+/// Downward neighbor radius around observed STUN ports for Mode 7/8/9 responder.
+pub const NON_FIDELITY_MODE789_CLUSTER_BACK: u16 = 64;
+/// Upward neighbor radius around observed STUN ports for Mode 7/8/9 responder.
+pub const NON_FIDELITY_MODE789_CLUSTER_FORWARD: u16 = 192;
 
 /// Returns `true` when `plan` is a direct low-target Cone/none plan safe for fast probing.
 pub fn is_fast_direct_plan(plan: &ModePlan) -> bool {
@@ -831,6 +841,157 @@ pub fn apply_non_fidelity_tuning(plan: &mut ModePlan, remote_candidates: &[(Stri
     }
 
     tune_plan_non_fidelity_recursive(plan);
+}
+
+fn is_public_ip_str(ip: &str) -> bool {
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            !v4.is_private()
+                && !v4.is_link_local()
+                && !v4.is_loopback()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast()
+        }
+        Err(_) => false,
+    }
+}
+
+/// Applies role-aware non-fidelity (`fidelity == false`) tuning for Modes 7, 8, and 9
+/// (`Linear<->Random`, `Random<->Linear`, `BothRandomSymmetric`):
+/// - Controller (`ice_role == 1`): 150 ephemeral sockets with focused advertised targets (`<= 5`),
+///   paired with 6000ms socket rotation in `PunchEngine`.
+/// - Controlled (`ice_role == 0`): 0 extra sockets with `500` unique ports built from a
+///   bidirectional clustered neighbor window (`base - 64 ..= base + 192`) around observed STUN
+///   ports plus random fill in `[1024..=65535]`.
+///
+/// Legacy `build_mode_plan` and `fidelity == true` behavior are never altered.
+pub fn apply_non_fidelity_mode789_role_tuning(
+    plan: &mut ModePlan,
+    remote_candidates: &[(String, u16)],
+    ice_role: i32,
+    rng: &mut dyn PortRng,
+) {
+    if matches!(plan.mode, 7..=9) {
+        if ice_role == crate::constants::ROLE_CONTROLLER {
+            plan.socket_count = NON_FIDELITY_MODE789_INITIATOR_SOCKETS;
+            plan.random_ports.clear();
+            plan.predicted_ports.clear();
+
+            let mut seen = HashSet::new();
+            let mut capped = Vec::with_capacity(NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS);
+            let preferred = remote_candidates
+                .iter()
+                .filter(|(ip, port)| *port != 0 && is_public_ip_str(ip));
+            let others = remote_candidates
+                .iter()
+                .filter(|(ip, port)| *port != 0 && !is_public_ip_str(ip));
+            for (ip, port) in preferred.chain(others) {
+                let key = (ip.clone(), *port);
+                if seen.insert(key.clone()) {
+                    capped.push(key);
+                    if capped.len() >= NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS {
+                        break;
+                    }
+                }
+            }
+            if !capped.is_empty() {
+                plan.targets = capped;
+            } else {
+                plan.targets
+                    .truncate(NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS);
+            }
+            plan.repost_ms = plan.repost_ms.max(SAFE_SPRAY_MODE_457_REPOST_MS);
+            if plan.retry_ms > 0 && plan.retry_ms < SAFE_SPRAY_MODE_457_REPOST_MS {
+                plan.retry_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
+            }
+        } else {
+            plan.socket_count = 0;
+            plan.predicted_ports.clear();
+            plan.random_ports.clear();
+
+            let mut targets = Vec::with_capacity(NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT);
+            let mut seen = HashSet::with_capacity(NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT);
+
+            // 1) Direct observed STUN candidates first.
+            for (ip, port) in remote_candidates {
+                if *port == 0 {
+                    continue;
+                }
+                let key = (ip.clone(), *port);
+                if seen.insert(key.clone()) {
+                    targets.push(key);
+                    if targets.len() >= NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT {
+                        break;
+                    }
+                }
+            }
+
+            // 2) Bidirectional clustered neighbor window (base - 64 ..= base + 192)
+            //    around preferred/public candidates (or all observed candidates if none public).
+            let has_public = remote_candidates
+                .iter()
+                .any(|(ip, port)| *port != 0 && is_public_ip_str(ip));
+            let bases: Vec<(String, u16)> = remote_candidates
+                .iter()
+                .filter(|(ip, port)| *port != 0 && (!has_public || is_public_ip_str(ip)))
+                .cloned()
+                .collect();
+
+            for (ip, base) in &bases {
+                if targets.len() >= NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT {
+                    break;
+                }
+                let start = base
+                    .saturating_sub(NON_FIDELITY_MODE789_CLUSTER_BACK)
+                    .max(1);
+                let end = base.saturating_add(NON_FIDELITY_MODE789_CLUSTER_FORWARD);
+                for port in start..=end {
+                    let key = (ip.clone(), port);
+                    if seen.insert(key.clone()) {
+                        targets.push(key);
+                        if targets.len() >= NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // 3) Random fill in [1024..=65535] up to 500 unique ports.
+            if let Some((fill_ip, _)) = bases
+                .first()
+                .or_else(|| remote_candidates.iter().find(|(_, p)| *p != 0))
+            {
+                const RANDOM_MIN: u32 = 1024;
+                const RANDOM_SPAN: u32 = (u16::MAX as u32) - RANDOM_MIN + 1; // 64512
+                let mut attempts = 0usize;
+                while targets.len() < NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT
+                    && attempts < 10_000
+                {
+                    attempts += 1;
+                    let port = (RANDOM_MIN + (rng.next_u16() as u32 % RANDOM_SPAN)) as u16;
+                    let key = (fill_ip.clone(), port);
+                    if seen.insert(key.clone()) {
+                        plan.random_ports.push(port);
+                        targets.push(key);
+                    }
+                }
+            }
+
+            plan.targets = targets;
+            plan.repost_ms = plan.repost_ms.max(SAFE_SPRAY_MODE_457_REPOST_MS);
+            if plan.retry_ms > 0 && plan.retry_ms < SAFE_SPRAY_MODE_457_REPOST_MS {
+                plan.retry_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
+            }
+        }
+    }
+
+    if let Some(ref mut fb) = plan.fallback {
+        apply_non_fidelity_mode789_role_tuning(fb, remote_candidates, ice_role, rng);
+    }
 }
 
 #[cfg(test)]

@@ -30,7 +30,7 @@ pub use types::{
     MappingProto, MemberConfig, NetworkConfig, NetworkMode, PortMappingRule, ReleaseArtifact,
     TransportPreference,
 };
-pub use ws::{AgentToController, ControllerToAgent};
+pub use ws::{AgentToController, ControllerToAgent, PeerEndpointInfo};
 
 #[cfg(test)]
 mod tests {
@@ -448,6 +448,14 @@ mod tests {
             },
             ControllerToAgent::ConfigPush {
                 config: NetworkConfig::default(),
+                peer_endpoints: vec![PeerEndpointInfo {
+                    device_id: "dev-02".to_string(),
+                    nat_type: "cone".to_string(),
+                    port_step: 1,
+                    ipv4_candidates: vec!["198.51.100.2:40000".to_string()],
+                    ipv6_candidates: vec!["[2001:db8::2]:40000".to_string()],
+                    online: true,
+                }],
             },
             ControllerToAgent::ReconcileNow,
             ControllerToAgent::PeerCandidates {
@@ -655,5 +663,35 @@ mod tests {
 
         let data_json = serde_json::to_value(responses[6].data.as_ref().unwrap()).unwrap();
         assert_eq!(data_json["kind"], "power");
+    }
+
+    #[test]
+    fn config_push_peer_endpoints_backwards_compat_and_roundtrip() {
+        let legacy_json = serde_json::json!({
+            "type": "config_push",
+            "config": NetworkConfig::default(),
+        });
+        let decoded: ControllerToAgent =
+            serde_json::from_value(legacy_json).expect("deserialize legacy ConfigPush");
+        assert_eq!(
+            decoded,
+            ControllerToAgent::ConfigPush {
+                config: NetworkConfig::default(),
+                peer_endpoints: vec![],
+            }
+        );
+
+        let with_peers = ControllerToAgent::ConfigPush {
+            config: NetworkConfig::default(),
+            peer_endpoints: vec![PeerEndpointInfo {
+                device_id: "peer-1".to_string(),
+                nat_type: "symmetric".to_string(),
+                port_step: 4,
+                ipv4_candidates: vec!["203.0.113.5:50000".to_string()],
+                ipv6_candidates: vec!["[2001:db8::5]:50000".to_string()],
+                online: true,
+            }],
+        };
+        roundtrip(&with_peers);
     }
 }

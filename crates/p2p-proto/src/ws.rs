@@ -3,6 +3,16 @@ use serde::{Deserialize, Serialize};
 use crate::rpc::{RpcData, RpcOp};
 use crate::types::{DeviceInfo, LinkStatus, NetworkConfig};
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerEndpointInfo {
+    pub device_id: String,
+    pub nat_type: String,
+    pub port_step: i32,
+    pub ipv4_candidates: Vec<String>,
+    pub ipv6_candidates: Vec<String>,
+    pub online: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentToController {
@@ -55,6 +65,8 @@ pub enum ControllerToAgent {
     },
     ConfigPush {
         config: NetworkConfig,
+        #[serde(default)]
+        peer_endpoints: Vec<PeerEndpointInfo>,
     },
     ReconcileNow,
     PeerCandidates {

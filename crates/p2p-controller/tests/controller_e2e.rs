@@ -81,6 +81,15 @@ async fn recv_c2a(ws: &mut AgentWs) -> ControllerToAgent {
     serde_json::from_str(&text).expect("decode ControllerToAgent")
 }
 
+async fn recv_non_config_push(ws: &mut AgentWs) -> ControllerToAgent {
+    loop {
+        match recv_c2a(ws).await {
+            ControllerToAgent::ConfigPush { .. } => continue,
+            other => return other,
+        }
+    }
+}
+
 #[tokio::test]
 async fn health_and_auth_verify() {
     let handle = ControllerHandle::spawn_ephemeral(Some("test-master-token-123".to_string()))
@@ -233,14 +242,22 @@ async fn multi_device_register_config_push_and_relay_rejection() {
     assert_eq!(resp["pushed_to"], 3);
 
     for ws in [&mut ws_a, &mut ws_b, &mut ws_c] {
-        match recv_c2a(ws).await {
-            ControllerToAgent::ConfigPush { config } => {
-                assert_eq!(config.mode, NetworkMode::Hybrid);
-                assert_eq!(config.udp_fec_k, 6);
-                assert_eq!(config.dense_large_step_window, 512);
-                assert!(!config.allow_relay);
+        loop {
+            match recv_c2a(ws).await {
+                ControllerToAgent::ConfigPush {
+                    config,
+                    peer_endpoints,
+                } => {
+                    if config.mode == NetworkMode::Hybrid {
+                        assert_eq!(config.udp_fec_k, 6);
+                        assert_eq!(config.dense_large_step_window, 512);
+                        assert!(!config.allow_relay);
+                        assert_eq!(peer_endpoints.len(), 3);
+                        break;
+                    }
+                }
+                other => panic!("expected ConfigPush, got {other:?}"),
             }
-            other => panic!("expected ConfigPush, got {other:?}"),
         }
     }
 
@@ -274,7 +291,7 @@ async fn signaling_offer_answer_routing() {
         .await
         .unwrap();
 
-    match recv_c2a(&mut ws_b).await {
+    match recv_non_config_push(&mut ws_b).await {
         ControllerToAgent::PeerCandidates {
             from_device_id,
             session_id,
@@ -309,7 +326,7 @@ async fn signaling_offer_answer_routing() {
         .await
         .unwrap();
 
-    match recv_c2a(&mut ws_a).await {
+    match recv_non_config_push(&mut ws_a).await {
         ControllerToAgent::PeerCandidates {
             from_device_id,
             session_id,
@@ -805,7 +822,10 @@ async fn sse_events_and_reconnect_endpoint_e2e() {
         .unwrap();
     assert_eq!(rec_one["ok"], true);
     assert_eq!(rec_one["pushed_to"], 1);
-    assert_eq!(recv_c2a(&mut ws_a).await, ControllerToAgent::ReconcileNow);
+    assert_eq!(
+        recv_non_config_push(&mut ws_a).await,
+        ControllerToAgent::ReconcileNow
+    );
 
     // POST /api/v1/devices/all/reconnect pushes ReconcileNow to all online devices.
     let rec_all: Value = client
@@ -819,8 +839,14 @@ async fn sse_events_and_reconnect_endpoint_e2e() {
         .unwrap();
     assert_eq!(rec_all["ok"], true);
     assert_eq!(rec_all["pushed_to"], 2);
-    assert_eq!(recv_c2a(&mut ws_a).await, ControllerToAgent::ReconcileNow);
-    assert_eq!(recv_c2a(&mut ws_b).await, ControllerToAgent::ReconcileNow);
+    assert_eq!(
+        recv_non_config_push(&mut ws_a).await,
+        ControllerToAgent::ReconcileNow
+    );
+    assert_eq!(
+        recv_non_config_push(&mut ws_b).await,
+        ControllerToAgent::ReconcileNow
+    );
 
     // Unknown device -> 404.
     let rec_missing = client
@@ -830,6 +856,85 @@ async fn sse_events_and_reconnect_endpoint_e2e() {
         .await
         .unwrap();
     assert_eq!(rec_missing.status(), 404);
+
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn peer_endpoints_pushed_on_register_and_endpoint_change_only() {
+    let handle = ControllerHandle::spawn_ephemeral(None)
+        .await
+        .expect("spawn controller");
+
+    let dev_a = sample_device("peer-a", "Peer A", DeviceOs::Windows);
+    let dev_b = sample_device("peer-b", "Peer B", DeviceOs::Linux);
+
+    let mut ws_a = connect_and_register(&handle, dev_a.clone()).await;
+    let mut ws_b = connect_and_register(&handle, dev_b).await;
+
+    // Both agents receive ConfigPush carrying populated peer_endpoints when dev-b registers.
+    for ws in [&mut ws_a, &mut ws_b] {
+        match recv_c2a(ws).await {
+            ControllerToAgent::ConfigPush { peer_endpoints, .. } => {
+                assert_eq!(peer_endpoints.len(), 2);
+                assert!(peer_endpoints
+                    .iter()
+                    .any(|p| p.device_id == "peer-a" && p.online));
+                assert!(peer_endpoints
+                    .iter()
+                    .any(|p| p.device_id == "peer-b" && p.online));
+            }
+            other => panic!("expected ConfigPush with peer_endpoints, got {other:?}"),
+        }
+    }
+
+    // Unchanged heartbeat (only last_seen_unix changes) must NOT spam ConfigPush.
+    let mut dev_a_same = dev_a.clone();
+    dev_a_same.last_seen_unix = 999_999;
+    ws_a.send(WsMessage::Text(
+        serde_json::to_string(&AgentToController::Heartbeat { device: dev_a_same }).unwrap(),
+    ))
+    .await
+    .unwrap();
+    let unexpected = timeout(Duration::from_millis(200), ws_b.next()).await;
+    assert!(
+        unexpected.is_err(),
+        "unchanged heartbeat must not trigger ConfigPush spam, got {unexpected:?}"
+    );
+
+    // Changed endpoint snapshot (nat_type + candidates + port_step) MUST push ConfigPush to ws_b.
+    let mut dev_a_changed = dev_a;
+    dev_a_changed.nat_type = "symmetric".to_string();
+    dev_a_changed.port_step = 4;
+    dev_a_changed.ipv4_candidates = vec!["198.51.100.44:51234".to_string()];
+    dev_a_changed.ipv6_candidates = vec!["[2001:db8::44]:51234".to_string()];
+    ws_a.send(WsMessage::Text(
+        serde_json::to_string(&AgentToController::Heartbeat {
+            device: dev_a_changed,
+        })
+        .unwrap(),
+    ))
+    .await
+    .unwrap();
+
+    match recv_c2a(&mut ws_b).await {
+        ControllerToAgent::ConfigPush { peer_endpoints, .. } => {
+            let a_ep = peer_endpoints
+                .iter()
+                .find(|p| p.device_id == "peer-a")
+                .expect("peer-a must be present");
+            assert_eq!(a_ep.nat_type, "symmetric");
+            assert_eq!(a_ep.port_step, 4);
+            assert_eq!(a_ep.ipv4_candidates, vec!["198.51.100.44:51234"]);
+            assert_eq!(a_ep.ipv6_candidates, vec!["[2001:db8::44]:51234"]);
+            assert!(a_ep.online);
+        }
+        other => panic!("expected updated ConfigPush on endpoint change, got {other:?}"),
+    }
+
+    // Sender ws_a must not receive its own heartbeat ConfigPush echo.
+    let echo = timeout(Duration::from_millis(150), ws_a.next()).await;
+    assert!(echo.is_err(), "sender must not receive own endpoint echo");
 
     handle.shutdown().await;
 }

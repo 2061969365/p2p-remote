@@ -406,12 +406,17 @@ async fn handle_server_message(
                 warn!(error = %e, "Rejected Welcome network config");
             }
         }
-        ControllerToAgent::ConfigPush { config } => {
+        ControllerToAgent::ConfigPush {
+            config,
+            peer_endpoints,
+        } => {
             info!(
                 mode = ?config.mode,
                 rules = config.port_mappings.len(),
+                peers = peer_endpoints.len(),
                 "Received hot-reload ConfigPush"
             );
+            manager.update_peer_endpoints(peer_endpoints).await;
             if let Err(e) = manager.apply_network_config(config).await {
                 warn!(error = %e, "Rejected pushed network config");
             }

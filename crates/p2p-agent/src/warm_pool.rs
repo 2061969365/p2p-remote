@@ -1,9 +1,8 @@
 //! Persistent pre-warmed IPv4 UDP socket pool for zero-STUN-wait P2P offers/answers.
 //!
 //! Keeps up to [`WARM_POOL_CAPACITY`] pre-bound IPv4 UDP sockets with active STUN
-//! mappings refreshed every [`WARM_POOL_KEEPALIVE_INTERVAL`] (matching Ghidra's
-//! `backup_connection_ping_interval = 25000ms`). When the controller URL is loopback,
-//! external STUN warming is skipped cleanly.
+//! mappings refreshed every [`WARM_POOL_KEEPALIVE_INTERVAL`] (`20s`). When the
+//! controller URL is loopback, external STUN warming is skipped cleanly.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -21,8 +20,8 @@ use crate::discovery;
 /// Maximum number of pre-bound IPv4 sockets held in the warm pool.
 pub const WARM_POOL_CAPACITY: usize = 3;
 
-/// Background STUN keepalive/refresh cadence (Ghidra `backup_connection_ping_interval = 25000ms`).
-pub const WARM_POOL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
+/// Background STUN keepalive/refresh cadence (`20s`).
+pub const WARM_POOL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Per-socket STUN timeout used during background warming and keepalive refreshes.
 const WARM_STUN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -185,6 +184,15 @@ impl WarmUdpPool {
             self.inner.refill_notify.notify_one();
         }
         taken
+    }
+
+    /// Non-consuming, non-blocking snapshot of all currently warm STUN-mapped IPv4 addresses.
+    pub fn peek_mapped_addrs(&self) -> Vec<SocketAddr> {
+        self.inner
+            .state
+            .lock()
+            .map(|state| state.entries.iter().map(|e| e.mapped_addr).collect())
+            .unwrap_or_default()
     }
 
     /// Return warm entries back to the pool (e.g. after discovery reuses them without
@@ -402,6 +410,7 @@ mod tests {
 
     #[tokio::test]
     async fn warm_pool_instant_checkout_and_return() {
+        assert_eq!(WARM_POOL_KEEPALIVE_INTERVAL, Duration::from_secs(20));
         let pool = WarmUdpPool::new("http://127.0.0.1:18080", Vec::new());
         let s1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let s2 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
@@ -410,6 +419,8 @@ mod tests {
 
         pool.insert_for_test(Arc::clone(&s1), a1);
         pool.insert_for_test(Arc::clone(&s2), a2);
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.peek_mapped_addrs(), vec![a1, a2]);
         assert_eq!(pool.len(), 2);
 
         let start = Instant::now();

@@ -27,6 +27,17 @@ fn device_snapshot_changed(prev: Option<&DeviceInfo>, current: &DeviceInfo) -> b
     a != b
 }
 
+fn endpoint_snapshot_changed(prev: Option<&DeviceInfo>, current: &DeviceInfo) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    prev.nat_type != current.nat_type
+        || prev.port_step != current.port_step
+        || prev.ipv4_candidates != current.ipv4_candidates
+        || prev.ipv6_candidates != current.ipv6_candidates
+        || prev.online != current.online
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub struct WsAuthQuery {
     pub token: Option<String>,
@@ -204,6 +215,10 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                     config,
                     stun_addr,
                 });
+                let peer_endpoints = state.build_peer_endpoints().await;
+                if peer_endpoints.len() > 1 {
+                    state.broadcast_peer_endpoints_except(None).await;
+                }
             }
 
             AgentToController::Heartbeat { mut device } => {
@@ -232,9 +247,13 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 if let Err(err) = state.store.upsert_device(&device) {
                     warn!(device_id = %id, error = %err, "failed to update device heartbeat");
                 }
+                let ep_changed = endpoint_snapshot_changed(last_device_snapshot.as_ref(), &device);
                 if device_snapshot_changed(last_device_snapshot.as_ref(), &device) {
                     last_device_snapshot = Some(device);
                     state.emit_event("devices");
+                }
+                if ep_changed {
+                    state.broadcast_peer_endpoints_except(Some(&id)).await;
                 }
             }
 

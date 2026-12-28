@@ -1,10 +1,10 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use p2p_proto::{ControllerToAgent, LinkStatus, NetworkConfig, RpcData, RpcOp};
+use p2p_proto::{ControllerToAgent, LinkStatus, NetworkConfig, PeerEndpointInfo, RpcData, RpcOp};
 use thiserror::Error;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
@@ -424,7 +424,37 @@ impl AppState {
         }
     }
 
+    /// Snapshot endpoint profiles for all currently known online devices.
+    pub async fn build_peer_endpoints(&self) -> Vec<PeerEndpointInfo> {
+        let live_ids: HashSet<String> = {
+            let agents = self.online_agents.read().await;
+            agents.keys().cloned().collect()
+        };
+        let Ok(devices) = self.store.list_devices() else {
+            return Vec::new();
+        };
+        let now = unix_now();
+        devices
+            .into_iter()
+            .filter(|d| {
+                live_ids.contains(&d.device_id)
+                    || (d.online
+                        && d.last_seen_unix > 0
+                        && now.saturating_sub(d.last_seen_unix) <= HEARTBEAT_ONLINE_SECS)
+            })
+            .map(|d| PeerEndpointInfo {
+                device_id: d.device_id,
+                nat_type: d.nat_type,
+                port_step: d.port_step,
+                ipv4_candidates: d.ipv4_candidates,
+                ipv6_candidates: d.ipv6_candidates,
+                online: true,
+            })
+            .collect()
+    }
+
     pub async fn broadcast_config(&self, config: &NetworkConfig) -> usize {
+        let peer_endpoints = self.build_peer_endpoints().await;
         let senders: Vec<AgentSender> = {
             let agents = self.online_agents.read().await;
             agents.values().map(|a| a.tx.clone()).collect()
@@ -434,6 +464,35 @@ impl AppState {
             if tx
                 .try_send(ControllerToAgent::ConfigPush {
                     config: config.clone(),
+                    peer_endpoints: peer_endpoints.clone(),
+                })
+                .is_ok()
+            {
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    /// Push refreshed `peer_endpoints` inside a `ConfigPush` to connected agents
+    /// (optionally excluding the device that triggered the update).
+    pub async fn broadcast_peer_endpoints_except(&self, exclude_device_id: Option<&str>) -> usize {
+        let config = self.cached_network_config().await;
+        let peer_endpoints = self.build_peer_endpoints().await;
+        let senders: Vec<AgentSender> = {
+            let agents = self.online_agents.read().await;
+            agents
+                .iter()
+                .filter(|(id, _)| exclude_device_id != Some(id.as_str()))
+                .map(|(_, a)| a.tx.clone())
+                .collect()
+        };
+        let mut delivered = 0usize;
+        for tx in senders {
+            if tx
+                .try_send(ControllerToAgent::ConfigPush {
+                    config: config.clone(),
+                    peer_endpoints: peer_endpoints.clone(),
                 })
                 .is_ok()
             {

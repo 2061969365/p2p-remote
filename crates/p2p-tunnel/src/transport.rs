@@ -19,6 +19,9 @@ use tokio::sync::{mpsc, Mutex};
 /// without requiring the `async-trait` proc macro crate.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Datagram payload paired with its optional source address and transport pair index.
+pub type RecvPacketWithPair = (Vec<u8>, Option<SocketAddr>, Option<usize>);
+
 /// Datagram transport backing a `TunnelSession`.
 pub trait TunnelTransport: Send + Sync {
     /// Send a packet to the currently active peer address.
@@ -30,6 +33,34 @@ pub trait TunnelTransport: Send + Sync {
     /// Send a packet to an explicit destination address (defaults to `send`).
     fn send_to<'a>(&'a self, data: &'a [u8], _addr: SocketAddr) -> BoxFuture<'a, IoResult<()>> {
         self.send(data)
+    }
+
+    /// Send a packet across all underlying `(socket, peer)` pairs (defaults to `send`).
+    fn send_all_pairs<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, IoResult<()>> {
+        self.send(data)
+    }
+
+    /// Receive the next packet along with its source address and receiving pair index.
+    fn recv_with_pair<'a>(&'a self) -> BoxFuture<'a, IoResult<RecvPacketWithPair>> {
+        Box::pin(async move {
+            let (data, addr) = self.recv().await?;
+            Ok((data, addr, None))
+        })
+    }
+
+    /// Send a packet to `addr` via the specified pair index (if supported).
+    fn send_to_pair<'a>(
+        &'a self,
+        data: &'a [u8],
+        addr: SocketAddr,
+        _pair_idx: Option<usize>,
+    ) -> BoxFuture<'a, IoResult<()>> {
+        self.send_to(data, addr)
+    }
+
+    /// Lock the active transport pair to `(pair_idx, addr)` after handshake confirmation.
+    fn lock_pair(&self, _pair_idx: Option<usize>, addr: SocketAddr) {
+        self.set_peer_addr(addr);
     }
 
     /// Return the currently active peer address, if known.
@@ -92,14 +123,14 @@ impl UdpTransport {
         &self,
         cx: &mut Context<'_>,
         buf: &mut [u8],
-    ) -> Poll<IoResult<(usize, SocketAddr)>> {
-        for (sock, _) in &self.pairs {
+    ) -> Poll<IoResult<(usize, SocketAddr, usize)>> {
+        for (idx, (sock, _)) in self.pairs.iter().enumerate() {
             loop {
                 let mut read_buf = ReadBuf::new(buf);
                 match sock.poll_recv_from(cx, &mut read_buf) {
                     Poll::Ready(Ok(addr)) => {
                         let n = read_buf.filled().len();
-                        return Poll::Ready(Ok((n, addr)));
+                        return Poll::Ready(Ok((n, addr, idx)));
                     }
                     Poll::Ready(Err(e)) if is_transient_udp_err(&e) => continue,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
@@ -126,9 +157,25 @@ impl TunnelTransport for UdpTransport {
             let mut buf = vec![0u8; 65536];
             loop {
                 match std::future::poll_fn(|cx| self.poll_recv_any(cx, &mut buf)).await {
-                    Ok((n, addr)) => {
+                    Ok((n, addr, _idx)) => {
                         buf.truncate(n);
                         return Ok((buf, Some(addr)));
+                    }
+                    Err(e) if is_transient_udp_err(&e) => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+    }
+
+    fn recv_with_pair<'a>(&'a self) -> BoxFuture<'a, IoResult<RecvPacketWithPair>> {
+        Box::pin(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                match std::future::poll_fn(|cx| self.poll_recv_any(cx, &mut buf)).await {
+                    Ok((n, addr, idx)) => {
+                        buf.truncate(n);
+                        return Ok((buf, Some(addr), Some(idx)));
                     }
                     Err(e) if is_transient_udp_err(&e) => continue,
                     Err(e) => return Err(e),
@@ -144,6 +191,53 @@ impl TunnelTransport for UdpTransport {
             sock.send_to(data, addr).await?;
             Ok(())
         })
+    }
+
+    fn send_all_pairs<'a>(&'a self, data: &'a [u8]) -> BoxFuture<'a, IoResult<()>> {
+        Box::pin(async move {
+            let mut sent_any = false;
+            let mut last_err = None;
+            for (sock, peer) in &self.pairs {
+                match sock.send_to(data, *peer).await {
+                    Ok(_) => sent_any = true,
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if sent_any {
+                Ok(())
+            } else if let Some(err) = last_err {
+                Err(err)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn send_to_pair<'a>(
+        &'a self,
+        data: &'a [u8],
+        addr: SocketAddr,
+        pair_idx: Option<usize>,
+    ) -> BoxFuture<'a, IoResult<()>> {
+        Box::pin(async move {
+            let idx = match pair_idx {
+                Some(i) if i < self.pairs.len() => i,
+                _ => self.active.read().expect("active lock poisoned").0,
+            };
+            let sock = &self.pairs[idx].0;
+            sock.send_to(data, addr).await?;
+            Ok(())
+        })
+    }
+
+    fn lock_pair(&self, pair_idx: Option<usize>, addr: SocketAddr) {
+        let mut guard = self.active.write().expect("active lock poisoned");
+        if let Some(i) = pair_idx {
+            if i < self.pairs.len() {
+                guard.0 = i;
+            }
+        }
+        guard.1 = addr;
     }
 
     fn peer_addr(&self) -> Option<SocketAddr> {

@@ -1429,7 +1429,8 @@ impl PunchEngine {
         }
         if is_response(data) {
             self.stats.received_responses += 1;
-            self.record_established_pair(sock, peer);
+            self.promote_established_pair(sock, peer);
+            self.peer_addr = Some(peer);
             if self.config.learn_candidates {
                 self.add_learned_remote_candidate(peer, Some(sock)).await;
             }
@@ -1453,6 +1454,19 @@ impl PunchEngine {
             .any(|(s, p)| Arc::as_ptr(s) == ptr && *p == peer);
         if !exists {
             self.established_pairs.push((Arc::clone(sock), peer));
+        }
+    }
+
+    fn promote_established_pair(&mut self, sock: &Arc<UdpSocket>, peer: SocketAddr) {
+        if peer.port() == 0 {
+            return;
+        }
+        let ptr = Arc::as_ptr(sock);
+        self.established_pairs
+            .retain(|(s, p)| !(Arc::as_ptr(s) == ptr && *p == peer));
+        self.established_pairs.insert(0, (Arc::clone(sock), peer));
+        if self.established_pairs.len() > MAX_ESTABLISHED_PAIRS {
+            self.established_pairs.truncate(MAX_ESTABLISHED_PAIRS);
         }
     }
 
@@ -1728,5 +1742,55 @@ mod tests {
 
         assert!(plan.targets.contains(&("10.0.0.5".to_string(), 40001)));
         assert!(plan.targets.contains(&("10.0.0.5".to_string(), 40016)));
+    }
+
+    #[tokio::test]
+    async fn response_magic_promotes_confirmed_pair_to_index_zero() {
+        let sock_unconfirmed = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let sock_confirmed = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let peer_a: SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let peer_b: SocketAddr = "127.0.0.1:41002".parse().unwrap();
+
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec![sock_unconfirmed.local_addr().unwrap()],
+            remote_candidates: vec![peer_a, peer_b],
+            establish_on_request: false,
+            stop_on_established: false,
+            ..PunchConfig::default()
+        });
+
+        // Earlier unconfirmed REQUEST_MAGIC arrives on sock_unconfirmed.
+        engine
+            .handle_packet(&sock_unconfirmed, &REQUEST_MAGIC, peer_a)
+            .await;
+        assert_eq!(engine.established_pairs.len(), 1);
+        assert_eq!(engine.established_pairs[0].1, peer_a);
+        assert_eq!(engine.peer_addr, None);
+
+        // Confirmed RESPONSE_MAGIC arrives on sock_confirmed -> must jump to index 0.
+        let resp_magic = response_for(&REQUEST_MAGIC).unwrap();
+        engine
+            .handle_packet(&sock_confirmed, &resp_magic, peer_b)
+            .await;
+        assert_eq!(engine.established_pairs.len(), 2);
+        assert_eq!(engine.established_pairs[0].1, peer_b);
+        assert!(Arc::ptr_eq(&engine.established_pairs[0].0, &sock_confirmed));
+        assert_eq!(engine.established_pairs[1].1, peer_a);
+        assert_eq!(engine.peer_addr, Some(peer_b));
+        assert!(engine.established);
+
+        // Re-confirming peer_a promotes it cleanly without duplicating.
+        engine
+            .handle_packet(&sock_unconfirmed, &resp_magic, peer_a)
+            .await;
+        assert_eq!(engine.established_pairs.len(), 2);
+        assert_eq!(engine.established_pairs[0].1, peer_a);
+        assert_eq!(engine.established_pairs[1].1, peer_b);
+        assert_eq!(engine.peer_addr, Some(peer_a));
     }
 }

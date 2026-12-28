@@ -31,12 +31,14 @@ use crate::discovery::{self, DiscoveredCandidates};
 
 const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(60);
 const UNKNOWN_CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(10);
+const PRESERVE_STALE_CACHE_MAX_AGE: Duration = Duration::from_secs(600);
 const FAILED_PHASE_TTL: Duration = Duration::from_secs(10);
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(18);
 const PENDING_OFFER_TTL: Duration = Duration::from_secs(30);
 const PUNCH_ENGINE_FAST_TIMEOUT: Duration = Duration::from_secs(4);
 const PUNCH_ENGINE_SYMMETRIC_TIMEOUT: Duration = Duration::from_secs(12);
-const OFFER_STUN_FAST_TIMEOUT: Duration = Duration::from_millis(600);
+const OFFER_STUN_FAST_TIMEOUT: Duration = Duration::from_millis(2_000);
+const FALLBACK_CONTROLLER_STUN_TIMEOUT: Duration = Duration::from_millis(2_500);
 const IPV6_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(4);
 const IPV6_FAILURE_COOLDOWN: Duration = Duration::from_secs(180);
@@ -1121,7 +1123,17 @@ impl SessionManager {
                         })
                     })
                     .collect();
-                let mapped_addrs: Vec<SocketAddr> = mapped_list.into_iter().flatten().collect();
+                let mut mapped_addrs: Vec<SocketAddr> = mapped_list.into_iter().flatten().collect();
+                if mapped_addrs.is_empty() && !same_lan_24 {
+                    if let Some(fallback_addr) = fallback_controller_stun_probe(
+                        &bound_sockets[0],
+                        controller_stun.as_deref(),
+                    )
+                    .await
+                    {
+                        mapped_addrs.push(fallback_addr);
+                    }
+                }
                 let ans_v4 =
                     collect_advertised_ipv4_candidates_multi(&mapped_addrs, &lan_candidates);
                 if ans_v4.is_empty() {
@@ -1182,7 +1194,12 @@ impl SessionManager {
             (bound_sockets, local_advertised, addr, kind, loopback)
         };
 
-        let target_is_lan = is_lan_ipv4(target_addr.ip());
+        let target_is_lan = match (target_addr.ip(), local_lan_ip) {
+            (IpAddr::V4(v4), Some(local)) if v4.is_private() || v4.is_link_local() => {
+                same_rfc1918_block(v4, local) || (v4.is_link_local() && local.is_link_local())
+            }
+            _ => false,
+        };
         let (punch_state, punch_kind, punch_detail) = if path_kind == LinkPathKind::DirectIpv6 {
             (
                 "punching_ipv6",
@@ -1227,7 +1244,7 @@ impl SessionManager {
             "Attempting direct P2P punch from signaling candidates"
         );
 
-        let (final_sock, final_peer, punch_established) = if !is_loopback
+        let (final_pairs, punch_established) = if !is_loopback
             && path_kind == LinkPathKind::DirectIpv4
         {
             let (local_nat, remote_nat) = if same_lan_24 && target_is_lan {
@@ -1262,28 +1279,30 @@ impl SessionManager {
                 dense_window,
             )
             .await;
-            if !res.2 && !target_is_lan && !same_lan_24 {
+            let primary_peer = res.0[0].1;
+            if !res.1 && !target_is_lan && !same_lan_24 {
                 self.set_peer_phase(
                     from_device_id,
                     "failed",
                     LinkPathKind::PunchIpv4,
-                    res.1.to_string(),
+                    primary_peer.to_string(),
                     "IPv4 hole punch failed (no bidirectional confirmation)",
                     false,
                 )
                 .await;
                 warn!(
                     peer = %from_device_id,
-                    target = %res.1,
+                    target = %primary_peer,
                     "PunchEngine did not establish bidirectional IPv4 pinhole; failing immediately"
                 );
                 return;
             }
             res
         } else {
-            (Arc::clone(&v4_sockets[0]), target_addr, false)
+            (vec![(Arc::clone(&v4_sockets[0]), target_addr)], false)
         };
 
+        let final_peer = final_pairs[0].1;
         let established_kind = classify_established_path_kind(final_peer, punch_established);
         self.set_peer_phase(
             from_device_id,
@@ -1306,8 +1325,21 @@ impl SessionManager {
             udp_fec_k: net.udp_fec_k,
             ..TunnelConfig::default()
         };
-        let transport: Arc<dyn TunnelTransport> =
-            Arc::new(UdpTransport::single(final_sock, final_peer));
+        let transport: Arc<dyn TunnelTransport> = if final_pairs.len() > 1 {
+            match UdpTransport::new(final_pairs) {
+                Ok(t) => Arc::new(t),
+                Err(e) => {
+                    warn!(peer = %from_device_id, error = %e, "Failed to build multi-pair UdpTransport");
+                    return;
+                }
+            }
+        } else {
+            let (sock, peer) = final_pairs
+                .into_iter()
+                .next()
+                .expect("non-empty final_pairs");
+            Arc::new(UdpTransport::single(sock, peer))
+        };
 
         let result = if is_answer {
             TunnelSession::connect_initiator(transport, tcfg).await
@@ -2166,7 +2198,15 @@ impl ReconcileCtx {
                     })
                 })
                 .collect();
-            let mapped_addrs: Vec<SocketAddr> = mapped_list.into_iter().flatten().collect();
+            let mut mapped_addrs: Vec<SocketAddr> = mapped_list.into_iter().flatten().collect();
+            if mapped_addrs.is_empty() {
+                if let Some(fallback_addr) =
+                    fallback_controller_stun_probe(&bound_sockets[0], controller_stun.as_deref())
+                        .await
+                {
+                    mapped_addrs.push(fallback_addr);
+                }
+            }
             let advertised =
                 collect_advertised_ipv4_candidates_multi(&mapped_addrs, &lan_candidates);
             if !advertised.is_empty() {
@@ -2223,6 +2263,29 @@ fn is_cache_stale(c: &DiscoveredCandidates) -> bool {
 
 fn is_lan_ipv4(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4.is_private() || v4.is_link_local())
+}
+
+fn same_rfc1918_block(a: Ipv4Addr, b: Ipv4Addr) -> bool {
+    let ao = a.octets();
+    let bo = b.octets();
+    (ao[0] == 10 && bo[0] == 10)
+        || (ao[0] == 172
+            && (16..=31).contains(&ao[1])
+            && bo[0] == 172
+            && (16..=31).contains(&bo[1]))
+        || (ao[0] == 192 && ao[1] == 168 && bo[0] == 192 && bo[1] == 168)
+}
+
+async fn fallback_controller_stun_probe(
+    sock: &Arc<UdpSocket>,
+    controller_stun: Option<&str>,
+) -> Option<SocketAddr> {
+    let stun = controller_stun?;
+    let fut = discovery::resolve_socket_public_addr_with_controller_stun(sock, &[], Some(stun));
+    tokio::time::timeout(FALLBACK_CONTROLLER_STUN_TIMEOUT, fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 fn path_kind_label(kind: LinkPathKind) -> &'static str {
@@ -2307,8 +2370,10 @@ async fn cached_wan_ipv4s(cache: &Arc<RwLock<Option<DiscoveredCandidates>>>) -> 
         .collect()
 }
 
-/// Prioritize private LAN IPv4 candidates when peers share the same public WAN IPv4
-/// or `/24` LAN subnet so Same-LAN connects immediately without waiting on WAN hairpinning.
+/// Prioritize private LAN IPv4 candidates when peers share a `/24` LAN subnet,
+/// the same RFC1918 private block (e.g. campus `10.22.x.x` <-> `10.23.x.x`), or
+/// public WAN IPv4. Mismatched-subnet private IPs (e.g. `192.168.1.2` seen from
+/// `10.22.x.x`) are placed after public WAN candidates.
 fn prioritize_lan_candidates(
     candidates: Vec<SocketAddr>,
     local_wan_ips: &[IpAddr],
@@ -2330,14 +2395,21 @@ fn prioritize_lan_candidates(
             _ => false,
         })
     });
+    let same_rfc1918 = local_lan_ip.is_some_and(|local| {
+        candidates.iter().any(|a| match a.ip() {
+            IpAddr::V4(v4) if v4.is_private() => same_rfc1918_block(v4, local),
+            _ => false,
+        })
+    });
 
-    if !(shares_wan || same_24) {
+    if !(shares_wan || same_24 || same_rfc1918) {
         return (candidates, false);
     }
 
     let mut same_subnet = Vec::new();
-    let mut other_private = Vec::new();
+    let mut same_private_block = Vec::new();
     let mut public_v4 = Vec::new();
+    let mut other_private = Vec::new();
     for addr in candidates {
         match addr.ip() {
             IpAddr::V4(v4) if v4.is_private() || v4.is_link_local() => {
@@ -2348,16 +2420,23 @@ fn prioritize_lan_candidates(
                         same_subnet.push(addr);
                         continue;
                     }
+                    if same_rfc1918_block(v4, local) {
+                        same_private_block.push(addr);
+                        continue;
+                    }
                 }
                 other_private.push(addr);
             }
             _ => public_v4.push(addr),
         }
     }
-    let mut out = Vec::with_capacity(same_subnet.len() + other_private.len() + public_v4.len());
+    let mut out = Vec::with_capacity(
+        same_subnet.len() + same_private_block.len() + public_v4.len() + other_private.len(),
+    );
     out.extend(same_subnet);
-    out.extend(other_private);
+    out.extend(same_private_block);
     out.extend(public_v4);
+    out.extend(other_private);
     (out, same_24)
 }
 
@@ -2490,7 +2569,24 @@ async fn refresh_discovered_candidates(
         stun_addr.as_deref(),
     )
     .await;
-    *cache.write().await = Some(fresh.clone());
+    let mut guard = cache.write().await;
+    if fresh.nat_type.eq_ignore_ascii_case("unknown") && fresh.ipv4_candidates.is_empty() {
+        if let Some(prev) = guard.as_ref() {
+            let prev_valid =
+                !prev.nat_type.eq_ignore_ascii_case("unknown") || !prev.ipv4_candidates.is_empty();
+            if prev_valid && prev.updated_at.elapsed() < PRESERVE_STALE_CACHE_MAX_AGE {
+                let mut preserved = prev.clone();
+                preserved.ipv6_candidates = if disable_ipv6 {
+                    Vec::new()
+                } else {
+                    fresh.ipv6_candidates
+                };
+                *guard = Some(preserved.clone());
+                return preserved;
+            }
+        }
+    }
+    *guard = Some(fresh.clone());
     fresh
 }
 
@@ -2603,7 +2699,7 @@ async fn run_ipv4_punch(
     remote_nat: i32,
     port_step: i32,
     dense_window: usize,
-) -> (Arc<UdpSocket>, SocketAddr, bool) {
+) -> (Vec<(Arc<UdpSocket>, SocketAddr)>, bool) {
     debug_assert!(
         !sockets.is_empty(),
         "run_ipv4_punch requires non-empty sockets"
@@ -2617,7 +2713,7 @@ async fn run_ipv4_punch(
     let local_candidates: Vec<SocketAddr> =
         sockets.iter().filter_map(|s| s.local_addr().ok()).collect();
     if local_candidates.is_empty() {
-        return (primary_socket, primary_target, false);
+        return (vec![(primary_socket, primary_target)], false);
     }
 
     let timeout = adaptive_punch_timeout(local_nat, remote_nat);
@@ -2635,25 +2731,24 @@ async fn run_ipv4_punch(
 
     match engine.run(timeout).await {
         Ok(res) if res.established => {
-            if let Some((punched_sock, punched_peer)) =
-                engine.detach_established_sockets().into_iter().next()
-            {
-                info!(%punched_peer, reason = %res.reason, timeout_s = timeout.as_secs(), "PunchEngine established IPv4 pinhole");
-                return (punched_sock, punched_peer, true);
+            let pairs = engine.detach_established_sockets();
+            if !pairs.is_empty() {
+                let punched_peer = pairs[0].1;
+                info!(%punched_peer, pair_count = pairs.len(), reason = %res.reason, timeout_s = timeout.as_secs(), "PunchEngine established IPv4 pinhole");
+                return (pairs, true);
             }
             (
-                primary_socket,
-                res.peer_addr.unwrap_or(primary_target),
+                vec![(primary_socket, res.peer_addr.unwrap_or(primary_target))],
                 true,
             )
         }
         Ok(res) => {
             debug!(%primary_target, reason = %res.reason, timeout_s = timeout.as_secs(), "PunchEngine finished without confirmation");
-            (primary_socket, primary_target, false)
+            (vec![(primary_socket, primary_target)], false)
         }
         Err(e) => {
             warn!(%primary_target, error = %e, "PunchEngine error");
-            (primary_socket, primary_target, false)
+            (vec![(primary_socket, primary_target)], false)
         }
     }
 }
@@ -3266,23 +3361,35 @@ mod tests {
         let loopback: SocketAddr = "127.0.0.1:40000".parse().unwrap();
         let v6: SocketAddr = "[2001:db8::1]:40000".parse().unwrap();
 
-        // Same /24 subnet prioritizes matching LAN private IP first.
+        // Same /24 subnet prioritizes matching LAN private IP first; mismatched private IP goes after WAN.
         let (reordered, same_24) = prioritize_lan_candidates(
             vec![wan, other_lan, lan],
             &[],
             Some("192.168.1.10".parse().unwrap()),
         );
         assert!(same_24);
-        assert_eq!(reordered, vec![lan, other_lan, wan]);
+        assert_eq!(reordered, vec![lan, wan, other_lan]);
 
-        // Sharing public WAN IPv4 prioritizes private IP even without same /24.
+        // Sharing public WAN IPv4 with mismatched RFC1918 still puts mismatched private IP after WAN.
         let (reordered_wan, same_24_wan) = prioritize_lan_candidates(
             vec![wan, other_lan],
             &["203.0.113.5".parse().unwrap()],
             Some("172.16.0.5".parse().unwrap()),
         );
         assert!(!same_24_wan);
-        assert_eq!(reordered_wan, vec![other_lan, wan]);
+        assert_eq!(reordered_wan, vec![wan, other_lan]);
+
+        // Campus multi-subnet LAN: 10.23.128.229 prioritizes 10.22.200.185 ahead of WAN,
+        // and puts mismatched 192.168.1.2 AFTER WAN. same_24 remains false so STUN still runs.
+        let campus_peer: SocketAddr = "10.22.200.185:42000".parse().unwrap();
+        let onecloud_lan: SocketAddr = "192.168.1.2:42000".parse().unwrap();
+        let (reordered_campus, same_24_campus) = prioritize_lan_candidates(
+            vec![onecloud_lan, wan, campus_peer],
+            &[],
+            Some("10.23.128.229".parse().unwrap()),
+        );
+        assert!(!same_24_campus);
+        assert_eq!(reordered_campus, vec![campus_peer, wan, onecloud_lan]);
 
         // Path classification.
         assert_eq!(

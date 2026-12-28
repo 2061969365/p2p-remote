@@ -43,7 +43,7 @@ const OFFER_STUN_FAST_TIMEOUT: Duration = Duration::from_millis(2_000);
 const FALLBACK_CONTROLLER_STUN_TIMEOUT: Duration = Duration::from_millis(2_500);
 const IPV6_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
-const IPV6_FAILURE_COOLDOWN: Duration = Duration::from_secs(180);
+const IPV6_FAILURE_COOLDOWN: Duration = Duration::from_secs(15);
 const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(150);
 const TUNNEL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(2500);
 const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -1750,15 +1750,9 @@ impl SessionManager {
             match race_res {
                 Ok((session, events_rx, established_kind, final_peer, v6_failed_or_lost)) => {
                     if v6_failed_or_lost {
-                        let until = Instant::now() + IPV6_FAILURE_COOLDOWN;
-                        self.ipv6_failed_until
-                            .write()
-                            .await
-                            .insert(from_device_id.to_string(), until);
                         debug!(
                             peer = %from_device_id,
-                            cooldown_secs = IPV6_FAILURE_COOLDOWN.as_secs(),
-                            "IPv6 lost or failed in Happy-Eyeballs race; cooldown recorded"
+                            "IPv6 lost or missed parallel Happy-Eyeballs race; keeping IPv6 eligible"
                         );
                     }
                     self.register_session(
@@ -1771,11 +1765,6 @@ impl SessionManager {
                     .await;
                 }
                 Err(e) => {
-                    let until = Instant::now() + IPV6_FAILURE_COOLDOWN;
-                    self.ipv6_failed_until
-                        .write()
-                        .await
-                        .insert(from_device_id.to_string(), until);
                     self.set_peer_phase(
                         from_device_id,
                         "failed",
@@ -2633,6 +2622,27 @@ impl ReconcileCtx {
             .unwrap_or_else(|| "unknown".to_string());
 
         for peer_id in targets {
+            let peer_offline = {
+                let known = self.known_peers.read().await;
+                known.get(&peer_id).is_some_and(|info| !info.online)
+            };
+            if peer_offline {
+                let removed_discovering = {
+                    let mut phases = self.peer_phases.write().await;
+                    let stale = phases
+                        .get(&peer_id)
+                        .is_some_and(|phase| phase.state == "discovering");
+                    if stale {
+                        phases.remove(&peer_id);
+                    }
+                    stale
+                };
+                if removed_discovering {
+                    self.link_report_notify.notify_one();
+                }
+                debug!(peer = %peer_id, "Skipping reconcile for offline known peer");
+                continue;
+            }
             // Smart NAT-aware initiator selection: Symmetric ALWAYS initiates to Cone;
             // equal or unknown NAT falls back deterministically to `local_id < peer_id`.
             let peer_nat_label = {
@@ -4114,6 +4124,7 @@ mod tests {
 
     #[tokio::test]
     async fn ipv4_only_and_disable_ipv6_refuse_ipv6_candidates() {
+        assert!(IPV6_FAILURE_COOLDOWN <= Duration::from_secs(15));
         let v6: SocketAddr = "[::1]:45000".parse().unwrap();
         let v4: SocketAddr = "127.0.0.1:45000".parse().unwrap();
 
@@ -4531,8 +4542,8 @@ mod tests {
             .expect("should connect via IPv4 despite IPv6 blackhole");
         assert_eq!(entry.path_kind, LinkPathKind::DirectIpv4);
         assert!(
-            is_ipv6_in_cooldown(&init_mgr.ipv6_failed_until, "host-race").await,
-            "losing/failed IPv6 path must record cooldown"
+            !is_ipv6_in_cooldown(&init_mgr.ipv6_failed_until, "host-race").await,
+            "parallel IPv6+IPv4 race must not ban IPv6 when IPv4 wins"
         );
 
         resp_handle.await.unwrap();
@@ -4797,5 +4808,113 @@ mod tests {
             "campus 10.22.x.x <-> 10.23.x.x sharing public WAN must be same_lan"
         );
         assert_eq!(ordered_campus, vec![campus_peer, campus_wan]);
+    }
+
+    #[tokio::test]
+    async fn wave21_reconcile_skips_offline_known_peer_without_consuming_warm_pool_or_offering() {
+        let cfg = AgentConfig {
+            device_id: "aaa-active".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "https://controller.invalid".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+        let warm_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let warm_addr = warm_sock.local_addr().unwrap();
+        mgr.warm_pool()
+            .insert_for_test(Arc::clone(&warm_sock), warm_addr);
+        assert_eq!(mgr.warm_pool().len(), 1);
+
+        let net = NetworkConfig {
+            members: vec![p2p_proto::MemberConfig {
+                device_id: "zzz-offline".to_string(),
+                name: "offline-peer".to_string(),
+                virtual_ip: None,
+                shared_routes: Vec::new(),
+                role_hint: None,
+            }],
+            ..NetworkConfig::default()
+        };
+        mgr.apply_network_config(net).await.unwrap();
+        mgr.update_peer_endpoints(vec![PeerEndpointInfo {
+            device_id: "zzz-offline".to_string(),
+            nat_type: "Cone".to_string(),
+            port_step: 1,
+            ipv4_candidates: vec!["203.0.113.9:40000".to_string()],
+            ipv6_candidates: Vec::new(),
+            online: false,
+        }])
+        .await;
+        assert!(should_initiate_punch(
+            "aaa-active",
+            "unknown",
+            "zzz-offline",
+            "Cone"
+        ));
+        mgr.set_peer_phase(
+            "zzz-offline",
+            "discovering",
+            LinkPathKind::Unknown,
+            "",
+            "stale discovering phase",
+            true,
+        )
+        .await;
+
+        let (ws_tx, mut ws_rx) = mpsc::channel(8);
+        mgr.set_ws_sender(Some(ws_tx)).await;
+        mgr.reconcile_peers().await;
+
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "offline peer must not receive a PunchOffer"
+        );
+        assert_eq!(
+            mgr.warm_pool().len(),
+            1,
+            "offline peer must not consume warm_pool sockets"
+        );
+        assert!(mgr.warm_pool().peek_mapped_addrs().contains(&warm_addr));
+        assert!(
+            mgr.peer_phases.read().await.get("zzz-offline").is_none(),
+            "stale discovering phase must be removed for offline peer"
+        );
+        assert!(mgr.in_flight_session_ids_for_test().await.is_empty());
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave21_reconcile_still_offers_peer_missing_from_known_peers() {
+        let cfg = AgentConfig {
+            device_id: "aaa-active".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        let net = NetworkConfig {
+            members: vec![p2p_proto::MemberConfig {
+                device_id: "zzz-legacy".to_string(),
+                name: "legacy-peer".to_string(),
+                virtual_ip: None,
+                shared_routes: Vec::new(),
+                role_hint: None,
+            }],
+            ..NetworkConfig::default()
+        };
+        mgr.apply_network_config(net).await.unwrap();
+        let (ws_tx, mut ws_rx) = mpsc::channel(8);
+        mgr.set_ws_sender(Some(ws_tx)).await;
+
+        mgr.reconcile_peers().await;
+
+        match ws_rx.try_recv() {
+            Ok(AgentToController::PunchOffer { to_device_id, .. }) => {
+                assert_eq!(to_device_id, "zzz-legacy");
+            }
+            other => panic!("expected PunchOffer for legacy unknown peer, got {other:?}"),
+        }
+        mgr.shutdown().await;
     }
 }

@@ -4,6 +4,8 @@ import {
   ConsoleApi,
   DEFAULT_VIRTUAL_CIDR,
   DEFAULT_UDP_FEC_K,
+  OFFICE_PREVIEW_MAX_BYTES,
+  OFFICE_XLSX_MAX_ROWS,
   buildBindUri,
   buildNetworkPayload,
   buildRdpPreset,
@@ -31,6 +33,9 @@ import {
   joinRemotePath,
   normalizeUdpFecK,
   parentRemotePath,
+  parseDocxXml,
+  parseXlsxPackage,
+  parseZipEntries,
   peerDeviceIdForLink,
   shouldAutoFallbackToProxy,
   splitBreadcrumbs,
@@ -52,6 +57,7 @@ const LIVE_REFRESH_MIN_INTERVAL_MS = 1000;
 const AUTO_BUFFER_RESUME_SECS = 2.5;
 const TEXT_PREVIEW_MAX_BYTES = 512 * 1024;
 const VIDEO_PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2];
+const VIDEO_CODEC_FALLBACK_EXTS = new Set(["mkv", "ts", "m2ts", "mts", "flv"]);
 
 const state = {
   route: "home",
@@ -2868,6 +2874,12 @@ function fileTypeChipHtml(entry) {
   if (kind === "pdf") {
     return `<span class="file-type-chip is-pdf" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/><path d="M8 14h8M8 17h5"/></svg></span>`;
   }
+  if (kind === "docx") {
+    return `<span class="file-type-chip is-docx" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/><path d="M8 13h8M8 16.5h6M8 9.5h2"/></svg></span>`;
+  }
+  if (kind === "xlsx") {
+    return `<span class="file-type-chip is-xlsx" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 10h16M4 15h16M10 4v16"/></svg></span>`;
+  }
   if (kind === "text") {
     return `<span class="file-type-chip is-text" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 16.5h4"/></svg></span>`;
   }
@@ -2884,6 +2896,10 @@ function previewKindLabel(kind) {
       return "图片";
     case "pdf":
       return "PDF";
+    case "docx":
+      return "DOCX";
+    case "xlsx":
+      return "XLSX";
     case "text":
       return "文本";
     default:
@@ -2937,7 +2953,40 @@ function closePreviewModal() {
   closeModal("filePreviewModal");
 }
 
+function filenameExt(name) {
+  const base = String(name || "").split(/[/\\]/).pop()?.trim().toLowerCase() || "";
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx < 0 || dotIdx === base.length - 1) return "";
+  return base.slice(dotIdx + 1);
+}
+
+function absoluteUrl(url) {
+  if (!url) return "";
+  if (typeof window !== "undefined" && window.location?.origin) {
+    try {
+      return new URL(url, window.location.origin).toString();
+    } catch {
+      return url;
+    }
+  }
+  return url;
+}
+
+function excelColLabel(index) {
+  let n = index + 1;
+  let label = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    label = String.fromCharCode(65 + rem) + label;
+    n = Math.floor((n - 1) / 26);
+  }
+  return label;
+}
+
 function renderVideoPreview(body, entry, inlineUrl, ctx) {
+  const ext = filenameExt(entry.name);
+  const isFallbackCandidate = VIDEO_CODEC_FALLBACK_EXTS.has(ext);
+  const rawUrl = ctx.rawUrl || buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false });
   const ratesHtml = VIDEO_PLAYBACK_RATES.map(
     (r) => `<button type="button" class="preview-rate-chip${r === 1 ? " active" : ""}" data-playback-rate="${r}">${r}x</button>`,
   ).join("");
@@ -2956,7 +3005,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       <div class="preview-video-hud">
         <div class="preview-hud-row">
           <div class="preview-hud-status">
-            <span class="preview-buffer-badge tabular" id="previewBufferBadge">已缓冲 0.0s</span>
+            <span class="preview-buffer-badge tabular" id="previewBufferBadge">已缓冲 0.0s (0%)</span>
             <span class="muted tabular" id="previewVideoHint">自动平滑缓冲保护（目标 ≥ ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s）</span>
           </div>
           <div class="preview-rate-chips" role="group" aria-label="倍速">
@@ -2965,6 +3014,18 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
         </div>
         <div class="preview-buffer-bar" id="previewBufferBar" aria-hidden="true">
           <div class="preview-buffer-playhead" id="previewBufferPlayhead" style="width:0%;"></div>
+        </div>
+      </div>
+      <div class="preview-codec-hint" id="previewCodecHint" hidden>
+        <div class="preview-codec-hint-body">
+          <div class="preview-codec-hint-title" id="previewCodecHintTitle">当前浏览器可能无法原生解码该视频格式</div>
+          <div class="preview-codec-hint-desc" id="previewCodecHintDesc">
+            .mkv / .ts / .flv 等封装常含 HEVC (H.265)、AC-3 或 MPEG-TS 音视频轨，受浏览器内置解码器限制可能出现黑屏、无画面或播放报错。推荐使用本地播放器直接串流播放。
+          </div>
+        </div>
+        <div class="btn-group">
+          <button type="button" class="btn btn-sm btn-primary" id="btnPreviewCopyStreamUrl">复制流媒体直链 (VLC / PotPlayer 播放)</button>
+          <a href="${escapeHtml(rawUrl)}" download="${escapeHtml(entry.name)}" class="btn btn-sm preview-ghost-btn">下载文件</a>
         </div>
       </div>
     </div>
@@ -2976,20 +3037,74 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   const badge = $("previewBufferBadge");
   const hint = $("previewVideoHint");
   const bar = $("previewBufferBar");
+  const codecHint = $("previewCodecHint");
+  const codecHintTitle = $("previewCodecHintTitle");
+  const codecHintDesc = $("previewCodecHintDesc");
+  const copyStreamBtn = $("btnPreviewCopyStreamUrl");
   if (!video) return;
 
   let isAutoBuffering = false;
   let guardPaused = false;
   let shouldResume = false;
   let canPlayThroughSeen = false;
+  let trackCheckTimer = null;
+
+  const showCodecHint = (title, desc) => {
+    if (!codecHint) return;
+    if (title && codecHintTitle) codecHintTitle.textContent = title;
+    if (desc && codecHintDesc) codecHintDesc.textContent = desc;
+    codecHint.hidden = false;
+  };
+
+  const hideCodecHint = () => {
+    if (codecHint) codecHint.hidden = true;
+  };
+
+  const checkVideoTrackPresence = () => {
+    if (!isFallbackCandidate) return;
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      hideCodecHint();
+      return;
+    }
+    const explicitEmptyTracks = Boolean(
+      video.videoTracks && typeof video.videoTracks.length === "number" && video.videoTracks.length === 0,
+    );
+    if (explicitEmptyTracks || video.readyState >= 1) {
+      showCodecHint(
+        `检测到 .${ext} 视频轨为空或无法解码`,
+        "浏览器原生播放器未解析出视频画面（常见于 .mkv / .ts / .flv 中的 HEVC、MPEG-2 或私有音轨）。可复制直链粘贴到 VLC / PotPlayer 无损串流播放，或直接下载。",
+      );
+    }
+  };
+
+  const scheduleTrackCheck = () => {
+    if (!isFallbackCandidate) return;
+    if (trackCheckTimer) clearTimeout(trackCheckTimer);
+    trackCheckTimer = setTimeout(() => {
+      trackCheckTimer = null;
+      if (state.previewCtx !== ctx) return;
+      checkVideoTrackPresence();
+    }, 650);
+  };
 
   const updateBufferHud = () => {
     const current = Number(video.currentTime) || 0;
     const duration = Number(video.duration);
+    const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
     const ahead = computeBufferedAhead(video.buffered, current);
+    let maxBufferedEnd = 0;
+    if (total > 0 && video.buffered) {
+      for (let i = 0; i < video.buffered.length; i += 1) {
+        const end = video.buffered.end(i);
+        if (end > maxBufferedEnd) maxBufferedEnd = end;
+      }
+    }
+    const bufferedPct = total > 0 ? Math.min(100, Math.round((maxBufferedEnd / total) * 100)) : 0;
 
     if (badge) {
-      badge.textContent = `已缓冲 ${ahead.toFixed(1)}s`;
+      badge.textContent = total > 0
+        ? `已缓冲 ${ahead.toFixed(1)}s (${bufferedPct}%)`
+        : `已缓冲 ${ahead.toFixed(1)}s`;
       badge.className = isAutoBuffering
         ? "preview-buffer-badge is-buffering tabular"
         : ahead >= AUTO_BUFFER_RESUME_SECS || canPlayThroughSeen
@@ -3001,7 +3116,6 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     }
 
     if (bar) {
-      const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
       const playheadPct = total > 0 ? Math.min(100, (current / total) * 100) : 0;
       let rangeHtml = "";
       if (total > 0 && video.buffered) {
@@ -3015,7 +3129,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     }
 
     if (isAutoBuffering) {
-      const nearEnd = Number.isFinite(duration) && duration > 0 && current + ahead >= duration - 0.5;
+      const nearEnd = total > 0 && current + ahead >= total - 0.5;
       if (ahead >= AUTO_BUFFER_RESUME_SECS || canPlayThroughSeen || nearEnd) {
         isAutoBuffering = false;
         if (overlay) overlay.hidden = true;
@@ -3059,7 +3173,29 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     isAutoBuffering = false;
     guardPaused = false;
     if (overlay) overlay.hidden = true;
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      hideCodecHint();
+    } else if (isFallbackCandidate) {
+      scheduleTrackCheck();
+    }
     updateBufferHud();
+  };
+
+  const onLoadedMetadata = () => {
+    updateBufferHud();
+    if (isFallbackCandidate) {
+      if (video.videoWidth > 0 && video.videoHeight > 0) {
+        hideCodecHint();
+      } else {
+        scheduleTrackCheck();
+      }
+    }
+  };
+
+  const onResize = () => {
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      hideCodecHint();
+    }
   };
 
   const onCanPlayThrough = () => {
@@ -3069,20 +3205,44 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
 
   const onError = () => {
     isAutoBuffering = false;
+    if (trackCheckTimer) {
+      clearTimeout(trackCheckTimer);
+      trackCheckTimer = null;
+    }
     if (ctx.bufferTimer) {
       clearInterval(ctx.bufferTimer);
       ctx.bufferTimer = null;
     }
     if (overlay) overlay.hidden = true;
-    body.innerHTML = `
-      <div class="preview-status-box">
-        <div>视频无法在线解码播放（浏览器可能不支持该编码格式，或直连通道已中断）。</div>
-        <div class="muted">${escapeHtml(entry.name)}</div>
-        <div class="btn-group">
-          <a href="${escapeHtml(buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false }))}" download="${escapeHtml(entry.name)}" class="btn btn-sm btn-primary">下载到本地播放</a>
-        </div>
-      </div>
-    `;
+    if (hint) hint.textContent = "浏览器原生解码失败，请使用外部播放器或下载到本地观看";
+    if (badge) {
+      badge.textContent = "解码受限";
+      badge.className = "preview-buffer-badge is-buffering tabular";
+    }
+    showCodecHint(
+      isFallbackCandidate
+        ? `当前浏览器不支持在线解码 .${ext} 封装或编码格式`
+        : "视频无法在浏览器内直接解码播放",
+      isFallbackCandidate
+        ? "浏览器对 .mkv / .ts / .flv 及 HEVC、AC-3 等编码支持有限。可直接复制直链粘贴到 VLC / PotPlayer 进行流媒体播放，或下载到本地。"
+        : "浏览器可能不支持该视频编码格式，或直连通道已中断。可复制直链用 VLC / PotPlayer 播放，或下载到本地观看。",
+    );
+  };
+
+  const onCopyStreamUrl = async () => {
+    const streamUrl = absoluteUrl(inlineUrl);
+    if (!streamUrl) return;
+    try {
+      await copyText(streamUrl);
+      toast(
+        ctx.channel === "proxy"
+          ? "流媒体直链已复制（包含 Master Token，请勿外传）"
+          : "流媒体直链已复制，可直接粘贴到 VLC / PotPlayer 播放",
+        ctx.channel === "proxy" ? "warn" : "success",
+      );
+    } catch {
+      toast("浏览器拒绝剪贴板访问，请右键下载按钮复制", "warn");
+    }
   };
 
   const onRateClick = (e) => {
@@ -3101,29 +3261,43 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   video.addEventListener("playing", onPlaying);
   video.addEventListener("progress", updateBufferHud);
   video.addEventListener("timeupdate", updateBufferHud);
-  video.addEventListener("loadedmetadata", updateBufferHud);
-  video.addEventListener("canplay", updateBufferHud);
+  video.addEventListener("loadedmetadata", onLoadedMetadata);
+  video.addEventListener("canplay", onLoadedMetadata);
+  video.addEventListener("resize", onResize);
   video.addEventListener("canplaythrough", onCanPlayThrough);
   video.addEventListener("error", onError);
   body.addEventListener("click", onRateClick);
+  copyStreamBtn?.addEventListener("click", onCopyStreamUrl);
 
   ctx.bufferTimer = setInterval(updateBufferHud, 250);
   ctx.videoCleanup = () => {
+    if (trackCheckTimer) {
+      clearTimeout(trackCheckTimer);
+      trackCheckTimer = null;
+    }
     video.removeEventListener("waiting", onWaiting);
     video.removeEventListener("pause", onPause);
     video.removeEventListener("playing", onPlaying);
     video.removeEventListener("progress", updateBufferHud);
     video.removeEventListener("timeupdate", updateBufferHud);
-    video.removeEventListener("loadedmetadata", updateBufferHud);
-    video.removeEventListener("canplay", updateBufferHud);
+    video.removeEventListener("loadedmetadata", onLoadedMetadata);
+    video.removeEventListener("canplay", onLoadedMetadata);
+    video.removeEventListener("resize", onResize);
     video.removeEventListener("canplaythrough", onCanPlayThrough);
     video.removeEventListener("error", onError);
     body.removeEventListener("click", onRateClick);
+    copyStreamBtn?.removeEventListener("click", onCopyStreamUrl);
   };
   updateBufferHud();
 }
 
-function renderAudioPreview(body, entry, inlineUrl) {
+function renderAudioPreview(body, entry, inlineUrl, ctx) {
+  const ext = filenameExt(entry.name);
+  const rawUrl = ctx?.rawUrl || buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false });
+  const ratesHtml = VIDEO_PLAYBACK_RATES.map(
+    (r) => `<button type="button" class="preview-rate-chip${r === 1 ? " active" : ""}" data-playback-rate="${r}">${r}x</button>`,
+  ).join("");
+
   body.innerHTML = `
     <div class="preview-audio-card">
       <div class="preview-audio-icon" aria-hidden="true">
@@ -3132,8 +3306,149 @@ function renderAudioPreview(body, entry, inlineUrl) {
       <div class="preview-audio-title">${escapeHtml(entry.name)}</div>
       <div class="preview-audio-meta tabular">${escapeHtml(formatBytes(entry.size))} · ${escapeHtml(formatDateTime(entry.modified_unix))}</div>
       <audio id="previewAudio" class="preview-audio-el" controls preload="auto" src="${escapeHtml(inlineUrl)}"></audio>
+      <div class="preview-audio-hud">
+        <div class="preview-hud-row">
+          <div class="preview-hud-status">
+            <span class="preview-buffer-badge tabular" id="previewAudioBufferBadge">已缓冲 0.0s (0%)</span>
+          </div>
+          <div class="preview-rate-chips" role="group" aria-label="倍速">
+            ${ratesHtml}
+          </div>
+        </div>
+        <div class="preview-buffer-bar" id="previewAudioBufferBar" aria-hidden="true">
+          <div class="preview-buffer-playhead" id="previewAudioBufferPlayhead" style="width:0%;"></div>
+        </div>
+      </div>
+      <div class="preview-codec-hint preview-audio-codec-hint" id="previewAudioCodecHint" hidden>
+        <div class="preview-codec-hint-body">
+          <div class="preview-codec-hint-title" id="previewAudioCodecHintTitle">当前浏览器可能不支持在线解码 .${escapeHtml(ext || "audio")} 音频</div>
+          <div class="preview-codec-hint-desc">
+            .wma / .ape / .amr 等编码受浏览器内置解码器限制可能无法直接播放。可复制音频直链用 VLC / PotPlayer / Foobar2000 播放，或下载到本地。
+          </div>
+        </div>
+        <div class="btn-group">
+          <button type="button" class="btn btn-sm btn-primary" id="btnPreviewCopyAudioUrl">复制音频直链</button>
+          <a href="${escapeHtml(rawUrl)}" download="${escapeHtml(entry.name)}" class="btn btn-sm preview-ghost-btn">下载文件</a>
+        </div>
+      </div>
     </div>
   `;
+
+  const audio = $("previewAudio");
+  const badge = $("previewAudioBufferBadge");
+  const bar = $("previewAudioBufferBar");
+  const codecHint = $("previewAudioCodecHint");
+  const copyAudioBtn = $("btnPreviewCopyAudioUrl");
+  if (!audio) return;
+
+  let canPlayThroughSeen = false;
+
+  const updateAudioHud = () => {
+    const current = Number(audio.currentTime) || 0;
+    const duration = Number(audio.duration);
+    const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
+    const ahead = computeBufferedAhead(audio.buffered, current);
+    let maxBufferedEnd = 0;
+    if (total > 0 && audio.buffered) {
+      for (let i = 0; i < audio.buffered.length; i += 1) {
+        const end = audio.buffered.end(i);
+        if (end > maxBufferedEnd) maxBufferedEnd = end;
+      }
+    }
+    const bufferedPct = total > 0 ? Math.min(100, Math.round((maxBufferedEnd / total) * 100)) : 0;
+
+    if (badge) {
+      badge.textContent = total > 0
+        ? `已缓冲 ${ahead.toFixed(1)}s (${bufferedPct}%)`
+        : `已缓冲 ${ahead.toFixed(1)}s`;
+      badge.className = ahead >= AUTO_BUFFER_RESUME_SECS || canPlayThroughSeen
+        ? "preview-buffer-badge is-healthy tabular"
+        : "preview-buffer-badge tabular";
+    }
+
+    if (bar) {
+      const playheadPct = total > 0 ? Math.min(100, (current / total) * 100) : 0;
+      let rangeHtml = "";
+      if (total > 0 && audio.buffered) {
+        for (let i = 0; i < audio.buffered.length; i += 1) {
+          const s = (audio.buffered.start(i) / total) * 100;
+          const e = (audio.buffered.end(i) / total) * 100;
+          rangeHtml += `<div class="preview-buffer-range" style="left:${Math.max(0, s).toFixed(2)}%;width:${Math.max(0, e - s).toFixed(2)}%;"></div>`;
+        }
+      }
+      bar.innerHTML = `${rangeHtml}<div class="preview-buffer-playhead" style="width:${playheadPct.toFixed(2)}%;"></div>`;
+    }
+  };
+
+  const onCanPlayThrough = () => {
+    canPlayThroughSeen = true;
+    updateAudioHud();
+  };
+
+  const onError = () => {
+    if (ctx?.bufferTimer) {
+      clearInterval(ctx.bufferTimer);
+      ctx.bufferTimer = null;
+    }
+    if (badge) {
+      badge.textContent = "解码受限";
+      badge.className = "preview-buffer-badge is-buffering tabular";
+    }
+    if (codecHint) {
+      codecHint.hidden = false;
+    }
+  };
+
+  const onRateClick = (e) => {
+    const chip = e.target.closest("[data-playback-rate]");
+    if (!chip) return;
+    const rate = Number(chip.dataset.playbackRate);
+    if (!Number.isFinite(rate) || rate <= 0) return;
+    audio.playbackRate = rate;
+    body.querySelectorAll("[data-playback-rate]").forEach((el) => {
+      el.classList.toggle("active", el === chip);
+    });
+  };
+
+  const onCopyAudioUrl = async () => {
+    const streamUrl = absoluteUrl(inlineUrl);
+    if (!streamUrl) return;
+    try {
+      await copyText(streamUrl);
+      toast(
+        ctx?.channel === "proxy"
+          ? "音频直链已复制（包含 Master Token，请勿外传）"
+          : "音频直链已复制，可直接粘贴到 VLC / PotPlayer 播放",
+        ctx?.channel === "proxy" ? "warn" : "success",
+      );
+    } catch {
+      toast("浏览器拒绝剪贴板访问，请右键下载按钮复制", "warn");
+    }
+  };
+
+  audio.addEventListener("progress", updateAudioHud);
+  audio.addEventListener("timeupdate", updateAudioHud);
+  audio.addEventListener("loadedmetadata", updateAudioHud);
+  audio.addEventListener("canplay", updateAudioHud);
+  audio.addEventListener("canplaythrough", onCanPlayThrough);
+  audio.addEventListener("error", onError);
+  body.addEventListener("click", onRateClick);
+  copyAudioBtn?.addEventListener("click", onCopyAudioUrl);
+
+  if (ctx) {
+    ctx.bufferTimer = setInterval(updateAudioHud, 250);
+    ctx.videoCleanup = () => {
+      audio.removeEventListener("progress", updateAudioHud);
+      audio.removeEventListener("timeupdate", updateAudioHud);
+      audio.removeEventListener("loadedmetadata", updateAudioHud);
+      audio.removeEventListener("canplay", updateAudioHud);
+      audio.removeEventListener("canplaythrough", onCanPlayThrough);
+      audio.removeEventListener("error", onError);
+      body.removeEventListener("click", onRateClick);
+      copyAudioBtn?.removeEventListener("click", onCopyAudioUrl);
+    };
+  }
+  updateAudioHud();
 }
 
 function renderImagePreview(body, entry, inlineUrl) {
@@ -3160,6 +3475,449 @@ function renderImagePreview(body, entry, inlineUrl) {
 
 function renderPdfPreview(body, entry, inlineUrl) {
   body.innerHTML = `<iframe class="preview-pdf-frame" src="${escapeHtml(inlineUrl)}" title="${escapeHtml(entry.name)}"></iframe>`;
+}
+
+function renderOfficeFallbackBox(body, entry, rawUrl, message) {
+  const wrap = document.createElement("div");
+  wrap.className = "preview-status-box";
+
+  const msgEl = document.createElement("div");
+  msgEl.textContent = message;
+  wrap.appendChild(msgEl);
+
+  const nameEl = document.createElement("div");
+  nameEl.className = "muted";
+  nameEl.textContent = `${entry.name} · ${formatBytes(entry.size)}`;
+  wrap.appendChild(nameEl);
+
+  const btnGroup = document.createElement("div");
+  btnGroup.className = "btn-group";
+  const dlLink = document.createElement("a");
+  dlLink.href = rawUrl;
+  dlLink.setAttribute("download", entry.name);
+  dlLink.className = "btn btn-sm btn-primary";
+  dlLink.textContent = "下载文件";
+  btnGroup.appendChild(dlLink);
+  wrap.appendChild(btnGroup);
+
+  body.replaceChildren(wrap);
+}
+
+async function fetchOfficeArrayBuffer(body, entry, inlineUrl, ctx, label) {
+  const rawUrl = ctx.rawUrl || buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false });
+
+  if (typeof DecompressionStream !== "function") {
+    renderOfficeFallbackBox(
+      body,
+      entry,
+      rawUrl,
+      "当前浏览器不支持原生 DecompressionStream(\"deflate-raw\")，无法在线解压预览 Office 文档，请升级浏览器或下载后查看。",
+    );
+    return null;
+  }
+
+  if (Number(entry.size) > OFFICE_PREVIEW_MAX_BYTES) {
+    renderOfficeFallbackBox(
+      body,
+      entry,
+      rawUrl,
+      `文件超过在线预览上限（25 MiB），当前大小 ${formatBytes(entry.size)}，请下载后在本地打开。`,
+    );
+    return null;
+  }
+
+  const progressBox = document.createElement("div");
+  progressBox.className = "preview-status-box preview-office-loading";
+  const loadingRow = document.createElement("div");
+  loadingRow.className = "file-loading-state";
+  const spinner = document.createElement("span");
+  spinner.className = "btn-spinner";
+  spinner.setAttribute("aria-hidden", "true");
+  const statusText = document.createElement("span");
+  statusText.textContent = `正在加载 ${label} 文档…`;
+  loadingRow.append(spinner, statusText);
+
+  const progTrack = document.createElement("div");
+  progTrack.className = "preview-office-progress";
+  const progBar = document.createElement("div");
+  progBar.className = "preview-office-progress-bar";
+  progTrack.appendChild(progBar);
+
+  const progMeta = document.createElement("div");
+  progMeta.className = "muted tabular";
+  progMeta.textContent = `0 B / ${formatBytes(entry.size || 0)}（上限 25 MiB）`;
+
+  const dlLink = document.createElement("a");
+  dlLink.href = rawUrl;
+  dlLink.setAttribute("download", entry.name);
+  dlLink.className = "btn btn-sm preview-ghost-btn";
+  dlLink.textContent = "直接下载";
+
+  progressBox.append(loadingRow, progTrack, progMeta, dlLink);
+  body.replaceChildren(progressBox);
+
+  const controller = new AbortController();
+  ctx.abortController = controller;
+
+  const res = await fetch(inlineUrl, { signal: controller.signal });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const headerTotal = Number(res.headers.get("content-length")) || 0;
+  const totalExpected = headerTotal > 0 ? headerTotal : Number(entry.size) || 0;
+  if (headerTotal > OFFICE_PREVIEW_MAX_BYTES) {
+    controller.abort();
+    renderOfficeFallbackBox(
+      body,
+      entry,
+      rawUrl,
+      `文件超过在线预览上限（25 MiB），响应大小 ${formatBytes(headerTotal)}，请下载后在本地打开。`,
+    );
+    return null;
+  }
+
+  let received = 0;
+  let resultBytes;
+  if (res.body && typeof res.body.getReader === "function") {
+    const reader = res.body.getReader();
+    const chunks = [];
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      received += value.byteLength;
+      if (received > OFFICE_PREVIEW_MAX_BYTES) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel errors.
+        }
+        renderOfficeFallbackBox(
+          body,
+          entry,
+          rawUrl,
+          "文件实际大小超过在线预览上限（25 MiB），已停止加载，请下载后在本地打开。",
+        );
+        return null;
+      }
+      chunks.push(value);
+      const pct = totalExpected > 0 ? Math.min(100, Math.round((received / totalExpected) * 100)) : 0;
+      progBar.style.width = totalExpected > 0 ? `${pct}%` : "40%";
+      progMeta.textContent = totalExpected > 0
+        ? `${formatBytes(received)} / ${formatBytes(totalExpected)} (${pct}%)`
+        : `${formatBytes(received)}（上限 25 MiB）`;
+    }
+    resultBytes = new Uint8Array(received);
+    let offset = 0;
+    for (const chunk of chunks) {
+      resultBytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+  } else {
+    const buf = await res.arrayBuffer();
+    if (buf.byteLength > OFFICE_PREVIEW_MAX_BYTES) {
+      renderOfficeFallbackBox(
+        body,
+        entry,
+        rawUrl,
+        "文件实际大小超过在线预览上限（25 MiB），请下载后在本地打开。",
+      );
+      return null;
+    }
+    resultBytes = new Uint8Array(buf);
+  }
+
+  if (state.previewCtx !== ctx || controller.signal.aborted) return null;
+  statusText.textContent = `正在解析 ${label} 内容…`;
+  return resultBytes.buffer;
+}
+
+function appendDocxRuns(parentEl, runs) {
+  if (!Array.isArray(runs) || !runs.length) return;
+  for (const run of runs) {
+    const rawText = String(run?.text ?? "");
+    if (!rawText) continue;
+    let node;
+    if (run.bold && run.italic) {
+      const strong = document.createElement("strong");
+      const em = document.createElement("em");
+      strong.appendChild(em);
+      node = strong;
+      appendMultilineText(em, rawText);
+    } else if (run.bold) {
+      node = document.createElement("strong");
+      appendMultilineText(node, rawText);
+    } else if (run.italic) {
+      node = document.createElement("em");
+      appendMultilineText(node, rawText);
+    } else {
+      node = document.createDocumentFragment();
+      appendMultilineText(node, rawText);
+    }
+    if (run.underline) {
+      const u = document.createElement("u");
+      u.appendChild(node);
+      parentEl.appendChild(u);
+    } else {
+      parentEl.appendChild(node);
+    }
+  }
+}
+
+function appendMultilineText(parentEl, text) {
+  const parts = String(text ?? "").split("\n");
+  parts.forEach((part, idx) => {
+    if (idx > 0) {
+      parentEl.appendChild(document.createElement("br"));
+    }
+    if (part) {
+      parentEl.appendChild(document.createTextNode(part));
+    }
+  });
+}
+
+async function renderDocxPreview(body, entry, inlineUrl, ctx) {
+  const rawUrl = ctx.rawUrl || buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false });
+  try {
+    const arrayBuffer = await fetchOfficeArrayBuffer(body, entry, inlineUrl, ctx, "DOCX");
+    if (!arrayBuffer || state.previewCtx !== ctx) return;
+
+    const entries = await parseZipEntries(arrayBuffer, {
+      filter: (path) => path === "word/document.xml",
+    });
+    if (state.previewCtx !== ctx) return;
+
+    const docBytes = entries.get("word/document.xml");
+    if (!docBytes) {
+      renderOfficeFallbackBox(body, entry, rawUrl, "未在 DOCX 文件中找到 word/document.xml，文件可能不是有效的 Word 文档。");
+      return;
+    }
+
+    const xmlText = new TextDecoder("utf-8", { fatal: false }).decode(docBytes);
+    const { blocks } = parseDocxXml(xmlText);
+
+    const wrap = document.createElement("div");
+    wrap.className = "preview-office-wrap";
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "preview-office-toolbar";
+    const info = document.createElement("span");
+    info.className = "muted tabular";
+    info.textContent = `DOCX 纯前端只读预览 · ${blocks.length} 个段落/表格（仅文本与基础表格）`;
+    const dlLink = document.createElement("a");
+    dlLink.href = rawUrl;
+    dlLink.setAttribute("download", entry.name);
+    dlLink.className = "btn btn-sm preview-ghost-btn";
+    dlLink.textContent = "下载原文件";
+    toolbar.append(info, dlLink);
+    wrap.appendChild(toolbar);
+
+    const paper = document.createElement("article");
+    paper.className = "preview-docx-paper";
+
+    if (!blocks.length) {
+      const emptyP = document.createElement("p");
+      emptyP.className = "preview-docx-empty";
+      emptyP.textContent = "文档内容为空。";
+      paper.appendChild(emptyP);
+    } else {
+      for (const block of blocks) {
+        if (block.type === "heading") {
+          const level = Math.min(6, Math.max(1, Number(block.level) || 1));
+          const h = document.createElement(`h${level}`);
+          h.className = `preview-docx-heading is-h${level}`;
+          appendDocxRuns(h, block.runs);
+          paper.appendChild(h);
+        } else if (block.type === "table") {
+          const tblWrap = document.createElement("div");
+          tblWrap.className = "preview-docx-table-wrap";
+          const tbl = document.createElement("table");
+          tbl.className = "preview-docx-table";
+          const tbody = document.createElement("tbody");
+          block.rows.forEach((rowCells, rowIdx) => {
+            const tr = document.createElement("tr");
+            rowCells.forEach((cell) => {
+              const td = document.createElement(rowIdx === 0 ? "th" : "td");
+              const paras = Array.isArray(cell.paragraphs) ? cell.paragraphs : [];
+              paras.forEach((p, pIdx) => {
+                if (pIdx > 0 || paras.length > 1) {
+                  const cp = document.createElement("p");
+                  cp.className = "preview-docx-cell-p";
+                  appendDocxRuns(cp, p.runs);
+                  td.appendChild(cp);
+                } else {
+                  appendDocxRuns(td, p.runs);
+                }
+              });
+              tr.appendChild(td);
+            });
+            tbody.appendChild(tr);
+          });
+          tbl.appendChild(tbody);
+          tblWrap.appendChild(tbl);
+          paper.appendChild(tblWrap);
+        } else {
+          const hasText = Array.isArray(block.runs) && block.runs.some((r) => String(r.text || "").length > 0);
+          if (!hasText) {
+            const spacer = document.createElement("p");
+            spacer.className = "preview-docx-spacer";
+            paper.appendChild(spacer);
+          } else {
+            const p = document.createElement("p");
+            p.className = block.isListItem ? "preview-docx-p is-list-item" : "preview-docx-p";
+            if (block.isListItem) {
+              const bullet = document.createElement("span");
+              bullet.className = "preview-docx-bullet";
+              bullet.textContent = "• ";
+              p.appendChild(bullet);
+            }
+            appendDocxRuns(p, block.runs);
+            paper.appendChild(p);
+          }
+        }
+      }
+    }
+
+    wrap.appendChild(paper);
+    body.replaceChildren(wrap);
+  } catch (err) {
+    if (err?.name === "AbortError" || state.previewCtx !== ctx) return;
+    renderOfficeFallbackBox(body, entry, rawUrl, `DOCX 预览失败：${humanizeError(err, "无法解析该文档")}`);
+  }
+}
+
+function buildXlsxTableElement(sheet) {
+  const frag = document.createDocumentFragment();
+  if (sheet.truncated) {
+    const trunc = document.createElement("div");
+    trunc.className = "preview-xlsx-trunc";
+    trunc.textContent = `已截断：当前工作表共 ${sheet.totalRows} 行，仅显示前 ${OFFICE_XLSX_MAX_ROWS} 行，请下载文件查看完整数据。`;
+    frag.appendChild(trunc);
+  }
+
+  const scroller = document.createElement("div");
+  scroller.className = "preview-xlsx-table-wrap";
+
+  if (!sheet.rows.length) {
+    const empty = document.createElement("div");
+    empty.className = "preview-xlsx-empty";
+    empty.textContent = "此工作表无可见数据。";
+    scroller.appendChild(empty);
+    frag.appendChild(scroller);
+    return frag;
+  }
+
+  const colCount = Math.max(1, sheet.colCount || 1);
+  const table = document.createElement("table");
+  table.className = "preview-xlsx-table";
+
+  const thead = document.createElement("thead");
+  const headRow = document.createElement("tr");
+  const cornerTh = document.createElement("th");
+  cornerTh.className = "preview-xlsx-rownum";
+  cornerTh.textContent = "#";
+  headRow.appendChild(cornerTh);
+  for (let c = 0; c < colCount; c += 1) {
+    const th = document.createElement("th");
+    th.textContent = excelColLabel(c);
+    headRow.appendChild(th);
+  }
+  thead.appendChild(headRow);
+  table.appendChild(thead);
+
+  const tbody = document.createElement("tbody");
+  for (const row of sheet.rows) {
+    const tr = document.createElement("tr");
+    const numTd = document.createElement("th");
+    numTd.className = "preview-xlsx-rownum tabular";
+    numTd.textContent = String(row.rowNum);
+    tr.appendChild(numTd);
+    for (let c = 0; c < colCount; c += 1) {
+      const td = document.createElement("td");
+      td.textContent = row.values[c] ?? "";
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
+  table.appendChild(tbody);
+  scroller.appendChild(table);
+  frag.appendChild(scroller);
+  return frag;
+}
+
+async function renderXlsxPreview(body, entry, inlineUrl, ctx) {
+  const rawUrl = ctx.rawUrl || buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false });
+  try {
+    const arrayBuffer = await fetchOfficeArrayBuffer(body, entry, inlineUrl, ctx, "XLSX");
+    if (!arrayBuffer || state.previewCtx !== ctx) return;
+
+    const entries = await parseZipEntries(arrayBuffer, {
+      filter: (path) =>
+        path === "xl/sharedStrings.xml" ||
+        path === "xl/workbook.xml" ||
+        path === "xl/_rels/workbook.xml.rels" ||
+        /^xl\/worksheets\/sheet\d*\.xml$/i.test(path),
+    });
+    if (state.previewCtx !== ctx) return;
+
+    const { sheets } = parseXlsxPackage(entries, globalThis.DOMParser, {
+      maxRows: OFFICE_XLSX_MAX_ROWS,
+    });
+    if (!sheets.length) {
+      renderOfficeFallbackBox(body, entry, rawUrl, "未在 XLSX 文件中找到可解析的工作表，文件可能已损坏或格式不受支持。");
+      return;
+    }
+
+    const wrap = document.createElement("div");
+    wrap.className = "preview-office-wrap preview-xlsx-wrap";
+
+    const toolbar = document.createElement("div");
+    toolbar.className = "preview-office-toolbar";
+    const info = document.createElement("span");
+    info.className = "muted tabular";
+    info.textContent = `XLSX 纯前端预览 · ${sheets.length} 个工作表（单表上限 ${OFFICE_XLSX_MAX_ROWS} 行）`;
+    const dlLink = document.createElement("a");
+    dlLink.href = rawUrl;
+    dlLink.setAttribute("download", entry.name);
+    dlLink.className = "btn btn-sm preview-ghost-btn";
+    dlLink.textContent = "下载原文件";
+    toolbar.append(info, dlLink);
+    wrap.appendChild(toolbar);
+
+    const tabsBar = document.createElement("div");
+    tabsBar.className = "preview-xlsx-tabs";
+    tabsBar.setAttribute("role", "tablist");
+    const sheetHost = document.createElement("div");
+    sheetHost.className = "preview-xlsx-sheet-host";
+
+    const selectSheet = (sheetIdx) => {
+      tabsBar.querySelectorAll(".preview-xlsx-tab").forEach((btn, i) => {
+        const active = i === sheetIdx;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      sheetHost.replaceChildren(buildXlsxTableElement(sheets[sheetIdx]));
+    };
+
+    sheets.forEach((sheet, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "preview-xlsx-tab";
+      btn.setAttribute("role", "tab");
+      btn.textContent = sheet.truncated
+        ? `${sheet.name} (${OFFICE_XLSX_MAX_ROWS}/${sheet.totalRows})`
+        : `${sheet.name} (${sheet.totalRows})`;
+      btn.addEventListener("click", () => selectSheet(idx));
+      tabsBar.appendChild(btn);
+    });
+
+    wrap.append(tabsBar, sheetHost);
+    selectSheet(0);
+    body.replaceChildren(wrap);
+  } catch (err) {
+    if (err?.name === "AbortError" || state.previewCtx !== ctx) return;
+    renderOfficeFallbackBox(body, entry, rawUrl, `XLSX 预览失败：${humanizeError(err, "无法解析该表格")}`);
+  }
 }
 
 async function renderTextPreview(body, entry, inlineUrl, ctx) {
@@ -3241,7 +3999,7 @@ async function renderTextPreview(body, entry, inlineUrl, ctx) {
           <div class="btn-group">
             ${truncated ? `<span class="preview-trunc-badge">已截断：仅显示前 512 KiB 内容</span>` : `<span class="muted tabular">${escapeHtml(formatBytes(byteCount))} 文本预览</span>`}
           </div>
-          <button type="button" class="btn btn-sm preview-ghost-btn" id="btnPreviewCopyText">复制内容</button>
+          <button type="button" class="btn btn-sm preview-ghost-btn" id="btnPreviewCopyText">复制文本</button>
         </div>
         <pre class="preview-text-pre" id="previewTextPre"></pre>
       </div>
@@ -3335,11 +4093,15 @@ function openFilePreview(entryOrPath) {
   if (kind === "video") {
     renderVideoPreview(body, entry, inlineUrl, ctx);
   } else if (kind === "audio") {
-    renderAudioPreview(body, entry, inlineUrl);
+    renderAudioPreview(body, entry, inlineUrl, ctx);
   } else if (kind === "image") {
     renderImagePreview(body, entry, inlineUrl);
   } else if (kind === "pdf") {
     renderPdfPreview(body, entry, inlineUrl);
+  } else if (kind === "docx") {
+    renderDocxPreview(body, entry, inlineUrl, ctx);
+  } else if (kind === "xlsx") {
+    renderXlsxPreview(body, entry, inlineUrl, ctx);
   } else if (kind === "text") {
     renderTextPreview(body, entry, inlineUrl, ctx);
   }

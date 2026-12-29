@@ -1,0 +1,2603 @@
+package com.p2premote.app
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.graphics.Bitmap
+import android.graphics.Color as AndroidColor
+import android.graphics.pdf.PdfRenderer
+import android.net.Uri
+import android.os.ParcelFileDescriptor
+import android.util.Xml
+import androidx.activity.compose.BackHandler
+import androidx.annotation.OptIn
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.FastForward
+import androidx.compose.material.icons.rounded.FastRewind
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.ScreenLockPortrait
+import androidx.compose.material.icons.rounded.ScreenRotation
+import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.PlayerView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import org.xmlpull.v1.XmlPullParser
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.zip.ZipInputStream
+import kotlin.math.roundToInt
+
+private val PreviewCard = Color(0xFFFFFFFF)
+private val PreviewBorder = Color(0xFFE6E9EF)
+private val PreviewInkPrimary = Color(0xFF111318)
+private val PreviewInkSecondary = Color(0xFF5A6270)
+private val PreviewInkMuted = Color(0xFF8A93A2)
+private val PreviewCobalt = Color(0xFF2563EB)
+private val PreviewCobaltSoft = Color(0xFFEFF6FF)
+private val PreviewGreen = Color(0xFF16A34A)
+private val PreviewAmber = Color(0xFFD97706)
+private val PreviewViolet = Color(0xFF7C3AED)
+private val PreviewVioletSoft = Color(0xFFF5F3FF)
+private val PreviewDanger = Color(0xFFDC2626)
+private val PreviewSlate = Color(0xFF475569)
+private val PreviewSlateSoft = Color(0xFFF1F5F9)
+private val PreviewTnumStyle = TextStyle(fontFeatureSettings = "tnum")
+
+private val VIDEO_EXTENSIONS = setOf(
+    "mp4", "mkv", "ts", "m2ts", "mts", "webm", "mov", "flv", "m4v", "3gp", "avi"
+)
+private val AUDIO_EXTENSIONS = setOf(
+    "mp3", "wav", "flac", "ogg", "aac", "m4a", "opus", "wma", "amr", "aiff", "aif", "ape"
+)
+private val IMAGE_EXTENSIONS = setOf(
+    "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif"
+)
+private val TEXT_FILENAMES = setOf(
+    "dockerfile", "makefile", "readme", "license", ".gitignore", ".env", ".editorconfig"
+)
+private val TEXT_EXTENSIONS = setOf(
+    "txt", "md", "markdown", "log", "json", "yaml", "yml", "toml", "ini",
+    "cfg", "conf", "xml", "html", "htm", "css", "js", "mjs", "cjs",
+    "tsx", "jsx", "py", "rs", "go", "kt", "kts", "java", "c", "h", "cpp",
+    "hpp", "cs", "sh", "bat", "ps1", "sql", "csv", "env", "properties", "gradle"
+)
+
+/**
+ * Classifies remote filenames into preview kinds.
+ * Note: `.ts`, `.m2ts`, `.mts` are classified as MPEG-TS video (NOT TypeScript text).
+ */
+internal fun classifyMediaAndDocPreviewKind(name: String): String {
+    val lower = name.trim().lowercase(Locale.US)
+    if (lower.isEmpty()) return "none"
+    val ext = lower.substringAfterLast('.', "")
+    return when {
+        ext in VIDEO_EXTENSIONS -> "video"
+        ext in AUDIO_EXTENSIONS -> "audio"
+        ext in IMAGE_EXTENSIONS -> "image"
+        ext == "pdf" -> "pdf"
+        ext == "docx" -> "docx"
+        ext == "xlsx" -> "xlsx"
+        lower in TEXT_FILENAMES || ext in TEXT_EXTENSIONS -> "text"
+        else -> "none"
+    }
+}
+
+private fun Context.findActivity(): Activity? {
+    var current: Context? = this
+    while (current is ContextWrapper) {
+        if (current is Activity) return current
+        current = current.baseContext
+    }
+    return null
+}
+
+private fun formatPlaybackDurationMs(ms: Long): String {
+    val totalSec = (ms.coerceAtLeast(0L)) / 1000L
+    val hours = totalSec / 3600L
+    val mins = (totalSec % 3600L) / 60L
+    val secs = totalSec % 60L
+    return if (hours > 0L) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs)
+    } else {
+        String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
+}
+
+private fun safePreviewCacheFile(context: Context, remotePath: String, fileName: String): File {
+    val dir = File(context.cacheDir, "preview").apply { mkdirs() }
+    val digest = MessageDigest.getInstance("SHA-256")
+        .digest(remotePath.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+        .take(12)
+    val safeName = fileName
+        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        .ifBlank { "file.bin" }
+        .takeLast(80)
+    return File(dir, "${digest}_$safeName")
+}
+
+private fun openWithSystemApp(
+    context: Context,
+    file: File,
+    mimeType: String,
+    chooserTitle: String,
+    onNotify: (String, Boolean) -> Unit
+) {
+    runCatching {
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            file
+        )
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, chooserTitle))
+    }.onFailure { err ->
+        onNotify("未能打开外部应用：${err.message ?: "未找到支持的应用"}", true)
+    }
+}
+
+private fun openStreamWithExternalPlayer(
+    context: Context,
+    streamUrl: String,
+    isAudioOnly: Boolean,
+    onNotify: (String, Boolean) -> Unit
+) {
+    runCatching {
+        val mime = if (isAudioOnly) "audio/*" else "video/*"
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(Uri.parse(streamUrl), mime)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "选择外部播放器"))
+    }.onFailure { err ->
+        onNotify("未找到可用的外部播放器：${err.message ?: "请先安装播放器"}", true)
+    }
+}
+
+private fun downloadFileForPreview(
+    context: Context,
+    entry: FileEntry,
+    streamUrl: String?,
+    authToken: String,
+    activeChannel: String,
+    hostId: String,
+    onProgress: (done: Long, total: Long) -> Unit
+): Result<File> = runCatching {
+    val targetFile = safePreviewCacheFile(context, entry.path, entry.name)
+    if (targetFile.exists() && entry.size > 0L && targetFile.length() == entry.size) {
+        onProgress(entry.size, entry.size)
+        return@runCatching targetFile
+    }
+    if (targetFile.exists() && entry.size <= 0L && targetFile.length() > 0L) {
+        onProgress(targetFile.length(), targetFile.length())
+        return@runCatching targetFile
+    }
+
+    val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
+    val httpAttempt = if (!streamUrl.isNullOrBlank()) {
+        runCatching {
+            val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = 60_000
+                useCaches = false
+                if (authToken.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
+                }
+            }
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    error("HTTP $code")
+                }
+                val expected = conn.contentLengthLong.takeIf { it > 0L } ?: entry.size.coerceAtLeast(0L)
+                val buf = ByteArray(32 * 1024)
+                var done = 0L
+                var lastReport = 0L
+                conn.inputStream.use { input ->
+                    FileOutputStream(partFile).use { output ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            output.write(buf, 0, read)
+                            done += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastReport >= 100L) {
+                                onProgress(done, expected)
+                                lastReport = now
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                onProgress(done, expected.coerceAtLeast(done))
+                if (targetFile.exists()) targetFile.delete()
+                if (!partFile.renameTo(targetFile)) {
+                    partFile.copyTo(targetFile, overwrite = true)
+                    partFile.delete()
+                }
+                targetFile
+            } finally {
+                conn.disconnect()
+            }
+        }
+    } else {
+        Result.failure(IllegalStateException("无可用预览流地址"))
+    }
+
+    if (httpAttempt.isSuccess) {
+        return@runCatching httpAttempt.getOrThrow()
+    }
+
+    if (activeChannel == "direct" && hostId.isNotBlank() && P2pForegroundService.isEngineActive()) {
+        val raw = P2pForegroundService.withActiveHandle { h ->
+            P2pNative.nativeFsDownloadPeer(h, hostId, entry.path, partFile.absolutePath)
+        } ?: error("直连隧道已断开")
+        val tr = P2pJsonParser.parseTransfer(raw)
+        if (!tr.ok || !partFile.exists()) {
+            error(UserFacingMessages.transferErrorToChinese(tr.error, tr.errorCode))
+        }
+        val size = partFile.length()
+        if (targetFile.exists()) targetFile.delete()
+        if (!partFile.renameTo(targetFile)) {
+            partFile.copyTo(targetFile, overwrite = true)
+            partFile.delete()
+        }
+        onProgress(size, size)
+        return@runCatching targetFile
+    }
+
+    throw httpAttempt.exceptionOrNull() ?: IllegalStateException("下载预览文件失败")
+}
+
+private fun formatPreviewSize(bytes: Long): String {
+    return when {
+        bytes < 1024L -> "$bytes B"
+        bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+        bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+        else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+    }
+}
+
+private fun setSystemBarsHidden(
+    activityWindow: android.view.Window?,
+    dialogWindow: android.view.Window?,
+    hidden: Boolean
+) {
+    listOfNotNull(activityWindow, dialogWindow).distinct().forEach { win ->
+        val controller = WindowCompat.getInsetsController(win, win.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        if (hidden) {
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        }
+    }
+}
+
+/**
+ * Media3 ExoPlayer-based preview player for video and audio streams.
+ * Supports portrait & landscape fullscreen modes, custom 64 MB buffer config,
+ * live buffer percentage / buffered seconds HUD, playback speed selector,
+ * and external player fallback.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+internal fun ExoVideoPreviewPlayer(
+    streamUrl: String?,
+    authToken: String,
+    isAudioOnly: Boolean,
+    fileName: String,
+    fullscreenMode: String, // "none" | "portrait" | "landscape"
+    onFullscreenModeChange: (String) -> Unit,
+    onDownload: () -> Unit,
+    onNotify: (String, Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    val activity = remember(context) { context.findActivity() }
+    val dialogWindow = remember(view) { (view.parent as? DialogWindowProvider)?.window }
+
+    if (streamUrl.isNullOrBlank()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                Icons.Rounded.WarningAmber,
+                contentDescription = null,
+                tint = PreviewAmber,
+                modifier = Modifier.size(32.dp)
+            )
+            Text(
+                text = "当前通道暂不支持流式预览，可直接下载到本地播放。",
+                fontSize = 13.sp,
+                color = if (isAudioOnly) PreviewInkPrimary else Color.White,
+                textAlign = TextAlign.Center
+            )
+            Button(
+                onClick = onDownload,
+                colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("下载到本地")
+            }
+        }
+        return
+    }
+
+    var retryTick by remember(streamUrl) { mutableIntStateOf(0) }
+    var playbackSpeed by remember(streamUrl) { mutableFloatStateOf(1.0f) }
+    var bufferedPct by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
+    var bufferedAheadSec by remember(streamUrl, retryTick) { mutableFloatStateOf(0f) }
+    var currentPosMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
+    var durationMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
+    var isBuffering by remember(streamUrl, retryTick) { mutableStateOf(true) }
+    var playerError by remember(streamUrl, retryTick) { mutableStateOf<String?>(null) }
+
+    val exoPlayer = remember(streamUrl, retryTick) {
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 2_500, 5_000)
+            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(30_000)
+            .setAllowCrossProtocolRedirects(true)
+        if (authToken.isNotBlank()) {
+            httpFactory.setDefaultRequestProperties(
+                mapOf("Authorization" to "Bearer ${authToken.trim()}")
+            )
+        }
+        val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
+
+        ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build()
+            .apply {
+                setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)))
+                playbackParameters = PlaybackParameters(playbackSpeed)
+                playWhenReady = true
+                prepare()
+            }
+    }
+
+    LaunchedEffect(exoPlayer, playbackSpeed) {
+        exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+    }
+
+    LaunchedEffect(fullscreenMode, activity, dialogWindow) {
+        when (fullscreenMode) {
+            "portrait" -> {
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                setSystemBarsHidden(activity?.window, dialogWindow, true)
+            }
+            "landscape" -> {
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                setSystemBarsHidden(activity?.window, dialogWindow, true)
+            }
+            else -> {
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                setSystemBarsHidden(activity?.window, dialogWindow, false)
+            }
+        }
+    }
+
+    BackHandler(enabled = fullscreenMode != "none") {
+        onFullscreenModeChange("none")
+    }
+
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    playerError = null
+                    durationMs = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isBuffering = false
+                playerError = "播放失败：${error.errorCodeName}（${error.message ?: "格式或网络异常"}）"
+            }
+        }
+        exoPlayer.addListener(listener)
+
+        onDispose {
+            exoPlayer.removeListener(listener)
+            runCatching { exoPlayer.release() }
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            setSystemBarsHidden(activity?.window, dialogWindow, false)
+        }
+    }
+
+    LaunchedEffect(exoPlayer) {
+        while (true) {
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+            val bufPos = exoPlayer.bufferedPosition.coerceAtLeast(pos)
+            currentPosMs = pos
+            durationMs = dur
+            bufferedPct = exoPlayer.bufferedPercentage.coerceIn(0, 100)
+            bufferedAheadSec = ((bufPos - pos).coerceAtLeast(0L)) / 1000f
+            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+            delay(250L)
+        }
+    }
+
+    val isFullscreen = fullscreenMode != "none"
+    val speedOptions = remember { listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f) }
+
+    Column(
+        modifier = if (isFullscreen) {
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black)
+        } else {
+            Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF0F172A))
+        }
+    ) {
+        // Player Viewport
+        Box(
+            modifier = if (isFullscreen) {
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .background(Color.Black)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .height(if (isAudioOnly) 180.dp else 300.dp)
+                    .background(Color.Black)
+            },
+            contentAlignment = Alignment.Center
+        ) {
+            if (playerError == null) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        PlayerView(ctx).apply {
+                            player = exoPlayer
+                            useController = true
+                            controllerAutoShow = true
+                            controllerShowTimeoutMs = 3_000
+                            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                            keepScreenOn = true
+                        }
+                    },
+                    update = { playerView ->
+                        if (playerView.player !== exoPlayer) {
+                            playerView.player = exoPlayer
+                        }
+                    }
+                )
+
+                if (isAudioOnly) {
+                    Text(
+                        text = fileName,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color(0xFFE2E8F0),
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(horizontal = 16.dp, vertical = 14.dp)
+                    )
+                }
+
+                if (isBuffering) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xCC0F172A),
+                        border = BorderStroke(0.75.dp, Color(0x44FFFFFF))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.5.dp,
+                                color = PreviewCobalt
+                            )
+                            Text(
+                                text = "缓冲中 ${bufferedPct}% · +${String.format(Locale.US, "%.1f", bufferedAheadSec)}s",
+                                fontSize = 11.sp,
+                                color = Color.White,
+                                style = PreviewTnumStyle
+                            )
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.WarningAmber,
+                        contentDescription = null,
+                        tint = PreviewAmber,
+                        modifier = Modifier.size(30.dp)
+                    )
+                    Text(
+                        text = playerError.orEmpty(),
+                        fontSize = 12.sp,
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { retryTick += 1 },
+                            border = BorderStroke(1.dp, Color(0x66FFFFFF)),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("重试", color = Color.White, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = { openStreamWithExternalPlayer(context, streamUrl, isAudioOnly, onNotify) },
+                            colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("外部播放器打开", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+
+            if (isFullscreen) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xB30F172A),
+                    border = BorderStroke(0.75.dp, Color(0x44FFFFFF)),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(14.dp)
+                        .clickable { onFullscreenModeChange("none") }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FullscreenExit,
+                            contentDescription = "退出全屏",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text("退出全屏", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+            }
+        }
+
+        // Live Buffer HUD + Speed + Fullscreen Controls
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(if (isFullscreen) Color(0xE60F172A) else Color(0xFF0F172A))
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = "${formatPlaybackDurationMs(currentPosMs)} / ${if (durationMs > 0L) formatPlaybackDurationMs(durationMs) else "--:--"}",
+                    fontSize = 11.sp,
+                    color = Color(0xFFE2E8F0),
+                    style = PreviewTnumStyle
+                )
+                LinearProgressIndicator(
+                    progress = { (bufferedPct / 100f).coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = PreviewCobalt,
+                    trackColor = Color(0x33FFFFFF)
+                )
+                Text(
+                    text = "缓冲 ${bufferedPct}% (+${String.format(Locale.US, "%.1f", bufferedAheadSec)}s)",
+                    fontSize = 11.sp,
+                    color = Color(0xFF93C5FD),
+                    style = PreviewTnumStyle
+                )
+            }
+
+            // Speed pills row
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                item {
+                    Text(
+                        text = "倍速",
+                        fontSize = 11.sp,
+                        color = Color(0xFF94A3B8),
+                        modifier = Modifier.padding(end = 2.dp)
+                    )
+                }
+                items(speedOptions.size) { idx ->
+                    val speed = speedOptions[idx]
+                    val selected = playbackSpeed == speed
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (selected) PreviewCobalt else Color(0x22FFFFFF),
+                        modifier = Modifier.clickable {
+                            playbackSpeed = speed
+                            exoPlayer.playbackParameters = PlaybackParameters(speed)
+                        }
+                    ) {
+                        Text(
+                            text = "${speed}x",
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = Color.White,
+                            style = PreviewTnumStyle,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // Fullscreen & external player row
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (!isAudioOnly) {
+                    item {
+                        PlayerControlChip(
+                            icon = Icons.Rounded.ScreenLockPortrait,
+                            label = "竖屏全屏",
+                            active = fullscreenMode == "portrait",
+                            onClick = { onFullscreenModeChange("portrait") }
+                        )
+                    }
+                    item {
+                        PlayerControlChip(
+                            icon = Icons.Rounded.ScreenRotation,
+                            label = "横屏全屏",
+                            active = fullscreenMode == "landscape",
+                            onClick = { onFullscreenModeChange("landscape") }
+                        )
+                    }
+                    if (isFullscreen) {
+                        item {
+                            PlayerControlChip(
+                                icon = Icons.Rounded.FullscreenExit,
+                                label = "退出全屏",
+                                active = false,
+                                onClick = { onFullscreenModeChange("none") }
+                            )
+                        }
+                    }
+                }
+                item {
+                    PlayerControlChip(
+                        icon = Icons.Rounded.OpenInNew,
+                        label = "外部播放器打开",
+                        active = false,
+                        onClick = { openStreamWithExternalPlayer(context, streamUrl, isAudioOnly, onNotify) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlayerControlChip(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (active) PreviewCobalt else Color(0x1FFFFFFF),
+        border = BorderStroke(0.75.dp, if (active) PreviewCobalt else Color(0x33FFFFFF)),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = Color.White,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = label,
+                color = Color.White,
+                fontSize = 11.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+            )
+        }
+    }
+}
+
+/**
+ * Dedicated Media3 ExoPlayer audio preview card with Play/Pause, -15s/+15s seek,
+ * interactive progress Slider, live buffered % badge, playback speed pills,
+ * and external player fallback. Releases exoPlayer cleanly on dispose.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+internal fun ExoAudioPreviewPlayer(
+    fileName: String,
+    streamUrl: String?,
+    authToken: String,
+    onDownload: () -> Unit,
+    onNotify: (String, Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    if (streamUrl.isNullOrBlank()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = PreviewVioletSoft,
+                modifier = Modifier.size(64.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.MusicNote,
+                        contentDescription = null,
+                        tint = PreviewViolet,
+                        modifier = Modifier.size(32.dp)
+                    )
+                }
+            }
+            Text(
+                text = "当前通道暂不支持音频流预览，请下载到本地播放。",
+                fontSize = 13.sp,
+                color = PreviewInkSecondary,
+                textAlign = TextAlign.Center
+            )
+            Button(
+                onClick = onDownload,
+                colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("下载到本地")
+            }
+        }
+        return
+    }
+
+    var retryTick by remember(streamUrl) { mutableIntStateOf(0) }
+    var playbackSpeed by remember(streamUrl) { mutableFloatStateOf(1.0f) }
+    var isPlaying by remember(streamUrl, retryTick) { mutableStateOf(false) }
+    var isBuffering by remember(streamUrl, retryTick) { mutableStateOf(true) }
+    var bufferedPct by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
+    var bufferedAheadSec by remember(streamUrl, retryTick) { mutableFloatStateOf(0f) }
+    var currentPosMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
+    var durationMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
+    var isDraggingSlider by remember(streamUrl, retryTick) { mutableStateOf(false) }
+    var dragFraction by remember(streamUrl, retryTick) { mutableFloatStateOf(0f) }
+    var playerError by remember(streamUrl, retryTick) { mutableStateOf<String?>(null) }
+
+    val exoPlayer = remember(streamUrl, retryTick) {
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 2_500, 5_000)
+            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+
+        val httpFactory = DefaultHttpDataSource.Factory()
+            .setConnectTimeoutMs(10_000)
+            .setReadTimeoutMs(30_000)
+            .setAllowCrossProtocolRedirects(true)
+        if (authToken.isNotBlank()) {
+            httpFactory.setDefaultRequestProperties(
+                mapOf("Authorization" to "Bearer ${authToken.trim()}")
+            )
+        }
+        val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
+
+        ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
+            .setMediaSourceFactory(mediaSourceFactory)
+            .build()
+            .apply {
+                setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)))
+                playbackParameters = PlaybackParameters(playbackSpeed)
+                playWhenReady = true
+                prepare()
+            }
+    }
+
+    LaunchedEffect(exoPlayer, playbackSpeed) {
+        exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+    }
+
+    DisposableEffect(exoPlayer) {
+        val listener = object : Player.Listener {
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                isBuffering = playbackState == Player.STATE_BUFFERING
+                if (playbackState == Player.STATE_READY) {
+                    playerError = null
+                    durationMs = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                }
+                if (playbackState == Player.STATE_ENDED) {
+                    isPlaying = false
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                isBuffering = false
+                isPlaying = false
+                playerError = "音频播放失败：${error.errorCodeName}（${error.message ?: "格式或网络异常"}）"
+            }
+        }
+        exoPlayer.addListener(listener)
+        onDispose {
+            exoPlayer.removeListener(listener)
+            runCatching { exoPlayer.release() }
+        }
+    }
+
+    LaunchedEffect(exoPlayer) {
+        while (true) {
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+            val bufPos = exoPlayer.bufferedPosition.coerceAtLeast(pos)
+            if (!isDraggingSlider) {
+                currentPosMs = pos
+            }
+            durationMs = dur
+            bufferedPct = exoPlayer.bufferedPercentage.coerceIn(0, 100)
+            bufferedAheadSec = ((bufPos - pos).coerceAtLeast(0L)) / 1000f
+            isPlaying = exoPlayer.isPlaying
+            isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+            delay(250L)
+        }
+    }
+
+    val speedOptions = remember { listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f) }
+    val displayFraction = when {
+        isDraggingSlider -> dragFraction
+        durationMs > 0L -> (currentPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        else -> 0f
+    }
+    val displayPosMs = if (isDraggingSlider && durationMs > 0L) {
+        (dragFraction * durationMs).toLong()
+    } else {
+        currentPosMs
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(PreviewCard)
+            .padding(horizontal = 20.dp, vertical = 22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Music card artwork emblem
+        Surface(
+            shape = CircleShape,
+            color = PreviewVioletSoft,
+            border = BorderStroke(1.dp, Color(0xFFDDD6FE)),
+            modifier = Modifier.size(76.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = PreviewViolet,
+                    modifier = Modifier.size(38.dp)
+                )
+            }
+        }
+
+        Text(
+            text = fileName,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = PreviewInkPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+
+        // Live buffer % badge
+        Surface(
+            shape = RoundedCornerShape(999.dp),
+            color = PreviewVioletSoft,
+            border = BorderStroke(0.75.dp, Color(0xFFDDD6FE))
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                if (isBuffering && playerError == null) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(11.dp),
+                        strokeWidth = 1.8.dp,
+                        color = PreviewViolet
+                    )
+                }
+                Text(
+                    text = if (isBuffering && playerError == null) {
+                        "缓冲中 $bufferedPct% (+${String.format(Locale.US, "%.1f", bufferedAheadSec)}s)"
+                    } else {
+                        "已缓冲 $bufferedPct%"
+                    },
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = PreviewViolet,
+                    style = PreviewTnumStyle
+                )
+            }
+        }
+
+        if (playerError != null) {
+            Text(
+                text = playerError.orEmpty(),
+                fontSize = 12.sp,
+                color = PreviewDanger,
+                textAlign = TextAlign.Center
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = { retryTick += 1 },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, PreviewBorder)
+                ) {
+                    Text("重试", fontSize = 12.sp, color = PreviewInkPrimary)
+                }
+                Button(
+                    onClick = { openStreamWithExternalPlayer(context, streamUrl, true, onNotify) },
+                    colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("外部播放器打开", fontSize = 12.sp)
+                }
+            }
+        } else {
+            // Interactive progress slider + timestamps
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Slider(
+                    value = displayFraction,
+                    onValueChange = { fraction ->
+                        isDraggingSlider = true
+                        dragFraction = fraction.coerceIn(0f, 1f)
+                    },
+                    onValueChangeFinished = {
+                        if (durationMs > 0L) {
+                            val targetMs = (dragFraction * durationMs).toLong().coerceIn(0L, durationMs)
+                            exoPlayer.seekTo(targetMs)
+                            currentPosMs = targetMs
+                        }
+                        isDraggingSlider = false
+                    },
+                    enabled = durationMs > 0L,
+                    colors = SliderDefaults.colors(
+                        thumbColor = PreviewViolet,
+                        activeTrackColor = PreviewViolet,
+                        inactiveTrackColor = PreviewVioletSoft
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = formatPlaybackDurationMs(displayPosMs),
+                        fontSize = 11.sp,
+                        color = PreviewInkSecondary,
+                        style = PreviewTnumStyle
+                    )
+                    Text(
+                        text = if (durationMs > 0L) formatPlaybackDurationMs(durationMs) else "--:--",
+                        fontSize = 11.sp,
+                        color = PreviewInkMuted,
+                        style = PreviewTnumStyle
+                    )
+                }
+            }
+
+            // Transport controls: -15s / Play-Pause / +15s
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(20.dp)
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(
+                        onClick = {
+                            val target = (exoPlayer.currentPosition - 15_000L).coerceAtLeast(0L)
+                            exoPlayer.seekTo(target)
+                            currentPosMs = target
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FastRewind,
+                            contentDescription = "快退 15 秒",
+                            tint = PreviewInkPrimary,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                    Text("-15s", fontSize = 10.sp, color = PreviewInkMuted, style = PreviewTnumStyle)
+                }
+
+                Button(
+                    onClick = {
+                        if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                            exoPlayer.seekTo(0L)
+                            exoPlayer.playWhenReady = true
+                            exoPlayer.play()
+                        } else if (exoPlayer.isPlaying) {
+                            exoPlayer.pause()
+                        } else {
+                            exoPlayer.play()
+                        }
+                    },
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = PreviewViolet),
+                    contentPadding = PaddingValues(0.dp),
+                    modifier = Modifier.size(58.dp)
+                ) {
+                    if (isBuffering && !isPlaying) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.5.dp,
+                            color = Color.White
+                        )
+                    } else {
+                        Icon(
+                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            contentDescription = if (isPlaying) "暂停" else "播放",
+                            tint = Color.White,
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
+                }
+
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    IconButton(
+                        onClick = {
+                            val maxPos = durationMs.takeIf { it > 0L } ?: (exoPlayer.currentPosition + 15_000L)
+                            val target = (exoPlayer.currentPosition + 15_000L).coerceAtMost(maxPos)
+                            exoPlayer.seekTo(target)
+                            currentPosMs = target
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.FastForward,
+                            contentDescription = "快进 15 秒",
+                            tint = PreviewInkPrimary,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+                    Text("+15s", fontSize = 10.sp, color = PreviewInkMuted, style = PreviewTnumStyle)
+                }
+            }
+
+            // Playback speed selector pills
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                item {
+                    Text(
+                        text = "倍速",
+                        fontSize = 11.sp,
+                        color = PreviewInkMuted,
+                        modifier = Modifier.padding(end = 2.dp)
+                    )
+                }
+                items(speedOptions.size) { idx ->
+                    val speed = speedOptions[idx]
+                    val selected = playbackSpeed == speed
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = if (selected) PreviewViolet else PreviewSlateSoft,
+                        modifier = Modifier.clickable {
+                            playbackSpeed = speed
+                            exoPlayer.playbackParameters = PlaybackParameters(speed)
+                        }
+                    ) {
+                        Text(
+                            text = "${speed}x",
+                            fontSize = 11.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) Color.White else PreviewInkPrimary,
+                            style = PreviewTnumStyle,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                        )
+                    }
+                }
+            }
+
+            // External player fallback button
+            OutlinedButton(
+                onClick = { openStreamWithExternalPlayer(context, streamUrl, true, onNotify) },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, PreviewBorder),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 7.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.OpenInNew,
+                    contentDescription = null,
+                    tint = PreviewCobalt,
+                    modifier = Modifier.size(15.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text("外部播放器打开", fontSize = 12.sp, color = PreviewCobalt, fontWeight = FontWeight.Medium)
+            }
+        }
+    }
+}
+
+/**
+ * Native PdfRenderer preview with cache reuse, progress bar, page counter,
+ * zoom controls (1x / 1.5x / 2x), and system-app opening via FileProvider.
+ */
+@Composable
+internal fun PdfDocumentPreview(
+    entry: FileEntry,
+    streamUrl: String?,
+    authToken: String,
+    activeChannel: String,
+    hostId: String,
+    onDownload: () -> Unit,
+    onNotify: (String, Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    var pdfFile by remember(entry.path) { mutableStateOf<File?>(null) }
+    var isLoading by remember(entry.path) { mutableStateOf(true) }
+    var loadError by remember(entry.path) { mutableStateOf<String?>(null) }
+    var bytesDone by remember(entry.path) { mutableStateOf(0L) }
+    var totalBytes by remember(entry.path) { mutableStateOf(entry.size.coerceAtLeast(0L)) }
+    var zoomScale by remember(entry.path) { mutableFloatStateOf(1.0f) }
+
+    LaunchedEffect(entry.path, streamUrl) {
+        isLoading = true
+        loadError = null
+        pdfFile = null
+        val res = withContext(Dispatchers.IO) {
+            downloadFileForPreview(
+                context = context.applicationContext,
+                entry = entry,
+                streamUrl = streamUrl,
+                authToken = authToken,
+                activeChannel = activeChannel,
+                hostId = hostId,
+                onProgress = { done, total ->
+                    bytesDone = done
+                    totalBytes = total
+                }
+            )
+        }
+        res.onSuccess { file ->
+            pdfFile = file
+        }.onFailure { err ->
+            loadError = err.message ?: "下载 PDF 失败"
+        }
+        isLoading = false
+    }
+
+    val activeFile = pdfFile
+    when {
+        isLoading -> {
+            PreviewDownloadProgressBody(
+                label = "正在加载 PDF 文档…",
+                bytesDone = bytesDone,
+                totalBytes = totalBytes
+            )
+        }
+        loadError != null || activeFile == null -> {
+            PreviewErrorBody(
+                message = loadError ?: "无法读取 PDF 文档",
+                onDownload = onDownload
+            )
+        }
+        else -> {
+            val renderLock = remember(activeFile.absolutePath) { Any() }
+            var renderer by remember(activeFile.absolutePath) { mutableStateOf<PdfRenderer?>(null) }
+            var pfd by remember(activeFile.absolutePath) { mutableStateOf<ParcelFileDescriptor?>(null) }
+            var pageCount by remember(activeFile.absolutePath) { mutableIntStateOf(0) }
+            var openError by remember(activeFile.absolutePath) { mutableStateOf<String?>(null) }
+            var closed by remember(activeFile.absolutePath) { mutableStateOf(false) }
+
+            DisposableEffect(activeFile.absolutePath) {
+                var localPfd: ParcelFileDescriptor? = null
+                var localRenderer: PdfRenderer? = null
+                runCatching {
+                    localPfd = ParcelFileDescriptor.open(activeFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                    localRenderer = PdfRenderer(localPfd!!)
+                    pfd = localPfd
+                    renderer = localRenderer
+                    pageCount = localRenderer!!.pageCount
+                }.onFailure { err ->
+                    openError = "无法解析 PDF：${err.message ?: "文件可能已损坏"}"
+                    runCatching { localRenderer?.close() }
+                    runCatching { localPfd?.close() }
+                }
+
+                onDispose {
+                    closed = true
+                    synchronized(renderLock) {
+                        runCatching { localRenderer?.close() }
+                        runCatching { localPfd?.close() }
+                    }
+                    renderer = null
+                    pfd = null
+                }
+            }
+
+            if (openError != null) {
+                PreviewErrorBody(message = openError.orEmpty(), onDownload = onDownload)
+            } else {
+                val listState = rememberLazyListState()
+                val currentPage by remember(pageCount) {
+                    derivedStateOf {
+                        if (pageCount <= 0) 0 else (listState.firstVisibleItemIndex + 1).coerceIn(1, pageCount)
+                    }
+                }
+                val activeRenderer = renderer
+
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Toolbar: page counter + zoom + open in system app
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(PreviewSlateSoft)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (pageCount > 0) "第 $currentPage / $pageCount 页" else "加载中…",
+                            fontSize = 11.sp,
+                            color = PreviewSlate,
+                            fontWeight = FontWeight.SemiBold,
+                            style = PreviewTnumStyle
+                        )
+                        Spacer(Modifier.weight(1f))
+                        listOf(1.0f to "1x", 1.5f to "1.5x", 2.0f to "2x").forEach { (scale, label) ->
+                            val selected = zoomScale == scale
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (selected) PreviewCobalt else PreviewCard,
+                                border = if (selected) null else BorderStroke(0.75.dp, PreviewBorder),
+                                modifier = Modifier.clickable { zoomScale = scale }
+                            ) {
+                                Text(
+                                    text = label,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) Color.White else PreviewInkPrimary,
+                                    style = PreviewTnumStyle,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        TextButton(
+                            onClick = {
+                                openWithSystemApp(
+                                    context = context,
+                                    file = activeFile,
+                                    mimeType = "application/pdf",
+                                    chooserTitle = "选择 PDF 阅读器",
+                                    onNotify = onNotify
+                                )
+                            },
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.OpenInNew,
+                                contentDescription = "系统应用打开",
+                                tint = PreviewCobalt,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text("系统应用打开", fontSize = 11.sp, color = PreviewCobalt, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    HorizontalDivider(color = PreviewBorder, thickness = 0.5.dp)
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 260.dp, max = 520.dp)
+                            .background(Color(0xFFE2E8F0))
+                    ) {
+                        val hScroll = rememberScrollState()
+                        val pageWidthDp = (360f * zoomScale).dp
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .let { if (zoomScale > 1.0f) it.horizontalScroll(hScroll) else it },
+                            contentPadding = PaddingValues(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            if (activeRenderer != null && pageCount > 0) {
+                                items(pageCount, key = { it }) { pageIdx ->
+                                    PdfPageItem(
+                                        renderer = activeRenderer,
+                                        renderLock = renderLock,
+                                        pageIndex = pageIdx,
+                                        isClosed = { closed },
+                                        renderWidthPx = (1080f * zoomScale).roundToInt().coerceIn(720, 2200),
+                                        modifier = if (zoomScale > 1.0f) {
+                                            Modifier.width(pageWidthDp)
+                                        } else {
+                                            Modifier.fillMaxWidth()
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PdfPageItem(
+    renderer: PdfRenderer,
+    renderLock: Any,
+    pageIndex: Int,
+    isClosed: () -> Boolean,
+    renderWidthPx: Int,
+    modifier: Modifier = Modifier
+) {
+    var pageBitmap by remember(renderer, pageIndex, renderWidthPx) { mutableStateOf<Bitmap?>(null) }
+
+    LaunchedEffect(renderer, pageIndex, renderWidthPx) {
+        val rendered = withContext(Dispatchers.IO) {
+            synchronized(renderLock) {
+                if (isClosed()) return@synchronized null
+                var page: PdfRenderer.Page? = null
+                try {
+                    page = renderer.openPage(pageIndex)
+                    val scale = renderWidthPx.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                    val bmpW = renderWidthPx
+                    val bmpH = (page.height * scale).roundToInt().coerceIn(1, 3200)
+                    val bmp = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                    bmp.eraseColor(AndroidColor.WHITE)
+                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bmp
+                } catch (_: Throwable) {
+                    null
+                } finally {
+                    runCatching { page?.close() }
+                }
+            }
+        }
+        pageBitmap = rendered
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(6.dp),
+        color = Color.White,
+        shadowElevation = 2.dp
+    ) {
+        val bmp = pageBitmap
+        if (bmp != null) {
+            val ratio = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1).toFloat()).coerceIn(0.3f, 3.0f)
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = "PDF 第 ${pageIndex + 1} 页",
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(ratio)
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(20.dp),
+                    strokeWidth = 2.dp,
+                    color = PreviewCobalt
+                )
+            }
+        }
+    }
+}
+
+// ============================================================
+// Pure-Kotlin Zero-Dependency Office (.docx / .xlsx) Preview
+// ============================================================
+
+private sealed class DocxBlock {
+    data class Paragraph(val text: String) : DocxBlock()
+    data class Table(val rows: List<List<String>>) : DocxBlock()
+}
+
+private data class XlsxSheet(
+    val name: String,
+    val rows: List<List<String>>,
+    val maxColumns: Int,
+    val truncated: Boolean
+)
+
+private fun parseDocxBlocks(file: File): List<DocxBlock> {
+    var docXmlBytes: ByteArray? = null
+    ZipInputStream(file.inputStream().buffered()).use { zis ->
+        var entry = zis.nextEntry
+        while (entry != null) {
+            if (!entry.isDirectory && entry.name.equals("word/document.xml", ignoreCase = true)) {
+                docXmlBytes = zis.readBytes()
+                break
+            }
+            entry = zis.nextEntry
+        }
+    }
+    val xml = docXmlBytes ?: return emptyList()
+    val parser = Xml.newPullParser()
+    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+    parser.setInput(ByteArrayInputStream(xml), "UTF-8")
+
+    val blocks = ArrayList<DocxBlock>()
+    val currentPara = StringBuilder()
+    var inParagraph = false
+    var inTable = false
+    var inCell = false
+    var inText = false
+    var currentTableRows = ArrayList<List<String>>()
+    var currentRow = ArrayList<String>()
+    val currentCell = StringBuilder()
+
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT) {
+        when (event) {
+            XmlPullParser.START_TAG -> {
+                val local = parser.name.orEmpty().substringAfter(':')
+                when (local) {
+                    "tbl" -> {
+                        inTable = true
+                        currentTableRows = ArrayList()
+                    }
+                    "tr" -> if (inTable) currentRow = ArrayList()
+                    "tc" -> if (inTable) {
+                        inCell = true
+                        currentCell.setLength(0)
+                    }
+                    "p" -> {
+                        inParagraph = true
+                        currentPara.setLength(0)
+                    }
+                    "t" -> inText = true
+                    "tab" -> if (inParagraph) currentPara.append('\t')
+                    "br" -> if (inParagraph) currentPara.append('\n')
+                }
+            }
+            XmlPullParser.TEXT -> {
+                if (inText && inParagraph) {
+                    currentPara.append(parser.text.orEmpty())
+                }
+            }
+            XmlPullParser.END_TAG -> {
+                val local = parser.name.orEmpty().substringAfter(':')
+                when (local) {
+                    "t" -> inText = false
+                    "p" -> {
+                        val line = currentPara.toString().trim()
+                        if (inCell) {
+                            if (line.isNotEmpty()) {
+                                if (currentCell.isNotEmpty()) currentCell.append('\n')
+                                currentCell.append(line)
+                            }
+                        } else if (!inTable && line.isNotEmpty()) {
+                            blocks.add(DocxBlock.Paragraph(line))
+                        }
+                        inParagraph = false
+                    }
+                    "tc" -> {
+                        if (inTable) {
+                            currentRow.add(currentCell.toString().trim())
+                            inCell = false
+                        }
+                    }
+                    "tr" -> {
+                        if (inTable && currentRow.isNotEmpty()) {
+                            currentTableRows.add(currentRow.toList())
+                        }
+                    }
+                    "tbl" -> {
+                        if (currentTableRows.isNotEmpty()) {
+                            blocks.add(DocxBlock.Table(currentTableRows.toList()))
+                        }
+                        inTable = false
+                    }
+                }
+            }
+        }
+        event = parser.next()
+    }
+    return blocks
+}
+
+private fun parseXlsxSharedStrings(xmlBytes: ByteArray): List<String> {
+    val result = ArrayList<String>()
+    val parser = Xml.newPullParser()
+    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+    parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
+    var inItem = false
+    var inText = false
+    val sb = StringBuilder()
+
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT) {
+        when (event) {
+            XmlPullParser.START_TAG -> {
+                val local = parser.name.orEmpty().substringAfter(':')
+                if (local == "si") {
+                    inItem = true
+                    sb.setLength(0)
+                } else if (local == "t" && inItem) {
+                    inText = true
+                }
+            }
+            XmlPullParser.TEXT -> {
+                if (inText && inItem) {
+                    sb.append(parser.text.orEmpty())
+                }
+            }
+            XmlPullParser.END_TAG -> {
+                val local = parser.name.orEmpty().substringAfter(':')
+                if (local == "t") {
+                    inText = false
+                } else if (local == "si") {
+                    result.add(sb.toString())
+                    inItem = false
+                }
+            }
+        }
+        event = parser.next()
+    }
+    return result
+}
+
+private fun parseXlsxWorkbookSheets(xmlBytes: ByteArray): List<Pair<String, String>> {
+    val sheets = ArrayList<Pair<String, String>>() // name to r:id
+    val parser = Xml.newPullParser()
+    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+    parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT) {
+        if (event == XmlPullParser.START_TAG) {
+            val local = parser.name.orEmpty().substringAfter(':')
+            if (local == "sheet") {
+                val name = parser.getAttributeValue(null, "name").orEmpty()
+                val rid = parser.getAttributeValue(null, "r:id")
+                    ?: parser.getAttributeValue(null, "id")
+                    ?: ""
+                if (name.isNotBlank()) {
+                    sheets.add(name to rid)
+                }
+            }
+        }
+        event = parser.next()
+    }
+    return sheets
+}
+
+private fun parseXlsxRels(xmlBytes: ByteArray): Map<String, String> {
+    val map = HashMap<String, String>()
+    val parser = Xml.newPullParser()
+    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+    parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT) {
+        if (event == XmlPullParser.START_TAG) {
+            val local = parser.name.orEmpty().substringAfter(':')
+            if (local == "Relationship") {
+                val id = parser.getAttributeValue(null, "Id").orEmpty()
+                val target = parser.getAttributeValue(null, "Target").orEmpty()
+                if (id.isNotBlank() && target.isNotBlank()) {
+                    val normalized = when {
+                        target.startsWith("/") -> target.trimStart('/')
+                        target.startsWith("xl/") -> target
+                        else -> "xl/${target.trimStart('.', '/')}"
+                    }
+                    map[id] = normalized
+                }
+            }
+        }
+        event = parser.next()
+    }
+    return map
+}
+
+private fun excelColToIndex(cellRef: String): Int? {
+    var col = 0
+    var hasLetter = false
+    for (ch in cellRef) {
+        if (ch in 'A'..'Z') {
+            hasLetter = true
+            col = col * 26 + (ch - 'A' + 1)
+        } else if (ch in 'a'..'z') {
+            hasLetter = true
+            col = col * 26 + (ch - 'a' + 1)
+        } else {
+            break
+        }
+    }
+    return if (hasLetter) col - 1 else null
+}
+
+private fun excelColLabel(index: Int): String {
+    var n = index + 1
+    val sb = StringBuilder()
+    while (n > 0) {
+        val rem = (n - 1) % 26
+        sb.append(('A'.code + rem).toChar())
+        n = (n - 1) / 26
+    }
+    return sb.reverse().toString()
+}
+
+private fun parseXlsxWorksheet(
+    name: String,
+    xmlBytes: ByteArray,
+    sharedStrings: List<String>,
+    maxRows: Int = 500,
+    maxCols: Int = 60
+): XlsxSheet {
+    val rows = ArrayList<List<String>>()
+    var maxColSeen = 0
+    var truncated = false
+    val parser = Xml.newPullParser()
+    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+    parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
+
+    var inRow = false
+    var inCell = false
+    var inValue = false
+    var inInlineText = false
+    var cellType = ""
+    var cellColIdx = -1
+    var nextColIdx = 0
+    val cellText = StringBuilder()
+    var rowMap = HashMap<Int, String>()
+
+    var event = parser.eventType
+    while (event != XmlPullParser.END_DOCUMENT) {
+        when (event) {
+            XmlPullParser.START_TAG -> {
+                val local = parser.name.orEmpty().substringAfter(':')
+                when (local) {
+                    "row" -> {
+                        if (rows.size >= maxRows) {
+                            truncated = true
+                            break
+                        }
+                        inRow = true
+                        rowMap = HashMap()
+                        nextColIdx = 0
+                    }
+                    "c" -> if (inRow) {
+                        inCell = true
+                        cellType = parser.getAttributeValue(null, "t").orEmpty()
+                        val ref = parser.getAttributeValue(null, "r").orEmpty()
+                        cellColIdx = excelColToIndex(ref) ?: nextColIdx
+                        nextColIdx = cellColIdx + 1
+                        cellText.setLength(0)
+                    }
+                    "v" -> if (inCell) inValue = true
+                    "t" -> if (inCell && cellType == "inlineStr") inInlineText = true
+                }
+            }
+            XmlPullParser.TEXT -> {
+                if (inValue || inInlineText) {
+                    cellText.append(parser.text.orEmpty())
+                }
+            }
+            XmlPullParser.END_TAG -> {
+                val local = parser.name.orEmpty().substringAfter(':')
+                when (local) {
+                    "v" -> inValue = false
+                    "t" -> inInlineText = false
+                    "c" -> if (inCell) {
+                        val raw = cellText.toString()
+                        val resolved = when (cellType) {
+                            "s" -> raw.toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: raw
+                            "b" -> if (raw == "1" || raw.equals("true", true)) "TRUE" else "FALSE"
+                            else -> raw
+                        }
+                        if (cellColIdx in 0 until maxCols) {
+                            rowMap[cellColIdx] = resolved
+                            if (cellColIdx + 1 > maxColSeen) maxColSeen = cellColIdx + 1
+                        } else if (cellColIdx >= maxCols) {
+                            truncated = true
+                        }
+                        inCell = false
+                    }
+                    "row" -> if (inRow) {
+                        if (rows.size < maxRows) {
+                            val width = ((rowMap.keys.maxOrNull() ?: -1) + 1).coerceIn(0, maxCols)
+                            val rowList = List(width) { col -> rowMap[col].orEmpty() }
+                            if (rowList.any { it.isNotEmpty() }) {
+                                rows.add(rowList)
+                            }
+                        } else {
+                            truncated = true
+                        }
+                        inRow = false
+                    }
+                }
+            }
+        }
+        event = parser.next()
+    }
+    val finalCols = maxColSeen.coerceAtLeast(1)
+    return XlsxSheet(name = name, rows = rows, maxColumns = finalCols, truncated = truncated)
+}
+
+private fun parseXlsxWorkbook(file: File): List<XlsxSheet> {
+    var sharedStringsBytes: ByteArray? = null
+    var workbookBytes: ByteArray? = null
+    var relsBytes: ByteArray? = null
+    val sheetEntries = HashMap<String, ByteArray>()
+
+    ZipInputStream(file.inputStream().buffered()).use { zis ->
+        var entry = zis.nextEntry
+        while (entry != null) {
+            if (!entry.isDirectory) {
+                val lower = entry.name.lowercase(Locale.US)
+                when {
+                    lower == "xl/sharedstrings.xml" -> sharedStringsBytes = zis.readBytes()
+                    lower == "xl/workbook.xml" -> workbookBytes = zis.readBytes()
+                    lower == "xl/_rels/workbook.xml.rels" -> relsBytes = zis.readBytes()
+                    lower.startsWith("xl/worksheets/") && lower.endsWith(".xml") -> {
+                        sheetEntries[entry.name] = zis.readBytes()
+                    }
+                }
+            }
+            entry = zis.nextEntry
+        }
+    }
+
+    val sharedStrings = sharedStringsBytes?.let { parseXlsxSharedStrings(it) }.orEmpty()
+    val workbookSheets = workbookBytes?.let { parseXlsxWorkbookSheets(it) }.orEmpty()
+    val relsMap = relsBytes?.let { parseXlsxRels(it) }.orEmpty()
+
+    if (workbookSheets.isNotEmpty()) {
+        val parsed = ArrayList<XlsxSheet>(workbookSheets.size)
+        workbookSheets.forEachIndexed { idx, (name, rid) ->
+            val targetPath = relsMap[rid] ?: "xl/worksheets/sheet${idx + 1}.xml"
+            val matchedBytes = sheetEntries.entries.firstOrNull {
+                it.key.equals(targetPath, ignoreCase = true)
+            }?.value
+            if (matchedBytes != null) {
+                parsed.add(parseXlsxWorksheet(name, matchedBytes, sharedStrings))
+            }
+        }
+        if (parsed.isNotEmpty()) return parsed
+    }
+
+    // Fallback: sort xl/worksheets/sheet*.xml naturally
+    return sheetEntries.entries
+        .sortedBy {
+            Regex("(\\d+)\\.xml$", RegexOption.IGNORE_CASE)
+                .find(it.key)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: Int.MAX_VALUE
+        }
+        .mapIndexed { idx, (_, bytes) ->
+            parseXlsxWorksheet("Sheet ${idx + 1}", bytes, sharedStrings)
+        }
+}
+
+@Composable
+internal fun OfficeDocumentPreview(
+    entry: FileEntry,
+    kind: String, // "docx" | "xlsx"
+    streamUrl: String?,
+    authToken: String,
+    activeChannel: String,
+    hostId: String,
+    onDownload: () -> Unit,
+    onNotify: (String, Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    var cachedFile by remember(entry.path) { mutableStateOf<File?>(null) }
+    var docxBlocks by remember(entry.path) { mutableStateOf<List<DocxBlock>>(emptyList()) }
+    var xlsxSheets by remember(entry.path) { mutableStateOf<List<XlsxSheet>>(emptyList()) }
+    var selectedSheetIdx by remember(entry.path) { mutableIntStateOf(0) }
+    var isLoading by remember(entry.path) { mutableStateOf(true) }
+    var loadError by remember(entry.path) { mutableStateOf<String?>(null) }
+    var bytesDone by remember(entry.path) { mutableStateOf(0L) }
+    var totalBytes by remember(entry.path) { mutableStateOf(entry.size.coerceAtLeast(0L)) }
+
+    val mimeType = if (kind == "docx") {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    } else {
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    }
+
+    LaunchedEffect(entry.path, streamUrl, kind) {
+        isLoading = true
+        loadError = null
+        cachedFile = null
+        docxBlocks = emptyList()
+        xlsxSheets = emptyList()
+        selectedSheetIdx = 0
+
+        val res = withContext(Dispatchers.IO) {
+            runCatching {
+                val file = downloadFileForPreview(
+                    context = context.applicationContext,
+                    entry = entry,
+                    streamUrl = streamUrl,
+                    authToken = authToken,
+                    activeChannel = activeChannel,
+                    hostId = hostId,
+                    onProgress = { done, total ->
+                        bytesDone = done
+                        totalBytes = total
+                    }
+                ).getOrThrow()
+
+                if (kind == "docx") {
+                    Triple(file, parseDocxBlocks(file), emptyList<XlsxSheet>())
+                } else {
+                    Triple(file, emptyList<DocxBlock>(), parseXlsxWorkbook(file))
+                }
+            }
+        }
+        res.onSuccess { (file, blocks, sheets) ->
+            cachedFile = file
+            docxBlocks = blocks
+            xlsxSheets = sheets
+        }.onFailure { err ->
+            loadError = err.message ?: "解析 Office 文档失败"
+        }
+        isLoading = false
+    }
+
+    when {
+        isLoading -> {
+            PreviewDownloadProgressBody(
+                label = if (kind == "docx") "正在下载并解析 Word 文档…" else "正在下载并解析 Excel 表格…",
+                bytesDone = bytesDone,
+                totalBytes = totalBytes
+            )
+        }
+        loadError != null || cachedFile == null -> {
+            PreviewErrorBody(
+                message = loadError ?: "无法解析文档",
+                onDownload = onDownload
+            )
+        }
+        else -> {
+            val file = cachedFile!!
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Action header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PreviewSlateSoft)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = if (kind == "docx") Icons.Rounded.Description else Icons.Rounded.TableChart,
+                        contentDescription = null,
+                        tint = if (kind == "docx") PreviewCobalt else PreviewGreen,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = if (kind == "docx") {
+                            "共 ${docxBlocks.size} 段/表"
+                        } else {
+                            "共 ${xlsxSheets.size} 个工作表"
+                        },
+                        fontSize = 11.sp,
+                        color = PreviewSlate,
+                        style = PreviewTnumStyle,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = onDownload,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.Download,
+                            contentDescription = "下载保存到手机",
+                            tint = PreviewInkSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text("下载保存到手机", fontSize = 11.sp, color = PreviewInkSecondary)
+                    }
+                }
+                HorizontalDivider(color = PreviewBorder, thickness = 0.5.dp)
+
+                // Prominent "用系统应用打开 (WPS / Office)" bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PreviewCobaltSoft)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Button(
+                        onClick = {
+                            openWithSystemApp(
+                                context = context,
+                                file = file,
+                                mimeType = mimeType,
+                                chooserTitle = "用 WPS / Office 打开",
+                                onNotify = onNotify
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
+                        contentPadding = PaddingValues(vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("用系统应用打开 (WPS / Office)", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                HorizontalDivider(color = PreviewBorder, thickness = 0.5.dp)
+
+                if (kind == "docx") {
+                    SelectionContainer {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 200.dp, max = 460.dp)
+                                .background(PreviewCard),
+                            contentPadding = PaddingValues(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (docxBlocks.isEmpty()) {
+                                item {
+                                    Text(
+                                        text = "（未能提取文本内容，可能包含纯图片或受保护格式，可点击上方用系统应用打开）",
+                                        fontSize = 12.sp,
+                                        color = PreviewInkMuted
+                                    )
+                                }
+                            } else {
+                                itemsIndexed(docxBlocks) { _, block ->
+                                    when (block) {
+                                        is DocxBlock.Paragraph -> {
+                                            Text(
+                                                text = block.text,
+                                                fontSize = 13.sp,
+                                                lineHeight = 20.sp,
+                                                color = PreviewInkPrimary
+                                            )
+                                        }
+                                        is DocxBlock.Table -> {
+                                            val hScroll = rememberScrollState()
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .horizontalScroll(hScroll)
+                                                    .border(0.75.dp, PreviewBorder, RoundedCornerShape(6.dp))
+                                            ) {
+                                                block.rows.forEachIndexed { rIdx, row ->
+                                                    Row(
+                                                        modifier = Modifier.background(
+                                                            if (rIdx == 0) PreviewSlateSoft else PreviewCard
+                                                        )
+                                                    ) {
+                                                        row.forEach { cell ->
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .width(128.dp)
+                                                                    .border(0.5.dp, PreviewBorder)
+                                                                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                                                            ) {
+                                                                Text(
+                                                                    text = cell,
+                                                                    fontSize = 12.sp,
+                                                                    fontWeight = if (rIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
+                                                                    color = PreviewInkPrimary
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // XLSX Sheet Tabs + Grid
+                    if (xlsxSheets.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(24.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "未能提取工作表内容，请点击上方用系统应用打开。",
+                                fontSize = 12.sp,
+                                color = PreviewInkMuted,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    } else {
+                        LazyRow(
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(PreviewCard)
+                        ) {
+                            itemsIndexed(xlsxSheets) { idx, sheet ->
+                                val selected = idx == selectedSheetIdx
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (selected) PreviewGreen else PreviewSlateSoft,
+                                    modifier = Modifier.clickable { selectedSheetIdx = idx }
+                                ) {
+                                    Text(
+                                        text = sheet.name,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (selected) Color.White else PreviewInkPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                        HorizontalDivider(color = PreviewBorder, thickness = 0.5.dp)
+
+                        val activeSheet = xlsxSheets.getOrElse(selectedSheetIdx) { xlsxSheets.first() }
+                        val hScroll = rememberScrollState()
+                        val colCount = activeSheet.maxColumns.coerceAtLeast(1)
+
+                        SelectionContainer {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 200.dp, max = 440.dp)
+                                    .background(PreviewCard)
+                            ) {
+                                if (activeSheet.truncated) {
+                                    Text(
+                                        text = "工作表较大，仅展示前 500 行 × 60 列（完整内容请用 WPS / Office 打开）",
+                                        fontSize = 10.sp,
+                                        color = PreviewAmber,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                                LazyColumn(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f, fill = false)
+                                        .horizontalScroll(hScroll)
+                                ) {
+                                    item(key = "__header__") {
+                                        Row(modifier = Modifier.background(PreviewSlateSoft)) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(42.dp)
+                                                    .border(0.5.dp, PreviewBorder)
+                                                    .padding(vertical = 6.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text("#", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = PreviewSlate)
+                                            }
+                                            for (c in 0 until colCount) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(104.dp)
+                                                        .border(0.5.dp, PreviewBorder)
+                                                        .padding(horizontal = 6.dp, vertical = 6.dp),
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Text(
+                                                        text = excelColLabel(c),
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = PreviewSlate
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                    itemsIndexed(activeSheet.rows) { rIdx, row ->
+                                        Row(
+                                            modifier = Modifier.background(
+                                                if (rIdx % 2 == 0) PreviewCard else Color(0xFFF8FAFC)
+                                            )
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(42.dp)
+                                                    .border(0.5.dp, PreviewBorder)
+                                                    .padding(vertical = 6.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = "${rIdx + 1}",
+                                                    fontSize = 10.sp,
+                                                    color = PreviewInkMuted,
+                                                    style = PreviewTnumStyle
+                                                )
+                                            }
+                                            for (c in 0 until colCount) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(104.dp)
+                                                        .border(0.5.dp, PreviewBorder)
+                                                        .padding(horizontal = 6.dp, vertical = 6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = row.getOrElse(c) { "" },
+                                                        fontSize = 11.sp,
+                                                        color = PreviewInkPrimary,
+                                                        maxLines = 3,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Selectable text/code preview wrapped in native Android SelectionContainer
+ * with a prominent "复制全部" button.
+ */
+@Composable
+internal fun SelectableTextPreview(
+    entry: FileEntry,
+    streamUrl: String?,
+    authToken: String,
+    activeChannel: String,
+    hostId: String,
+    onDownload: () -> Unit,
+    onNotify: (String, Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var content by remember(entry.path, streamUrl) { mutableStateOf("") }
+    var truncated by remember(entry.path, streamUrl) { mutableStateOf(false) }
+    var isLoading by remember(entry.path, streamUrl) { mutableStateOf(true) }
+    var loadError by remember(entry.path, streamUrl) { mutableStateOf<String?>(null) }
+
+    val maxPreviewBytes = 256 * 1024
+
+    LaunchedEffect(entry.path, streamUrl) {
+        isLoading = true
+        loadError = null
+        content = ""
+        truncated = false
+        val loaded = withContext(Dispatchers.IO) {
+            val httpAttempt = if (!streamUrl.isNullOrBlank()) {
+                runCatching {
+                    val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 8_000
+                        readTimeout = 30_000
+                        useCaches = false
+                        if (authToken.isNotBlank()) {
+                            setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
+                        }
+                        setRequestProperty("Range", "bytes=0-${maxPreviewBytes - 1}")
+                    }
+                    try {
+                        val code = conn.responseCode
+                        if (code !in 200..299) error("HTTP $code")
+                        val contentRange = conn.getHeaderField("Content-Range").orEmpty()
+                        val totalFromRange = contentRange.substringAfter('/', "").toLongOrNull() ?: -1L
+                        val contentLen = conn.contentLengthLong
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(16 * 1024)
+                        var totalRead = 0
+                        var hitCap = false
+                        conn.inputStream.use { input ->
+                            while (true) {
+                                val remaining = (maxPreviewBytes + 1) - totalRead
+                                if (remaining <= 0) {
+                                    hitCap = true
+                                    break
+                                }
+                                val read = input.read(buf, 0, minOf(buf.size, remaining))
+                                if (read <= 0) break
+                                val toWrite = minOf(read, maxPreviewBytes - totalRead)
+                                if (toWrite > 0) {
+                                    out.write(buf, 0, toWrite)
+                                    totalRead += toWrite
+                                }
+                                if (read > toWrite) {
+                                    hitCap = true
+                                    break
+                                }
+                            }
+                        }
+                        val isCut = hitCap || (totalFromRange > maxPreviewBytes.toLong()) ||
+                            (contentLen > maxPreviewBytes.toLong())
+                        out.toByteArray().toString(Charsets.UTF_8) to isCut
+                    } finally {
+                        conn.disconnect()
+                    }
+                }
+            } else {
+                Result.failure(IllegalStateException("无可用预览流地址"))
+            }
+
+            if (httpAttempt.isSuccess) {
+                httpAttempt
+            } else if (
+                activeChannel == "direct" &&
+                hostId.isNotBlank() &&
+                P2pForegroundService.isEngineActive() &&
+                entry.size <= 16L * 1024L * 1024L
+            ) {
+                val tempFile = File(context.cacheDir, "preview/txt_${System.currentTimeMillis()}.tmp").apply {
+                    parentFile?.mkdirs()
+                }
+                try {
+                    runCatching {
+                        val raw = P2pForegroundService.withActiveHandle { h ->
+                            P2pNative.nativeFsDownloadPeer(h, hostId, entry.path, tempFile.absolutePath)
+                        } ?: error("直连隧道已断开")
+                        val tr = P2pJsonParser.parseTransfer(raw)
+                        if (!tr.ok || !tempFile.exists()) {
+                            error(UserFacingMessages.transferErrorToChinese(tr.error, tr.errorCode))
+                        }
+                        val len = tempFile.length()
+                        val toRead = minOf(len, maxPreviewBytes.toLong()).toInt()
+                        val buf = ByteArray(toRead)
+                        tempFile.inputStream().use { input ->
+                            var off = 0
+                            while (off < toRead) {
+                                val r = input.read(buf, off, toRead - off)
+                                if (r <= 0) break
+                                off += r
+                            }
+                        }
+                        buf.toString(Charsets.UTF_8) to (len > maxPreviewBytes.toLong())
+                    }
+                } finally {
+                    runCatching { tempFile.delete() }
+                }
+            } else {
+                httpAttempt
+            }
+        }
+        loaded.onSuccess { (text, isCut) ->
+            content = text
+            truncated = isCut
+        }.onFailure { err ->
+            loadError = err.message ?: "读取文本失败"
+        }
+        isLoading = false
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        when {
+            isLoading -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.5.dp,
+                        color = PreviewCobalt
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text("正在读取文本预览…", fontSize = 12.sp, color = PreviewInkSecondary)
+                }
+            }
+            loadError != null -> {
+                PreviewErrorBody(message = loadError.orEmpty(), onDownload = onDownload)
+            }
+            else -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(PreviewSlateSoft)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (truncated) {
+                            "仅显示前 256 KiB 内容 · 可长按选中复制"
+                        } else {
+                            "UTF-8 · ${formatPreviewSize(content.toByteArray(Charsets.UTF_8).size.toLong())} · 可长按选中复制"
+                        },
+                        fontSize = 11.sp,
+                        color = PreviewSlate,
+                        style = PreviewTnumStyle,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(content))
+                            onNotify("已复制全部文本内容", false)
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "复制全部",
+                            tint = PreviewCobalt,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("复制全部", fontSize = 11.sp, color = PreviewCobalt, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                HorizontalDivider(color = PreviewBorder, thickness = 0.5.dp)
+                Surface(
+                    color = Color(0xFFF8FAFC),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 180.dp, max = 460.dp)
+                ) {
+                    SelectionContainer {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .horizontalScroll(rememberScrollState())
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                text = content.ifEmpty { "（空文件）" },
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp,
+                                lineHeight = 17.sp,
+                                color = PreviewInkPrimary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PreviewDownloadProgressBody(
+    label: String,
+    bytesDone: Long,
+    totalBytes: Long
+) {
+    val pct = if (totalBytes > 0L) ((bytesDone * 100L) / totalBytes).toInt().coerceIn(0, 100) else null
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(28.dp),
+            strokeWidth = 2.5.dp,
+            color = PreviewCobalt
+        )
+        Text(text = label, fontSize = 13.sp, color = PreviewInkPrimary, fontWeight = FontWeight.Medium)
+        if (pct != null) {
+            LinearProgressIndicator(
+                progress = { pct / 100f },
+                modifier = Modifier
+                    .fillMaxWidth(0.75f)
+                    .height(5.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = PreviewCobalt,
+                trackColor = PreviewCobaltSoft
+            )
+            Text(
+                text = "$pct% · ${formatPreviewSize(bytesDone)} / ${formatPreviewSize(totalBytes)}",
+                fontSize = 11.sp,
+                color = PreviewInkMuted,
+                style = PreviewTnumStyle
+            )
+        } else if (bytesDone > 0L) {
+            Text(
+                text = formatPreviewSize(bytesDone),
+                fontSize = 11.sp,
+                color = PreviewInkMuted,
+                style = PreviewTnumStyle
+            )
+        }
+    }
+}
+
+@Composable
+private fun PreviewErrorBody(
+    message: String,
+    onDownload: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Icon(
+            Icons.Rounded.WarningAmber,
+            contentDescription = null,
+            tint = PreviewAmber,
+            modifier = Modifier.size(30.dp)
+        )
+        Text(
+            text = message,
+            fontSize = 12.sp,
+            color = PreviewDanger,
+            textAlign = TextAlign.Center
+        )
+        Button(
+            onClick = onDownload,
+            colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
+            shape = RoundedCornerShape(10.dp)
+        ) {
+            Text("下载到本地", fontSize = 12.sp)
+        }
+    }
+}

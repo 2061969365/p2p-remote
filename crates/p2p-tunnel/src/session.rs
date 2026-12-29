@@ -23,7 +23,7 @@ const HANDSHAKE_RETRY_INTERVAL: Duration = Duration::from_millis(150);
 const REQUEST_MAGIC: [u8; 4] = [0x05, 0x84, 0x95, 0x04];
 const RESPONSE_MAGIC: [u8; 4] = [0xFE, 0x73, 0xA4, 0xC6];
 const STREAM_RECV_CHANNEL_CAP: usize = 256;
-const MAX_REORDER_CHUNKS: usize = 1024;
+const MAX_REORDER_CHUNKS: usize = 2048;
 const EVENT_CHANNEL_CAP: usize = 512;
 const TCP_EVENT_RESERVE: usize = 64;
 const CMD_CHANNEL_CAP: usize = 512;
@@ -302,7 +302,7 @@ impl Default for TunnelConfig {
             rto_ms: 250,
             min_rto_ms: 50,
             max_rto_ms: 3000,
-            send_window_bytes: 256 * 1024,
+            send_window_bytes: 2 * 1024 * 1024,
             udp_fec_k: 0,
         }
     }

@@ -2752,6 +2752,16 @@ tbody tr:last-child td {
   color: #DC2626;
 }
 
+.file-type-chip.is-docx {
+  background: #EFF6FF;
+  color: #1D4ED8;
+}
+
+.file-type-chip.is-xlsx {
+  background: #ECFDF5;
+  color: #047857;
+}
+
 .file-type-chip.is-text {
   background: #F1F5F9;
   color: #475569;
@@ -2881,6 +2891,18 @@ tbody tr:last-child td {
   background: rgba(220, 38, 38, 0.22);
   color: #FCA5A5;
   border-color: rgba(248, 113, 113, 0.35);
+}
+
+.preview-kind-chip.is-docx {
+  background: rgba(37, 99, 235, 0.24);
+  color: #93C5FD;
+  border-color: rgba(96, 165, 250, 0.4);
+}
+
+.preview-kind-chip.is-xlsx {
+  background: rgba(5, 150, 105, 0.24);
+  color: #6EE7B7;
+  border-color: rgba(52, 211, 153, 0.4);
 }
 
 .preview-kind-chip.is-text {
@@ -3122,6 +3144,40 @@ tbody tr:last-child td {
   color: #FFFFFF;
 }
 
+/* Non-blocking codec fallback hint card */
+.preview-codec-hint {
+  width: 100%;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(251, 191, 36, 0.36);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.preview-codec-hint-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+
+.preview-codec-hint-title {
+  font-size: 13px;
+  font-weight: 650;
+  color: #FDE68A;
+}
+
+.preview-codec-hint-desc {
+  font-size: 12px;
+  color: #E2E8F0;
+  line-height: 1.5;
+}
+
 /* Image Lightbox */
 .preview-image-wrap {
   width: 100%;
@@ -3150,7 +3206,7 @@ tbody tr:last-child td {
 
 /* Audio Card */
 .preview-audio-card {
-  width: min(560px, 100%);
+  width: min(640px, 100%);
   padding: 28px 24px;
   border-radius: var(--radius-lg);
   background: linear-gradient(155deg, rgba(30, 41, 59, 0.96), rgba(15, 23, 42, 0.98));
@@ -3189,6 +3245,22 @@ tbody tr:last-child td {
 .preview-audio-el {
   width: 100%;
   margin-top: 4px;
+}
+
+.preview-audio-hud {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  text-align: left;
+}
+
+.preview-audio-codec-hint {
+  text-align: left;
 }
 
 /* Text / Code Viewer */
@@ -3231,6 +3303,8 @@ tbody tr:last-child td {
   white-space: pre-wrap;
   word-break: break-word;
   tab-size: 2;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 /* PDF Viewer */
@@ -3241,6 +3315,252 @@ tbody tr:last-child td {
   border: none;
   border-radius: 8px;
   background: #FFFFFF;
+}
+
+/* Office (.docx / .xlsx) Viewer */
+.preview-office-wrap {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-self: stretch;
+}
+
+.preview-office-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.preview-office-loading {
+  width: min(460px, 100%);
+}
+
+.preview-office-progress {
+  width: 100%;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.preview-office-progress-bar {
+  height: 100%;
+  width: 0%;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(90deg, #3B82F6, #60A5FA);
+  transition: width 0.14s ease;
+}
+
+.preview-docx-paper {
+  width: min(860px, 100%);
+  margin: 0 auto;
+  padding: 28px 34px;
+  border-radius: 10px;
+  background: #FFFFFF;
+  color: #111827;
+  font-size: 14px;
+  line-height: 1.72;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+  max-height: calc(100vh - 210px);
+  overflow: auto;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.preview-docx-heading {
+  margin: 18px 0 8px;
+  color: #0F172A;
+  line-height: 1.35;
+}
+
+.preview-docx-heading:first-child {
+  margin-top: 0;
+}
+
+.preview-docx-heading.is-h1 { font-size: 22px; font-weight: 700; }
+.preview-docx-heading.is-h2 { font-size: 18px; font-weight: 680; }
+.preview-docx-heading.is-h3 { font-size: 16px; font-weight: 650; }
+.preview-docx-heading.is-h4,
+.preview-docx-heading.is-h5,
+.preview-docx-heading.is-h6 { font-size: 14.5px; font-weight: 650; }
+
+.preview-docx-p {
+  margin: 0 0 10px;
+  word-break: break-word;
+}
+
+.preview-docx-p.is-list-item {
+  padding-left: 18px;
+  text-indent: -12px;
+}
+
+.preview-docx-bullet {
+  color: #2563EB;
+  font-weight: 700;
+}
+
+.preview-docx-spacer {
+  margin: 0;
+  height: 10px;
+}
+
+.preview-docx-empty {
+  margin: 0;
+  color: #64748B;
+}
+
+.preview-docx-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 12px 0;
+}
+
+.preview-docx-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.preview-docx-table th,
+.preview-docx-table td {
+  border: 1px solid #CBD5E1;
+  padding: 7px 10px;
+  text-align: left;
+  vertical-align: top;
+  word-break: break-word;
+}
+
+.preview-docx-table th {
+  background: #F1F5F9;
+  font-weight: 650;
+  color: #0F172A;
+}
+
+.preview-docx-cell-p {
+  margin: 0 0 4px;
+}
+
+.preview-docx-cell-p:last-child {
+  margin-bottom: 0;
+}
+
+.preview-xlsx-tabs {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+.preview-xlsx-tab {
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #CBD5E1;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 560;
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.preview-xlsx-tab:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #FFFFFF;
+}
+
+.preview-xlsx-tab.active {
+  background: #059669;
+  border-color: #10B981;
+  color: #FFFFFF;
+}
+
+.preview-xlsx-sheet-host {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.preview-xlsx-trunc {
+  font-size: 12px;
+  color: #FCD34D;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.34);
+  border-radius: 8px;
+  padding: 6px 11px;
+}
+
+.preview-xlsx-table-wrap {
+  width: 100%;
+  max-height: calc(100vh - 255px);
+  overflow: auto;
+  border-radius: 8px;
+  background: #FFFFFF;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.preview-xlsx-table {
+  border-collapse: collapse;
+  min-width: 100%;
+  font-size: 12.5px;
+  color: #111827;
+}
+
+.preview-xlsx-table th,
+.preview-xlsx-table td {
+  border: 1px solid #E2E8F0;
+  padding: 5px 10px;
+  text-align: left;
+  white-space: nowrap;
+  max-width: 360px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.preview-xlsx-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #F1F5F9;
+  color: #334155;
+  font-weight: 650;
+  text-align: center;
+}
+
+.preview-xlsx-rownum {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: #F8FAFC;
+  color: #64748B;
+  font-weight: 600;
+  text-align: right !important;
+  min-width: 44px;
+  width: 44px;
+}
+
+.preview-xlsx-table thead .preview-xlsx-rownum {
+  z-index: 3;
+  text-align: center !important;
+}
+
+.preview-xlsx-table tbody tr:hover td {
+  background: #F8FAFC;
+}
+
+.preview-xlsx-empty {
+  padding: 28px;
+  text-align: center;
+  color: #64748B;
+  font-size: 13px;
 }
 
 .preview-status-box {

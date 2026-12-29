@@ -1611,6 +1611,7 @@ const PREVIEW_VIDEO_EXTS = new Set([
   "ogv",
   "flv",
   "wmv",
+  "ts",
   "m2ts",
   "mts",
 ]);
@@ -1624,6 +1625,10 @@ const PREVIEW_AUDIO_EXTS = new Set([
   "ogg",
   "opus",
   "wma",
+  "amr",
+  "aiff",
+  "aif",
+  "ape",
 ]);
 
 const PREVIEW_IMAGE_EXTS = new Set([
@@ -1659,7 +1664,6 @@ const PREVIEW_TEXT_EXTS = new Set([
   "js",
   "mjs",
   "cjs",
-  "ts",
   "tsx",
   "jsx",
   "py",
@@ -1708,9 +1712,14 @@ const PREVIEW_TEXT_BASENAMES = new Set([
   "jenkinsfile",
 ]);
 
+export const OFFICE_PREVIEW_MAX_BYTES = 25 * 1024 * 1024;
+export const OFFICE_XLSX_MAX_ROWS = 2000;
+const ZIP_DEFAULT_MAX_ENTRIES = 2048;
+const ZIP_DEFAULT_MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024;
+
 /**
  * Classifies a filename or path into a preview kind:
- * "video" | "audio" | "image" | "pdf" | "text" | "none".
+ * "video" | "audio" | "image" | "pdf" | "docx" | "xlsx" | "text" | "none".
  */
 export function classifyPreviewKind(filename) {
   const raw = String(filename ?? "").trim();
@@ -1726,8 +1735,588 @@ export function classifyPreviewKind(filename) {
   if (PREVIEW_AUDIO_EXTS.has(ext)) return "audio";
   if (PREVIEW_IMAGE_EXTS.has(ext)) return "image";
   if (ext === "pdf") return "pdf";
+  if (ext === "docx") return "docx";
+  if (ext === "xlsx") return "xlsx";
   if (PREVIEW_TEXT_EXTS.has(ext)) return "text";
   return "none";
+}
+
+async function inflateDeflateRaw(compressed, maxBytes = ZIP_DEFAULT_MAX_UNCOMPRESSED_BYTES) {
+  if (typeof DecompressionStream !== "function") {
+    throw new Error("当前浏览器不支持 DecompressionStream(\"deflate-raw\")，无法在线解压预览 Office 文档，请下载后查看");
+  }
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+  const chunks = [];
+  let total = 0;
+
+  let writeFailed = null;
+  const writePromise = (async () => {
+    try {
+      await writer.write(compressed);
+      await writer.close();
+    } catch (err) {
+      writeFailed = err;
+      try {
+        await writer.abort(err);
+      } catch {
+        // Ignore abort errors.
+      }
+    }
+  })();
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancel errors.
+          }
+          throw new Error("文档解压体积超过安全上限，请下载后在本地查看");
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    await writePromise;
+  }
+  if (writeFailed) {
+    throw writeFailed;
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Lightweight zero-dependency ZIP reader using native DecompressionStream("deflate-raw").
+ * Supports Stored (method 0) and Deflate (method 8) entries.
+ * Returns a Map<string, Uint8Array> keyed by normalized POSIX entry paths.
+ */
+export async function parseZipEntries(arrayBuffer, options = {}) {
+  const bytes = arrayBuffer instanceof Uint8Array
+    ? arrayBuffer
+    : new Uint8Array(arrayBuffer);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const len = bytes.byteLength;
+  if (len < 22) {
+    throw new Error("ZIP 文件过短或已损坏");
+  }
+
+  const minEocdOffset = Math.max(0, len - 22 - 65535);
+  let eocdOffset = -1;
+  for (let i = len - 22; i >= minEocdOffset; i -= 1) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      const commentLen = view.getUint16(i + 20, true);
+      if (i + 22 + commentLen <= len) {
+        eocdOffset = i;
+        break;
+      }
+    }
+  }
+  if (eocdOffset < 0) {
+    throw new Error("未找到有效的 ZIP 中央目录标识，文件可能不是标准 Office 文档");
+  }
+
+  const totalEntries = view.getUint16(eocdOffset + 10, true);
+  const cdSize = view.getUint32(eocdOffset + 12, true);
+  const cdOffset = view.getUint32(eocdOffset + 16, true);
+  if (cdOffset + cdSize > len) {
+    throw new Error("ZIP 中央目录偏移越界，文件可能已截断或损坏");
+  }
+
+  const maxEntries = Number.isFinite(options.maxEntries) ? options.maxEntries : ZIP_DEFAULT_MAX_ENTRIES;
+  const maxTotalBytes = Number.isFinite(options.maxUncompressedBytes)
+    ? options.maxUncompressedBytes
+    : ZIP_DEFAULT_MAX_UNCOMPRESSED_BYTES;
+  const filter = typeof options.filter === "function" ? options.filter : null;
+
+  if (totalEntries > maxEntries) {
+    throw new Error("文档内部条目数量过多，请下载后在本地查看");
+  }
+
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const entries = new Map();
+  let totalDecompressed = 0;
+  let pos = cdOffset;
+
+  for (let idx = 0; idx < totalEntries && pos + 46 <= len; idx += 1) {
+    if (view.getUint32(pos, true) !== 0x02014b50) {
+      throw new Error("ZIP 中央目录记录损坏");
+    }
+    const flags = view.getUint16(pos + 8, true);
+    const method = view.getUint16(pos + 10, true);
+    const compressedSize = view.getUint32(pos + 20, true);
+    const uncompressedSize = view.getUint32(pos + 24, true);
+    const nameLen = view.getUint16(pos + 28, true);
+    const extraLen = view.getUint16(pos + 30, true);
+    const commentLen = view.getUint16(pos + 32, true);
+    const localHeaderOffset = view.getUint32(pos + 42, true);
+
+    const nameStart = pos + 46;
+    const nameEnd = nameStart + nameLen;
+    if (nameEnd > len) {
+      throw new Error("ZIP 条目文件名越界");
+    }
+    const rawName = decoder.decode(bytes.subarray(nameStart, nameEnd));
+    const entryName = rawName.replace(/\\/g, "/");
+    pos = nameEnd + extraLen + commentLen;
+
+    if (!entryName || entryName.endsWith("/")) continue;
+    if (filter && !filter(entryName)) continue;
+    if ((flags & 0x01) !== 0) {
+      throw new Error("暂不支持预览加密的 Office 文档，请下载后查看");
+    }
+    if (uncompressedSize > maxTotalBytes - totalDecompressed && uncompressedSize !== 0xffffffff) {
+      throw new Error("文档解压体积超过安全上限，请下载后在本地查看");
+    }
+    if (localHeaderOffset + 30 > len || view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+      throw new Error(`ZIP 本地文件头无效：${entryName}`);
+    }
+
+    const localNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compressedSize;
+    if (dataEnd > len) {
+      throw new Error(`ZIP 条目数据越界：${entryName}`);
+    }
+    const compressed = bytes.subarray(dataStart, dataEnd);
+
+    let data;
+    if (method === 0) {
+      if (compressed.byteLength > maxTotalBytes - totalDecompressed) {
+        throw new Error("文档解压体积超过安全上限，请下载后在本地查看");
+      }
+      data = compressed.slice();
+    } else if (method === 8) {
+      data = await inflateDeflateRaw(compressed, maxTotalBytes - totalDecompressed);
+    } else {
+      throw new Error(`不支持的 ZIP 压缩方式 (${method})：${entryName}`);
+    }
+
+    totalDecompressed += data.byteLength;
+    entries.set(entryName, data);
+  }
+
+  return entries;
+}
+
+function xmlLocalName(node) {
+  if (!node) return "";
+  if (node.localName) return String(node.localName);
+  const tag = String(node.tagName || node.nodeName || "");
+  const colonIdx = tag.indexOf(":");
+  return colonIdx >= 0 ? tag.slice(colonIdx + 1) : tag;
+}
+
+function xmlChildrenByLocalName(parent, localName) {
+  if (!parent || !parent.childNodes) return [];
+  const out = [];
+  for (let i = 0; i < parent.childNodes.length; i += 1) {
+    const child = parent.childNodes[i];
+    if (child && child.nodeType === 1 && xmlLocalName(child) === localName) {
+      out.push(child);
+    }
+  }
+  return out;
+}
+
+function xmlFirstChild(parent, localName) {
+  if (!parent || !parent.childNodes) return null;
+  for (let i = 0; i < parent.childNodes.length; i += 1) {
+    const child = parent.childNodes[i];
+    if (child && child.nodeType === 1 && xmlLocalName(child) === localName) {
+      return child;
+    }
+  }
+  return null;
+}
+
+function xmlGetAttr(el, name) {
+  if (!el) return "";
+  if (typeof el.getAttribute === "function") {
+    const direct = el.getAttribute(name);
+    if (direct !== null && direct !== undefined && direct !== "") return String(direct);
+  }
+  const colonIdx = name.indexOf(":");
+  const wantedLocal = colonIdx >= 0 ? name.slice(colonIdx + 1) : name;
+  if (el.attributes) {
+    for (let i = 0; i < el.attributes.length; i += 1) {
+      const attr = el.attributes[i];
+      if (!attr) continue;
+      const attrName = String(attr.name || "");
+      const attrLocal = attr.localName || (attrName.includes(":") ? attrName.split(":").pop() : attrName);
+      if (attrName === name || (colonIdx >= 0 && attrLocal === wantedLocal)) {
+        return String(attr.value ?? "");
+      }
+    }
+  }
+  return "";
+}
+
+function parseXmlDocument(xmlString, DOMParserImpl = globalThis.DOMParser) {
+  if (typeof DOMParserImpl !== "function") {
+    throw new Error("当前环境不支持 DOMParser，无法解析 Office XML 文档");
+  }
+  const parser = new DOMParserImpl();
+  const doc = parser.parseFromString(String(xmlString ?? ""), "application/xml");
+  if (!doc || !doc.documentElement) {
+    throw new Error("XML 解析失败：文档结构为空");
+  }
+  if (xmlLocalName(doc.documentElement) === "parsererror") {
+    throw new Error("XML 解析失败：文档格式不正确");
+  }
+  if (typeof doc.getElementsByTagName === "function") {
+    const errs = doc.getElementsByTagName("parsererror");
+    if (errs && errs.length > 0) {
+      throw new Error("XML 解析失败：文档包含语法错误");
+    }
+  }
+  return doc;
+}
+
+function extractDocxRunProps(runEl) {
+  const rPr = xmlFirstChild(runEl, "rPr");
+  if (!rPr) return { bold: false, italic: false, underline: false };
+  const isFlagOn = (el) => {
+    if (!el) return false;
+    const val = xmlGetAttr(el, "w:val").toLowerCase();
+    return val !== "0" && val !== "false" && val !== "off" && val !== "none";
+  };
+  return {
+    bold: isFlagOn(xmlFirstChild(rPr, "b")),
+    italic: isFlagOn(xmlFirstChild(rPr, "i")),
+    underline: isFlagOn(xmlFirstChild(rPr, "u")),
+  };
+}
+
+function extractDocxRuns(containerEl) {
+  const runs = [];
+  const walk = (parent) => {
+    if (!parent || !parent.childNodes) return;
+    for (let i = 0; i < parent.childNodes.length; i += 1) {
+      const child = parent.childNodes[i];
+      if (!child || child.nodeType !== 1) continue;
+      const name = xmlLocalName(child);
+      if (name === "r") {
+        const props = extractDocxRunProps(child);
+        let text = "";
+        for (let j = 0; j < child.childNodes.length; j += 1) {
+          const rc = child.childNodes[j];
+          if (!rc || rc.nodeType !== 1) continue;
+          const rName = xmlLocalName(rc);
+          if (rName === "t") {
+            text += String(rc.textContent ?? "");
+          } else if (rName === "tab") {
+            text += "\t";
+          } else if (rName === "br" || rName === "cr") {
+            text += "\n";
+          }
+        }
+        if (text) {
+          runs.push({ text, ...props });
+        }
+      } else if (name === "hyperlink" || name === "smartTag" || name === "ins" || name === "sdtContent" || name === "sdt") {
+        walk(child);
+      }
+    }
+  };
+  walk(containerEl);
+  return runs;
+}
+
+function parseDocxParagraph(pEl) {
+  const pPr = xmlFirstChild(pEl, "pPr");
+  let headingLevel = 0;
+  let isListItem = false;
+  if (pPr) {
+    const pStyle = xmlFirstChild(pPr, "pStyle");
+    const styleVal = xmlGetAttr(pStyle, "w:val").trim();
+    if (/^title$/i.test(styleVal)) {
+      headingLevel = 1;
+    } else if (/^subtitle$/i.test(styleVal)) {
+      headingLevel = 2;
+    } else {
+      const hMatch = styleVal.match(/^(?:heading|标题)\s*([1-6])$/i);
+      if (hMatch) {
+        headingLevel = Number(hMatch[1]);
+      }
+    }
+    if (xmlFirstChild(pPr, "numPr")) {
+      isListItem = true;
+    }
+  }
+  const runs = extractDocxRuns(pEl);
+  if (headingLevel > 0) {
+    return { type: "heading", level: headingLevel, runs };
+  }
+  return { type: "paragraph", isListItem, runs };
+}
+
+/**
+ * Parses Word `word/document.xml` into an XSS-safe structured block model
+ * (headings, paragraphs, list items, and tables).
+ */
+export function parseDocxXml(xmlString, DOMParserImpl = globalThis.DOMParser) {
+  const doc = parseXmlDocument(xmlString, DOMParserImpl);
+  const body = xmlFirstChild(doc.documentElement, "body") || doc.documentElement;
+  const blocks = [];
+
+  for (let i = 0; i < body.childNodes.length; i += 1) {
+    const child = body.childNodes[i];
+    if (!child || child.nodeType !== 1) continue;
+    const name = xmlLocalName(child);
+    if (name === "p") {
+      blocks.push(parseDocxParagraph(child));
+    } else if (name === "tbl") {
+      const rows = [];
+      for (const tr of xmlChildrenByLocalName(child, "tr")) {
+        const cells = [];
+        for (const tc of xmlChildrenByLocalName(tr, "tc")) {
+          const paragraphs = [];
+          for (const p of xmlChildrenByLocalName(tc, "p")) {
+            paragraphs.push(parseDocxParagraph(p));
+          }
+          cells.push({ paragraphs });
+        }
+        if (cells.length > 0) rows.push(cells);
+      }
+      if (rows.length > 0) {
+        blocks.push({ type: "table", rows });
+      }
+    }
+  }
+
+  return { blocks };
+}
+
+/**
+ * Converts an Excel column reference (e.g. "A", "Z", "AA", "B12") to a 0-based index.
+ */
+export function columnRefToIndex(ref) {
+  const match = String(ref || "").trim().match(/^([A-Za-z]+)/);
+  if (!match) return -1;
+  const letters = match[1].toUpperCase();
+  let idx = 0;
+  for (let i = 0; i < letters.length; i += 1) {
+    idx = idx * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return idx - 1;
+}
+
+function normalizeZipPath(baseDir, target) {
+  const raw = String(target || "").trim().replace(/\\/g, "/");
+  if (!raw) return "";
+  if (raw.startsWith("/")) return raw.replace(/^\/+/, "");
+  const parts = `${baseDir}${raw}`.split("/");
+  const stack = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      stack.pop();
+    } else {
+      stack.push(part);
+    }
+  }
+  return stack.join("/");
+}
+
+function readZipEntryText(entriesMap, entryPath) {
+  const bytes = entriesMap?.get?.(entryPath);
+  if (!bytes) return null;
+  if (typeof bytes === "string") return bytes;
+  return new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+}
+
+function extractSharedStrings(xmlString, DOMParserImpl) {
+  if (!xmlString) return [];
+  const doc = parseXmlDocument(xmlString, DOMParserImpl);
+  const strings = [];
+  for (const si of xmlChildrenByLocalName(doc.documentElement, "si")) {
+    let text = "";
+    for (let i = 0; i < si.childNodes.length; i += 1) {
+      const child = si.childNodes[i];
+      if (!child || child.nodeType !== 1) continue;
+      const name = xmlLocalName(child);
+      if (name === "t") {
+        text += String(child.textContent ?? "");
+      } else if (name === "r") {
+        for (const t of xmlChildrenByLocalName(child, "t")) {
+          text += String(t.textContent ?? "");
+        }
+      }
+    }
+    strings.push(text);
+  }
+  return strings;
+}
+
+function extractInlineStr(cellEl) {
+  const isEl = xmlFirstChild(cellEl, "is");
+  if (!isEl) return "";
+  let text = "";
+  for (let i = 0; i < isEl.childNodes.length; i += 1) {
+    const child = isEl.childNodes[i];
+    if (!child || child.nodeType !== 1) continue;
+    const name = xmlLocalName(child);
+    if (name === "t") {
+      text += String(child.textContent ?? "");
+    } else if (name === "r") {
+      for (const t of xmlChildrenByLocalName(child, "t")) {
+        text += String(t.textContent ?? "");
+      }
+    }
+  }
+  return text;
+}
+
+/**
+ * Parses an XLSX ZIP entry map (`xl/sharedStrings.xml`, `xl/workbook.xml`,
+ * `xl/_rels/workbook.xml.rels`, `xl/worksheets/sheet*.xml`) into structured sheet tables.
+ */
+export function parseXlsxPackage(entriesMap, DOMParserImpl = globalThis.DOMParser, options = {}) {
+  const maxRows = Number.isFinite(options.maxRows) ? Math.max(1, Math.trunc(options.maxRows)) : OFFICE_XLSX_MAX_ROWS;
+  const maxCols = Number.isFinite(options.maxCols) ? Math.max(1, Math.trunc(options.maxCols)) : 100;
+
+  const sharedStringsXml = readZipEntryText(entriesMap, "xl/sharedStrings.xml");
+  const sharedStrings = sharedStringsXml ? extractSharedStrings(sharedStringsXml, DOMParserImpl) : [];
+
+  const relsMap = new Map();
+  const relsXml = readZipEntryText(entriesMap, "xl/_rels/workbook.xml.rels");
+  if (relsXml) {
+    const relsDoc = parseXmlDocument(relsXml, DOMParserImpl);
+    for (const rel of xmlChildrenByLocalName(relsDoc.documentElement, "Relationship")) {
+      const id = xmlGetAttr(rel, "Id");
+      const target = xmlGetAttr(rel, "Target");
+      if (id && target) {
+        relsMap.set(id, normalizeZipPath("xl/", target));
+      }
+    }
+  }
+
+  let sheetDefs = [];
+  const workbookXml = readZipEntryText(entriesMap, "xl/workbook.xml");
+  if (workbookXml) {
+    const wbDoc = parseXmlDocument(workbookXml, DOMParserImpl);
+    const sheetsEl = xmlFirstChild(wbDoc.documentElement, "sheets");
+    if (sheetsEl) {
+      for (const sheetEl of xmlChildrenByLocalName(sheetsEl, "sheet")) {
+        const name = xmlGetAttr(sheetEl, "name") || `Sheet ${sheetDefs.length + 1}`;
+        const rId = xmlGetAttr(sheetEl, "r:id");
+        const resolved = rId ? relsMap.get(rId) : "";
+        const fallbackPath = `xl/worksheets/sheet${sheetDefs.length + 1}.xml`;
+        const path = resolved && entriesMap.has(resolved)
+          ? resolved
+          : entriesMap.has(fallbackPath)
+            ? fallbackPath
+            : "";
+        if (path) {
+          sheetDefs.push({ name, path });
+        }
+      }
+    }
+  }
+
+  if (!sheetDefs.length && entriesMap && typeof entriesMap.keys === "function") {
+    const paths = Array.from(entriesMap.keys())
+      .filter((p) => /^xl\/worksheets\/sheet\d*\.xml$/i.test(p))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    sheetDefs = paths.map((path, i) => ({ name: `Sheet ${i + 1}`, path }));
+  }
+
+  const sheets = [];
+  for (const def of sheetDefs) {
+    const sheetXml = readZipEntryText(entriesMap, def.path);
+    if (!sheetXml) continue;
+    const sheetDoc = parseXmlDocument(sheetXml, DOMParserImpl);
+    const sheetData = xmlFirstChild(sheetDoc.documentElement, "sheetData");
+    const rows = [];
+    let totalRows = 0;
+    let colCount = 0;
+    let truncated = false;
+
+    if (sheetData) {
+      for (const rowEl of xmlChildrenByLocalName(sheetData, "row")) {
+        const rowNumAttr = Number(xmlGetAttr(rowEl, "r"));
+        const cells = xmlChildrenByLocalName(rowEl, "c");
+        if (!cells.length) continue;
+
+        const rowValues = [];
+        let lastCol = -1;
+        let hasContent = false;
+        for (const c of cells) {
+          const ref = xmlGetAttr(c, "r");
+          let colIdx = columnRefToIndex(ref);
+          if (colIdx < 0) colIdx = lastCol + 1;
+          lastCol = colIdx;
+          if (colIdx >= maxCols) continue;
+
+          const type = xmlGetAttr(c, "t");
+          const vEl = xmlFirstChild(c, "v");
+          const rawV = vEl ? String(vEl.textContent ?? "") : "";
+          let text = "";
+          if (type === "s") {
+            const sIdx = Number(rawV);
+            text = Number.isInteger(sIdx) && sIdx >= 0 && sIdx < sharedStrings.length
+              ? sharedStrings[sIdx]
+              : rawV;
+          } else if (type === "inlineStr") {
+            text = extractInlineStr(c);
+          } else if (type === "b") {
+            text = rawV === "1" ? "TRUE" : rawV === "0" ? "FALSE" : rawV;
+          } else {
+            text = rawV;
+          }
+
+          if (text !== "") {
+            hasContent = true;
+          }
+          while (rowValues.length < colIdx) rowValues.push("");
+          rowValues[colIdx] = text;
+        }
+
+        if (!hasContent) continue;
+        totalRows += 1;
+        if (rows.length >= maxRows) {
+          truncated = true;
+          continue;
+        }
+        while (rowValues.length > 0 && rowValues[rowValues.length - 1] === "") {
+          rowValues.pop();
+        }
+        if (rowValues.length > colCount) {
+          colCount = rowValues.length;
+        }
+        rows.push({
+          rowNum: Number.isInteger(rowNumAttr) && rowNumAttr > 0 ? rowNumAttr : totalRows,
+          values: rowValues,
+        });
+      }
+    }
+
+    sheets.push({
+      name: def.name,
+      path: def.path,
+      rows,
+      colCount,
+      totalRows,
+      truncated,
+    });
+  }
+
+  return { sheets };
 }
 
 /**

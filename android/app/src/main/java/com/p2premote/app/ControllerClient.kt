@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
@@ -309,37 +310,63 @@ object ControllerClient {
         deviceId: String,
         remotePath: String,
         destFile: File,
+        resumeFromPart: Boolean = false,
+        shouldContinue: () -> Boolean = { true },
         onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> }
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
             val cleanBase = controllerUrl.trim().trimEnd('/')
             val reqPath = "/api/v1/proxy-fs/download?device=${encodeQuery(deviceId)}&path=${encodeQuery(remotePath)}"
+            val existingOffset = if (resumeFromPart && destFile.exists()) destFile.length().coerceAtLeast(0L) else 0L
             val conn = (URL("$cleanBase$reqPath").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = PROXY_READ_TIMEOUT_MS
                 useCaches = false
                 setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                if (existingOffset > 0L) {
+                    setRequestProperty("Range", "bytes=$existingOffset-")
+                }
             }
             try {
                 val statusCode = conn.responseCode
+                if (statusCode == 416 && existingOffset > 0L) {
+                    onProgress(existingOffset, existingOffset, 0.0)
+                    return@runCatching existingOffset
+                }
                 if (statusCode !in 200..299) {
                     val errBody = conn.errorStream?.let { input ->
                         BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
                     }.orEmpty()
                     requireSuccess(statusCode, errBody)
                 }
+                val isPartial = statusCode == HttpURLConnection.HTTP_PARTIAL && existingOffset > 0L
+                val startOffset = if (isPartial) existingOffset else 0L
+                val contentRangeTotal = conn.getHeaderField("Content-Range")
+                    ?.substringAfter('/', "")
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?.takeIf { it > 0L }
                 val expectedLength = conn.contentLengthLong
-                val totalBytes = if (expectedLength > 0L) expectedLength else 0L
+                val totalBytes = contentRangeTotal
+                    ?: if (expectedLength > 0L) startOffset + expectedLength else 0L
+
                 destFile.parentFile?.mkdirs()
                 val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                var bytesDone = 0L
+                var bytesDone = startOffset
                 val startNs = System.nanoTime()
                 var lastReportNs = startNs
+                if (startOffset > 0L) {
+                    onProgress(bytesDone, totalBytes, 0.0)
+                }
 
                 conn.inputStream.use { input ->
-                    FileOutputStream(destFile).use { output ->
+                    FileOutputStream(destFile, isPartial).use { output ->
                         while (true) {
+                            if (!shouldContinue()) {
+                                output.flush()
+                                throw TransferInterruptedException()
+                            }
                             val read = input.read(buffer)
                             if (read < 0) break
                             if (read == 0) continue
@@ -348,19 +375,21 @@ object ControllerClient {
                             val nowNs = System.nanoTime()
                             if ((nowNs - lastReportNs) / 1_000_000L >= PROGRESS_INTERVAL_MS) {
                                 val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
-                                onProgress(bytesDone, totalBytes, bytesDone / elapsedSec)
+                                onProgress(bytesDone, totalBytes, (bytesDone - startOffset) / elapsedSec)
                                 lastReportNs = nowNs
                             }
                         }
                         output.flush()
                     }
                 }
-                if (expectedLength > 0L && bytesDone != expectedLength) {
-                    runCatching { destFile.delete() }
-                    throw IOException("下载不完整: 已接收 $bytesDone / $expectedLength 字节")
+                if (totalBytes > 0L && bytesDone < totalBytes) {
+                    if (!resumeFromPart) {
+                        runCatching { destFile.delete() }
+                    }
+                    throw IOException("下载不完整: 已接收 $bytesDone / $totalBytes 字节")
                 }
                 val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
-                onProgress(bytesDone, totalBytes.coerceAtLeast(bytesDone), bytesDone / finalElapsedSec)
+                onProgress(bytesDone, totalBytes.coerceAtLeast(bytesDone), (bytesDone - startOffset) / finalElapsedSec)
                 bytesDone
             } finally {
                 conn.disconnect()
@@ -375,6 +404,7 @@ object ControllerClient {
         remotePath: String,
         inputStream: InputStream,
         totalBytes: Long,
+        shouldContinue: () -> Boolean = { true },
         onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> }
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
@@ -404,6 +434,9 @@ object ControllerClient {
 
                 conn.outputStream.use { output ->
                     while (true) {
+                        if (!shouldContinue()) {
+                            throw TransferInterruptedException()
+                        }
                         val read = inputStream.read(buffer)
                         if (read < 0) break
                         if (read == 0) continue
@@ -620,6 +653,77 @@ class BindStore(context: Context) {
             .apply()
     }
 
+    fun loadCustomShortcuts(hostId: String): List<ShortcutEntry> {
+        val cleanHost = hostId.trim()
+        if (cleanHost.isEmpty()) return emptyList()
+        val raw = prefs.getString("$KEY_CUSTOM_SHORTCUTS_PREFIX$cleanHost", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val path = obj.optString("path", "").trim()
+                    if (path.isNotEmpty()) {
+                        val label = obj.optString("label", "").trim().ifBlank {
+                            path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }
+                        }
+                        add(ShortcutEntry(label = label, path = path, kind = "custom"))
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveCustomShortcuts(hostId: String, shortcuts: List<ShortcutEntry>) {
+        val cleanHost = hostId.trim()
+        if (cleanHost.isEmpty()) return
+        val arr = JSONArray()
+        shortcuts.forEach { sc ->
+            if (sc.path.isNotBlank()) {
+                arr.put(
+                    JSONObject()
+                        .put("label", sc.label.trim())
+                        .put("path", sc.path.trim())
+                        .put("kind", "custom")
+                )
+            }
+        }
+        prefs.edit()
+            .putString("$KEY_CUSTOM_SHORTCUTS_PREFIX$cleanHost", arr.toString())
+            .apply()
+    }
+
+    fun addCustomShortcut(hostId: String, path: String, label: String): List<ShortcutEntry> {
+        val cleanPath = path.trim()
+        if (hostId.isBlank() || cleanPath.isEmpty()) return loadCustomShortcuts(hostId)
+        val normalizedTarget = normalizeShortcutKey(cleanPath)
+        val current = loadCustomShortcuts(hostId)
+            .filterNot { normalizeShortcutKey(it.path) == normalizedTarget }
+        val resolvedLabel = label.trim().ifBlank {
+            cleanPath.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { cleanPath }
+        }
+        val next = listOf(ShortcutEntry(label = resolvedLabel, path = cleanPath, kind = "custom")) + current
+        saveCustomShortcuts(hostId, next)
+        return next
+    }
+
+    fun removeCustomShortcut(hostId: String, path: String): List<ShortcutEntry> {
+        val normalizedTarget = normalizeShortcutKey(path)
+        val next = loadCustomShortcuts(hostId)
+            .filterNot { normalizeShortcutKey(it.path) == normalizedTarget }
+        saveCustomShortcuts(hostId, next)
+        return next
+    }
+
+    private fun normalizeShortcutKey(path: String): String {
+        val trimmed = path.trim().replace('/', '\\').trimEnd('\\')
+        return if (trimmed.length == 2 && trimmed[1] == ':') {
+            "$trimmed\\".lowercase()
+        } else {
+            trimmed.lowercase()
+        }
+    }
+
     companion object {
         private const val PREFS_NAME = "p2p_remote_bind"
         private const val KEY_CONTROLLER_URL = "controller_url"
@@ -630,5 +734,6 @@ class BindStore(context: Context) {
         private const val KEY_PSK_B64 = "psk_b64"
         private const val KEY_ENABLE_FEC = "enable_fec"
         private const val KEY_ENABLE_VPN_MODE = "enable_vpn_mode"
+        private const val KEY_CUSTOM_SHORTCUTS_PREFIX = "custom_shortcuts_"
     }
 }

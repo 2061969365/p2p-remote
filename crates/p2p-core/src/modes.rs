@@ -155,6 +155,8 @@ pub struct ModePlan {
     pub predicted_ports: Vec<u16>,
     pub repost_ms: u64,
     pub retry_ms: u64,
+    #[serde(default)]
+    pub rotate_ms: u64,
     pub sleep_before_ms: u64,
     pub fallback: Option<Box<ModePlan>>,
     pub fallback_mode: Option<i32>,
@@ -240,6 +242,7 @@ fn make_plan(
         predicted_ports,
         repost_ms,
         retry_ms,
+        rotate_ms: 0,
         sleep_before_ms,
         fallback: fallback.map(Box::new),
         fallback_mode,
@@ -768,6 +771,14 @@ pub const NON_FIDELITY_MODE789_INITIATOR_SOCKETS: usize = 150;
 pub const NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS: usize = 5;
 /// Total unique target budget for Mode 7/8/9 responder.
 pub const NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT: usize = 500;
+/// Non-fidelity Mode 9 controller ephemeral socket count for double-random-symmetric NAT.
+pub const NON_FIDELITY_MODE9_INITIATOR_SOCKETS: usize = 200;
+/// Max focused public targets kept for Mode 9 controller.
+pub const NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS: usize = 2;
+/// Non-fidelity Mode 9 controller socket rotation interval (ms).
+pub const NON_FIDELITY_MODE9_ROTATE_MS: u64 = 2_000;
+/// Total unique target budget per scan cycle for Mode 9 responder.
+pub const NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT: usize = 600;
 /// Downward neighbor radius around observed STUN ports for Mode 7/8/9 responder.
 pub const NON_FIDELITY_MODE789_CLUSTER_BACK: u16 = 64;
 /// Upward neighbor radius around observed STUN ports for Mode 7/8/9 responder.
@@ -868,13 +879,66 @@ fn is_public_ip_str(ip: &str) -> bool {
     }
 }
 
+/// Builds a fresh set of Mode 9 responder targets (`NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT`):
+/// observed STUN candidates first, followed by fresh random ports in `[1024..=65535]`.
+pub fn build_mode9_responder_targets(
+    remote_candidates: &[(String, u16)],
+    rng: &mut dyn PortRng,
+) -> (Vec<(String, u16)>, Vec<u16>) {
+    let mut targets = Vec::with_capacity(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
+    let mut random_ports = Vec::with_capacity(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
+    let mut seen = HashSet::with_capacity(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
+
+    for (ip, port) in remote_candidates {
+        if *port == 0 {
+            continue;
+        }
+        let key = (ip.clone(), *port);
+        if seen.insert(key.clone()) {
+            targets.push(key);
+            if targets.len() >= NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT {
+                break;
+            }
+        }
+    }
+
+    let has_public = remote_candidates
+        .iter()
+        .any(|(ip, port)| *port != 0 && is_public_ip_str(ip));
+    let fill_ip = remote_candidates
+        .iter()
+        .find(|(ip, port)| *port != 0 && (!has_public || is_public_ip_str(ip)))
+        .or_else(|| remote_candidates.iter().find(|(_, p)| *p != 0))
+        .map(|(ip, _)| ip.clone());
+
+    if let Some(ip) = fill_ip {
+        const RANDOM_MIN: u32 = 1024;
+        const RANDOM_SPAN: u32 = (u16::MAX as u32) - RANDOM_MIN + 1; // 64512
+        let mut attempts = 0usize;
+        while targets.len() < NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT && attempts < 10_000 {
+            attempts += 1;
+            let port = (RANDOM_MIN + (rng.next_u16() as u32 % RANDOM_SPAN)) as u16;
+            let key = (ip.clone(), port);
+            if seen.insert(key.clone()) {
+                random_ports.push(port);
+                targets.push(key);
+            }
+        }
+    }
+
+    (targets, random_ports)
+}
+
 /// Applies role-aware non-fidelity (`fidelity == false`) tuning for Modes 7, 8, and 9
 /// (`Linear<->Random`, `Random<->Linear`, `BothRandomSymmetric`):
-/// - Controller (`ice_role == 1`): 150 ephemeral sockets with focused advertised targets (`<= 5`),
-///   paired with 6000ms socket rotation in `PunchEngine`.
-/// - Controlled (`ice_role == 0`): 0 extra sockets with `500` unique ports built from a
+/// - Mode 7/8 Controller (`ice_role == 1`): 150 ephemeral sockets with focused advertised targets
+///   (`<= 5`), paired with 2000ms socket rotation in `PunchEngine`.
+/// - Mode 7/8 Controlled (`ice_role == 0`): 0 extra sockets with `500` unique ports built from a
 ///   bidirectional clustered neighbor window (`base - 64 ..= base + 192`) around observed STUN
 ///   ports plus random fill in `[1024..=65535]`.
+/// - Mode 9 Controller (`ice_role == 1`): 200 ephemeral sockets, top `2` public targets, `rotate_ms = 2000`.
+/// - Mode 9 Controlled (`ice_role == 0`): 0 extra sockets with `600` unique ports per cycle
+///   (observed STUN ports + random ports in `[1024..=65535]`), refreshed on each resend cycle.
 /// - Both roles use a `3000ms` repost interval so the 16s punch budget gets multiple scans.
 ///
 /// Legacy `build_mode_plan` and `fidelity == true` behavior are never altered.
@@ -884,7 +948,49 @@ pub fn apply_non_fidelity_mode789_role_tuning(
     ice_role: i32,
     rng: &mut dyn PortRng,
 ) {
-    if matches!(plan.mode, 7..=9) {
+    if plan.mode == 9 {
+        if ice_role == crate::constants::ROLE_CONTROLLER {
+            plan.socket_count = NON_FIDELITY_MODE9_INITIATOR_SOCKETS;
+            plan.rotate_ms = NON_FIDELITY_MODE9_ROTATE_MS;
+            plan.random_ports.clear();
+            plan.predicted_ports.clear();
+
+            let mut seen = HashSet::new();
+            let mut capped = Vec::with_capacity(NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS);
+            let preferred = remote_candidates
+                .iter()
+                .filter(|(ip, port)| *port != 0 && is_public_ip_str(ip));
+            let others = remote_candidates
+                .iter()
+                .filter(|(ip, port)| *port != 0 && !is_public_ip_str(ip));
+            for (ip, port) in preferred.chain(others) {
+                let key = (ip.clone(), *port);
+                if seen.insert(key.clone()) {
+                    capped.push(key);
+                    if capped.len() >= NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS {
+                        break;
+                    }
+                }
+            }
+            if !capped.is_empty() {
+                plan.targets = capped;
+            } else {
+                plan.targets
+                    .truncate(NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS);
+            }
+        } else {
+            plan.socket_count = 0;
+            plan.rotate_ms = 0;
+            plan.predicted_ports.clear();
+            let (targets, random_ports) = build_mode9_responder_targets(remote_candidates, rng);
+            plan.targets = targets;
+            plan.random_ports = random_ports;
+        }
+        plan.repost_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
+        if plan.retry_ms > 0 && plan.retry_ms < SAFE_SPRAY_MODE_457_REPOST_MS {
+            plan.retry_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
+        }
+    } else if matches!(plan.mode, 7 | 8) {
         if ice_role == crate::constants::ROLE_CONTROLLER {
             plan.socket_count = NON_FIDELITY_MODE789_INITIATOR_SOCKETS;
             plan.random_ports.clear();

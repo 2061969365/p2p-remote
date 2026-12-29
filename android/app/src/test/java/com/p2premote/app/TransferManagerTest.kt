@@ -78,4 +78,51 @@ class TransferManagerTest {
         assertEquals("t24", list.first().id)
         assertEquals("t5", list.last().id)
     }
+
+    @Test
+    fun pauseAndCancelFromPausedWorkCleanly() {
+        TransferManager.add(record("p1"))
+        TransferManager.reportProgress("p1", 512_000L, 1_024_000L, nowMs = 1_000L)
+        TransferManager.reportProgress("p1", 768_000L, 1_024_000L, nowMs = 1_500L)
+
+        val running = TransferManager.transfers.value.single()
+        assertTrue(running.canPause)
+        assertEquals(512_000L, running.speedBytesPerSec)
+
+        assertTrue(TransferManager.pause("p1"))
+        val paused = TransferManager.transfers.value.single()
+        assertEquals(TransferStatus.PAUSED, paused.status)
+        assertTrue(paused.canResume)
+        assertTrue(paused.canCancel)
+        assertEquals(0L, paused.speedBytesPerSec)
+        assertEquals(768_000L, paused.bytesDone)
+
+        assertTrue(TransferManager.cancel("p1"))
+        val canceled = TransferManager.transfers.value.single()
+        assertEquals(TransferStatus.CANCELED, canceled.status)
+        assertFalse(canceled.canPause)
+        assertFalse(canceled.canResume)
+        assertFalse(canceled.canCancel)
+    }
+
+    @Test
+    fun clearCompletedKeepsRunningAndPausedRecords() {
+        TransferManager.add(record("r1", TransferStatus.RUNNING))
+        TransferManager.add(record("p1", TransferStatus.PAUSED))
+        TransferManager.add(record("c1", TransferStatus.COMPLETED))
+        TransferManager.add(record("f1", TransferStatus.FAILED))
+        TransferManager.add(record("x1", TransferStatus.CANCELED))
+
+        TransferManager.clearCompleted()
+        val remaining = TransferManager.transfers.value.map { it.id }.toSet()
+        assertEquals(setOf("r1", "p1"), remaining)
+    }
+
+    @Test
+    fun reportProgressSuppressesUpdateWhenPausedOrCanceled() {
+        TransferManager.add(record("m1"))
+        assertTrue(TransferManager.pause("m1"))
+        assertFalse(TransferManager.reportProgress("m1", 100L, 1000L, nowMs = 2_000L))
+        assertEquals(TransferStatus.PAUSED, TransferManager.transfers.value.single().status)
+    }
 }

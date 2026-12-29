@@ -28,8 +28,8 @@ use crate::state::{AppState, ProxyError};
 /// Chunk size used for in-memory streaming uploads/default ops over the emergency file proxy (64 KiB).
 pub const PROXY_CHUNK_SIZE: usize = 64 * 1024;
 
-/// Chunk size and bounded read-ahead depth for streaming downloads (`2 MiB` lookahead).
-const PROXY_STREAM_CHUNK_SIZE: usize = 256 * 1024;
+/// Chunk size and bounded read-ahead depth for streaming downloads (`4 MiB` lookahead).
+const PROXY_STREAM_CHUNK_SIZE: usize = 512 * 1024;
 const PROXY_STREAM_READ_AHEAD_CHUNKS: usize = 8;
 
 /// Maximum upload size accepted by `/api/v1/proxy-fs/upload` (128 MiB).
@@ -323,12 +323,18 @@ fn infer_mime_type(path: &str) -> &'static str {
         "mkv" => "video/x-matroska",
         "avi" => "video/x-msvideo",
         "ogv" => "video/ogg",
+        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "flv" => "video/x-flv",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "aac" => "audio/aac",
-        "ogg" => "audio/ogg",
+        "ogg" | "opus" => "audio/ogg",
         "wav" => "audio/wav",
         "flac" => "audio/flac",
+        "wma" => "audio/x-ms-wma",
+        "amr" => "audio/amr",
+        "aiff" | "aif" => "audio/aiff",
+        "ape" => "audio/x-ape",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -336,8 +342,11 @@ fn infer_mime_type(path: &str) -> &'static str {
         "svg" => "image/svg+xml",
         "bmp" => "image/bmp",
         "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "txt" | "md" | "json" | "log" | "toml" | "yaml" | "yml" | "csv" | "xml" | "js" | "mjs"
-        | "ts" | "rs" | "kt" | "py" | "css" | "html" | "sh" | "ps1" | "ini" | "conf" => {
+        | "rs" | "kt" | "py" | "css" | "html" | "sh" | "ps1" | "ini" | "conf" => {
             "text/plain; charset=utf-8"
         }
         _ => "application/octet-stream",
@@ -1684,9 +1693,31 @@ mod tests {
         assert_eq!(infer_mime_type("/movies/clip.MP4"), "video/mp4");
         assert_eq!(infer_mime_type("a/b/demo.webm"), "video/webm");
         assert_eq!(infer_mime_type("song.flac"), "audio/flac");
+        assert_eq!(infer_mime_type("voice.opus"), "audio/ogg");
+        assert_eq!(infer_mime_type("track.wma"), "audio/x-ms-wma");
+        assert_eq!(infer_mime_type("memo.amr"), "audio/amr");
+        assert_eq!(infer_mime_type("studio.aiff"), "audio/aiff");
+        assert_eq!(infer_mime_type("studio.aif"), "audio/aiff");
+        assert_eq!(infer_mime_type("lossless.ape"), "audio/x-ape");
         assert_eq!(infer_mime_type("pic.webp"), "image/webp");
         assert_eq!(infer_mime_type("doc.pdf"), "application/pdf");
         assert_eq!(infer_mime_type("main.rs"), "text/plain; charset=utf-8");
+        assert_eq!(infer_mime_type("stream.ts"), "video/mp2t");
+        assert_eq!(infer_mime_type("clip.m2ts"), "video/mp2t");
+        assert_eq!(infer_mime_type("cam.mts"), "video/mp2t");
+        assert_eq!(infer_mime_type("live.flv"), "video/x-flv");
+        assert_eq!(
+            infer_mime_type("doc.docx"),
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            infer_mime_type("sheet.xlsx"),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        assert_eq!(
+            infer_mime_type("slides.pptx"),
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        );
         assert_eq!(infer_mime_type("archive.bin"), "application/octet-stream");
 
         assert!(is_inline_flag(Some("1")));

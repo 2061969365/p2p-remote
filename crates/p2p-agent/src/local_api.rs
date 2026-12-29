@@ -46,9 +46,9 @@ const RPC_OP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Range requests and files larger than this stream chunks directly without buffering.
 const SHA256_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
 
-/// Chunk size and bounded read-ahead depth for streaming downloads (`4 MiB` buffer).
-const STREAM_CHUNK_SIZE: usize = 256 * 1024;
-const STREAM_READ_AHEAD_CHUNKS: usize = 16;
+/// Chunk size and bounded read-ahead depth for streaming downloads (`8 MiB` buffer).
+const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
+const STREAM_READ_AHEAD_CHUNKS: usize = 8;
 
 const X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-sha256");
 const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
@@ -610,12 +610,18 @@ fn infer_mime_type(path: &str) -> &'static str {
         "mkv" => "video/x-matroska",
         "avi" => "video/x-msvideo",
         "ogv" => "video/ogg",
+        "ts" | "m2ts" | "mts" => "video/mp2t",
+        "flv" => "video/x-flv",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "aac" => "audio/aac",
-        "ogg" => "audio/ogg",
+        "ogg" | "opus" => "audio/ogg",
         "wav" => "audio/wav",
         "flac" => "audio/flac",
+        "wma" => "audio/x-ms-wma",
+        "amr" => "audio/amr",
+        "aiff" | "aif" => "audio/aiff",
+        "ape" => "audio/x-ape",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
@@ -623,8 +629,11 @@ fn infer_mime_type(path: &str) -> &'static str {
         "svg" => "image/svg+xml",
         "bmp" => "image/bmp",
         "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
         "txt" | "md" | "json" | "log" | "toml" | "yaml" | "yml" | "csv" | "xml" | "js" | "mjs"
-        | "ts" | "rs" | "kt" | "py" | "css" | "html" | "sh" | "ps1" | "ini" | "conf" => {
+        | "rs" | "kt" | "py" | "css" | "html" | "sh" | "ps1" | "ini" | "conf" => {
             "text/plain; charset=utf-8"
         }
         _ => "application/octet-stream",
@@ -677,11 +686,6 @@ fn build_content_disposition_with_mode(raw_path: &str, inline: bool) -> String {
 
     let kind = if inline { "inline" } else { "attachment" };
     format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
-}
-
-#[cfg(test)]
-fn build_content_disposition(raw_path: &str) -> String {
-    build_content_disposition_with_mode(raw_path, false)
 }
 
 #[derive(Debug, Serialize)]
@@ -2586,5 +2590,15 @@ mod tests {
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn infer_mime_type_supports_extra_audio_variants() {
+        assert_eq!(infer_mime_type("voice.opus"), "audio/ogg");
+        assert_eq!(infer_mime_type("track.WMA"), "audio/x-ms-wma");
+        assert_eq!(infer_mime_type("memo.amr"), "audio/amr");
+        assert_eq!(infer_mime_type("studio.aiff"), "audio/aiff");
+        assert_eq!(infer_mime_type("studio.aif"), "audio/aiff");
+        assert_eq!(infer_mime_type("lossless.ape"), "audio/x-ape");
     }
 }

@@ -55,6 +55,8 @@ class P2pForegroundService : Service() {
     private var systemStateReceiver: BroadcastReceiver? = null
     private var reconnectDebounceJob: Job? = null
     private var watchdogJob: Job? = null
+    private var transferObserverJob: Job? = null
+    private var hadActiveTransfers: Boolean = false
     private var instanceGen: Long = 0L
 
     @Volatile
@@ -81,6 +83,7 @@ class P2pForegroundService : Service() {
         createNotificationChannel(this)
         registerNetworkCallback()
         registerSystemStateReceiver()
+        observeTransfers()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -261,6 +264,8 @@ class P2pForegroundService : Service() {
         reconnectDebounceJob = null
         watchdogJob?.cancel()
         watchdogJob = null
+        transferObserverJob?.cancel()
+        transferObserverJob = null
         unregisterSystemStateReceiver()
         unregisterNetworkCallback()
         scope.cancel()
@@ -749,6 +754,91 @@ class P2pForegroundService : Service() {
         runCatching { nm.notify(NOTIFICATION_ID, buildNotification(content)) }
     }
 
+    private fun observeTransfers() {
+        transferObserverJob?.cancel()
+        transferObserverJob = scope.launch {
+            TransferManager.transfers.collect { list ->
+                val nm = getSystemService(NotificationManager::class.java) ?: return@collect
+                val active = list.filter {
+                    it.status == TransferStatus.RUNNING || it.status == TransferStatus.QUEUED
+                }
+                if (active.isNotEmpty()) {
+                    hadActiveTransfers = true
+                    val nowMs = SystemClock.elapsedRealtime()
+                    if (wakeLock?.isHeld != true || wifiLock?.isHeld != true ||
+                        nowMs - lastWakeLockRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS
+                    ) {
+                        ensureLocksHeld()
+                    }
+                    val first = active.first()
+                    val dirArrow = if (first.direction == "up") "↑" else "↓"
+                    val pct = first.progressPct ?: -1
+                    val title = if (active.size == 1) {
+                        "$dirArrow ${first.fileName}"
+                    } else {
+                        "正在传输 ${active.size} 个文件 · ${first.fileName}"
+                    }
+                    val speedPart = first.speedText.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                    val pctPart = if (pct in 0..100) "$pct%" else "进行中"
+                    val text = "$pctPart$speedPart${if (active.size > 1) "（共 ${active.size} 项）" else ""}"
+                    val openAppIntent = Intent(this@P2pForegroundService, MainActivity::class.java).apply {
+                        flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    }
+                    val openAppPending = PendingIntent.getActivity(
+                        this@P2pForegroundService,
+                        10,
+                        openAppIntent,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val notification = NotificationCompat.Builder(this@P2pForegroundService, CHANNEL_ID)
+                        .setContentTitle(title)
+                        .setContentText(text)
+                        .setSmallIcon(android.R.drawable.stat_sys_download)
+                        .setOngoing(true)
+                        .setOnlyAlertOnce(true)
+                        .setProgress(100, pct.coerceIn(0, 100), pct < 0)
+                        .setCategory(NotificationCompat.CATEGORY_PROGRESS)
+                        .setPriority(NotificationCompat.PRIORITY_LOW)
+                        .setContentIntent(openAppPending)
+                        .build()
+                    runCatching { nm.notify(TRANSFER_NOTIFICATION_ID, notification) }
+                } else if (hadActiveTransfers) {
+                    hadActiveTransfers = false
+                    val doneCount = list.count { it.status == TransferStatus.COMPLETED }
+                    val failCount = list.count { it.status == TransferStatus.FAILED }
+                    if (doneCount == 0 && failCount == 0) {
+                        runCatching { nm.cancel(TRANSFER_NOTIFICATION_ID) }
+                    } else {
+                        val summary = when {
+                            failCount > 0 && doneCount > 0 -> "已完成 $doneCount 项，失败 $failCount 项"
+                            failCount > 0 -> "传输失败 $failCount 项，点击查看或重试"
+                            else -> "已完成 $doneCount 项传输"
+                        }
+                        val openAppIntent = Intent(this@P2pForegroundService, MainActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        }
+                        val openAppPending = PendingIntent.getActivity(
+                            this@P2pForegroundService,
+                            11,
+                            openAppIntent,
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                        val doneNotification = NotificationCompat.Builder(this@P2pForegroundService, CHANNEL_ID)
+                            .setContentTitle("P2P Remote · 传输已结束")
+                            .setContentText(summary)
+                            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                            .setAutoCancel(true)
+                            .setOnlyAlertOnce(true)
+                            .setPriority(NotificationCompat.PRIORITY_LOW)
+                            .setContentIntent(openAppPending)
+                            .build()
+                        runCatching { nm.notify(TRANSFER_NOTIFICATION_ID, doneNotification) }
+                    }
+                }
+            }
+        }
+    }
+
     companion object {
         const val ACTION_START = "com.p2premote.app.ACTION_START"
         const val ACTION_STOP = "com.p2premote.app.ACTION_STOP"
@@ -756,6 +846,7 @@ class P2pForegroundService : Service() {
         const val EXTRA_CONFIG_JSON = "config_json"
         const val CHANNEL_ID = "p2p_remote_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val TRANSFER_NOTIFICATION_ID = 1002
         private const val PREFS_SERVICE_STATE = "p2p_service_state"
         private const val KEY_PERSISTED_CONFIG = "active_config_json"
         private const val KEY_EXPLICITLY_STOPPED = "explicitly_stopped"

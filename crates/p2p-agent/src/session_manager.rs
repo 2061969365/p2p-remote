@@ -2475,6 +2475,13 @@ impl SessionManager {
             .filter(|(_, p)| p.online && !p.ipv4_candidates.is_empty())
             .map(|(id, _)| id.clone())
             .collect();
+        let local_nat_label = self
+            .discovered_cache
+            .read()
+            .await
+            .as_ref()
+            .map(|c| c.nat_type.clone())
+            .unwrap_or_else(|| "unknown".to_string());
         for entry in entries {
             let stats = entry.session.stats().await;
             if !stats.established || entry.session.is_closed() {
@@ -2485,6 +2492,31 @@ impl SessionManager {
             let rtt_ms = stats.rtt_ms.unwrap_or(0.0);
             if entry.path_kind == LinkPathKind::DirectIpv6 {
                 active_v6_peers.insert(entry.peer_device_id.clone());
+                let peer_nat_label = {
+                    let from_known = self
+                        .known_peers
+                        .read()
+                        .await
+                        .get(&entry.peer_device_id)
+                        .map(|p| p.nat_type.clone());
+                    match from_known {
+                        Some(n)
+                            if !n.trim().is_empty()
+                                && !n.trim().eq_ignore_ascii_case("unknown") =>
+                        {
+                            n
+                        }
+                        _ => self
+                            .known_peer_nats
+                            .read()
+                            .await
+                            .get(&entry.peer_device_id)
+                            .cloned()
+                            .unwrap_or_else(|| "unknown".to_string()),
+                    }
+                };
+                let both_symmetric = is_symmetric_nat(discovery::parse_nat_type(&local_nat_label))
+                    && is_symmetric_nat(discovery::parse_nat_type(&peer_nat_label));
                 let age_secs = now.saturating_sub(entry.established_at_unix);
                 let severe =
                     loss_pct >= IPV6_DEGRADATION_LOSS_PCT || rtt_ms >= IPV6_DEGRADATION_RTT_MS;
@@ -2494,15 +2526,24 @@ impl SessionManager {
                     .filter(|(gen, _)| *gen == entry.session_gen)
                     .map(|(_, count)| *count)
                     .unwrap_or(0);
-                let count = if severe && peers_with_ipv4.contains(&entry.peer_device_id) {
-                    let next = prev.saturating_add(1);
-                    tracker.insert(entry.peer_device_id.clone(), (entry.session_gen, next));
-                    next
-                } else {
-                    tracker.remove(&entry.peer_device_id);
-                    0
-                };
-                let should_fallback = should_mark_ipv6_degraded(age_secs, loss_pct, rtt_ms, count);
+                let count =
+                    if !both_symmetric && severe && peers_with_ipv4.contains(&entry.peer_device_id)
+                    {
+                        let next = prev.saturating_add(1);
+                        tracker.insert(entry.peer_device_id.clone(), (entry.session_gen, next));
+                        next
+                    } else {
+                        tracker.remove(&entry.peer_device_id);
+                        0
+                    };
+                let should_fallback = should_fallback_ipv6_degraded(
+                    age_secs,
+                    loss_pct,
+                    rtt_ms,
+                    count,
+                    &local_nat_label,
+                    &peer_nat_label,
+                );
                 if should_fallback {
                     tracker.remove(&entry.peer_device_id);
                 }
@@ -3809,6 +3850,25 @@ fn should_mark_ipv6_degraded(
     age_secs >= IPV6_DEGRADATION_MIN_AGE_SECS
         && (loss_pct >= IPV6_DEGRADATION_LOSS_PCT || rtt_ms >= IPV6_DEGRADATION_RTT_MS)
         && consecutive_samples >= IPV6_DEGRADATION_SAMPLES
+}
+
+/// Suppresses IPv6 degradation fallback when both local and remote peers are
+/// behind symmetric NAT, avoiding eviction of a working 5G IPv6 tunnel into a
+/// double-symmetric IPv4 Mode 9 punch (dead IPv6 paths still expire via idle_timeout).
+fn should_fallback_ipv6_degraded(
+    age_secs: u64,
+    loss_pct: f64,
+    rtt_ms: f64,
+    consecutive_samples: u32,
+    local_nat_label: &str,
+    peer_nat_label: &str,
+) -> bool {
+    if is_symmetric_nat(discovery::parse_nat_type(local_nat_label))
+        && is_symmetric_nat(discovery::parse_nat_type(peer_nat_label))
+    {
+        return false;
+    }
+    should_mark_ipv6_degraded(age_secs, loss_pct, rtt_ms, consecutive_samples)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6414,6 +6474,50 @@ mod tests {
         assert_eq!(TUNNEL_HEARTBEAT_INTERVAL, Duration::from_millis(2000));
         assert_eq!(TUNNEL_IDLE_TIMEOUT, Duration::from_secs(8));
         assert_eq!(HAPPY_EYEBALLS_WAN_HEADSTART, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn wave24b_ipv6_degradation_suppressed_when_both_peers_symmetric_nat() {
+        assert!(!should_fallback_ipv6_degraded(
+            30,
+            60.0,
+            900.0,
+            5,
+            "random_symmetric",
+            "random_symmetric"
+        ));
+        assert!(!should_fallback_ipv6_degraded(
+            30,
+            60.0,
+            900.0,
+            5,
+            "linear_symmetric",
+            "random_symmetric"
+        ));
+        assert!(should_fallback_ipv6_degraded(
+            30,
+            60.0,
+            900.0,
+            3,
+            "random_symmetric",
+            "cone"
+        ));
+        assert!(should_fallback_ipv6_degraded(
+            30,
+            60.0,
+            900.0,
+            3,
+            "cone",
+            "random_symmetric"
+        ));
+        assert!(should_fallback_ipv6_degraded(
+            30,
+            60.0,
+            900.0,
+            3,
+            "unknown",
+            "random_symmetric"
+        ));
     }
 
     #[tokio::test]

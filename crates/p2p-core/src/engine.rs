@@ -18,15 +18,16 @@ use tracing::{debug, trace};
 use crate::constants::{
     role_to_ice_role, FIREWALL_DELAY_MS, FIREWALL_TARGETS, FIREWALL_TIMEOUT_MS,
     MODE2_FALLBACK_RETRY_MS, MODE3_FALLBACK_RETRY_MS, NAT_LINEAR_SYMMETRIC, NAT_RANDOM_SYMMETRIC,
-    REQUEST_MAGIC, RESEND_MS, RESPONSE_MAGIC, RETRY_LONG_MS, RETRY_SHORT_MS, ROUND_PERIOD_MS,
-    START_DELAY_MS,
+    REQUEST_MAGIC, RESEND_MS, RESPONSE_MAGIC, RETRY_LONG_MS, RETRY_SHORT_MS, ROLE_CONTROLLER,
+    ROUND_PERIOD_MS, START_DELAY_MS,
 };
 use crate::firewall::{run_firewall_probe, FirewallResult};
 use crate::magic::{is_request, is_response};
 use crate::modes::{
-    apply_non_fidelity_mode789_role_tuning, apply_non_fidelity_tuning, build_mode_plan,
-    is_fast_direct_plan, select_mode, ModePlan, PlanOptions, PortRng, StdPortRng,
-    FAST_PROBE_EARLY_MS, FAST_PROBE_STEADY_MS,
+    apply_non_fidelity_mode789_role_tuning, apply_non_fidelity_tuning,
+    build_mode9_responder_targets, build_mode_plan, is_fast_direct_plan, select_mode, ModePlan,
+    PlanOptions, PortRng, StdPortRng, FAST_PROBE_EARLY_MS, FAST_PROBE_STEADY_MS,
+    NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS,
 };
 use crate::nat::classify_candidates;
 
@@ -719,8 +720,13 @@ impl PunchEngine {
             return;
         }
         if !self.config.fidelity && matches!(plan.mode, 7 | 8 | 9) && plan.socket_count >= 50 {
+            let max_targets = if plan.mode == 9 {
+                NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS
+            } else {
+                MAX_MODE5_TARGETS
+            };
             let mut seen = HashSet::new();
-            let mut capped = Vec::with_capacity(MAX_MODE5_TARGETS);
+            let mut capped = Vec::with_capacity(max_targets);
             let preferred = self
                 .config
                 .remote_candidates
@@ -735,7 +741,7 @@ impl PunchEngine {
                 let key = (addr.ip().to_string(), addr.port());
                 if seen.insert(key.clone()) {
                     capped.push(key);
-                    if capped.len() >= MAX_MODE5_TARGETS {
+                    if capped.len() >= max_targets {
                         break;
                     }
                 }
@@ -743,7 +749,7 @@ impl PunchEngine {
             if !capped.is_empty() {
                 plan.targets = capped;
             } else {
-                plan.targets.truncate(MAX_MODE5_TARGETS);
+                plan.targets.truncate(max_targets);
             }
             return;
         }
@@ -918,6 +924,7 @@ impl PunchEngine {
     async fn activate_plan(&mut self, plan: ModePlan, now: Instant, extra_delay_ms: u64) {
         let mode = plan.mode;
         let socket_count = plan.socket_count;
+        let rotate_ms = plan.rotate_ms;
         let delay_ms = plan.sleep_before_ms;
         let has_fallback = plan.fallback.is_some();
         let fallback_after_ms = plan.fallback_after_ms.unwrap_or(0);
@@ -933,13 +940,19 @@ impl PunchEngine {
         self.ensure_extra_sockets(socket_count, false).await;
 
         let total_lead = extra_delay_ms.saturating_add(delay_ms);
+        let effective_rotate_ms = if mode == 9 && rotate_ms > 0 {
+            rotate_ms
+        } else {
+            MODE5_ROTATE_INTERVAL_MS
+        };
         if !self.config.fidelity
             && !self.established
             && matches!(mode, 5 | 7 | 8 | 9)
             && socket_count > 0
+            && (mode != 9 || rotate_ms > 0)
         {
             self.next_rotate_at =
-                Some(now + self.scaled_ms(total_lead.saturating_add(MODE5_ROTATE_INTERVAL_MS)));
+                Some(now + self.scaled_ms(total_lead.saturating_add(effective_rotate_ms)));
         }
         if has_fallback {
             self.fallback_at =
@@ -985,6 +998,30 @@ impl PunchEngine {
     async fn do_send(&mut self) -> u64 {
         if self.stopped {
             return 0;
+        }
+        // Non-fidelity Mode 9 responder: regenerate fresh random target ports on each
+        // resend cycle so every scan explores new port space instead of repeating static ports.
+        if !self.config.fidelity && self.ice_role != ROLE_CONTROLLER {
+            let is_mode9_responder = self
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.mode == 9 && p.socket_count == 0);
+            if is_mode9_responder {
+                let remote_u16: Vec<(String, u16)> = self
+                    .config
+                    .remote_candidates
+                    .iter()
+                    .map(|a| (a.ip().to_string(), a.port()))
+                    .collect();
+                let (fresh_targets, fresh_random_ports) =
+                    build_mode9_responder_targets(&remote_u16, &mut self.rng);
+                if !fresh_targets.is_empty() {
+                    if let Some(ref mut plan) = self.plan {
+                        plan.targets = fresh_targets;
+                        plan.random_ports = fresh_random_ports;
+                    }
+                }
+            }
         }
         let (targets, plan_socket_count, plan_mode, plan_remote_ips, is_fast) =
             match self.plan.as_ref() {
@@ -1283,9 +1320,14 @@ impl PunchEngine {
             self.next_rotate_at = None;
             return;
         }
-        let socket_count = match self.plan.as_ref() {
+        let (socket_count, rotate_ms) = match self.plan.as_ref() {
             Some(plan) if matches!(plan.mode, 5 | 7 | 8 | 9) && plan.socket_count > 0 => {
-                plan.socket_count
+                let rot = if plan.mode == 9 && plan.rotate_ms > 0 {
+                    plan.rotate_ms
+                } else {
+                    MODE5_ROTATE_INTERVAL_MS
+                };
+                (plan.socket_count, rot)
             }
             _ => {
                 self.next_rotate_at = None;
@@ -1302,7 +1344,7 @@ impl PunchEngine {
             .retain(|(sock, _)| !old_extra_ptrs.contains(&(Arc::as_ptr(sock) as usize)));
         self.do_send().await;
         if !self.stopped && !self.established {
-            self.next_rotate_at = Some(now + self.scaled_ms(MODE5_ROTATE_INTERVAL_MS));
+            self.next_rotate_at = Some(now + self.scaled_ms(rotate_ms));
         }
     }
 
@@ -2157,6 +2199,7 @@ mod tests {
             predicted_ports: Vec::new(),
             repost_ms: RETRY_SHORT_MS,
             retry_ms: RETRY_SHORT_MS,
+            rotate_ms: 0,
             sleep_before_ms: 0,
             fallback: None,
             fallback_mode: None,
@@ -2552,13 +2595,9 @@ mod tests {
         engine.rebuild_socket_list();
 
         let plan = engine.build_plan(9, 0, false);
-        assert_eq!(plan.socket_count, 150);
-        assert!(
-            plan.targets.len() <= 5,
-            "got {} targets",
-            plan.targets.len()
-        );
-        assert_eq!(plan.targets.len(), 5);
+        assert_eq!(plan.socket_count, 200);
+        assert_eq!(plan.rotate_ms, 2_000);
+        assert_eq!(plan.targets.len(), 2);
         // Public WAN candidates preferred; never dense-expanded.
         assert_eq!(plan.targets[0], ("203.0.113.10".to_string(), 58886));
         assert!(!plan.targets.contains(&("203.0.113.10".to_string(), 58887)));
@@ -2586,7 +2625,7 @@ mod tests {
     }
 
     #[test]
-    fn mode9_non_fidelity_responder_uses_0_sockets_bidirectional_cluster_and_random_fill() {
+    fn mode9_non_fidelity_responder_uses_0_sockets_and_600_random_targets() {
         let base_port: u16 = 58890;
         let remote: SocketAddr = format!("203.0.113.10:{base_port}").parse().unwrap();
 
@@ -2605,18 +2644,73 @@ mod tests {
 
         let plan = engine.build_plan(9, 0, false);
         assert_eq!(plan.socket_count, 0);
-        assert_eq!(plan.targets.len(), 500);
+        assert_eq!(plan.rotate_ms, 0);
+        assert_eq!(plan.targets.len(), 600);
 
         let unique: HashSet<(String, u16)> = plan.targets.iter().cloned().collect();
-        assert_eq!(unique.len(), 500);
-        // Bidirectional cluster around 58890: [58890-64 ..= 58890+192]
-        assert!(unique.contains(&("203.0.113.10".to_string(), base_port - 64)));
-        assert!(unique.contains(&("203.0.113.10".to_string(), base_port - 40)));
+        assert_eq!(unique.len(), 600);
+        // Observed STUN port is always preserved first.
         assert!(unique.contains(&("203.0.113.10".to_string(), base_port)));
-        assert!(unique.contains(&("203.0.113.10".to_string(), base_port + 192)));
-        // Random fill in [1024..=65535] fills the remaining slots.
-        assert!(!plan.random_ports.is_empty());
+        // Remaining 599 slots are random ports in [1024..=65535].
+        assert_eq!(plan.random_ports.len(), 599);
         assert!(plan.random_ports.iter().all(|&p| p >= 1024));
+    }
+
+    #[tokio::test]
+    async fn mode9_non_fidelity_responder_refreshes_random_ports_on_resend() {
+        let cand = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let remote: SocketAddr = "203.0.113.10:58890".parse().unwrap();
+
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "controlled".to_string(),
+            local_candidates: vec![cand.local_addr().unwrap()],
+            remote_candidates: vec![remote],
+            local_nat: Some(NAT_RANDOM_SYMMETRIC),
+            remote_nat: Some(NAT_RANDOM_SYMMETRIC),
+            fidelity: false,
+            seed: Some(77),
+            ..PunchConfig::default()
+        });
+        engine.local_nat = Some(NAT_RANDOM_SYMMETRIC);
+        engine.remote_nat = Some(NAT_RANDOM_SYMMETRIC);
+        engine.candidate_sockets = vec![Arc::clone(&cand)];
+        engine.primary = Some(Arc::clone(&cand));
+        engine.rebuild_socket_list();
+
+        let plan = engine.build_plan(9, 0, false);
+        engine.plan = Some(plan);
+
+        let _ = engine.do_send().await;
+        let round1_ports: HashSet<u16> = engine
+            .plan
+            .as_ref()
+            .unwrap()
+            .random_ports
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(round1_ports.len(), 599);
+        engine.pace_queue.clear();
+
+        let _ = engine.do_send().await;
+        let round2_targets = engine.plan.as_ref().unwrap().targets.clone();
+        let round2_ports: HashSet<u16> = engine
+            .plan
+            .as_ref()
+            .unwrap()
+            .random_ports
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(round2_targets.len(), 600);
+        assert!(round2_targets.contains(&("203.0.113.10".to_string(), 58890)));
+        assert_eq!(round2_ports.len(), 599);
+        assert_ne!(
+            round1_ports, round2_ports,
+            "Mode 9 responder must refresh random target ports on each resend cycle"
+        );
     }
 
     #[tokio::test]

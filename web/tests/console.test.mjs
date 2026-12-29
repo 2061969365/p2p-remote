@@ -3,11 +3,14 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
+import { deflateRawSync } from "node:zlib";
 
 import {
   ConsoleApi,
   DEFAULT_VIRTUAL_CIDR,
   DEFAULT_UDP_FEC_K,
+  OFFICE_PREVIEW_MAX_BYTES,
+  OFFICE_XLSX_MAX_ROWS,
   UDP_FEC_MAX,
   UDP_FEC_MIN,
   buildBindUri,
@@ -16,6 +19,7 @@ import {
   buildRdpPreset,
   buildNetworkPayload,
   classifyPreviewKind,
+  columnRefToIndex,
   computeBufferedAhead,
   evaluateSunshineTarget,
   explainError,
@@ -38,7 +42,10 @@ import {
   mappingRuleDedupeKey,
   normalizeMappingAddr,
   normalizeUdpFecK,
+  parseDocxXml,
   parseMappingAddr,
+  parseXlsxPackage,
+  parseZipEntries,
   parentRemotePath,
   peerDeviceIdForLink,
   shouldAutoFallbackToProxy,
@@ -1258,11 +1265,19 @@ test("Wave 24a classifyPreviewKind classifies media, documents, code, and unknow
   assert.equal(classifyPreviewKind("/media/stream.webm"), "video");
   assert.equal(classifyPreviewKind("clip.mov"), "video");
   assert.equal(classifyPreviewKind("recording.m2ts"), "video");
+  assert.equal(classifyPreviewKind("broadcast.ts"), "video");
+  assert.equal(classifyPreviewKind("camera.MTS"), "video");
+  assert.equal(classifyPreviewKind("legacy.flv"), "video");
 
   assert.equal(classifyPreviewKind("track.mp3"), "audio");
   assert.equal(classifyPreviewKind("voice.OPUS"), "audio");
   assert.equal(classifyPreviewKind("album/lossless.flac"), "audio");
   assert.equal(classifyPreviewKind("note.m4a"), "audio");
+  assert.equal(classifyPreviewKind("legacy.wma"), "audio");
+  assert.equal(classifyPreviewKind("memo.amr"), "audio");
+  assert.equal(classifyPreviewKind("studio.aiff"), "audio");
+  assert.equal(classifyPreviewKind("sample.AIF"), "audio");
+  assert.equal(classifyPreviewKind("master.ape"), "audio");
 
   assert.equal(classifyPreviewKind("photo.png"), "image");
   assert.equal(classifyPreviewKind("scan.JPG"), "image");
@@ -1272,11 +1287,15 @@ test("Wave 24a classifyPreviewKind classifies media, documents, code, and unknow
 
   assert.equal(classifyPreviewKind("manual.pdf"), "pdf");
   assert.equal(classifyPreviewKind("REPORT.PDF"), "pdf");
+  assert.equal(classifyPreviewKind("report.docx"), "docx");
+  assert.equal(classifyPreviewKind("REPORT.DOCX"), "docx");
+  assert.equal(classifyPreviewKind("sheet.xlsx"), "xlsx");
+  assert.equal(classifyPreviewKind("BUDGET.XLSX"), "xlsx");
 
   assert.equal(classifyPreviewKind("notes.txt"), "text");
   assert.equal(classifyPreviewKind("config.yaml"), "text");
   assert.equal(classifyPreviewKind("app.log"), "text");
-  assert.equal(classifyPreviewKind("index.ts"), "text");
+  assert.equal(classifyPreviewKind("component.tsx"), "text");
   assert.equal(classifyPreviewKind("main.rs"), "text");
   assert.equal(classifyPreviewKind("/repo/README"), "text");
   assert.equal(classifyPreviewKind("C:\\src\\Dockerfile"), "text");
@@ -1387,4 +1406,281 @@ test("Wave 24a preserveView, batch select, sticky batch bar, and smooth video pr
   assert.ok(css.includes(".preview-modal"));
   assert.ok(css.includes(".preview-buffer-bar"));
   assert.ok(css.includes(".preview-rate-chip"));
+});
+
+// ---- Wave 24b tests: .ts/.mkv/.flv video streaming, codec fallback, Office ZIP/DOCX/XLSX preview, text copy ----
+
+function buildTestZip(entries) {
+  const enc = new TextEncoder();
+  const localParts = [];
+  const cdParts = [];
+  let offset = 0;
+
+  for (const { name, content, method = 8 } of entries) {
+    const nameBytes = enc.encode(name);
+    const rawBytes = content instanceof Uint8Array ? content : enc.encode(String(content));
+    const compBytes = method === 8 ? new Uint8Array(deflateRawSync(rawBytes)) : rawBytes;
+
+    const lfh = new Uint8Array(30 + nameBytes.length);
+    const lfv = new DataView(lfh.buffer);
+    lfv.setUint32(0, 0x04034b50, true);
+    lfv.setUint16(4, 20, true);
+    lfv.setUint16(6, 0, true);
+    lfv.setUint16(8, method, true);
+    lfv.setUint32(18, compBytes.length, true);
+    lfv.setUint32(22, rawBytes.length, true);
+    lfv.setUint16(26, nameBytes.length, true);
+    lfv.setUint16(28, 0, true);
+    lfh.set(nameBytes, 30);
+
+    const cdh = new Uint8Array(46 + nameBytes.length);
+    const cdv = new DataView(cdh.buffer);
+    cdv.setUint32(0, 0x02014b50, true);
+    cdv.setUint16(4, 20, true);
+    cdv.setUint16(6, 20, true);
+    cdv.setUint16(8, 0, true);
+    cdv.setUint16(10, method, true);
+    cdv.setUint32(20, compBytes.length, true);
+    cdv.setUint32(24, rawBytes.length, true);
+    cdv.setUint16(28, nameBytes.length, true);
+    cdv.setUint16(30, 0, true);
+    cdv.setUint16(32, 0, true);
+    cdv.setUint32(42, offset, true);
+    cdh.set(nameBytes, 46);
+
+    localParts.push(lfh, compBytes);
+    cdParts.push(cdh);
+    offset += lfh.length + compBytes.length;
+  }
+
+  const cdSize = cdParts.reduce((s, p) => s + p.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+
+  const totalLen = offset + cdSize + eocd.length;
+  const out = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const part of [...localParts, ...cdParts, eocd]) {
+    out.set(part, pos);
+    pos += part.length;
+  }
+  return out.buffer;
+}
+
+class MiniXmlDOMParser {
+  parseFromString(xml) {
+    const decodeEnt = (s) =>
+      String(s)
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&quot;/g, '"')
+        .replace(/&apos;/g, "'")
+        .replace(/&amp;/g, "&");
+
+    const makeEl = (tagName, attrs) => {
+      const colonIdx = tagName.indexOf(":");
+      const el = {
+        nodeType: 1,
+        tagName,
+        nodeName: tagName,
+        localName: colonIdx >= 0 ? tagName.slice(colonIdx + 1) : tagName,
+        attributes: attrs,
+        childNodes: [],
+        getAttribute(name) {
+          const hit = attrs.find((a) => a.name === name);
+          return hit ? hit.value : null;
+        },
+        get textContent() {
+          return this.childNodes.map((c) => c.textContent).join("");
+        },
+      };
+      return el;
+    };
+
+    const root = makeEl("__root__", []);
+    const stack = [root];
+    const tokenRe = /<\?[\s\S]*?\?>|<!--[\s\S]*?-->|<\/([A-Za-z0-9_.:-]+)\s*>|<([A-Za-z0-9_.:-]+)((?:\s+[A-Za-z0-9_.:-]+="[^"]*")*)\s*(\/?)>|([^<]+)/g;
+    let m;
+    while ((m = tokenRe.exec(xml)) !== null) {
+      if (m[1]) {
+        if (stack.length > 1) stack.pop();
+      } else if (m[2]) {
+        const attrs = [];
+        const attrStr = m[3] || "";
+        const attrRe = /([A-Za-z0-9_.:-]+)="([^"]*)"/g;
+        let am;
+        while ((am = attrRe.exec(attrStr)) !== null) {
+          const ac = am[1].indexOf(":");
+          attrs.push({
+            name: am[1],
+            localName: ac >= 0 ? am[1].slice(ac + 1) : am[1],
+            value: decodeEnt(am[2]),
+          });
+        }
+        const el = makeEl(m[2], attrs);
+        stack[stack.length - 1].childNodes.push(el);
+        if (!m[4]) stack.push(el);
+      } else if (m[5]) {
+        const text = decodeEnt(m[5]);
+        stack[stack.length - 1].childNodes.push({ nodeType: 3, textContent: text });
+      }
+    }
+
+    const docEl = root.childNodes.find((c) => c.nodeType === 1) || null;
+    return {
+      documentElement: docEl,
+      getElementsByTagName: (tag) => {
+        const found = [];
+        const walk = (n) => {
+          if (!n || n.nodeType !== 1) return;
+          if (n.tagName === tag || n.localName === tag) found.push(n);
+          for (const c of n.childNodes) walk(c);
+        };
+        walk(docEl);
+        return found;
+      },
+    };
+  }
+}
+
+test("Wave 24b parseZipEntries reads stored and deflate-raw entries and supports filtering", async () => {
+  const docxXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+      <w:body>
+        <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>Hello &lt;World&gt;</w:t></w:r></w:p>
+        <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>Bold text</w:t></w:r><w:r><w:t> and &lt;script&gt;alert(1)&lt;/script&gt;</w:t></w:r></w:p>
+        <w:tbl><w:tr><w:tc><w:p><w:r><w:t>Cell A</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>Cell B</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+      </w:body>
+    </w:document>`;
+  const zipBuf = buildTestZip([
+    { name: "word/document.xml", content: docxXml, method: 8 },
+    { name: "docProps/app.xml", content: "<Properties/>", method: 0 },
+    { name: "word/media/", content: "", method: 0 },
+  ]);
+
+  const allEntries = await parseZipEntries(zipBuf);
+  assert.equal(allEntries.size, 2);
+  assert.ok(allEntries.has("word/document.xml"));
+  assert.ok(allEntries.has("docProps/app.xml"));
+
+  const filtered = await parseZipEntries(zipBuf, { filter: (p) => p === "word/document.xml" });
+  assert.equal(filtered.size, 1);
+
+  const decoded = new TextDecoder().decode(filtered.get("word/document.xml"));
+  const docModel = parseDocxXml(decoded, MiniXmlDOMParser);
+  assert.equal(docModel.blocks.length, 3);
+  assert.equal(docModel.blocks[0].type, "heading");
+  assert.equal(docModel.blocks[0].level, 1);
+  assert.equal(docModel.blocks[0].runs[0].text, "Hello <World>");
+  assert.equal(docModel.blocks[1].type, "paragraph");
+  assert.equal(docModel.blocks[1].runs[0].bold, true);
+  assert.equal(docModel.blocks[1].runs[1].text, " and <script>alert(1)</script>");
+  assert.equal(docModel.blocks[2].type, "table");
+  assert.equal(docModel.blocks[2].rows[0][0].paragraphs[0].runs[0].text, "Cell A");
+  assert.equal(docModel.blocks[2].rows[0][1].paragraphs[0].runs[0].text, "Cell B");
+
+  await assert.rejects(() => parseZipEntries(new Uint8Array([1, 2, 3]).buffer), /ZIP/);
+});
+
+test("Wave 24b parseXlsxPackage parses sharedStrings, sheet tabs, inlineStr, and enforces row cap", async () => {
+  assert.equal(columnRefToIndex("A"), 0);
+  assert.equal(columnRefToIndex("Z"), 25);
+  assert.equal(columnRefToIndex("AA"), 26);
+  assert.equal(columnRefToIndex("AB12"), 27);
+  assert.equal(OFFICE_PREVIEW_MAX_BYTES, 25 * 1024 * 1024);
+  assert.equal(OFFICE_XLSX_MAX_ROWS, 2000);
+
+  const workbookXml = `<?xml version="1.0"?>
+    <workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+      <sheets>
+        <sheet name="Overview" sheetId="1" r:id="rId1"/>
+        <sheet name="Extra" sheetId="2" r:id="rId2"/>
+      </sheets>
+    </workbook>`;
+  const relsXml = `<?xml version="1.0"?>
+    <Relationships>
+      <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+      <Relationship Id="rId2" Target="/xl/worksheets/sheet2.xml"/>
+    </Relationships>`;
+  const sharedStringsXml = `<?xml version="1.0"?>
+    <sst>
+      <si><t>Item</t></si>
+      <si><r><t>Total </t></r><r><t>Amount</t></r></si>
+      <si><t>Alpha</t></si>
+    </sst>`;
+  const sheet1Rows = [
+    `<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c><c r="C1" t="inlineStr"><is><t>Flag</t></is></c></row>`,
+    `<row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>42.5</v></c><c r="C2" t="b"><v>1</v></c></row>`,
+    `<row r="3"><c r="A3" t="inlineStr"><is><t>&lt;img src=x onerror=alert(1)&gt;</t></is></c><c r="B3"><v>99</v></c></row>`,
+  ].join("");
+  const sheet1Xml = `<?xml version="1.0"?><worksheet><sheetData>${sheet1Rows}</sheetData></worksheet>`;
+  const sheet2Xml = `<?xml version="1.0"?><worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Second</t></is></c></row></sheetData></worksheet>`;
+
+  const zipBuf = buildTestZip([
+    { name: "xl/workbook.xml", content: workbookXml, method: 8 },
+    { name: "xl/_rels/workbook.xml.rels", content: relsXml, method: 8 },
+    { name: "xl/sharedStrings.xml", content: sharedStringsXml, method: 8 },
+    { name: "xl/worksheets/sheet1.xml", content: sheet1Xml, method: 8 },
+    { name: "xl/worksheets/sheet2.xml", content: sheet2Xml, method: 0 },
+  ]);
+
+  const entries = await parseZipEntries(zipBuf);
+  const wb = parseXlsxPackage(entries, MiniXmlDOMParser, { maxRows: 2 });
+  assert.equal(wb.sheets.length, 2);
+  assert.equal(wb.sheets[0].name, "Overview");
+  assert.equal(wb.sheets[0].truncated, true);
+  assert.equal(wb.sheets[0].totalRows, 3);
+  assert.equal(wb.sheets[0].rows.length, 2);
+  assert.deepEqual(wb.sheets[0].rows[0].values, ["Item", "Total Amount", "Flag"]);
+  assert.deepEqual(wb.sheets[0].rows[1].values, ["Alpha", "42.5", "TRUE"]);
+  assert.equal(wb.sheets[1].name, "Extra");
+  assert.equal(wb.sheets[1].truncated, false);
+  assert.deepEqual(wb.sheets[1].rows[0].values, ["Second"]);
+});
+
+test("Wave 24b video codec fallback, buffered %, Office XSS-safe preview, and text copy UI", async () => {
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  // Video codec fallback & buffered-% indicator
+  assert.ok(app.includes("VIDEO_CODEC_FALLBACK_EXTS"));
+  assert.ok(app.includes("复制流媒体直链 (VLC / PotPlayer 播放)"));
+  assert.ok(app.includes("previewCodecHint"));
+  assert.ok(app.includes("video.videoTracks.length === 0"));
+  assert.ok(app.includes("video.videoWidth > 0 && video.videoHeight > 0"));
+  assert.ok(app.includes("已缓冲 ${ahead.toFixed(1)}s (${bufferedPct}%)"));
+  assert.ok(css.includes(".preview-codec-hint"));
+
+  // Office preview wiring & XSS safety (no innerHTML in DOCX/XLSX renderers)
+  assert.ok(app.includes("renderDocxPreview"));
+  assert.ok(app.includes("renderXlsxPreview"));
+  assert.ok(app.includes("OFFICE_PREVIEW_MAX_BYTES"));
+  assert.ok(app.includes("OFFICE_XLSX_MAX_ROWS"));
+  assert.ok(app.includes("DecompressionStream"));
+  assert.ok(css.includes(".preview-docx-paper"));
+  assert.ok(css.includes(".preview-xlsx-table"));
+  assert.ok(css.includes(".preview-xlsx-tab"));
+  assert.ok(css.includes(".file-type-chip.is-docx"));
+  assert.ok(css.includes(".file-type-chip.is-xlsx"));
+
+  const docxFnBody = app.slice(app.indexOf("function appendDocxRuns"), app.indexOf("function renderTextPreview"));
+  assert.equal(docxFnBody.includes("innerHTML"), false, "DOCX/XLSX renderers must never assign innerHTML");
+
+  // Text preview selection & copy button
+  assert.ok(app.includes("复制文本"));
+  assert.match(css, /\.preview-text-pre\s*\{[\s\S]*?user-select:\s*text;/);
+
+  // Audio preview enhanced controls & codec fallback
+  assert.ok(app.includes("renderAudioPreview(body, entry, inlineUrl, ctx)"));
+  assert.ok(app.includes("previewAudioBufferBadge"));
+  assert.ok(app.includes("previewAudioBufferBar"));
+  assert.ok(app.includes("previewAudioCodecHint"));
+  assert.ok(app.includes("复制音频直链"));
+  assert.ok(css.includes(".preview-audio-hud"));
+  assert.ok(css.includes(".preview-audio-codec-hint"));
 });

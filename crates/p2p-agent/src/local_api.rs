@@ -116,7 +116,13 @@ fn normalize_controller_http_base(url: &str) -> String {
 fn is_safe_proxy_path(path: &str) -> bool {
     matches!(
         path,
-        "/" | "/index.html" | "/app.js" | "/api.js" | "/qr.js" | "/styles.css" | "/favicon.ico"
+        "/" | "/index.html"
+            | "/app.js"
+            | "/api.js"
+            | "/qr.js"
+            | "/styles.css"
+            | "/favicon.ico"
+            | "/vendor/mpegts.min.js"
     ) || path.starts_with("/api/")
         || path.starts_with("/install/")
 }

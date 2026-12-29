@@ -553,7 +553,7 @@ async fn handle_server_message(
         } => {
             info!(protocol_version, %device_id, has_stun = stun_addr.is_some(), "Received controller Welcome");
             manager.set_controller_stun_addr(stun_addr).await;
-            if let Err(e) = manager.apply_network_config(config).await {
+            if let Err(e) = manager.apply_welcome_network_config(config).await {
                 warn!(error = %e, "Rejected Welcome network config");
             }
         }

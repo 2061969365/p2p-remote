@@ -25,8 +25,8 @@ use crate::firewall::{run_firewall_probe, FirewallResult};
 use crate::magic::{is_request, is_response};
 use crate::modes::{
     apply_non_fidelity_mode789_role_tuning, apply_non_fidelity_tuning, build_mode_plan,
-    is_fast_direct_plan, select_mode, ModePlan, PlanOptions, StdPortRng, FAST_PROBE_EARLY_MS,
-    FAST_PROBE_STEADY_MS,
+    is_fast_direct_plan, select_mode, ModePlan, PlanOptions, PortRng, StdPortRng,
+    FAST_PROBE_EARLY_MS, FAST_PROBE_STEADY_MS,
 };
 use crate::nat::classify_candidates;
 
@@ -37,9 +37,11 @@ const MAX_POLL_SLEEP: Duration = Duration::from_millis(2);
 const PACE_BATCH_SIZE: usize = 8;
 const PACE_INTERVAL_MS: u64 = 10;
 const MAX_PACE_CATCHUP_BATCHES: usize = 2;
-const MODE5_ROTATE_INTERVAL_MS: u64 = 3_000;
+const MODE5_ROTATE_INTERVAL_MS: u64 = 2_000;
 const MAX_MODE4_SPRAY_SOCKETS: usize = 2;
+const MODE4_PER_SOCKET_RANDOM_PORTS: usize = 600;
 const MAX_MODE5_TARGETS: usize = 5;
+const MAX_MODE5_PUBLIC_TARGETS: usize = 2;
 
 /// A live established UDP socket paired with the remote peer address.
 pub type EstablishedPair = (Arc<UdpSocket>, SocketAddr);
@@ -682,7 +684,41 @@ impl PunchEngine {
     }
 
     fn merge_target_all_remote(&self, plan: &mut ModePlan) {
-        if !self.config.fidelity && matches!(plan.mode, 5 | 7 | 8 | 9) && plan.socket_count >= 50 {
+        if !self.config.fidelity && plan.mode == 5 && plan.socket_count >= 50 {
+            let mut seen = HashSet::new();
+            let mut capped = Vec::with_capacity(MAX_MODE5_PUBLIC_TARGETS);
+            let preferred: Vec<&SocketAddr> = self
+                .config
+                .remote_candidates
+                .iter()
+                .filter(|a| a.port() != 0 && a.is_ipv4() && is_preferred_spray_candidate(a))
+                .collect();
+            let source: Vec<&SocketAddr> = if !preferred.is_empty() {
+                preferred
+            } else {
+                self.config
+                    .remote_candidates
+                    .iter()
+                    .filter(|a| a.port() != 0)
+                    .collect()
+            };
+            for addr in source {
+                let key = (addr.ip().to_string(), addr.port());
+                if seen.insert(key.clone()) {
+                    capped.push(key);
+                    if capped.len() >= MAX_MODE5_PUBLIC_TARGETS {
+                        break;
+                    }
+                }
+            }
+            if !capped.is_empty() {
+                plan.targets = capped;
+            } else {
+                plan.targets.truncate(MAX_MODE5_PUBLIC_TARGETS);
+            }
+            return;
+        }
+        if !self.config.fidelity && matches!(plan.mode, 7 | 8 | 9) && plan.socket_count >= 50 {
             let mut seen = HashSet::new();
             let mut capped = Vec::with_capacity(MAX_MODE5_TARGETS);
             let preferred = self
@@ -950,20 +986,30 @@ impl PunchEngine {
         if self.stopped {
             return 0;
         }
-        let (targets, plan_socket_count, is_fast) = match self.plan.as_ref() {
-            Some(plan) if !plan.targets.is_empty() => (
-                Self::parse_plan_targets(plan),
-                plan.socket_count,
-                is_fast_direct_plan(plan),
-            ),
-            _ => return 0,
-        };
+        let (targets, plan_socket_count, plan_mode, plan_remote_ips, is_fast) =
+            match self.plan.as_ref() {
+                Some(plan) if !plan.targets.is_empty() => (
+                    Self::parse_plan_targets(plan),
+                    plan.socket_count,
+                    plan.mode,
+                    plan.remote_ips.clone(),
+                    is_fast_direct_plan(plan),
+                ),
+                _ => return 0,
+            };
         if targets.is_empty() {
             return 0;
         }
         let senders = self.ordered_senders();
         if senders.is_empty() {
             return 0;
+        }
+
+        // Non-fidelity Mode 4: independent disjoint birthday punch per resend round.
+        if !self.config.fidelity && plan_mode == 4 && plan_socket_count == 0 {
+            let now = Instant::now();
+            self.enqueue_mode4_disjoint_birthday(&plan_remote_ips, &senders, now);
+            return self.drain_pace_queue(now).await;
         }
 
         // Fast direct plans keep immediate sends for < 50ms LAN/Cone connects.
@@ -1044,6 +1090,151 @@ impl PunchEngine {
             for sock in senders {
                 for &target in targets {
                     self.pace_queue.push_back((Arc::clone(sock), target));
+                }
+            }
+        }
+
+        if !self.pace_queue.is_empty() && self.next_pace_at.is_none() {
+            self.next_pace_at = Some(now);
+        }
+    }
+
+    fn enqueue_mode4_disjoint_birthday(
+        &mut self,
+        plan_remote_ips: &[String],
+        senders: &[Arc<UdpSocket>],
+        now: Instant,
+    ) {
+        let primary_pool: Vec<Arc<UdpSocket>> = if !self.candidate_sockets.is_empty() {
+            self.candidate_sockets
+                .iter()
+                .take(MAX_MODE4_SPRAY_SOCKETS)
+                .cloned()
+                .collect()
+        } else {
+            senders
+                .iter()
+                .take(MAX_MODE4_SPRAY_SOCKETS)
+                .cloned()
+                .collect()
+        };
+        if primary_pool.is_empty() {
+            return;
+        }
+
+        let mut spray_ips: Vec<IpAddr> = Vec::new();
+        let mut seen_ips: HashSet<IpAddr> = HashSet::new();
+        for addr in &self.config.remote_candidates {
+            if addr.port() != 0 && addr.is_ipv4() && is_preferred_spray_candidate(addr) {
+                if seen_ips.insert(addr.ip()) {
+                    spray_ips.push(addr.ip());
+                }
+            }
+        }
+        if spray_ips.is_empty() {
+            for ip_str in plan_remote_ips {
+                if let Ok(ip) = ip_str.parse::<IpAddr>() {
+                    if seen_ips.insert(ip) {
+                        spray_ips.push(ip);
+                    }
+                }
+            }
+        }
+        if spray_ips.is_empty() {
+            for addr in &self.config.remote_candidates {
+                if addr.port() != 0 && seen_ips.insert(addr.ip()) {
+                    spray_ips.push(addr.ip());
+                }
+            }
+        }
+        if spray_ips.is_empty() {
+            return;
+        }
+
+        let mut per_socket_targets: Vec<Vec<SocketAddr>> = vec![Vec::new(); primary_pool.len()];
+        let mut used_ports: HashSet<u16> = HashSet::new();
+
+        // Prepend known remote_candidates + up to 128 dense neighbor ports onto s0.
+        let mut s0_seen: HashSet<SocketAddr> = HashSet::new();
+        for &addr in &self.config.remote_candidates {
+            if addr.port() != 0 && s0_seen.insert(addr) {
+                per_socket_targets[0].push(addr);
+                used_ports.insert(addr.port());
+            }
+        }
+        let max_public = self
+            .config
+            .remote_candidates
+            .iter()
+            .filter(|a| a.port() != 0 && a.is_ipv4() && is_preferred_spray_candidate(a))
+            .max_by_key(|a| a.port())
+            .or_else(|| {
+                self.config
+                    .remote_candidates
+                    .iter()
+                    .filter(|a| a.port() != 0)
+                    .max_by_key(|a| a.port())
+            });
+        if let Some(anchor) = max_public {
+            let base = anchor.port();
+            let ip = anchor.ip();
+            let start = base.saturating_sub(32).max(1);
+            let end = base.saturating_add(96);
+            let mut added_dense = 0usize;
+            for port in start..=end {
+                if added_dense >= 128 {
+                    break;
+                }
+                if port == 0 {
+                    continue;
+                }
+                let addr = SocketAddr::new(ip, port);
+                if s0_seen.insert(addr) {
+                    per_socket_targets[0].push(addr);
+                    used_ports.insert(port);
+                    added_dense += 1;
+                }
+            }
+        }
+
+        // Generate fresh strictly disjoint random ports in 1024..=65535 per primary socket.
+        const MIN_PORT: u32 = 1024;
+        const PORT_SPAN: u32 = 65535 - MIN_PORT + 1;
+        for targets in &mut per_socket_targets {
+            let mut generated = 0usize;
+            let mut attempts = 0usize;
+            let max_attempts = MODE4_PER_SOCKET_RANDOM_PORTS * 16;
+            while generated < MODE4_PER_SOCKET_RANDOM_PORTS && attempts < max_attempts {
+                attempts += 1;
+                let port = (MIN_PORT + (self.rng.next_u16() as u32 % PORT_SPAN)) as u16;
+                if used_ports.insert(port) {
+                    let ip = spray_ips[generated % spray_ips.len()];
+                    targets.push(SocketAddr::new(ip, port));
+                    generated += 1;
+                }
+            }
+        }
+
+        // Interleave (s0, t0), (s1, t'0), (s0, t1), (s1, t'1), ...
+        let max_len = per_socket_targets.iter().map(Vec::len).max().unwrap_or(0);
+        for i in 0..max_len {
+            for (idx, sock) in primary_pool.iter().enumerate() {
+                if let Some(&target) = per_socket_targets[idx].get(i) {
+                    self.pace_queue.push_back((Arc::clone(sock), target));
+                }
+            }
+        }
+
+        // Still enqueue known remote_candidates onto non-primary candidate sockets.
+        let primary_ptrs: HashSet<*const UdpSocket> =
+            primary_pool.iter().map(Arc::as_ptr).collect();
+        for sock in &self.candidate_sockets {
+            if primary_ptrs.contains(&Arc::as_ptr(sock)) {
+                continue;
+            }
+            for &addr in &self.config.remote_candidates {
+                if addr.port() != 0 {
+                    self.pace_queue.push_back((Arc::clone(sock), addr));
                 }
             }
         }
@@ -2128,17 +2319,14 @@ mod tests {
         engine.merge_dense_large_step_targets(&mut plan);
 
         assert!(
-            plan.targets.len() <= 5,
+            plan.targets.len() <= MAX_MODE5_PUBLIC_TARGETS,
             "got {} targets",
             plan.targets.len()
         );
-        assert_eq!(plan.targets.len(), 5);
+        assert_eq!(plan.targets.len(), MAX_MODE5_PUBLIC_TARGETS);
         // Public/WAN candidates must be preferred before private LAN candidates.
         assert_eq!(plan.targets[0], ("203.0.113.10".to_string(), 30001));
         assert_eq!(plan.targets[1], ("203.0.113.11".to_string(), 30002));
-        assert_eq!(plan.targets[2], ("203.0.113.12".to_string(), 30003));
-        assert_eq!(plan.targets[3], ("198.51.100.20".to_string(), 40001));
-        assert_eq!(plan.targets[4], ("192.168.1.10".to_string(), 50001));
         // Must NOT contain any dense neighbor ports.
         assert!(!plan.targets.contains(&("203.0.113.10".to_string(), 30002)));
         assert!(!plan.targets.contains(&("198.51.100.20".to_string(), 40002)));
@@ -2526,5 +2714,154 @@ mod tests {
         plan_multi.socket_count = 150;
         engine.merge_dense_large_step_targets(&mut plan_multi);
         assert!(plan_multi.targets.is_empty());
+    }
+
+    #[test]
+    fn mode5_caps_public_targets_to_two_and_excludes_private_lan() {
+        let pub1: SocketAddr = "203.0.113.10:30001".parse().unwrap();
+        let pub2: SocketAddr = "203.0.113.11:30002".parse().unwrap();
+        let pub3: SocketAddr = "203.0.113.12:30003".parse().unwrap();
+        let lan1: SocketAddr = "192.168.1.10:40001".parse().unwrap();
+        let lan2: SocketAddr = "10.0.0.20:40002".parse().unwrap();
+
+        let engine_many = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec!["0.0.0.0:40000".parse().unwrap()],
+            remote_candidates: vec![lan1, pub1, lan2, pub2, pub3],
+            fidelity: false,
+            target_all_remote_candidates: true,
+            ..PunchConfig::default()
+        });
+        let mut plan = empty_mode_plan();
+        plan.mode = 5;
+        plan.socket_count = 100;
+        engine_many.merge_target_all_remote(&mut plan);
+        assert_eq!(
+            plan.targets,
+            vec![
+                ("203.0.113.10".to_string(), 30001),
+                ("203.0.113.11".to_string(), 30002),
+            ]
+        );
+
+        // With only 1 public IPv4 candidate, private LAN candidates must be excluded.
+        let engine_one_pub = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec!["0.0.0.0:40000".parse().unwrap()],
+            remote_candidates: vec![lan1, pub1, lan2],
+            fidelity: false,
+            target_all_remote_candidates: true,
+            ..PunchConfig::default()
+        });
+        let mut plan_one = empty_mode_plan();
+        plan_one.mode = 5;
+        plan_one.socket_count = 100;
+        engine_one_pub.merge_target_all_remote(&mut plan_one);
+        assert_eq!(plan_one.targets, vec![("203.0.113.10".to_string(), 30001)]);
+
+        // When no public candidates exist, fall back to others capped at 2.
+        let engine_lan_only = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec!["0.0.0.0:40000".parse().unwrap()],
+            remote_candidates: vec![lan1, lan2, "172.16.0.5:40003".parse().unwrap()],
+            fidelity: false,
+            target_all_remote_candidates: true,
+            ..PunchConfig::default()
+        });
+        let mut plan_lan = empty_mode_plan();
+        plan_lan.mode = 5;
+        plan_lan.socket_count = 100;
+        engine_lan_only.merge_target_all_remote(&mut plan_lan);
+        assert_eq!(
+            plan_lan.targets,
+            vec![
+                ("192.168.1.10".to_string(), 40001),
+                ("10.0.0.20".to_string(), 40002),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mode4_non_fidelity_generates_disjoint_interleaved_random_ports_and_rotates() {
+        let s0 = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let s1 = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let s0_ptr = Arc::as_ptr(&s0) as usize;
+        let s1_ptr = Arc::as_ptr(&s1) as usize;
+
+        let remote_pub: SocketAddr = "203.0.113.42:35000".parse().unwrap();
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec![s0.local_addr().unwrap(), s1.local_addr().unwrap()],
+            remote_candidates: vec![remote_pub],
+            local_nat: Some(crate::constants::NAT_CONE),
+            remote_nat: Some(NAT_RANDOM_SYMMETRIC),
+            fidelity: false,
+            seed: Some(12345),
+            ..PunchConfig::default()
+        });
+        engine.candidate_sockets = vec![Arc::clone(&s0), Arc::clone(&s1)];
+        let senders = vec![Arc::clone(&s0), Arc::clone(&s1)];
+        let plan_remote_ips = vec!["203.0.113.42".to_string()];
+
+        // Round 1
+        let now = Instant::now();
+        engine.enqueue_mode4_disjoint_birthday(&plan_remote_ips, &senders, now);
+        let round1: Vec<(usize, SocketAddr)> = engine
+            .pace_queue
+            .drain(..)
+            .map(|(s, a)| (Arc::as_ptr(&s) as usize, a))
+            .collect();
+
+        // First 4 entries must interleave s0, s1, s0, s1.
+        assert_eq!(round1[0].0, s0_ptr);
+        assert_eq!(round1[1].0, s1_ptr);
+        assert_eq!(round1[2].0, s0_ptr);
+        assert_eq!(round1[3].0, s1_ptr);
+
+        let r1_s0_ports: HashSet<u16> = round1
+            .iter()
+            .filter(|(p, _)| *p == s0_ptr)
+            .map(|(_, a)| a.port())
+            .collect();
+        let r1_s1_ports: HashSet<u16> = round1
+            .iter()
+            .filter(|(p, _)| *p == s1_ptr)
+            .map(|(_, a)| a.port())
+            .collect();
+
+        // Strictly disjoint across primary sockets.
+        assert!(r1_s0_ports.is_disjoint(&r1_s1_ports));
+        assert_eq!(r1_s1_ports.len(), MODE4_PER_SOCKET_RANDOM_PORTS);
+        assert!(r1_s1_ports.iter().all(|&p| p >= 1024));
+        // s0 includes remote candidate + 128 dense neighbors + 600 random ports.
+        assert!(r1_s0_ports.contains(&35000));
+        assert!(r1_s0_ports.contains(&(35000 - 32)));
+        assert!(r1_s0_ports.contains(&(35000 + 96)));
+        assert_eq!(r1_s0_ports.len(), 1 + 128 + MODE4_PER_SOCKET_RANDOM_PORTS);
+
+        // Round 2: fresh random ports across resends, still strictly disjoint.
+        engine.enqueue_mode4_disjoint_birthday(&plan_remote_ips, &senders, now);
+        let round2: Vec<(usize, SocketAddr)> = engine
+            .pace_queue
+            .drain(..)
+            .map(|(s, a)| (Arc::as_ptr(&s) as usize, a))
+            .collect();
+        let r2_s0_ports: HashSet<u16> = round2
+            .iter()
+            .filter(|(p, _)| *p == s0_ptr)
+            .map(|(_, a)| a.port())
+            .collect();
+        let r2_s1_ports: HashSet<u16> = round2
+            .iter()
+            .filter(|(p, _)| *p == s1_ptr)
+            .map(|(_, a)| a.port())
+            .collect();
+        assert!(r2_s0_ports.is_disjoint(&r2_s1_ports));
+        assert_ne!(r1_s1_ports, r2_s1_ports);
+        assert_ne!(r1_s0_ports, r2_s0_ports);
     }
 }

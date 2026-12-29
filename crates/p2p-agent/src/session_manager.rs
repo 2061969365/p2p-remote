@@ -1077,6 +1077,26 @@ impl SessionManager {
 
     /// Hot-reload `NetworkConfig` without tearing down healthy direct tunnels.
     pub async fn apply_network_config(&self, config: NetworkConfig) -> Result<(), AgentError> {
+        self.apply_network_config_inner(config, false).await
+    }
+
+    /// Apply the initial `NetworkConfig` received in `ControllerToAgent::Welcome`.
+    ///
+    /// On non-loopback cold starts where `known_peers` is still empty, defers the
+    /// initial `reconcile()` briefly so an imminent `ConfigPush { peer_endpoints }`
+    /// can populate peer metadata first.
+    pub async fn apply_welcome_network_config(
+        &self,
+        config: NetworkConfig,
+    ) -> Result<(), AgentError> {
+        self.apply_network_config_inner(config, true).await
+    }
+
+    async fn apply_network_config_inner(
+        &self,
+        config: NetworkConfig,
+        defer_cold_reconcile: bool,
+    ) -> Result<(), AgentError> {
         config
             .validate()
             .map_err(|e| AgentError::Proto(e.to_string()))?;
@@ -1197,9 +1217,19 @@ impl SessionManager {
 
         if self.ws_out_tx.read().await.is_some() {
             let ctx = self.reconcile_ctx();
-            tokio::spawn(async move {
-                ctx.reconcile().await;
-            });
+            let should_defer = defer_cold_reconcile
+                && !is_loopback_controller(&self.config.controller_url)
+                && self.known_peers.read().await.is_empty();
+            if should_defer {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    ctx.reconcile().await;
+                });
+            } else {
+                tokio::spawn(async move {
+                    ctx.reconcile().await;
+                });
+            }
         }
         Ok(())
     }
@@ -1263,6 +1293,13 @@ impl SessionManager {
                 }
             }
 
+            let local_nat_label = self
+                .discovered_cache
+                .read()
+                .await
+                .as_ref()
+                .map(|c| c.nat_type.clone())
+                .unwrap_or_else(|| "unknown".to_string());
             let mut in_flight = self.in_flight_peers.write().await;
             in_flight.retain(|_, (_, started)| started.elapsed() < IN_FLIGHT_TTL);
             if let Some((active_session_id, started_at)) = in_flight.get(&from_device_id).cloned() {
@@ -1271,8 +1308,13 @@ impl SessionManager {
                     .read()
                     .await
                     .contains_key(&active_session_id);
-                let should_yield = self.config.device_id > from_device_id
-                    || (has_pending_offer && started_at.elapsed() >= PENDING_OFFER_YIELD_AGE);
+                let should_yield = should_yield_glare(
+                    &self.config.device_id,
+                    &local_nat_label,
+                    &from_device_id,
+                    &nat_type,
+                ) || (has_pending_offer
+                    && started_at.elapsed() >= PENDING_OFFER_YIELD_AGE);
                 if should_yield {
                     debug!(
                         peer = %from_device_id,
@@ -3585,7 +3627,7 @@ fn preferred_prebound_socket_count(local_nat_label: &str, remote_nat_label: Opti
     let remote = remote_nat_label
         .map(discovery::parse_nat_type)
         .unwrap_or(NAT_CONE);
-    if is_symmetric_nat(local) || is_symmetric_nat(remote) {
+    if is_symmetric_nat(local) && is_symmetric_nat(remote) {
         PREBOUND_V4_SOCKETS_SYMMETRIC
     } else {
         PREBOUND_V4_SOCKETS_CONE
@@ -3901,6 +3943,15 @@ fn nat_initiator_rank(label: &str) -> u8 {
         "cone" | "full_cone" | "restricted_cone" | "port_restricted" | "none" | "open" => 1,
         _ => 0,
     }
+}
+
+fn should_yield_glare(local_id: &str, local_nat: &str, peer_id: &str, incoming_nat: &str) -> bool {
+    let local_sym = nat_initiator_rank(local_nat) >= 2;
+    let incoming_sym = nat_initiator_rank(incoming_nat) >= 2;
+    if local_sym != incoming_sym {
+        return incoming_sym;
+    }
+    local_id > peer_id
 }
 
 /// Smart NAT-aware punch initiator selection.
@@ -5157,10 +5208,14 @@ mod tests {
         );
         assert_eq!(
             preferred_prebound_socket_count("Cone", Some("RandomSymmetric")),
-            PREBOUND_V4_SOCKETS_SYMMETRIC
+            PREBOUND_V4_SOCKETS_CONE
         );
         assert_eq!(
             preferred_prebound_socket_count("LinearSymmetric", None),
+            PREBOUND_V4_SOCKETS_CONE
+        );
+        assert_eq!(
+            preferred_prebound_socket_count("RandomSymmetric", Some("LinearSymmetric")),
             PREBOUND_V4_SOCKETS_SYMMETRIC
         );
         assert_eq!(
@@ -6836,6 +6891,111 @@ mod tests {
             "genuinely active session must be preserved on duplicate PunchOffer"
         );
         sess_b.close().await;
+        mgr.shutdown().await;
+    }
+
+    #[test]
+    fn should_yield_glare_is_antisymmetric_and_prefers_symmetric() {
+        let pairs = [
+            ("RandomSymmetric", "unknown", false),
+            ("RandomSymmetric", "Cone", false),
+            ("Cone", "RandomSymmetric", true),
+            ("unknown", "RandomSymmetric", true),
+        ];
+        for (local_nat, peer_nat, expected_local_yields) in pairs {
+            assert_eq!(
+                should_yield_glare("node-a", local_nat, "node-b", peer_nat),
+                expected_local_yields,
+                "local=({local_nat}) vs peer=({peer_nat})"
+            );
+            assert_eq!(
+                should_yield_glare("node-z", local_nat, "node-a", peer_nat),
+                expected_local_yields,
+                "symmetric-wins must override lexicographic id order for {local_nat} vs {peer_nat}"
+            );
+            assert_eq!(
+                should_yield_glare("node-a", local_nat, "node-b", peer_nat),
+                !should_yield_glare("node-b", peer_nat, "node-a", local_nat),
+                "antisymmetry violated for {local_nat} vs {peer_nat}"
+            );
+        }
+
+        // Tie-breaker pairs: lexicographic device_id order, strictly antisymmetric.
+        for (local_nat, peer_nat) in [("RandomSymmetric", "RandomSymmetric"), ("Cone", "Cone")] {
+            assert!(!should_yield_glare("node-a", local_nat, "node-b", peer_nat));
+            assert!(should_yield_glare("node-b", peer_nat, "node-a", local_nat));
+        }
+    }
+
+    #[test]
+    fn preferred_prebound_socket_count_two_for_cone_symmetric_three_for_sym_sym() {
+        assert_eq!(
+            preferred_prebound_socket_count("Cone", Some("RandomSymmetric")),
+            2
+        );
+        assert_eq!(
+            preferred_prebound_socket_count("RandomSymmetric", Some("Cone")),
+            2
+        );
+        assert_eq!(preferred_prebound_socket_count("Cone", Some("Cone")), 2);
+        assert_eq!(
+            preferred_prebound_socket_count("RandomSymmetric", Some("RandomSymmetric")),
+            3
+        );
+        assert_eq!(
+            preferred_prebound_socket_count("LinearSymmetric", Some("RandomSymmetric")),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_welcome_network_config_reconciles_immediately_on_loopback() {
+        let cfg = AgentConfig {
+            device_id: "node-a".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        mgr.set_ws_sender(Some(tx)).await;
+        mgr.update_peer_endpoints(vec![PeerEndpointInfo {
+            device_id: "peer-b".to_string(),
+            nat_type: "cone".to_string(),
+            port_step: 1,
+            ipv4_candidates: Vec::new(),
+            ipv6_candidates: Vec::new(),
+            online: true,
+        }])
+        .await;
+
+        let net = NetworkConfig {
+            mode: NetworkMode::PortForward,
+            members: vec![p2p_proto::MemberConfig {
+                device_id: "peer-b".to_string(),
+                name: "peer-b".to_string(),
+                virtual_ip: None,
+                shared_routes: Vec::new(),
+                role_hint: None,
+            }],
+            ..NetworkConfig::default()
+        };
+        mgr.apply_welcome_network_config(net.clone()).await.unwrap();
+        assert_eq!(mgr.network_config.read().await.mode, net.mode);
+
+        // Verify loopback welcome triggers immediate reconcile (well before the 400ms non-loopback defer).
+        let msg = tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .expect("loopback welcome should start reconcile immediately without 400ms delay")
+            .expect("ws channel should remain open");
+        match msg {
+            AgentToController::PunchOffer { to_device_id, .. } => {
+                assert_eq!(to_device_id, "peer-b");
+            }
+            other => panic!("expected PunchOffer from immediate reconcile, got {other:?}"),
+        }
         mgr.shutdown().await;
     }
 }

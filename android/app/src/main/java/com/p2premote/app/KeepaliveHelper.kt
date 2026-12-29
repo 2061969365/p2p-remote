@@ -259,11 +259,13 @@ object KeepaliveAdvisor {
     /**
      * Builds a stable fingerprint from routable IPv4/IPv6 link addresses.
      *
-     * Link-local (`fe80::/10`, `169.254.0.0/16`) and loopback (`::1`, `127.0.0.0/8`)
-     * addresses are ignored. Remaining addresses are canonicalized, deduplicated,
-     * and sorted so callback ordering or equivalent IPv6 spellings cannot churn
-     * the fingerprint. Family prefixes (`v4:`/`v6:`) make family loss/appearance
-     * an explicit signature difference.
+     * Unspecified (`::`), loopback (`::1`, `127.0.0.0/8`), multicast (`ff00::/8`),
+     * link-local (`fe80::/10`, `169.254.0.0/16`), ULA (`fc00::/7`), and IPv4-mapped
+     * (`::ffff:0:0/96`) addresses are ignored. IPv4 addresses are kept verbatim;
+     * IPv6 addresses are collapsed to their canonical `/64` network prefix so
+     * SLAAC/RFC 4941 temporary privacy address churn within the same subnet does
+     * not churn the fingerprint. Remaining entries are deduplicated and sorted,
+     * with family prefixes (`v4:`/`v6:`) making family loss/appearance explicit.
      */
     fun linkAddressSignature(addresses: List<String>?): String {
         if (addresses.isNullOrEmpty()) return ""
@@ -364,10 +366,16 @@ object KeepaliveAdvisor {
             groups[index++] = group.toInt(16)
         }
         if (index != 8) return null
+        val isUnspecified = (0..7).all { groups[it] == 0 }
         val isLoopback = (0..6).all { groups[it] == 0 } && groups[7] == 1
+        val isMulticast = (groups[0] and 0xff00) == 0xff00
         val isLinkLocal = (groups[0] and 0xffc0) == 0xfe80
-        if (isLoopback || isLinkLocal) return null
-        return groups.joinToString(":") { it.toString(16) }
+        val isUla = (groups[0] and 0xfe00) == 0xfc00
+        val isIpv4Mapped = (0..4).all { groups[it] == 0 } && groups[5] == 0xffff
+        if (isUnspecified || isLoopback || isMulticast || isLinkLocal || isUla || isIpv4Mapped) {
+            return null
+        }
+        return "${groups[0].toString(16)}:${groups[1].toString(16)}:${groups[2].toString(16)}:${groups[3].toString(16)}::/64"
     }
 }
 

@@ -178,7 +178,12 @@ class KeepaliveTest {
             listOf(
                 "fe80::1%wlan0",
                 "FE80::ABCD",
+                "::",
                 "::1",
+                "ff02::1",
+                "fc00::1",
+                "fd12:3456:789a::1",
+                "::ffff:192.0.2.1",
                 "127.0.0.1",
                 "169.254.10.20",
                 "192.168.1.5",
@@ -186,8 +191,12 @@ class KeepaliveTest {
                 "2001:0DB8::1"
             )
         )
-        assertEquals("v4:192.168.1.5,v6:2001:db8:0:0:0:0:0:1", sig)
+        assertEquals("v4:192.168.1.5,v6:2001:db8:0:0::/64", sig)
         assertFalse(sig.contains("fe80"))
+        assertFalse(sig.contains("ff02"))
+        assertFalse(sig.contains("fc00"))
+        assertFalse(sig.contains("fd12"))
+        assertFalse(sig.contains("ffff"))
         assertFalse(sig.contains("127.0.0.1"))
         assertFalse(sig.contains("::1"))
         assertFalse(sig.contains("169.254"))
@@ -202,8 +211,44 @@ class KeepaliveTest {
         assertEquals("", KeepaliveAdvisor.linkAddressSignature(emptyList()))
         assertEquals(
             "",
-            KeepaliveAdvisor.linkAddressSignature(listOf("fe80::1", "127.0.0.1", "::1", "not-an-ip"))
+            KeepaliveAdvisor.linkAddressSignature(
+                listOf("fe80::1", "::", "::1", "ff02::1", "fc00::1", "fd00::1", "::ffff:10.0.0.1", "127.0.0.1", "not-an-ip")
+            )
         )
+    }
+
+    @Test
+    fun linkAddressSignatureIgnoresIpv6TemporaryAddressChurnWithinSamePrefix() {
+        val tempA = KeepaliveAdvisor.linkAddressSignature(
+            listOf("192.168.1.5", "2001:db8:1234:5678:1111:2222:3333:4444")
+        )
+        val tempB = KeepaliveAdvisor.linkAddressSignature(
+            listOf("192.168.1.5", "2001:db8:1234:5678:aaaa:bbbb:cccc:dddd")
+        )
+        val tempBoth = KeepaliveAdvisor.linkAddressSignature(
+            listOf(
+                "192.168.1.5",
+                "2001:db8:1234:5678:1111:2222:3333:4444",
+                "2001:db8:1234:5678:aaaa:bbbb:cccc:dddd"
+            )
+        )
+        val differentPrefix = KeepaliveAdvisor.linkAddressSignature(
+            listOf("192.168.1.5", "2001:db8:1234:5679:aaaa:bbbb:cccc:dddd")
+        )
+        val v4Only = KeepaliveAdvisor.linkAddressSignature(listOf("192.168.1.5"))
+
+        assertEquals("v4:192.168.1.5,v6:2001:db8:1234:5678::/64", tempA)
+        assertEquals(tempA, tempB)
+        assertEquals(tempA, tempBoth)
+        assertFalse(KeepaliveAdvisor.isMeaningfulAddressChange(tempA, tempB))
+        assertFalse(KeepaliveAdvisor.isMeaningfulAddressChange(tempA, tempBoth))
+        assertFalse(KeepaliveAdvisor.isMeaningfulAddressChange(tempBoth, tempB))
+
+        // Changing /64 prefix or losing/gaining IPv6 must trigger a meaningful change.
+        assertNotEquals(tempA, differentPrefix)
+        assertTrue(KeepaliveAdvisor.isMeaningfulAddressChange(tempA, differentPrefix))
+        assertTrue(KeepaliveAdvisor.isMeaningfulAddressChange(tempA, v4Only))
+        assertTrue(KeepaliveAdvisor.isMeaningfulAddressChange(v4Only, tempA))
     }
 
     @Test

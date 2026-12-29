@@ -1174,3 +1174,39 @@ test("Wave 23 console regressions: loading DOM, preset confirm, SSE throttle, fo
   assert.ok(app.includes("homeTransferPolicy"));
   assert.ok(app.includes("updateRelayScopeWording"));
 });
+
+test("Local Agent detection cooldown, peer_timeout wording, and auto-recovery from proxy", async () => {
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  assert.ok(app.includes("const LOCAL_AGENT_PROBE_COOLDOWN_MS = 8_000;"));
+  assert.ok(app.includes("function isLoopbackHost(hostname)"));
+  assert.ok(app.includes('h === "127.0.0.1"'));
+  assert.ok(app.includes('h === "localhost"'));
+  assert.ok(app.includes('h === "::1"'));
+  assert.ok(app.includes('h === "[::1]"'));
+
+  // Fast /local-api/status probe (1500ms) separated from generous 10_000ms remote peer RPC.
+  assert.ok(app.includes("setTimeout(() => controller.abort(), 1500)"));
+  assert.ok(app.includes("setTimeout(() => probeController.abort(), 10_000)"));
+
+  // Timeout during peer RPC must not poison localAgentReachable = false.
+  assert.ok(app.includes('const isTimeout = err?.name === "AbortError";'));
+  assert.ok(app.includes("const unreachable = isLocalAgentUnreachable(err) && !isTimeout;"));
+  assert.ok(app.includes('state.fileChannelReason === "peer_timeout"'));
+  assert.ok(
+    app.includes(
+      "直连优先 · 零中继（应急文件代理除外）：本机 Agent 在线，但与该设备的直连文件通道响应超时，已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）",
+    ),
+  );
+  assert.ok(app.includes("（若本机 Agent 已运行，请检查浏览器「本地网络访问」权限或点右侧「应用」重连）"));
+
+  // Refresh button and files navigation recover back to local direct when possible.
+  assert.ok(
+    app.includes(
+      'if (state.fileChannelMode === "auto" && state.fileActiveChannel === "proxy")',
+    ),
+  );
+  assert.ok(
+    app.includes("if (state.localAgentReachable !== true && !shouldSkipAutoProbe())"),
+  );
+});

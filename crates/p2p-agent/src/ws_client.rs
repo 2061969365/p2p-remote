@@ -43,10 +43,15 @@ pub const WS_READ_LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// Cadence of the local routing-table network fingerprint monitor.
 pub const LOCAL_NETWORK_MONITOR_INTERVAL: Duration = Duration::from_secs(2);
 
+fn ipv6_prefix64(addr: Ipv6Addr) -> [u16; 4] {
+    let s = addr.segments();
+    [s[0], s[1], s[2], s[3]]
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct LocalNetworkFingerprint {
     ipv4: Option<Ipv4Addr>,
-    ipv6: Option<Ipv6Addr>,
+    ipv6: Option<[u16; 4]>,
 }
 
 impl LocalNetworkFingerprint {
@@ -60,8 +65,38 @@ impl LocalNetworkFingerprint {
     fn capture_blocking() -> Self {
         Self {
             ipv4: discovery::discover_local_ipv4(),
-            ipv6: discovery::discover_global_ipv6(),
+            ipv6: discovery::discover_global_ipv6().map(ipv6_prefix64),
         }
+    }
+}
+
+/// Evaluate whether a local network fingerprint transition should trigger a reset.
+///
+/// - Any new `Some(...)` address (Wi-Fi <-> 5G switch, new IPv4, new IPv6 `/64`, or
+///   `None -> Some`) triggers immediately.
+/// - A pure dropout (`Some -> None` with no new address appearing) requires two
+///   consecutive matching ticks (`4s`) to avoid radio-sleep / route-refresh glitches.
+fn evaluate_network_transition(
+    last: LocalNetworkFingerprint,
+    current: LocalNetworkFingerprint,
+    pending_dropout: &mut Option<LocalNetworkFingerprint>,
+) -> bool {
+    if current == last {
+        *pending_dropout = None;
+        return false;
+    }
+    let has_new_addr = (current.ipv4.is_some() && current.ipv4 != last.ipv4)
+        || (current.ipv6.is_some() && current.ipv6 != last.ipv6);
+    if has_new_addr {
+        *pending_dropout = None;
+        return true;
+    }
+    if *pending_dropout == Some(current) {
+        *pending_dropout = None;
+        true
+    } else {
+        *pending_dropout = Some(current);
+        false
     }
 }
 
@@ -330,6 +365,7 @@ async fn connect_once(
     } else {
         None
     };
+    let mut pending_dropout: Option<LocalNetworkFingerprint> = None;
 
     let exit = loop {
         if writer_task.is_finished() {
@@ -421,7 +457,11 @@ async fn connect_once(
             }
             _ = network_tick.tick(), if monitor_network => {
                 let current = LocalNetworkFingerprint::capture().await;
-                if last_network != Some(current) {
+                let should_fire = match last_network {
+                    Some(prev) => evaluate_network_transition(prev, current, &mut pending_dropout),
+                    None => false,
+                };
+                if should_fire {
                     let previous = last_network.replace(current);
                     info!(
                         ipv4_changed = previous.and_then(|p| p.ipv4) != current.ipv4,
@@ -715,7 +755,7 @@ mod tests {
     }
 
     #[test]
-    fn network_fingerprint_detects_ipv4_and_ipv6_changes() {
+    fn network_fingerprint_detects_ipv4_and_ipv6_prefix64_changes() {
         let base = LocalNetworkFingerprint::default();
         assert_ne!(
             base,
@@ -730,15 +770,74 @@ mod tests {
         };
         let dual_stack = LocalNetworkFingerprint {
             ipv4: Some(Ipv4Addr::new(192, 0, 2, 10)),
-            ipv6: Some("2001:db8::10".parse().unwrap()),
+            ipv6: Some(ipv6_prefix64("2001:db8:abcd:0001::10".parse().unwrap())),
         };
         assert_ne!(v4_only, dual_stack);
+        // RFC 4941 privacy address rotation inside the same /64 must match identically.
         assert_eq!(
             dual_stack,
             LocalNetworkFingerprint {
                 ipv4: Some(Ipv4Addr::new(192, 0, 2, 10)),
-                ipv6: Some("2001:db8::10".parse().unwrap()),
+                ipv6: Some(ipv6_prefix64(
+                    "2001:db8:abcd:0001::feed:beef".parse().unwrap()
+                )),
             }
         );
+        // Different /64 prefix must differ.
+        assert_ne!(
+            dual_stack,
+            LocalNetworkFingerprint {
+                ipv4: Some(Ipv4Addr::new(192, 0, 2, 10)),
+                ipv6: Some(ipv6_prefix64("2001:db8:abcd:0002::10".parse().unwrap())),
+            }
+        );
+    }
+
+    #[test]
+    fn evaluate_network_transition_debounces_dropout_only() {
+        let wifi = LocalNetworkFingerprint {
+            ipv4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+            ipv6: Some(ipv6_prefix64("2001:db8:1:2::1".parse().unwrap())),
+        };
+        let cellular = LocalNetworkFingerprint {
+            ipv4: Some(Ipv4Addr::new(100, 64, 1, 20)),
+            ipv6: Some(ipv6_prefix64("2409:8a00:1:2::99".parse().unwrap())),
+        };
+        let dropped_v6 = LocalNetworkFingerprint {
+            ipv4: wifi.ipv4,
+            ipv6: None,
+        };
+        let dropped_all = LocalNetworkFingerprint::default();
+        let mut pending = None;
+
+        // Identical tick never fires.
+        assert!(!evaluate_network_transition(wifi, wifi, &mut pending));
+        assert!(pending.is_none());
+
+        // Single-tick Some -> None dropout is debounced.
+        assert!(!evaluate_network_transition(wifi, dropped_v6, &mut pending));
+        assert_eq!(pending, Some(dropped_v6));
+
+        // Recovery on next tick clears pending dropout without firing.
+        assert!(!evaluate_network_transition(wifi, wifi, &mut pending));
+        assert!(pending.is_none());
+
+        // Two consecutive matching dropout ticks fire.
+        assert!(!evaluate_network_transition(
+            wifi,
+            dropped_all,
+            &mut pending
+        ));
+        assert!(evaluate_network_transition(wifi, dropped_all, &mut pending));
+        assert!(pending.is_none());
+
+        // Real switch with new Some(...) fires immediately (even if a dropout was pending).
+        assert!(!evaluate_network_transition(wifi, dropped_v6, &mut pending));
+        assert!(evaluate_network_transition(wifi, cellular, &mut pending));
+        assert!(pending.is_none());
+
+        // None -> Some fires immediately.
+        assert!(evaluate_network_transition(dropped_all, wifi, &mut pending));
+        assert!(pending.is_none());
     }
 }

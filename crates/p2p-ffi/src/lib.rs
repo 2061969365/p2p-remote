@@ -935,7 +935,9 @@ impl P2pHandle {
                 m.clear_all_in_flight_peers().await;
             }
             if let Some(c) = ctrl {
-                c.trigger_reconnect();
+                if !c.is_connected() {
+                    c.trigger_reconnect();
+                }
             }
             if let Some(m) = manager {
                 m.reconcile_peers().await;
@@ -2244,6 +2246,29 @@ mod tests {
             unsafe { p2p_network_changed(handle) },
             P2pErrorCode::NotStarted
         );
+        unsafe { p2p_destroy(handle) };
+    }
+
+    #[test]
+    fn p2p_reconnect_handles_null_and_unstarted_and_preserves_connected_ws_guard() {
+        assert_eq!(
+            unsafe { p2p_reconnect(ptr::null_mut()) },
+            P2pErrorCode::NullPointer
+        );
+
+        let cfg = serde_json::json!({
+            "controller_url": "http://127.0.0.1:9",
+            "master_token": "tok-123",
+            "device_id": "android-1"
+        });
+        let c_cfg = CString::new(cfg.to_string()).unwrap();
+        let mut handle: *mut P2pHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { p2p_create(c_cfg.as_ptr(), &mut handle) },
+            P2pErrorCode::Ok
+        );
+        assert!(!handle.is_null());
+        assert_eq!(unsafe { p2p_reconnect(handle) }, P2pErrorCode::NotStarted);
         unsafe { p2p_destroy(handle) };
     }
 

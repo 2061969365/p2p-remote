@@ -37,9 +37,11 @@ const PRESERVE_STALE_CACHE_MAX_AGE: Duration = Duration::from_secs(600);
 const FAILED_PHASE_TTL: Duration = Duration::from_secs(6);
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(30);
 const PENDING_OFFER_TTL: Duration = Duration::from_secs(30);
+const PENDING_OFFER_ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
+const PENDING_OFFER_YIELD_AGE: Duration = Duration::from_secs(4);
 const PUNCH_ENGINE_FAST_TIMEOUT: Duration = Duration::from_secs(6);
 const PUNCH_ENGINE_SYMMETRIC_TIMEOUT: Duration = Duration::from_secs(16);
-const FAST_STUN_TIMEOUT: Duration = Duration::from_millis(600);
+const FAST_STUN_TIMEOUT: Duration = Duration::from_millis(500);
 const FALLBACK_CONTROLLER_STUN_TIMEOUT: Duration = Duration::from_millis(2_500);
 const IPV6_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -678,6 +680,12 @@ impl SessionManager {
         };
         if disable_ipv6 {
             cands.ipv6_candidates.clear();
+        } else if !is_loopback_controller(&self.config.controller_url)
+            && cands.ipv6_candidates.is_empty()
+        {
+            if let Some(v6) = discovery::discover_global_ipv6() {
+                cands.ipv6_candidates = vec![format!("[{v6}]:0")];
+            }
         }
         // Merge non-consuming warm pool STUN-mapped addresses so Register/Heartbeat
         // immediately advertise real warm IPv4 endpoints.
@@ -1160,25 +1168,20 @@ impl SessionManager {
 
             let mut in_flight = self.in_flight_peers.write().await;
             in_flight.retain(|_, (_, started)| started.elapsed() < IN_FLIGHT_TTL);
-            if let Some((active_session_id, _)) = in_flight.get(&from_device_id).cloned() {
-                let local_nat_label = self
-                    .discovered_cache
+            if let Some((active_session_id, started_at)) = in_flight.get(&from_device_id).cloned() {
+                let has_pending_offer = self
+                    .pending_offers
                     .read()
                     .await
-                    .as_ref()
-                    .map(|c| c.nat_type.clone())
-                    .unwrap_or_else(|| "unknown".to_string());
-                if !should_initiate_punch(
-                    &self.config.device_id,
-                    &local_nat_label,
-                    &from_device_id,
-                    &nat_type,
-                ) {
+                    .contains_key(&active_session_id);
+                let should_yield = self.config.device_id > from_device_id
+                    || (has_pending_offer && started_at.elapsed() >= PENDING_OFFER_YIELD_AGE);
+                if should_yield {
                     debug!(
                         peer = %from_device_id,
                         dropped_offer = %active_session_id,
                         incoming_offer = %session_id,
-                        "Yielding outbound PunchOffer to higher-priority incoming offer"
+                        "Yielding outbound PunchOffer to resolve glare deterministically"
                     );
                     self.pending_offers.write().await.remove(&active_session_id);
                     in_flight.insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
@@ -1502,9 +1505,8 @@ impl SessionManager {
                     }
                 }
             }
-            let has_v6_sock = v6_sock_opt.is_some();
             let has_warm_v4 = !bound_v4.is_empty();
-            if !loopback && !same_lan_24 && !fresh_v4.is_empty() && !has_v6_sock && !has_warm_v4 {
+            if !loopback && !same_lan_24 && !fresh_v4.is_empty() && !has_warm_v4 {
                 let mapped_list = resolve_sockets_stun_concurrent(
                     &fresh_v4,
                     controller_stun.as_deref(),
@@ -1513,7 +1515,7 @@ impl SessionManager {
                 .await;
                 mapped_v4.extend(mapped_list.into_iter().flatten());
                 bound_v4.extend(fresh_v4);
-            } else if !has_v6_sock && !has_warm_v4 {
+            } else if !has_warm_v4 {
                 bound_v4.extend(fresh_v4);
             }
             if bound_v4.is_empty() && v6_sock_opt.is_none() && lan_socket_opt.is_none() {
@@ -1576,7 +1578,7 @@ impl SessionManager {
                 let (nat, step) = if same_lan_24 {
                     ("cone".to_string(), 1)
                 } else if !mapped_v4.is_empty() {
-                    let cached = get_warm_or_refresh_candidates(
+                    let cached = peek_or_trigger_discovery(
                         &self.config,
                         &self.network_config,
                         &self.discovered_cache,
@@ -1827,7 +1829,7 @@ impl SessionManager {
                 let (ans_nat, ans_step) = if same_lan_24 {
                     ("cone".to_string(), 1)
                 } else if !mapped_addrs.is_empty() {
-                    let cached = get_warm_or_refresh_candidates(
+                    let cached = peek_or_trigger_discovery(
                         &self.config,
                         &self.network_config,
                         &self.discovered_cache,
@@ -1989,7 +1991,7 @@ impl SessionManager {
             let (local_nat, remote_nat) = if (same_lan_24 && target_is_lan) || is_loopback {
                 (NAT_CONE, NAT_CONE)
             } else {
-                let local_cached = get_warm_or_refresh_candidates(
+                let local_cached = peek_or_trigger_discovery(
                     &self.config,
                     &self.network_config,
                     &self.discovered_cache,
@@ -2182,7 +2184,7 @@ impl SessionManager {
             let (local_nat, remote_nat) = if same_lan_24 && target_is_lan {
                 (NAT_CONE, NAT_CONE)
             } else {
-                let local_cached = get_warm_or_refresh_candidates(
+                let local_cached = peek_or_trigger_discovery(
                     &self.config,
                     &self.network_config,
                     &self.discovered_cache,
@@ -3025,14 +3027,23 @@ impl ReconcileCtx {
             }
         }
 
-        // Prune stale in-flight entries, expired pending offers, and expired IPv6 cooldowns.
-        {
-            let mut in_flight = self.in_flight_peers.write().await;
-            in_flight.retain(|_, (_, started)| started.elapsed() < IN_FLIGHT_TTL);
-        }
+        // Prune stale in-flight entries, expired/unanswered pending offers, and expired IPv6 cooldowns.
         {
             let mut pending = self.pending_offers.write().await;
-            pending.retain(|_, entry| entry.created_at.elapsed() < PENDING_OFFER_TTL);
+            let mut timed_out_sessions = BTreeSet::new();
+            pending.retain(|sid, entry| {
+                let elapsed = entry.created_at.elapsed();
+                if elapsed >= PENDING_OFFER_ANSWER_TIMEOUT {
+                    timed_out_sessions.insert(sid.clone());
+                    false
+                } else {
+                    elapsed < PENDING_OFFER_TTL
+                }
+            });
+            let mut in_flight = self.in_flight_peers.write().await;
+            in_flight.retain(|_, (sid, started)| {
+                started.elapsed() < IN_FLIGHT_TTL && !timed_out_sessions.contains(sid)
+            });
         }
         {
             let now = Instant::now();
@@ -3286,21 +3297,15 @@ impl ReconcileCtx {
         let mut candidates = Vec::new();
         let mut lan_socket: Option<Arc<UdpSocket>> = None;
         let mut lan_candidates: Vec<SocketAddr> = Vec::new();
-        let mut nat_type = if v6_sock.is_some() {
-            "none".to_string()
-        } else {
-            "unknown".to_string()
-        };
-        let mut port_step = if v6_sock.is_some() { 0 } else { 1 };
-
-        let controller_stun = self.controller_stun_addr.read().await.clone();
-        let cached_nat_label = self
-            .discovered_cache
-            .read()
-            .await
+        let cached_snapshot = self.discovered_cache.read().await.clone();
+        let mut nat_type = cached_snapshot
             .as_ref()
             .map(|c| c.nat_type.clone())
             .unwrap_or_else(|| "unknown".to_string());
+        let mut port_step = cached_snapshot.as_ref().map(|c| c.port_step).unwrap_or(1);
+
+        let controller_stun = self.controller_stun_addr.read().await.clone();
+        let cached_nat_label = nat_type.clone();
         let desired_sock_count =
             preferred_prebound_socket_count(&cached_nat_label, remote_nat_label);
         let warm_entries = self.warm_pool.checkout(desired_sock_count);
@@ -3310,11 +3315,10 @@ impl ReconcileCtx {
             bound_sockets.push(entry.socket);
             mapped_addrs.push(entry.mapped_addr);
         }
-        let has_v6_sock = v6_sock.is_some();
         let has_warm_v4 = !bound_sockets.is_empty();
-        // Only bind fresh sockets and run a fast cold STUN probe when neither an IPv6
-        // socket nor any warm IPv4 socket is available; never block offer latency.
-        if !has_v6_sock && !has_warm_v4 {
+        // Bind fresh IPv4 sockets and run a fast concurrent STUN probe when warm_pool is empty,
+        // so cold-start offers on IPv6-capable nodes still include IPv4 WAN candidates.
+        if !has_warm_v4 {
             let deficit = desired_sock_count.saturating_sub(bound_sockets.len());
             let mut fresh_sockets = Vec::with_capacity(deficit);
             for idx in 0..deficit {
@@ -3370,7 +3374,7 @@ impl ReconcileCtx {
             if !advertised.is_empty() {
                 v4_sockets = bound_sockets;
                 if !mapped_addrs.is_empty() {
-                    let cached = get_warm_or_refresh_candidates(
+                    let cached = peek_or_trigger_discovery(
                         &self.config,
                         &self.network_config,
                         &self.discovered_cache,
@@ -3666,11 +3670,12 @@ async fn known_peer_online_without_ipv6(
     known_peers: &Arc<RwLock<HashMap<String, PeerEndpointInfo>>>,
     peer_id: &str,
 ) -> bool {
-    known_peers
-        .read()
-        .await
-        .get(peer_id)
-        .is_some_and(|info| info.online && info.ipv6_candidates.is_empty())
+    known_peers.read().await.get(peer_id).is_some_and(|info| {
+        let discovery_done = (!info.nat_type.trim().is_empty()
+            && !info.nat_type.trim().eq_ignore_ascii_case("unknown"))
+            || !info.ipv4_candidates.is_empty();
+        info.online && info.ipv6_candidates.is_empty() && discovery_done
+    })
 }
 
 fn ipv6_path_allowed(
@@ -3821,6 +3826,93 @@ pub fn should_initiate_punch(
     local_id < peer_id
 }
 
+async fn peek_or_trigger_discovery(
+    config: &AgentConfig,
+    network_config: &Arc<RwLock<NetworkConfig>>,
+    cache: &Arc<RwLock<Option<DiscoveredCandidates>>>,
+    controller_stun_addr: &Arc<RwLock<Option<String>>>,
+    discovery_in_flight: &Arc<AtomicBool>,
+    warm_pool: Option<&WarmUdpPool>,
+) -> DiscoveredCandidates {
+    let disable_ipv6 = config.disable_ipv6_discovery
+        || network_config.read().await.transport_pref == TransportPreference::Ipv4Only;
+    if let Some(existing) = cache.read().await.as_ref() {
+        let mut out = existing.clone();
+        if disable_ipv6 {
+            out.ipv6_candidates.clear();
+        }
+        // Stale-while-revalidate: always return existing snapshot in 0ms and refresh
+        // in the background if stale.
+        if is_cache_stale(existing)
+            && discovery_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let cfg = config.clone();
+            let net_cfg = Arc::clone(network_config);
+            let cache_clone = Arc::clone(cache);
+            let stun_clone = Arc::clone(controller_stun_addr);
+            let flag = Arc::clone(discovery_in_flight);
+            let pool_clone = warm_pool.cloned();
+            tokio::spawn(async move {
+                let _ = refresh_discovered_candidates(
+                    &cfg,
+                    &net_cfg,
+                    &cache_clone,
+                    &stun_clone,
+                    pool_clone.as_ref(),
+                    true,
+                )
+                .await;
+                flag.store(false, Ordering::Release);
+            });
+        }
+        return out;
+    }
+    if is_loopback_controller(&config.controller_url) {
+        return refresh_discovered_candidates(
+            config,
+            network_config,
+            cache,
+            controller_stun_addr,
+            warm_pool,
+            false,
+        )
+        .await;
+    }
+    if discovery_in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let cfg = config.clone();
+        let net_cfg = Arc::clone(network_config);
+        let cache_clone = Arc::clone(cache);
+        let stun_clone = Arc::clone(controller_stun_addr);
+        let flag = Arc::clone(discovery_in_flight);
+        let pool_clone = warm_pool.cloned();
+        tokio::spawn(async move {
+            let _ = refresh_discovered_candidates(
+                &cfg,
+                &net_cfg,
+                &cache_clone,
+                &stun_clone,
+                pool_clone.as_ref(),
+                true,
+            )
+            .await;
+            flag.store(false, Ordering::Release);
+        });
+    }
+    DiscoveredCandidates {
+        nat_type: "unknown".to_string(),
+        port_step: 1,
+        ipv4_candidates: Vec::new(),
+        ipv6_candidates: Vec::new(),
+        updated_at: Instant::now(),
+    }
+}
+
+#[allow(dead_code)]
 async fn get_warm_or_refresh_candidates(
     config: &AgentConfig,
     network_config: &Arc<RwLock<NetworkConfig>>,
@@ -6275,5 +6367,219 @@ mod tests {
         let sym_unchanged =
             expand_cone_neighbor_ports(vec![pub_addr], NAT_CONE, NAT_RANDOM_SYMMETRIC);
         assert_eq!(sym_unchanged, vec![pub_addr]);
+    }
+
+    #[tokio::test]
+    async fn a1_known_peer_online_without_ipv6_requires_completed_discovery() {
+        let known_peers: Arc<RwLock<HashMap<String, PeerEndpointInfo>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        // Unknown NAT + no IPv4 candidates => discovery hasn't finished, do NOT strip IPv6.
+        known_peers.write().await.insert(
+            "peer-cold".to_string(),
+            PeerEndpointInfo {
+                device_id: "peer-cold".to_string(),
+                online: true,
+                ipv4_candidates: Vec::new(),
+                ipv6_candidates: Vec::new(),
+                nat_type: "unknown".to_string(),
+                port_step: 1,
+            },
+        );
+        assert!(!known_peer_online_without_ipv6(&known_peers, "peer-cold").await);
+
+        // Discovery completed via NAT type.
+        known_peers.write().await.insert(
+            "peer-nat".to_string(),
+            PeerEndpointInfo {
+                device_id: "peer-nat".to_string(),
+                online: true,
+                ipv4_candidates: Vec::new(),
+                ipv6_candidates: Vec::new(),
+                nat_type: "cone".to_string(),
+                port_step: 1,
+            },
+        );
+        assert!(known_peer_online_without_ipv6(&known_peers, "peer-nat").await);
+
+        // Discovery completed via IPv4 candidates even if NAT is still unknown.
+        known_peers.write().await.insert(
+            "peer-v4".to_string(),
+            PeerEndpointInfo {
+                device_id: "peer-v4".to_string(),
+                online: true,
+                ipv4_candidates: vec!["203.0.113.5:12345".to_string()],
+                ipv6_candidates: Vec::new(),
+                nat_type: "unknown".to_string(),
+                port_step: 1,
+            },
+        );
+        assert!(known_peer_online_without_ipv6(&known_peers, "peer-v4").await);
+    }
+
+    #[tokio::test]
+    async fn a2_reconcile_prunes_unanswered_pending_offer_and_in_flight_after_timeout() {
+        assert_eq!(PENDING_OFFER_ANSWER_TIMEOUT, Duration::from_secs(6));
+        assert_eq!(PENDING_OFFER_YIELD_AGE, Duration::from_secs(4));
+        assert_eq!(FAST_STUN_TIMEOUT, Duration::from_millis(500));
+
+        let cfg = AgentConfig {
+            device_id: "init-a".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        let (ws_tx, _ws_rx) = mpsc::channel(8);
+        mgr.set_ws_sender(Some(ws_tx)).await;
+
+        let stale_sid = "init-a-peer-b-stale".to_string();
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        mgr.pending_offers.write().await.insert(
+            stale_sid.clone(),
+            PendingOffer {
+                created_at: Instant::now() - Duration::from_secs(7),
+                v6: None,
+                v4_sockets: vec![sock],
+                v4_advertised: Vec::new(),
+                lan_socket: None,
+            },
+        );
+        mgr.in_flight_peers
+            .write()
+            .await
+            .insert("peer-b".to_string(), (stale_sid.clone(), Instant::now()));
+
+        // Fresh answered session (not in pending_offers) must survive reconcile pruning.
+        let answered_sid = "init-a-peer-c-active".to_string();
+        mgr.in_flight_peers
+            .write()
+            .await
+            .insert("peer-c".to_string(), (answered_sid.clone(), Instant::now()));
+
+        mgr.reconcile_peers().await;
+
+        assert!(!mgr.pending_offers.read().await.contains_key(&stale_sid));
+        assert!(!mgr.in_flight_peers.read().await.contains_key("peer-b"));
+        assert!(mgr.in_flight_peers.read().await.contains_key("peer-c"));
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a2_glare_resolution_is_antisymmetric_and_yields_stale_pending_offer() {
+        let cfg = AgentConfig {
+            device_id: "peer-z".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        let old_sid = "peer-z-peer-a-old".to_string();
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        mgr.pending_offers.write().await.insert(
+            old_sid.clone(),
+            PendingOffer {
+                created_at: Instant::now(),
+                v6: None,
+                v4_sockets: vec![sock],
+                v4_advertised: Vec::new(),
+                lan_socket: None,
+            },
+        );
+        mgr.in_flight_peers
+            .write()
+            .await
+            .insert("peer-a".to_string(), (old_sid.clone(), Instant::now()));
+
+        // Because "peer-z" > "peer-a", glare MUST yield our pending offer immediately.
+        mgr.handle_peer_candidates(
+            "peer-a".to_string(),
+            "peer-a-peer-z-new".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "cone".to_string(),
+            1,
+        )
+        .await;
+        assert!(!mgr.pending_offers.read().await.contains_key(&old_sid));
+        mgr.shutdown().await;
+
+        // Now test device_id < peer_id with a stale pending offer (> 4s): must yield.
+        let cfg2 = AgentConfig {
+            device_id: "peer-a".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr2 = SessionManager::new(cfg2).unwrap();
+        let stale_sid = "peer-a-peer-z-stale".to_string();
+        let sock2 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        mgr2.pending_offers.write().await.insert(
+            stale_sid.clone(),
+            PendingOffer {
+                created_at: Instant::now() - Duration::from_secs(5),
+                v6: None,
+                v4_sockets: vec![sock2],
+                v4_advertised: Vec::new(),
+                lan_socket: None,
+            },
+        );
+        mgr2.in_flight_peers.write().await.insert(
+            "peer-z".to_string(),
+            (stale_sid.clone(), Instant::now() - Duration::from_secs(5)),
+        );
+        mgr2.handle_peer_candidates(
+            "peer-z".to_string(),
+            "peer-z-peer-a-new".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "cone".to_string(),
+            1,
+        )
+        .await;
+        assert!(!mgr2.pending_offers.read().await.contains_key(&stale_sid));
+        mgr2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a2_a3_prepare_offer_does_not_fake_nat_none_and_peek_is_non_blocking() {
+        let cfg = AgentConfig {
+            device_id: "cold-node".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "https://controller.invalid".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+        *mgr.controller_stun_addr.write().await = Some("192.0.2.1:3478".to_string());
+
+        let t0 = Instant::now();
+        let peeked = peek_or_trigger_discovery(
+            &mgr.config,
+            &mgr.network_config,
+            &mgr.discovered_cache,
+            &mgr.controller_stun_addr,
+            &mgr.discovery_in_flight,
+            Some(mgr.warm_pool()),
+        )
+        .await;
+        assert!(t0.elapsed() < Duration::from_millis(100));
+        assert_eq!(peeked.nat_type, "unknown");
+        assert_eq!(peeked.port_step, 1);
+
+        if let Some(global_v6) = discovery::discover_global_ipv6() {
+            let offer = mgr
+                .reconcile_ctx()
+                .prepare_offer("cold-peer", false, Some(global_v6), Some("cone"))
+                .await
+                .expect("offer must succeed");
+            assert_ne!(
+                offer.3, "none",
+                "prepare_offer must not emit fake nat_type='none' just because v6_sock is bound"
+            );
+            assert_ne!(offer.4, 0, "prepare_offer must not emit fake port_step=0");
+        }
+        mgr.shutdown().await;
     }
 }

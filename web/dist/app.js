@@ -42,7 +42,7 @@ import { renderQrSvg } from "./qr.js";
 const VALID_ROUTES = new Set(["home", "network", "files", "install"]);
 
 const SUNSHINE_PORTS = new Set([47984, 47989, 47990, 48010, 47998, 47999, 48000, 48002]);
-const LOCAL_AGENT_PROBE_COOLDOWN_MS = 30_000;
+const LOCAL_AGENT_PROBE_COOLDOWN_MS = 8_000;
 const SSE_BACKOFF_MS = [1000, 2000, 5000];
 const POLL_FAST_MS = 2000;
 const POLL_SAFE_MS = 10000;
@@ -370,6 +370,11 @@ function annotateSelfDevices(devices) {
   return annotated;
 }
 
+function isLoopbackHost(hostname) {
+  const h = String(hostname || "").trim().toLowerCase();
+  return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
+}
+
 function recordLocalAgentProbe(reachable, deviceId = "") {
   state.localAgentReachable = reachable;
   state.localAgentCheckedAt = Date.now();
@@ -399,7 +404,7 @@ function shouldSkipAutoProbe() {
 
 async function probeLocalAgentStatus() {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2000);
+  const timer = setTimeout(() => controller.abort(), 1500);
   try {
     const status = await api.getLocalStatus({ signal: controller.signal });
     clearTimeout(timer);
@@ -607,6 +612,12 @@ function navigate(rawRoute) {
   } else if (target === "files") {
     syncFileDeviceSelect();
     updateFileChannelUi();
+    if (state.localAgentReachable !== true && !shouldSkipAutoProbe()) {
+      probeLocalAgentStatus().then(() => {
+        syncFileDeviceSelect();
+        updateFileChannelUi();
+      });
+    }
   }
 }
 
@@ -2136,12 +2147,20 @@ function updateFileChannelUi() {
   }
   if (desc) {
     if (isProxy) {
+      const fallbackHint =
+        typeof window !== "undefined" &&
+        window.location?.protocol === "http:" &&
+        !isLoopbackHost(window.location?.hostname)
+          ? "（若本机 Agent 已运行，请检查浏览器「本地网络访问」权限或点右侧「应用」重连）"
+          : "";
       const reasonText =
         state.fileChannelReason === "peer_502"
           ? "直连优先 · 零中继（应急文件代理除外）：本机未与该设备建立直连（502），已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
-          : state.fileChannelReason === "fallback"
-            ? "直连优先 · 零中继（应急文件代理除外）：未检测到本机 Agent，已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
-            : "直连优先 · 零中继（应急文件代理除外）：当前经控制中心应急文件代理（仅限文件传输，隧道中继仍禁止）";
+          : state.fileChannelReason === "peer_timeout"
+            ? "直连优先 · 零中继（应急文件代理除外）：本机 Agent 在线，但与该设备的直连文件通道响应超时，已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）"
+            : state.fileChannelReason === "fallback"
+              ? `直连优先 · 零中继（应急文件代理除外）：未检测到本机 Agent，已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）${fallbackHint}`
+              : "直连优先 · 零中继（应急文件代理除外）：当前经控制中心应急文件代理（仅限文件传输，隧道中继仍禁止）";
       desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg><span>${escapeHtml(reasonText)}</span>`;
     } else {
       desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3Z"/><path d="M9.5 12l1.8 1.8 3.7-3.8"/></svg><span>零中继直连加密传输（字节不经过控制中心）</span>`;
@@ -2385,10 +2404,14 @@ async function loadFileRoots(deviceId) {
       emptyHtml: proxyDisabledEmptyHtml(
         reason === "peer_502"
           ? "本机 Agent 尚未与该设备建立直连 (HTTP 502)"
-          : `无法连接本机 Agent (${api.localAgentOrigin})`,
+          : reason === "peer_timeout"
+            ? "本机 Agent 在线，但直连文件通道响应超时"
+            : `无法连接本机 Agent (${api.localAgentOrigin})`,
         reason === "peer_502"
           ? "该设备当前未与本机建立直连，且「应急文件代理」处于关闭状态。可前往开启并保存应急文件代理，或在首页触发「重新探测 / 重连」。"
-          : "当前浏览器未检测到本地直连客户端，且「应急文件代理」处于关闭状态。如需无客户端直接传输文件（支持 IDM），可前往开启并保存应急文件代理（隧道中继仍禁止）。",
+          : reason === "peer_timeout"
+            ? "本机 Agent 可达，但与该设备的直连文件通道响应超时，且「应急文件代理」处于关闭状态。可前往开启并保存应急文件代理，或在首页触发「重新探测 / 重连」。"
+            : "当前浏览器未检测到本地直连客户端，且「应急文件代理」处于关闭状态。如需无客户端直接传输文件（支持 IDM），可前往开启并保存应急文件代理（隧道中继仍禁止）。",
       ),
     });
   };
@@ -2448,9 +2471,21 @@ async function loadFileRoots(deviceId) {
     renderFiles();
 
     const isAuto = state.fileChannelMode === "auto";
+    if (isAuto) {
+      await probeLocalAgentStatus();
+      if (reqSeq !== state.fileRequestSeq) return;
+      if (state.localAgentReachable !== true) {
+        if (state.savedAllowFileProxy === true) {
+          toast("未检测到本机 Agent，已自动切换至应急文件代理", "warn");
+        }
+        await fallbackFromUnreachable("fallback");
+        return;
+      }
+    }
+
     const probeController = isAuto ? new AbortController() : null;
     const probeTimer = probeController
-      ? setTimeout(() => probeController.abort(), 2500)
+      ? setTimeout(() => probeController.abort(), 10_000)
       : null;
 
     try {
@@ -2472,22 +2507,26 @@ async function loadFileRoots(deviceId) {
       if (probeTimer) clearTimeout(probeTimer);
       if (reqSeq !== state.fileRequestSeq) return;
 
-      const unreachable = isLocalAgentUnreachable(err);
       const isPeer502 = Number(err?.status) === 502;
+      const isTimeout = err?.name === "AbortError";
+      const unreachable = isLocalAgentUnreachable(err) && !isTimeout;
       if (unreachable) {
         recordLocalAgentProbe(false, "");
       }
 
-      if (isAuto && (unreachable || isPeer502)) {
+      if (isAuto && (unreachable || isPeer502 || isTimeout)) {
+        const reason = isPeer502 ? "peer_502" : isTimeout ? "peer_timeout" : "fallback";
         if (shouldAutoFallbackToProxy(err, state.savedAllowFileProxy)) {
           toast(
             isPeer502
               ? "本机未与该设备建立直连（502），已自动切换至应急文件代理"
-              : "未检测到本机 Agent，已自动切换至应急文件代理",
+              : isTimeout
+                ? "本机 Agent 在线，但直连文件通道响应超时，已自动切换至应急文件代理"
+                : "未检测到本机 Agent，已自动切换至应急文件代理",
             "warn",
           );
         }
-        await fallbackFromUnreachable(isPeer502 ? "peer_502" : "fallback");
+        await fallbackFromUnreachable(reason);
         return;
       }
 
@@ -3197,6 +3236,11 @@ function bindEvents() {
   $("btnFileRefresh").addEventListener("click", () => {
     if (!state.fileDeviceId) return;
     withButtonLoading($("btnFileRefresh"), "刷新中…", async () => {
+      if (state.fileChannelMode === "auto" && state.fileActiveChannel === "proxy") {
+        invalidateLocalAgentProbe();
+        await loadFileRoots(state.fileDeviceId);
+        return;
+      }
       if (state.filePath) {
         await loadFileList(state.fileDeviceId, state.filePath);
       } else {

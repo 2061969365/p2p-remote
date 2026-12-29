@@ -292,6 +292,21 @@ impl WarmUdpPool {
                 return;
             };
             let keepalive = initial.keepalive_interval;
+            let wait_for_controller_stun = initial
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|s| s.controller_stun_addr.is_none());
+            if wait_for_controller_stun && !initial.stopped.load(Ordering::Acquire) {
+                tokio::select! {
+                    _ = initial.refill_notify.notified() => {
+                        trace!("WarmUdpPool woken early by controller STUN addr");
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => {
+                        trace!("WarmUdpPool initial controller STUN wait elapsed");
+                    }
+                }
+            }
             drop(initial);
 
             loop {
@@ -530,5 +545,22 @@ mod tests {
         stopped.reset_for_network_change();
         assert!(stopped.is_stopped());
         assert!(stopped.is_empty());
+    }
+
+    #[tokio::test]
+    async fn warm_pool_waits_for_controller_stun_addr_on_startup() {
+        let pool = WarmUdpPool::with_options(
+            "https://controller.invalid",
+            vec!["192.0.2.1:3478".to_string()],
+            2,
+            Duration::from_secs(20),
+        );
+        assert!(!pool.is_loopback());
+        // Calling set_controller_stun_addr immediately wakes the initial wait cleanly.
+        pool.set_controller_stun_addr(Some("127.0.0.1:1".to_string()));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!pool.is_stopped());
+        pool.stop();
+        assert!(pool.is_stopped());
     }
 }

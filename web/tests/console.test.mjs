@@ -1210,3 +1210,14 @@ test("Local Agent detection cooldown, peer_timeout wording, and auto-recovery fr
     app.includes("if (state.localAgentReachable !== true && !shouldSkipAutoProbe())"),
   );
 });
+
+test("Wave 23g same-origin loopback console binds port 18800 and offers safe local console link on fallback", async () => {
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  assert.ok(app.includes('window.location?.port === "18800"'));
+  assert.ok(app.includes("api.localAgentOrigin = window.location.origin;"));
+  assert.ok(app.includes("isSafeHttpUrl(localUrl)"));
+  assert.ok(app.includes("打开本机零中继控制台"));
+  assert.ok(app.includes('rel="noopener noreferrer"'));
+  assert.ok(app.includes("/#files"));
+});

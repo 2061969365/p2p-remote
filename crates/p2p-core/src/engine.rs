@@ -34,10 +34,10 @@ const SOCKET_BUF_BYTES: usize = 4 * 1024 * 1024; // 4 MiB best-effort SO_SNDBUF 
 const MAX_ESTABLISHED_PAIRS: usize = 16;
 const MAX_DRAIN_PER_SOCKET: usize = 256;
 const MAX_POLL_SLEEP: Duration = Duration::from_millis(2);
-const PACE_BATCH_SIZE: usize = 4;
+const PACE_BATCH_SIZE: usize = 8;
 const PACE_INTERVAL_MS: u64 = 10;
 const MAX_PACE_CATCHUP_BATCHES: usize = 2;
-const MODE5_ROTATE_INTERVAL_MS: u64 = 6_000;
+const MODE5_ROTATE_INTERVAL_MS: u64 = 3_000;
 const MAX_MODE4_SPRAY_SOCKETS: usize = 2;
 const MAX_MODE5_TARGETS: usize = 5;
 
@@ -2221,18 +2221,13 @@ mod tests {
 
         let t0 = Instant::now();
         let sent1 = engine.drain_pace_queue(t0).await;
-        assert_eq!(sent1, 4);
-        assert_eq!(engine.pace_queue.len(), 6);
+        assert_eq!(sent1, 8);
+        assert_eq!(engine.pace_queue.len(), 2);
         assert!(engine.next_pace_at.unwrap() >= t0 + Duration::from_millis(10));
 
         let t1 = t0 + Duration::from_millis(10);
         let sent2 = engine.drain_pace_queue(t1).await;
-        assert_eq!(sent2, 4);
-        assert_eq!(engine.pace_queue.len(), 2);
-
-        let t2 = t1 + Duration::from_millis(10);
-        let sent3 = engine.drain_pace_queue(t2).await;
-        assert_eq!(sent3, 2);
+        assert_eq!(sent2, 2);
         assert!(engine.pace_queue.is_empty());
         assert!(engine.next_pace_at.is_none());
         assert_eq!(engine.stats.sent_requests, 10);

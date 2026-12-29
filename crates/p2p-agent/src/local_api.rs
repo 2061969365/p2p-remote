@@ -47,6 +47,8 @@ const RPC_OP_TIMEOUT: Duration = Duration::from_secs(30);
 const SHA256_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
 
 const X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-sha256");
+const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
+const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
 const X_LOCAL_API_TOKEN: HeaderName = HeaderName::from_static("x-local-api-token");
 const X_MASTER_TOKEN: HeaderName = HeaderName::from_static("x-master-token");
 const AC_REQ_PRIVATE_NETWORK: HeaderName =
@@ -85,12 +87,157 @@ struct OriginGuardConfig {
     allowed_controller_origin: Option<String>,
 }
 
-/// Build the Axum router for `/local-api/*`.
+#[derive(Clone)]
+struct ProxyClientState {
+    controller_url: String,
+    client: reqwest::Client,
+}
+
+fn normalize_controller_http_base(url: &str) -> String {
+    let trimmed = url.trim().trim_end_matches('/');
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("wss") {
+            return format!("https://{rest}");
+        }
+        if scheme.eq_ignore_ascii_case("ws") {
+            return format!("http://{rest}");
+        }
+    }
+    trimmed.to_string()
+}
+
+fn is_safe_proxy_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/" | "/index.html" | "/app.js" | "/api.js" | "/qr.js" | "/styles.css" | "/favicon.ico"
+    ) || path.starts_with("/api/")
+        || path.starts_with("/install/")
+}
+
+async fn proxy_to_controller(proxy_state: ProxyClientState, req: Request) -> Response {
+    let path = req.uri().path();
+    if !is_safe_proxy_path(path) {
+        return api_err(StatusCode::NOT_FOUND, "not found");
+    }
+
+    let method = match *req.method() {
+        Method::GET => reqwest::Method::GET,
+        Method::HEAD => reqwest::Method::HEAD,
+        Method::POST => reqwest::Method::POST,
+        Method::PUT => reqwest::Method::PUT,
+        Method::DELETE => reqwest::Method::DELETE,
+        Method::PATCH => reqwest::Method::PATCH,
+        _ => return api_err(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+    };
+
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/");
+    let upstream_url = format!(
+        "{}{}",
+        proxy_state.controller_url.trim_end_matches('/'),
+        path_and_query
+    );
+
+    let (parts, body) = req.into_parts();
+    let mut upstream_req = proxy_state.client.request(method.clone(), &upstream_url);
+
+    let safe_req_headers: [HeaderName; 7] = [
+        header::AUTHORIZATION,
+        header::CONTENT_TYPE,
+        header::ACCEPT,
+        header::RANGE,
+        header::IF_RANGE,
+        LAST_EVENT_ID,
+        header::CONTENT_LENGTH,
+    ];
+    for name in &safe_req_headers {
+        for value in parts.headers.get_all(name) {
+            upstream_req = upstream_req.header(name.clone(), value.clone());
+        }
+    }
+
+    if method != reqwest::Method::GET && method != reqwest::Method::HEAD {
+        let req_bytes = match to_bytes(body, MAX_UPLOAD_BYTES).await {
+            Ok(b) => b,
+            Err(e) => {
+                return api_err(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("request body exceeded limit or failed: {e}"),
+                );
+            }
+        };
+        if !req_bytes.is_empty() {
+            upstream_req = upstream_req.body(req_bytes);
+        }
+    }
+
+    let upstream_resp = match upstream_req.send().await {
+        Ok(resp) => resp,
+        Err(e) => {
+            return api_err(
+                StatusCode::BAD_GATEWAY,
+                format!("controller proxy error: {e}"),
+            );
+        }
+    };
+
+    let status = upstream_resp.status();
+    let mut resp_headers = HeaderMap::new();
+    let safe_resp_headers: [HeaderName; 9] = [
+        header::CONTENT_TYPE,
+        header::CONTENT_LENGTH,
+        header::CONTENT_RANGE,
+        header::ACCEPT_RANGES,
+        header::CONTENT_DISPOSITION,
+        header::ETAG,
+        header::CACHE_CONTROL,
+        X_CONTENT_SHA256,
+        X_ACCEL_BUFFERING,
+    ];
+    for name in &safe_resp_headers {
+        for value in upstream_resp.headers().get_all(name) {
+            resp_headers.append(name.clone(), value.clone());
+        }
+    }
+
+    let resp_body = if method == reqwest::Method::HEAD {
+        Body::empty()
+    } else {
+        let byte_stream = stream::unfold(upstream_resp, |mut resp| async move {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => Some((Ok::<Bytes, std::io::Error>(chunk), resp)),
+                Ok(None) => None,
+                Err(e) => Some((Err(std::io::Error::other(e.to_string())), resp)),
+            }
+        });
+        Body::from_stream(byte_stream)
+    };
+
+    let mut builder = Response::builder().status(status);
+    if let Some(h) = builder.headers_mut() {
+        *h = resp_headers;
+    }
+    builder
+        .body(resp_body)
+        .unwrap_or_else(|_| api_err(StatusCode::BAD_GATEWAY, "failed to build proxy response"))
+}
+
+/// Build the Axum router for `/local-api/*` and the same-origin loopback Web console proxy.
 pub fn build_local_api_router(state: LocalApiState) -> Router {
     let allowed_controller_origin = extract_origin(&state.manager.config().controller_url);
     let cors_origin = allowed_controller_origin.clone();
     let origin_guard_cfg = OriginGuardConfig {
         allowed_controller_origin,
+    };
+    let proxy_state = ProxyClientState {
+        controller_url: normalize_controller_http_base(&state.manager.config().controller_url),
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("proxy client"),
     };
 
     let cors = CorsLayer::new()
@@ -140,7 +287,8 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
         .route("/local-api/fs/rename", post(fs_rename))
         .route("/local-api/fs/delete", post(fs_delete))
         .route("/local-api/power", post(post_power))
-        // Innermost: require master_token on non-health, non-OPTIONS requests.
+        .fallback(move |req| proxy_to_controller(proxy_state.clone(), req))
+        // Innermost: require master_token on non-health `/local-api/*` requests.
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -287,7 +435,7 @@ async fn auth_middleware(State(state): State<LocalApiState>, req: Request, next:
         return next.run(req).await;
     }
     let path = req.uri().path();
-    if path == "/local-api/health" {
+    if !path.starts_with("/local-api/") || path == "/local-api/health" {
         return next.run(req).await;
     }
     if !state.master_token.is_empty() {
@@ -2178,5 +2326,103 @@ mod tests {
         assert!(is_windows_drive_root("E:"));
         assert!(!is_windows_drive_root("/"));
         assert!(!is_windows_drive_root("C:\\Users"));
+    }
+
+    #[tokio::test]
+    async fn loopback_proxy_forwards_web_and_api_while_keeping_local_api_protected() {
+        use axum::http::header::AUTHORIZATION;
+        use axum::response::Html;
+        use tokio::net::TcpListener;
+
+        let upstream = Router::new()
+            .route("/", get(|| async { Html("<h1>mock console</h1>") }))
+            .route(
+                "/api/v1/devices",
+                get(|headers: HeaderMap| async move {
+                    let auth = headers
+                        .get(AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    Json(serde_json::json!({ "ok": true, "auth": auth }))
+                }),
+            );
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_handle = tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream).await.unwrap();
+        });
+
+        let cfg = crate::config::AgentConfig {
+            device_id: "proxy-test-node".to_string(),
+            controller_url: format!("ws://{upstream_addr}"),
+            master_token: "test-local-token".to_string(),
+            ..crate::config::AgentConfig::default()
+        };
+        let manager = Arc::new(SessionManager::new(cfg).unwrap());
+        let state = LocalApiState {
+            manager,
+            controller: None,
+            master_token: "test-local-token".to_string(),
+        };
+
+        let proxy_app = build_local_api_router(state);
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_handle = tokio::spawn(async move {
+            axum::serve(proxy_listener, proxy_app).await.unwrap();
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. GET / bypasses local-api auth and proxies controller HTML.
+        let root_resp = client
+            .get(format!("http://{proxy_addr}/"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        let root_text = root_resp.text().await.unwrap();
+        assert!(root_text.contains("mock console"));
+
+        // 2. GET /api/v1/devices forwards Authorization header unchanged.
+        let api_resp = client
+            .get(format!("http://{proxy_addr}/api/v1/devices"))
+            .header(AUTHORIZATION, "Bearer browser-token-123")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(api_resp.status(), StatusCode::OK);
+        let api_json: serde_json::Value = api_resp.json().await.unwrap();
+        assert_eq!(api_json["ok"], true);
+        assert_eq!(api_json["auth"], "Bearer browser-token-123");
+
+        // 3. Disallowed path returns 404.
+        let denied_resp = client
+            .get(format!("http://{proxy_addr}/secret.txt"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(denied_resp.status(), StatusCode::NOT_FOUND);
+
+        // 4. /local-api/status remains protected by master_token auth_middleware.
+        let unauth_resp = client
+            .get(format!("http://{proxy_addr}/local-api/status"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_resp = client
+            .get(format!("http://{proxy_addr}/local-api/status"))
+            .header(AUTHORIZATION, "Bearer test-local-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(auth_resp.status(), StatusCode::OK);
+
+        proxy_handle.abort();
+        upstream_handle.abort();
     }
 }

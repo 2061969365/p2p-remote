@@ -48,6 +48,7 @@ const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const IPV6_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(50);
 const TUNNEL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(2000);
+const ZOMBIE_SESSION_RX_STALE: Duration = Duration::from_millis(1500);
 const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
 const IPV6_DEGRADATION_MIN_AGE_SECS: u64 = 10;
 const IPV6_DEGRADATION_SAMPLES: u32 = 3;
@@ -88,6 +89,7 @@ pub struct PeerSessionEntry {
     pub phase_detail: String,
     pub attempt_count: u32,
     pub established_at_unix: u64,
+    pub established_at: Instant,
     event_task: JoinHandle<()>,
 }
 
@@ -223,6 +225,8 @@ pub struct SessionManager {
     known_peer_nats: Arc<RwLock<HashMap<String, String>>>,
     /// Latest peer endpoint metadata pushed by the controller via `ConfigPush`.
     known_peers: Arc<RwLock<HashMap<String, PeerEndpointInfo>>>,
+    /// Instant of the last observed `online` state transition (`true -> false` or `false -> true`).
+    peer_reconnected_at: Arc<RwLock<HashMap<String, Instant>>>,
     /// Consecutive severely-degraded health samples per IPv6 session `(session_gen, count)`.
     ipv6_degraded_samples: Arc<RwLock<HashMap<String, (u64, u32)>>>,
 }
@@ -267,6 +271,7 @@ impl SessionManager {
             warm_pool,
             known_peer_nats: Arc::new(RwLock::new(HashMap::new())),
             known_peers: Arc::new(RwLock::new(HashMap::new())),
+            peer_reconnected_at: Arc::new(RwLock::new(HashMap::new())),
             ipv6_degraded_samples: Arc::new(RwLock::new(HashMap::new())),
         })
     }
@@ -293,16 +298,26 @@ impl SessionManager {
         let mut pushed_ids: std::collections::HashSet<String> =
             std::collections::HashSet::with_capacity(peer_endpoints.len());
         let mut offline_ids: Vec<String> = Vec::new();
+        let mut reconnected_ids: Vec<(String, Instant)> = Vec::new();
+        let transition_now = Instant::now();
         {
             let mut peers_guard = self.known_peers.write().await;
             let mut nats_guard = self.known_peer_nats.write().await;
+            let mut reconnected_guard = self.peer_reconnected_at.write().await;
             for info in peer_endpoints {
                 if info.device_id == self.config.device_id || info.device_id.trim().is_empty() {
                     continue;
                 }
+                let prev_online = peers_guard.get(&info.device_id).map(|p| p.online);
                 let nat = info.nat_type.trim();
                 if !nat.is_empty() && !nat.eq_ignore_ascii_case("unknown") {
                     nats_guard.insert(info.device_id.clone(), nat.to_string());
+                }
+                if prev_online == Some(true) && !info.online {
+                    reconnected_guard.insert(info.device_id.clone(), transition_now);
+                } else if prev_online == Some(false) && info.online {
+                    reconnected_guard.insert(info.device_id.clone(), transition_now);
+                    reconnected_ids.push((info.device_id.clone(), transition_now));
                 }
                 if !info.online {
                     offline_ids.push(info.device_id.clone());
@@ -314,9 +329,13 @@ impl SessionManager {
                 if *peer_id == self.config.device_id || pushed_ids.contains(peer_id) {
                     continue;
                 }
+                if info.online {
+                    reconnected_guard.insert(peer_id.clone(), transition_now);
+                }
                 info.online = false;
                 offline_ids.push(peer_id.clone());
             }
+            drop(reconnected_guard);
             drop(nats_guard);
         }
         offline_ids.sort();
@@ -350,6 +369,20 @@ impl SessionManager {
             };
             if removed_phase {
                 self.link_report_notify.notify_one();
+            }
+        }
+
+        // Immediately evict zombie sessions for peers that just transitioned offline -> online.
+        for (peer_id, reconnected_at) in reconnected_ids {
+            let candidate = self.sessions.read().await.get(&peer_id).cloned();
+            if let Some(entry) = candidate {
+                if entry.established_at < reconnected_at
+                    || entry.session.last_rx_elapsed() >= ZOMBIE_SESSION_RX_STALE
+                {
+                    let _ = self
+                        .evict_session_for_peer(&peer_id, entry.session_gen)
+                        .await;
+                }
             }
         }
 
@@ -640,6 +673,7 @@ impl SessionManager {
                 let ws_tx = Arc::clone(&self.ws_out_tx);
                 let flag = Arc::clone(&self.discovery_in_flight);
                 let warm_pool = self.warm_pool.clone();
+                let reconcile_ctx = self.reconcile_ctx();
                 tokio::spawn(async move {
                     let mut fresh = refresh_discovered_candidates(
                         &cfg,
@@ -666,6 +700,9 @@ impl SessionManager {
                                 None,
                             );
                             let _ = tx.try_send(AgentToController::Heartbeat { device: dev });
+                            tokio::spawn(async move {
+                                reconcile_ctx.reconcile().await;
+                            });
                         }
                     }
                 });
@@ -728,6 +765,45 @@ impl SessionManager {
             known_peer_nats: Arc::clone(&self.known_peer_nats),
             known_peers: Arc::clone(&self.known_peers),
         }
+    }
+
+    async fn evict_session_for_peer(&self, peer_id: &str, expected_gen: u64) -> bool {
+        let evicted = {
+            let mut guard = self.sessions.write().await;
+            if guard
+                .get(peer_id)
+                .is_some_and(|e| e.session_gen == expected_gen)
+            {
+                guard.remove(peer_id)
+            } else {
+                None
+            }
+        };
+        let Some(entry) = evicted else {
+            return false;
+        };
+        info!(
+            peer = %entry.peer_device_id,
+            session_gen = entry.session_gen,
+            "Evicted zombie peer session"
+        );
+        entry.abort_tasks();
+        abort_host_udp_for_gen(
+            &self.host_udp_sockets,
+            &self.pending_client_ports,
+            entry.session_gen,
+        )
+        .await;
+        abort_forwarders_for_gen(
+            &self.guest_forwarders,
+            &self.guest_udp_clients,
+            entry.session_gen,
+        )
+        .await;
+        entry.session.close().await;
+        self.peer_phases.write().await.remove(&entry.peer_device_id);
+        self.link_report_notify.notify_one();
+        true
     }
 
     async fn evict_dead_sessions(&self) {
@@ -871,6 +947,7 @@ impl SessionManager {
                 phase_detail: phase_detail.clone(),
                 attempt_count,
                 established_at_unix: now_unix(),
+                established_at: Instant::now(),
                 event_task,
             });
             let previous = sessions.insert(peer_device_id.clone(), Arc::clone(&entry));
@@ -1155,15 +1232,35 @@ impl SessionManager {
         }
 
         if !is_answer {
-            let has_alive = self
-                .sessions
-                .read()
-                .await
-                .get(&from_device_id)
-                .is_some_and(|e| e.is_alive());
-            if has_alive {
-                debug!(peer = %from_device_id, session_id = %session_id, "Ignoring PunchOffer for already-connected alive peer");
-                return;
+            let existing = self.sessions.read().await.get(&from_device_id).cloned();
+            if let Some(existing) = existing {
+                if existing.is_alive() {
+                    let reconnected_at = self
+                        .peer_reconnected_at
+                        .read()
+                        .await
+                        .get(&from_device_id)
+                        .copied();
+                    let rx_elapsed = existing.session.last_rx_elapsed();
+                    let peer_restarted =
+                        reconnected_at.is_some_and(|t| t >= existing.established_at);
+                    if rx_elapsed >= ZOMBIE_SESSION_RX_STALE || peer_restarted {
+                        info!(
+                            peer = %from_device_id,
+                            session_id = %session_id,
+                            session_gen = existing.session_gen,
+                            rx_elapsed_ms = rx_elapsed.as_millis() as u64,
+                            peer_restarted,
+                            "Evicting zombie session on fresh PunchOffer"
+                        );
+                        let _ = self
+                            .evict_session_for_peer(&from_device_id, existing.session_gen)
+                            .await;
+                    } else {
+                        debug!(peer = %from_device_id, session_id = %session_id, "Ignoring PunchOffer for already-connected alive peer");
+                        return;
+                    }
+                }
             }
 
             let mut in_flight = self.in_flight_peers.write().await;
@@ -3820,6 +3917,9 @@ pub fn should_initiate_punch(
 ) -> bool {
     let local_rank = nat_initiator_rank(local_nat);
     let peer_rank = nat_initiator_rank(peer_nat);
+    if local_rank == 0 && peer_rank >= 2 {
+        return false;
+    }
     if local_rank > 0 && peer_rank > 0 && local_rank != peer_rank {
         return local_rank > peer_rank;
     }
@@ -5375,15 +5475,17 @@ mod tests {
             "a-peer",
             "LinearSymmetric"
         ));
-        // Equal or unknown NAT falls back deterministically to alphabetical order.
+        // Equal NAT falls back deterministically to alphabetical order, while unknown
+        // local NAT defers against known Symmetric peers (avoiding cold-start backwards punch).
         assert!(should_initiate_punch("a-peer", "Cone", "z-peer", "Cone"));
         assert!(!should_initiate_punch("z-peer", "Cone", "a-peer", "Cone"));
-        assert!(should_initiate_punch(
+        assert!(!should_initiate_punch(
             "a-peer",
             "unknown",
             "z-peer",
             "RandomSymmetric"
         ));
+        assert!(should_initiate_punch("a-peer", "unknown", "z-peer", "Cone"));
     }
 
     #[tokio::test]
@@ -6580,6 +6682,160 @@ mod tests {
             );
             assert_ne!(offer.4, 0, "prepare_offer must not emit fake port_step=0");
         }
+        mgr.shutdown().await;
+    }
+
+    #[test]
+    fn should_initiate_punch_skips_unknown_to_symmetric_cold_start() {
+        assert!(!should_initiate_punch(
+            "android",
+            "unknown",
+            "onecloud",
+            "RandomSymmetric"
+        ));
+        assert!(!should_initiate_punch(
+            "android",
+            "unknown",
+            "onecloud",
+            "LinearSymmetric"
+        ));
+        assert!(should_initiate_punch(
+            "android",
+            "unknown",
+            "win-home-host",
+            "Cone"
+        ));
+    }
+
+    #[tokio::test]
+    async fn punch_offer_evicts_zombie_session_when_peer_reconnected() {
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let psk = [0x55u8; 32];
+        let tr_a = Arc::new(p2p_tunnel::UdpTransport::single(sock_a, addr_b));
+        let tr_b = Arc::new(p2p_tunnel::UdpTransport::single(sock_b, addr_a));
+        let tcfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(3),
+            heartbeat_interval: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(30),
+            ..TunnelConfig::default()
+        };
+        let (ra, rb) = tokio::join!(
+            TunnelSession::connect_initiator(tr_a, tcfg.clone()),
+            TunnelSession::accept_responder(tr_b, tcfg),
+        );
+        let (sess_a, rx_a) = ra.unwrap();
+        let (sess_b, _rx_b) = rb.unwrap();
+
+        let cfg = AgentConfig {
+            device_id: "node-a".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        let entry = mgr
+            .register_session(
+                "peer-b".to_string(),
+                sess_a,
+                rx_a,
+                LinkPathKind::DirectIpv4,
+                addr_b.to_string(),
+            )
+            .await;
+
+        // Simulate peer restart after session establishment.
+        mgr.peer_reconnected_at
+            .write()
+            .await
+            .insert("peer-b".to_string(), entry.established_at);
+
+        mgr.handle_peer_candidates(
+            "peer-b".to_string(),
+            "peer-b-node-a-fresh".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "cone".to_string(),
+            1,
+        )
+        .await;
+
+        assert!(
+            mgr.sessions.read().await.get("peer-b").is_none(),
+            "zombie session must be evicted when peer_reconnected_at >= established_at"
+        );
+        sess_b.close().await;
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn punch_offer_preserves_active_session_receiving_traffic() {
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let psk = [0x66u8; 32];
+        let tr_a = Arc::new(p2p_tunnel::UdpTransport::single(sock_a, addr_b));
+        let tr_b = Arc::new(p2p_tunnel::UdpTransport::single(sock_b, addr_a));
+        let tcfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(3),
+            heartbeat_interval: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(30),
+            ..TunnelConfig::default()
+        };
+        let (ra, rb) = tokio::join!(
+            TunnelSession::connect_initiator(tr_a, tcfg.clone()),
+            TunnelSession::accept_responder(tr_b, tcfg),
+        );
+        let (sess_a, rx_a) = ra.unwrap();
+        let (sess_b, _rx_b) = rb.unwrap();
+
+        let cfg = AgentConfig {
+            device_id: "node-a".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        let entry = mgr
+            .register_session(
+                "peer-b".to_string(),
+                sess_a,
+                rx_a,
+                LinkPathKind::DirectIpv4,
+                addr_b.to_string(),
+            )
+            .await;
+
+        assert!(entry.session.last_rx_elapsed() < ZOMBIE_SESSION_RX_STALE);
+
+        mgr.handle_peer_candidates(
+            "peer-b".to_string(),
+            "peer-b-node-a-dup".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "cone".to_string(),
+            1,
+        )
+        .await;
+
+        let kept = mgr.sessions.read().await.get("peer-b").cloned();
+        assert_eq!(
+            kept.map(|e| e.session_gen),
+            Some(entry.session_gen),
+            "genuinely active session must be preserved on duplicate PunchOffer"
+        );
+        sess_b.close().await;
         mgr.shutdown().await;
     }
 }

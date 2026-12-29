@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{Error, ErrorKind, Result as IoResult};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -831,6 +831,8 @@ pub struct TunnelSession {
     cmd_tx: mpsc::Sender<SessionCmd>,
     stats: Arc<RwLock<TunnelStats>>,
     closed: Arc<AtomicBool>,
+    start_instant: Instant,
+    last_rx_ms: Arc<AtomicU64>,
     task: JoinHandle<()>,
 }
 
@@ -965,6 +967,8 @@ impl TunnelSession {
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAP);
         let rtt = RttEstimator::new(&config);
         let closed = Arc::new(AtomicBool::new(false));
+        let start_instant = Instant::now();
+        let last_rx_ms = Arc::new(AtomicU64::new(0));
         let stats = Arc::new(RwLock::new(TunnelStats {
             established: true,
             current_rto_ms: Some(rtt.rto_ms),
@@ -993,8 +997,9 @@ impl TunnelSession {
             udp_frag_completed_set: HashSet::new(),
             udp_frag_completed_order: VecDeque::new(),
             consecutive_fatal_send_errs: 0,
-            start_instant: Instant::now(),
-            last_rx_at: Instant::now(),
+            start_instant,
+            last_rx_at: start_instant,
+            last_rx_ms: last_rx_ms.clone(),
             cached_init_resp,
         };
 
@@ -1004,6 +1009,8 @@ impl TunnelSession {
                 cmd_tx,
                 stats,
                 closed,
+                start_instant,
+                last_rx_ms,
                 task,
             },
             event_rx,
@@ -1013,6 +1020,15 @@ impl TunnelSession {
     /// Returns `true` if the session worker has terminated or the command channel is closed.
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire) || self.cmd_tx.is_closed() || self.task.is_finished()
+    }
+
+    /// Elapsed duration since the last authenticated packet was received by this session.
+    pub fn last_rx_elapsed(&self) -> Duration {
+        self.start_instant
+            .elapsed()
+            .saturating_sub(Duration::from_millis(
+                self.last_rx_ms.load(Ordering::Acquire),
+            ))
     }
 
     /// Open a new reliable multiplexed TCP stream for `rule_idx`.
@@ -1080,6 +1096,7 @@ struct SessionWorker {
     consecutive_fatal_send_errs: u8,
     start_instant: Instant,
     last_rx_at: Instant,
+    last_rx_ms: Arc<AtomicU64>,
     cached_init_resp: Option<(Vec<u8>, Vec<u8>)>,
 }
 
@@ -1500,6 +1517,10 @@ impl SessionWorker {
         };
 
         self.last_rx_at = Instant::now();
+        self.last_rx_ms.store(
+            self.start_instant.elapsed().as_millis() as u64,
+            Ordering::Release,
+        );
         {
             let mut stats = self.stats.write().await;
             stats.rx_packets += 1;
@@ -2446,5 +2467,64 @@ mod tests {
             .expect("responder handshake must succeed from prflx address");
         assert_eq!(resp_transport.peer_addr(), Some(init_prflx_addr));
         resp_sess.close().await;
+    }
+
+    #[tokio::test]
+    async fn last_rx_elapsed_starts_near_zero_advances_idle_and_resets_on_rx() {
+        use crate::transport::UdpTransport;
+        use tokio::net::UdpSocket;
+
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+
+        let tr_a = Arc::new(UdpTransport::single(sock_a, addr_b));
+        let tr_b = Arc::new(UdpTransport::single(sock_b, addr_a));
+
+        let psk = [0x42u8; 32];
+        let cfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(3),
+            heartbeat_interval: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(30),
+            ..TunnelConfig::default()
+        };
+        let cfg_b = cfg.clone();
+
+        let (res_a, res_b) = tokio::join!(
+            TunnelSession::connect_initiator(tr_a, cfg),
+            TunnelSession::accept_responder(tr_b, cfg_b),
+        );
+        let (sess_a, _rx_a) = res_a.unwrap();
+        let (sess_b, mut rx_b) = res_b.unwrap();
+
+        assert!(sess_b.last_rx_elapsed() < Duration::from_millis(100));
+
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let idle_elapsed = sess_b.last_rx_elapsed();
+        assert!(
+            idle_elapsed >= Duration::from_millis(100),
+            "expected idle_elapsed >= 100ms, got {idle_elapsed:?}"
+        );
+
+        sess_a.send_udp(7, b"ping").await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(1), rx_b.recv())
+            .await
+            .expect("should receive UDP packet")
+            .expect("channel open");
+        assert!(matches!(
+            ev,
+            IncomingStreamEvent::UdpData { channel_id: 7, .. }
+        ));
+
+        let after_rx = sess_b.last_rx_elapsed();
+        assert!(
+            after_rx < Duration::from_millis(80),
+            "expected after_rx < 80ms after receiving packet, got {after_rx:?}"
+        );
+
+        sess_a.close().await;
+        sess_b.close().await;
     }
 }

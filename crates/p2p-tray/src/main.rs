@@ -26,9 +26,9 @@ struct Args {
     #[arg(long)]
     token: Option<String>,
 
-    /// Controller Web console base URL.
-    #[arg(long, default_value = "http://127.0.0.1:18080")]
-    console_url: String,
+    /// Controller Web console base URL (defaults to local agent loopback proxy).
+    #[arg(long)]
+    console_url: Option<String>,
 
     /// Query agent status once, print JSON summary, and exit 0.
     #[arg(long)]
@@ -113,6 +113,8 @@ fn main() {
         })
         .unwrap_or_else(|| "http://127.0.0.1:18800".to_string());
 
+    let console_url = args.console_url.unwrap_or_else(|| agent_api.clone());
+
     let master_token = args
         .token
         .or_else(|| std::env::var("P2P_MASTER_TOKEN").ok())
@@ -121,13 +123,13 @@ fn main() {
         .filter(|s| !s.is_empty());
 
     if args.once {
-        run_once(&agent_api, &args.console_url, master_token.as_deref());
+        run_once(&agent_api, &console_url, master_token.as_deref());
         return;
     }
 
     #[cfg(windows)]
     {
-        if let Err(err) = tray_windows::run_tray(agent_api, args.console_url, master_token) {
+        if let Err(err) = tray_windows::run_tray(agent_api, console_url, master_token) {
             tracing::error!("tray exited with error: {err}");
             std::process::exit(1);
         }
@@ -135,6 +137,6 @@ fn main() {
 
     #[cfg(not(windows))]
     {
-        run_watcher_stub(&agent_api, &args.console_url, master_token.as_deref());
+        run_watcher_stub(&agent_api, &console_url, master_token.as_deref());
     }
 }

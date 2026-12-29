@@ -194,6 +194,7 @@ class P2pForegroundService : Service() {
                     startForegroundCompat(
                         KeepaliveNotificationContent("P2P Remote · 零中继保活", "正在建立零中继直连隧道…")
                     )
+                    _statusFlow.value = P2pStatus(state = "connecting")
                     ensureWatchdogRunning()
                     scope.launch {
                         startEngine(cfg)
@@ -362,6 +363,7 @@ class P2pForegroundService : Service() {
                 return
             }
             stopEngineLocked()
+            _statusFlow.value = P2pStatus(state = "connecting")
             val handle = P2pNative.nativeCreate(configJson)
             if (handle == 0L) {
                 val errStatus = P2pStatus(state = "error", lastError = "配置无效或创建句柄失败")

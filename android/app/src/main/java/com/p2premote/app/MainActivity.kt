@@ -144,6 +144,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -482,18 +484,54 @@ private fun P2pRemoteApp(
         }
     }
 
+    val refreshLiveControllerData: suspend () -> Unit = {
+        val url = bindStore.controllerUrl
+        val tok = bindStore.masterToken
+        if (url.isNotBlank() && tok.isNotBlank()) {
+            val (devRes, linkRes) = coroutineScope {
+                val devDef = async(Dispatchers.IO) { ControllerClient.fetchDevices(url, tok) }
+                val linkDef = async(Dispatchers.IO) { ControllerClient.fetchLinks(url, tok) }
+                devDef.await() to linkDef.await()
+            }
+            devRes.onSuccess { list ->
+                isBoundVerified = true
+                devices = list
+                val availableHosts = list.filterNot {
+                    it.deviceId == selfDeviceId && it.os.equals("android", ignoreCase = true)
+                }
+                if (activeHostId.isBlank() || availableHosts.none { it.deviceId == activeHostId }) {
+                    val firstOnline = availableHosts.firstOrNull { it.online } ?: availableHosts.firstOrNull()
+                    if (firstOnline != null) {
+                        activeHostId = firstOnline.deviceId
+                        bindStore.activeHostId = firstOnline.deviceId
+                    }
+                }
+                if (transferHostId.isBlank() || availableHosts.none { it.deviceId == transferHostId }) {
+                    transferHostId = activeHostId
+                }
+            }.onFailure { err ->
+                val msg = err.message.orEmpty()
+                if (msg.contains("401") || msg.contains("unauthorized", ignoreCase = true) || msg.contains("未授权")) {
+                    isBoundVerified = false
+                }
+            }
+            linkRes.onSuccess { links = it }
+        }
+    }
+
     val syncFromController: () -> Unit = {
         val url = bindStore.controllerUrl
         val tok = bindStore.masterToken
         if (url.isNotBlank() && tok.isNotBlank()) {
             scope.launch {
                 isSyncing = true
-                val okResult = ControllerClient.verifyToken(url, tok)
-                if (okResult.getOrDefault(false)) {
-                    isBoundVerified = true
-                    val devRes = ControllerClient.fetchDevices(url, tok)
-                    val linkRes = ControllerClient.fetchLinks(url, tok)
-                    val netRes = ControllerClient.fetchNetwork(url, tok)
+                try {
+                    val (devRes, linkRes, netRes) = coroutineScope {
+                        val devDef = async(Dispatchers.IO) { ControllerClient.fetchDevices(url, tok) }
+                        val linkDef = async(Dispatchers.IO) { ControllerClient.fetchLinks(url, tok) }
+                        val netDef = async(Dispatchers.IO) { ControllerClient.fetchNetwork(url, tok) }
+                        Triple(devDef.await(), linkDef.await(), netDef.await())
+                    }
 
                     netRes.onSuccess { netJson ->
                         networkConfig = netJson.config
@@ -513,6 +551,7 @@ private fun P2pRemoteApp(
                     }
 
                     devRes.onSuccess { list ->
+                        isBoundVerified = true
                         devices = list
                         val availableHosts = list.filterNot {
                             it.deviceId == selfDeviceId && it.os.equals("android", ignoreCase = true)
@@ -537,18 +576,19 @@ private fun P2pRemoteApp(
                             autoStartKey = key
                             startTunnel(resolvedTarget?.preferredPeerAddr, activeHostId, null)
                         }
+                    }.onFailure { err ->
+                        val msg = err.message.orEmpty()
+                        if (msg.contains("401") || msg.contains("unauthorized", ignoreCase = true) || msg.contains("未授权")) {
+                            isBoundVerified = false
+                            bannerMessage = "连接控制中心失败：${UserFacingMessages.failureToChinese(msg)}" to true
+                        } else {
+                            bannerMessage = "同步设备失败：${UserFacingMessages.failureToChinese(msg)}" to true
+                        }
                     }
                     linkRes.onSuccess { links = it }
-
-                    if (devRes.isFailure) {
-                        bannerMessage = "同步设备失败：${UserFacingMessages.failureToChinese(devRes.exceptionOrNull()?.message)}" to true
-                    }
-                } else {
-                    isBoundVerified = false
-                    val err = okResult.exceptionOrNull()?.message ?: "Token 校验未通过"
-                    bannerMessage = "连接控制中心失败：${UserFacingMessages.failureToChinese(err)}" to true
+                } finally {
+                    isSyncing = false
                 }
-                isSyncing = false
             }
         }
     }
@@ -802,6 +842,10 @@ private fun P2pRemoteApp(
                     if (changed && P2pForegroundService.isEngineActive()) {
                         startTunnel(null, activeHostId, null)
                     }
+                    scope.launch {
+                        withContext(Dispatchers.IO) { P2pForegroundService.refreshStatus() }
+                        if (bindStore.isBound()) refreshLiveControllerData()
+                    }
                 }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
                     isResumed = false
@@ -815,7 +859,24 @@ private fun P2pRemoteApp(
 
     LaunchedEffect(Unit) {
         if (bindStore.isBound()) {
+            if (!P2pForegroundService.isEngineActive()) {
+                startTunnel(null, activeHostId, null)
+            }
             syncFromController()
+        }
+    }
+
+    // Foreground-only live status & controller data polling (stops when paused/switched to Moonlight).
+    LaunchedEffect(controllerUrl, masterToken, isResumed) {
+        if (!isResumed) return@LaunchedEffect
+        var tick = 0
+        while (true) {
+            delay(1_500L)
+            withContext(Dispatchers.IO) { P2pForegroundService.refreshStatus() }
+            tick += 1
+            if (tick % 2 == 0 && bindStore.isBound()) {
+                refreshLiveControllerData()
+            }
         }
     }
 

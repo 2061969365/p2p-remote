@@ -2161,7 +2161,17 @@ function updateFileChannelUi() {
             : state.fileChannelReason === "fallback"
               ? `直连优先 · 零中继（应急文件代理除外）：未检测到本机 Agent，已自动切换应急文件代理（仅限文件传输，隧道中继仍禁止）${fallbackHint}`
               : "直连优先 · 零中继（应急文件代理除外）：当前经控制中心应急文件代理（仅限文件传输，隧道中继仍禁止）";
-      desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg><span>${escapeHtml(reasonText)}</span>`;
+      const showLocalConsoleLink =
+        state.fileChannelReason === "fallback" &&
+        typeof window !== "undefined" &&
+        window.location?.protocol === "http:" &&
+        !isLoopbackHost(window.location?.hostname);
+      const localUrl = `${String(api.localAgentOrigin || "").replace(/\/+$/, "")}/#files`;
+      const localConsoleLinkHtml =
+        showLocalConsoleLink && isSafeHttpUrl(localUrl)
+          ? `<a href="${escapeHtml(localUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" style="margin-left:8px;">打开本机零中继控制台</a>`
+          : "";
+      desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></svg><span>${escapeHtml(reasonText)}</span>${localConsoleLinkHtml}`;
     } else {
       desc.innerHTML = `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 7.8-7 9-4-1.2-7-4.5-7-9V6l7-3Z"/><path d="M9.5 12l1.8 1.8 3.7-3.8"/></svg><span>零中继直连加密传输（字节不经过控制中心）</span>`;
     }
@@ -3540,6 +3550,14 @@ function bindEvents() {
 
 // ---- Boot ----
 function init() {
+  if (
+    typeof window !== "undefined" &&
+    isLoopbackHost(window.location?.hostname) &&
+    window.location?.origin &&
+    window.location?.port === "18800"
+  ) {
+    api.localAgentOrigin = window.location.origin;
+  }
   bindEvents();
   const initialRoute = window.location.hash.replace(/^#/, "") || "home";
   navigate(initialRoute);

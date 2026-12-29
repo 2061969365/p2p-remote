@@ -39,7 +39,9 @@ data class TransferRecord(
     val bytesDone: Long = 0L,
     val totalBytes: Long = 0L,
     val speedBytesPerSec: Long = 0L,
-    val errorMessage: String = ""
+    val errorMessage: String = "",
+    val startedAtMs: Long = System.currentTimeMillis(),
+    val finishedAtMs: Long? = null
 ) {
     val canCancel: Boolean
         get() = status == TransferStatus.RUNNING ||
@@ -170,19 +172,45 @@ object TransferManager {
         ) return false
 
         var found = false
+        val nowMs = System.currentTimeMillis()
         _transfers.update { current ->
             current.map { item ->
                 if (item.id == id) {
                     found = true
+                    val nextBytesDone = bytesDone ?: item.bytesDone
+                    val nextTotalBytes = totalBytes ?: item.totalBytes
+                    val isCompleting = statusText == TransferStatus.COMPLETED
+                    val finishedAt = if (isCompleting) (item.finishedAtMs ?: nowMs) else item.finishedAtMs
+                    val computedDetail = if (isCompleting) {
+                        val elapsedMs = ((finishedAt ?: nowMs) - item.startedAtMs).coerceAtLeast(1L)
+                        val transferredBytes = nextBytesDone.takeIf { it > 0L } ?: nextTotalBytes
+                        val avgBps = if (transferredBytes > 0L) (transferredBytes * 1000L) / elapsedMs else 0L
+                        val summary = buildString {
+                            append("耗时 ${formatElapsedShort(elapsedMs)}")
+                            if (avgBps > 0L) {
+                                append(" · 均速 ${formatSpeedCompact(avgBps)}")
+                            }
+                        }
+                        if (detail.isNotBlank() && !detail.contains("耗时")) {
+                            "$summary · $detail"
+                        } else if (detail.isNotBlank()) {
+                            detail
+                        } else {
+                            "已完成 · $summary"
+                        }
+                    } else {
+                        detail
+                    }
                     item.copy(
                         status = statusText,
-                        detail = detail,
+                        detail = computedDetail,
                         progressPct = progressPct,
                         speedText = speedText,
-                        bytesDone = bytesDone ?: item.bytesDone,
-                        totalBytes = totalBytes ?: item.totalBytes,
+                        bytesDone = nextBytesDone,
+                        totalBytes = nextTotalBytes,
                         speedBytesPerSec = speedBytesPerSec ?: if (statusText == TransferStatus.RUNNING) item.speedBytesPerSec else 0L,
-                        errorMessage = errorMessage ?: if (statusText == TransferStatus.FAILED) detail else ""
+                        errorMessage = errorMessage ?: if (statusText == TransferStatus.FAILED) detail else "",
+                        finishedAtMs = finishedAt
                     )
                 } else {
                     item
@@ -277,7 +305,8 @@ object TransferManager {
                         detail = "正在恢复传输…",
                         speedText = "",
                         speedBytesPerSec = 0L,
-                        errorMessage = ""
+                        errorMessage = "",
+                        finishedAtMs = null
                     )
                 } else {
                     item
@@ -303,7 +332,9 @@ object TransferManager {
                         detail = "正在重试…",
                         speedText = "",
                         speedBytesPerSec = 0L,
-                        errorMessage = ""
+                        errorMessage = "",
+                        startedAtMs = System.currentTimeMillis(),
+                        finishedAtMs = null
                     )
                 } else {
                     item
@@ -426,6 +457,32 @@ object TransferManager {
             bytesPerSec < 1024L * 1024L -> String.format(Locale.US, "%.1f KB/s", bytesPerSec / 1024.0)
             else -> String.format(Locale.US, "%.2f MB/s", bytesPerSec / (1024.0 * 1024.0))
         }
+    }
+
+    internal fun formatDurationShort(ms: Long): String {
+        val totalSec = (ms.coerceAtLeast(0L)) / 1000L
+        val hours = totalSec / 3600L
+        val mins = (totalSec % 3600L) / 60L
+        val secs = totalSec % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format(Locale.US, "%02d:%02d", mins, secs)
+        }
+    }
+
+    internal fun formatElapsedShort(ms: Long): String {
+        val safeMs = ms.coerceAtLeast(0L)
+        return when {
+            safeMs < 60_000L -> String.format(Locale.US, "%.1fs", safeMs / 1000.0)
+            else -> formatDurationShort(safeMs)
+        }
+    }
+
+    internal fun computeEtaMs(bytesDone: Long, totalBytes: Long, speedBytesPerSec: Long): Long? {
+        if (totalBytes <= 0L || speedBytesPerSec <= 0L || bytesDone >= totalBytes) return null
+        val remaining = (totalBytes - bytesDone).coerceAtLeast(0L)
+        return (remaining * 1000L) / speedBytesPerSec
     }
 
     /**

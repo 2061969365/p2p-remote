@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clap::Parser;
 use p2p_controller::{build_router, stun_server, AppState, MasterToken, Store};
@@ -35,6 +35,10 @@ struct Cli {
     #[arg(long, env = "P2P_WEB_DIR")]
     web_dir: Option<PathBuf>,
 
+    /// Directory containing release artifacts (android-latest.json, p2p-remote-android.apk).
+    #[arg(long, env = "P2P_RELEASES_DIR")]
+    releases_dir: Option<PathBuf>,
+
     /// UDP address for the built-in zero-relay STUN Binding responder (defaults to --listen; "off" disables).
     #[arg(long, env = "P2P_STUN_LISTEN")]
     stun_listen: Option<String>,
@@ -58,6 +62,24 @@ fn default_web_dir() -> PathBuf {
         }
     }
     cwd_dist
+}
+
+fn default_releases_dir(db_path: &Path) -> PathBuf {
+    let opt_releases = PathBuf::from("/opt/p2p-remote/releases");
+    if opt_releases.is_dir() {
+        return opt_releases;
+    }
+    if db_path.as_os_str() != ":memory:" {
+        if let Some(parent) = db_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let data_releases = parent.join("releases");
+                if data_releases.is_dir() {
+                    return data_releases;
+                }
+            }
+        }
+    }
+    PathBuf::from("releases")
 }
 
 fn default_public_url(addr: SocketAddr) -> String {
@@ -146,6 +168,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| default_public_url(cli.listen));
     let web_dir = cli.web_dir.unwrap_or_else(default_web_dir);
+    let releases_dir = cli
+        .releases_dir
+        .unwrap_or_else(|| default_releases_dir(&cli.db));
 
     let stun_listen_addr =
         parse_stun_listen(cli.stun_listen.as_deref(), cli.listen).map_err(std::io::Error::other)?;
@@ -177,6 +202,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         public_url.clone(),
         web_dir.clone(),
     )
+    .with_releases_dir(releases_dir.clone())
     .with_stun_public_addr(stun_public_addr.clone())
     .with_dynamic_public_url(!public_url_explicit);
     let shutdown_state = state.clone();
@@ -190,6 +216,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         stun_listen = ?bound_stun_addr,
         stun_public_addr = ?stun_public_addr,
         web_dir = %web_dir.display(),
+        releases_dir = %releases_dir.display(),
         relay_enabled = false,
         "p2p-controller started"
     );

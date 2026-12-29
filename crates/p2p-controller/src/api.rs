@@ -3,6 +3,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -12,6 +13,7 @@ use futures_util::stream;
 use p2p_proto::{ControllerToAgent, DeviceInfo, LinkPathKind, NetworkConfig, PROTOCOL_VERSION};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::broadcast;
 
 use crate::auth::is_authorized;
@@ -681,6 +683,293 @@ pub async fn get_install_payload(
     }
 }
 
+const DEFAULT_GITHUB_RELEASE_URL: &str = "https://github.com/2061969365/p2p-remote/releases/latest";
+const DEFAULT_ANDROID_APK_URL: &str = "/api/v1/releases/android/latest.apk";
+const ANDROID_LATEST_MANIFEST_FILE: &str = "android-latest.json";
+const ANDROID_LATEST_APK_FILE: &str = "p2p-remote-android.apk";
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct AndroidLatestManifest {
+    #[serde(default = "default_true")]
+    available: bool,
+    #[serde(default)]
+    version_code: u64,
+    #[serde(default)]
+    version_name: String,
+    #[serde(default)]
+    changelog: String,
+    #[serde(default)]
+    download_url: String,
+    #[serde(default)]
+    github_release_url: String,
+    #[serde(default)]
+    sha256: String,
+    #[serde(default)]
+    file_size: u64,
+    #[serde(default)]
+    published_at: String,
+    #[serde(default)]
+    force: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ByteRangeParse {
+    Satisfiable(u64, u64),
+    Unsatisfiable,
+    Ignore,
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse_byte_range(raw: &str, total_size: u64) -> ByteRangeParse {
+    let trimmed = raw.trim();
+    if trimmed.len() < 6 || !trimmed[..6].eq_ignore_ascii_case("bytes=") {
+        return ByteRangeParse::Ignore;
+    }
+    let spec = trimmed[6..].trim();
+    if spec.contains(',') {
+        return ByteRangeParse::Ignore;
+    }
+    let Some((start_str, end_str)) = spec.split_once('-') else {
+        return ByteRangeParse::Ignore;
+    };
+
+    match (start_str.is_empty(), end_str.is_empty()) {
+        (true, true) => ByteRangeParse::Ignore,
+        (true, false) => {
+            let Some(suffix) = parse_ascii_u64(end_str) else {
+                return ByteRangeParse::Ignore;
+            };
+            if suffix == 0 || total_size == 0 {
+                return ByteRangeParse::Unsatisfiable;
+            }
+            let start = total_size.saturating_sub(suffix);
+            ByteRangeParse::Satisfiable(start, total_size - 1)
+        }
+        (false, true) => {
+            let Some(start) = parse_ascii_u64(start_str) else {
+                return ByteRangeParse::Ignore;
+            };
+            if total_size == 0 || start >= total_size {
+                return ByteRangeParse::Unsatisfiable;
+            }
+            ByteRangeParse::Satisfiable(start, total_size - 1)
+        }
+        (false, false) => {
+            let (Some(start), Some(end)) = (parse_ascii_u64(start_str), parse_ascii_u64(end_str))
+            else {
+                return ByteRangeParse::Ignore;
+            };
+            if start > end {
+                return ByteRangeParse::Ignore;
+            }
+            if total_size == 0 || start >= total_size {
+                return ByteRangeParse::Unsatisfiable;
+            }
+            ByteRangeParse::Satisfiable(start, end.min(total_size - 1))
+        }
+    }
+}
+
+/// `GET /api/v1/app/version` (public, fixed filename `android-latest.json`)
+pub async fn get_app_version(State(state): State<AppState>) -> Response {
+    let manifest_path = state.releases_dir.join(ANDROID_LATEST_MANIFEST_FILE);
+    let raw = match tokio::fs::read_to_string(&manifest_path).await {
+        Ok(content) => content,
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "available": false,
+                    "github_release_url": DEFAULT_GITHUB_RELEASE_URL,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let manifest: AndroidLatestManifest = match serde_json::from_str(&raw) {
+        Ok(m) => m,
+        Err(_) => {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "available": false,
+                    "github_release_url": DEFAULT_GITHUB_RELEASE_URL,
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    let download_url = if manifest.download_url.trim().is_empty() {
+        DEFAULT_ANDROID_APK_URL.to_string()
+    } else {
+        manifest.download_url
+    };
+    let github_release_url = if manifest.github_release_url.trim().is_empty() {
+        DEFAULT_GITHUB_RELEASE_URL.to_string()
+    } else {
+        manifest.github_release_url
+    };
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "available": manifest.available,
+            "version_code": manifest.version_code,
+            "version_name": manifest.version_name,
+            "changelog": manifest.changelog,
+            "download_url": download_url,
+            "github_release_url": github_release_url,
+            "sha256": manifest.sha256,
+            "file_size": manifest.file_size,
+            "published_at": manifest.published_at,
+            "force": manifest.force,
+        })),
+    )
+        .into_response()
+}
+
+async fn serve_android_latest_apk(state: AppState, headers: HeaderMap, is_head: bool) -> Response {
+    let apk_path = state.releases_dir.join(ANDROID_LATEST_APK_FILE);
+    let mut file = match tokio::fs::File::open(&apk_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            if is_head {
+                return Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap_or_else(|e| internal_error(e.to_string()));
+            }
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "not_found" })),
+            )
+                .into_response();
+        }
+    };
+
+    let meta = match file.metadata().await {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            if is_head {
+                return Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap_or_else(|e| internal_error(e.to_string()));
+            }
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "not_found" })),
+            )
+                .into_response();
+        }
+    };
+
+    let total_size = meta.len();
+    let range_res = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| parse_byte_range(raw, total_size))
+        .unwrap_or(ByteRangeParse::Ignore);
+
+    let (status, start, len, content_range) = match range_res {
+        ByteRangeParse::Satisfiable(start, end) => (
+            StatusCode::PARTIAL_CONTENT,
+            start,
+            end.saturating_sub(start).saturating_add(1),
+            Some(format!("bytes {start}-{end}/{total_size}")),
+        ),
+        ByteRangeParse::Unsatisfiable => {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                .body(Body::empty())
+                .unwrap_or_else(|e| internal_error(e.to_string()));
+        }
+        ByteRangeParse::Ignore => (StatusCode::OK, 0, total_size, None),
+    };
+
+    let mut builder = Response::builder()
+        .status(status)
+        .header(
+            header::CONTENT_TYPE,
+            "application/vnd.android.package-archive",
+        )
+        .header(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=\"p2p-remote-android.apk\"",
+        )
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string());
+
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+
+    if is_head {
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|e| internal_error(e.to_string()));
+    }
+
+    if start > 0 {
+        if let Err(err) = file.seek(SeekFrom::Start(start)).await {
+            return internal_error(err.to_string());
+        }
+    }
+
+    let byte_stream = stream::unfold((file, len), |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let to_read = remaining.min(64 * 1024) as usize;
+        let mut buf = vec![0u8; to_read];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((
+                    Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                    (file, remaining.saturating_sub(n as u64)),
+                ))
+            }
+            Err(e) => Some((Err(e), (file, 0))),
+        }
+    });
+
+    builder
+        .body(Body::from_stream(byte_stream))
+        .unwrap_or_else(|e| internal_error(e.to_string()))
+}
+
+/// `GET /api/v1/releases/android/latest.apk` (public, fixed filename, Range-capable)
+pub async fn download_android_latest_apk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_android_latest_apk(state, headers, false).await
+}
+
+/// `HEAD /api/v1/releases/android/latest.apk` (public, fixed filename)
+pub async fn head_android_latest_apk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    serve_android_latest_apk(state, headers, true).await
+}
+
 /// `GET /api/v1/releases`
 pub async fn list_releases(
     State(state): State<AppState>,
@@ -983,5 +1272,149 @@ mod tests {
         assert_eq!(v["active_direct_links"], 5);
         assert_eq!(v["ipv6_links"], 1);
         assert_eq!(v["ipv4_links"], 3);
+    }
+
+    #[tokio::test]
+    async fn app_version_and_android_apk_release_endpoints() {
+        use crate::auth::MasterToken;
+        use crate::store::Store;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "p2p-controller-releases-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let state = AppState::new(
+            Store::open_in_memory().unwrap(),
+            MasterToken::new("tok"),
+            "http://127.0.0.1:18080".to_string(),
+            PathBuf::from("web/dist"),
+        )
+        .with_releases_dir(tmp_dir.clone());
+
+        // 1. Missing manifest -> 200 with available=false and GitHub fallback URL.
+        let resp = get_app_version(State(state.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["available"], false);
+        assert_eq!(
+            v["github_release_url"],
+            "https://github.com/2061969365/p2p-remote/releases/latest"
+        );
+
+        // 2. Missing APK -> 404 Not Found.
+        let resp = download_android_latest_apk(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 3. Present manifest with empty download_url -> defaults to /api/v1/releases/android/latest.apk.
+        let manifest_json = json!({
+            "available": true,
+            "version_code": 25,
+            "version_name": "0.25.0",
+            "changelog": "Wave 25 release",
+            "download_url": "",
+            "github_release_url": "",
+            "sha256": "deadbeef",
+            "file_size": 26,
+            "published_at": "2026-12-29T00:00:00Z",
+            "force": false
+        });
+        std::fs::write(
+            tmp_dir.join(ANDROID_LATEST_MANIFEST_FILE),
+            serde_json::to_vec(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        let resp = get_app_version(State(state.clone())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["available"], true);
+        assert_eq!(v["version_code"], 25);
+        assert_eq!(v["version_name"], "0.25.0");
+        assert_eq!(v["download_url"], "/api/v1/releases/android/latest.apk");
+        assert_eq!(
+            v["github_release_url"],
+            "https://github.com/2061969365/p2p-remote/releases/latest"
+        );
+        assert_eq!(v["sha256"], "deadbeef");
+        assert_eq!(v["file_size"], 26);
+        assert_eq!(v["force"], false);
+
+        // 4. Present APK -> full download (200) and Range (206) and invalid Range (416).
+        let apk_bytes = b"abcdefghijklmnopqrstuvwxyz".to_vec();
+        std::fs::write(tmp_dir.join(ANDROID_LATEST_APK_FILE), &apk_bytes).unwrap();
+
+        let full_resp = download_android_latest_apk(State(state.clone()), HeaderMap::new()).await;
+        assert_eq!(full_resp.status(), StatusCode::OK);
+        assert_eq!(
+            full_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/vnd.android.package-archive")
+        );
+        assert_eq!(
+            full_resp
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|v| v.to_str().ok()),
+            Some("attachment; filename=\"p2p-remote-android.apk\"")
+        );
+        assert_eq!(
+            full_resp
+                .headers()
+                .get(header::ACCEPT_RANGES)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes")
+        );
+        assert_eq!(
+            full_resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("26")
+        );
+        let full_body = axum::body::to_bytes(full_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        assert_eq!(full_body.as_ref(), apk_bytes.as_slice());
+
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(header::RANGE, "bytes=4-9".parse().unwrap());
+        let range_resp = download_android_latest_apk(State(state.clone()), range_headers).await;
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 4-9/26")
+        );
+        assert_eq!(
+            range_resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok()),
+            Some("6")
+        );
+        let range_body = axum::body::to_bytes(range_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        assert_eq!(range_body.as_ref(), b"efghij");
+
+        let mut bad_range = HeaderMap::new();
+        bad_range.insert(header::RANGE, "bytes=100-200".parse().unwrap());
+        let bad_resp = download_android_latest_apk(State(state), bad_range).await;
+        assert_eq!(bad_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

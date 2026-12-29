@@ -4,6 +4,8 @@
 //! each peer's encrypted `CONTROL_RPC_RULE_IDX` tunnel stream (or locally when
 //! targeting the agent's own `device_id`).
 
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,6 +29,7 @@ use p2p_rpc::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 use crate::session_manager::SessionManager;
@@ -597,6 +600,72 @@ fn is_inline_flag(raw: Option<&str>) -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+fn find_ffmpeg_in_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let names = ["ffmpeg.exe", "ffmpeg"];
+    #[cfg(not(windows))]
+    let names = ["ffmpeg"];
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_ffmpeg_available() -> bool {
+    find_ffmpeg_in_path().is_some()
+}
+
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let is_unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push_str(&format!("{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn resolve_loopback_port(headers: &HeaderMap, configured_listen: &str) -> u16 {
+    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
+        let trimmed = host.trim();
+        let port_str = if let Some(rest) = trimmed.strip_prefix('[') {
+            rest.split_once(']')
+                .and_then(|(_, after)| after.strip_prefix(':'))
+        } else {
+            trimmed.rsplit_once(':').map(|(_, p)| p)
+        };
+        if let Some(port) = port_str.and_then(|p| p.parse::<u16>().ok()) {
+            if port > 0 {
+                return port;
+            }
+        }
+    }
+    configured_listen
+        .trim()
+        .parse::<SocketAddr>()
+        .map(|addr| addr.port())
+        .unwrap_or(18800)
+}
+
+struct KillOnDropChild(tokio::process::Child);
+
+impl Drop for KillOnDropChild {
+    fn drop(&mut self) {
+        let _ = self.0.start_kill();
+    }
+}
+
 fn infer_mime_type(path: &str) -> &'static str {
     let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
     let ext = file_name
@@ -695,6 +764,7 @@ struct StatusSnapshot {
     controller_connected: bool,
     active_mode: NetworkMode,
     tun_active: bool,
+    ffmpeg_available: bool,
     links: Vec<LinkStatus>,
 }
 
@@ -709,6 +779,8 @@ struct PeerPathQuery {
     path: String,
     #[serde(default)]
     inline: Option<String>,
+    #[serde(default)]
+    compat: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -876,6 +948,7 @@ async fn get_status(State(state): State<LocalApiState>) -> Json<StatusSnapshot> 
         controller_connected,
         active_mode: cfg.mode,
         tun_active,
+        ffmpeg_available: is_ffmpeg_available(),
         links,
     })
 }
@@ -1590,6 +1663,21 @@ async fn fs_download_head(
     Query(q): Query<PeerPathQuery>,
     headers: HeaderMap,
 ) -> Response {
+    if is_inline_flag(q.compat.as_deref()) {
+        if find_ffmpeg_in_path().is_none() {
+            return head_error_response(api_err(
+                StatusCode::NOT_IMPLEMENTED,
+                "本机未安装 ffmpeg，请复制直链使用 VLC / PotPlayer 播放",
+            ));
+        }
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "video/mp4")
+            .header(header::CONTENT_DISPOSITION, "inline")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
+    }
     let (rpc, plan) = match prepare_download(&state, &q, &headers, true).await {
         Ok(res) => res,
         Err(resp) => return resp,
@@ -1598,11 +1686,124 @@ async fn fs_download_head(
     build_download_response(&plan, None, Body::empty())
 }
 
+async fn fs_download_compat(
+    state: &LocalApiState,
+    q: &PeerPathQuery,
+    headers: &HeaderMap,
+) -> Response {
+    let Some(ffmpeg_path) = find_ffmpeg_in_path() else {
+        return api_err(
+            StatusCode::NOT_IMPLEMENTED,
+            "本机未安装 ffmpeg，请复制直链使用 VLC / PotPlayer 播放",
+        );
+    };
+
+    let port = resolve_loopback_port(headers, &state.manager.config().local_api_listen);
+    let self_url = format!(
+        "http://127.0.0.1:{port}/local-api/fs/download?peer={}&path={}&inline=1",
+        percent_encode_query_component(&q.peer),
+        percent_encode_query_component(&q.path),
+    );
+
+    let mut cmd = tokio::process::Command::new(&ffmpeg_path);
+    cmd.arg("-hide_banner").arg("-loglevel").arg("error");
+    if !state.master_token.is_empty() {
+        cmd.arg("-headers")
+            .arg(format!("Authorization: Bearer {}\r\n", state.master_token));
+    }
+    cmd.arg("-i")
+        .arg(&self_url)
+        .args([
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "22",
+            "-pix_fmt",
+            "yuv420p",
+            "-vf",
+            "scale='min(1920,iw)':-2",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "192k",
+            "-movflags",
+            "frag_keyframe+empty_moov+default_base_moof",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return api_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to start ffmpeg: {e}"),
+            );
+        }
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.start_kill();
+        return api_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to capture ffmpeg stdout",
+        );
+    };
+
+    let byte_stream = stream::unfold(
+        (KillOnDropChild(child), stdout),
+        |(mut child_guard, mut stdout)| async move {
+            let mut buf = vec![0u8; 64 * 1024];
+            match stdout.read(&mut buf).await {
+                Ok(0) => {
+                    let _ = child_guard.0.wait().await;
+                    None
+                }
+                Ok(n) => {
+                    buf.truncate(n);
+                    Some((
+                        Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                        (child_guard, stdout),
+                    ))
+                }
+                Err(e) => {
+                    let _ = child_guard.0.start_kill();
+                    Some((Err(e), (child_guard, stdout)))
+                }
+            }
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "video/mp4")
+        .header(header::CONTENT_DISPOSITION, "inline")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from_stream(byte_stream))
+        .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
 async fn fs_download(
     State(state): State<LocalApiState>,
     Query(q): Query<PeerPathQuery>,
     headers: HeaderMap,
 ) -> Response {
+    if is_inline_flag(q.compat.as_deref()) {
+        return fs_download_compat(&state, &q, &headers).await;
+    }
+
     let (mut rpc, mut plan) = match prepare_download(&state, &q, &headers, false).await {
         Ok(res) => res,
         Err(resp) => return resp,
@@ -2600,5 +2801,63 @@ mod tests {
         assert_eq!(infer_mime_type("studio.aiff"), "audio/aiff");
         assert_eq!(infer_mime_type("studio.aif"), "audio/aiff");
         assert_eq!(infer_mime_type("lossless.ape"), "audio/x-ape");
+    }
+
+    #[tokio::test]
+    async fn status_exposes_ffmpeg_available_and_octet_stream_upload_works() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("p2p-local-api-upload-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let dest_path = tmp_dir.join("uploaded.bin");
+        let payload = b"hello_android_octet_stream_upload_payload".to_vec();
+
+        let cfg = crate::config::AgentConfig {
+            device_id: "upload-test-node".to_string(),
+            master_token: "upload-secret".to_string(),
+            fs_enabled: true,
+            fs_allowed_roots: vec![tmp_dir.clone()],
+            ..crate::config::AgentConfig::default()
+        };
+        let manager = Arc::new(SessionManager::new(cfg).unwrap());
+        let state = LocalApiState {
+            manager,
+            controller: None,
+            master_token: "upload-secret".to_string(),
+        };
+        let (addr, handle) = spawn_ephemeral_local_api(state).await.unwrap();
+        let client = reqwest::Client::new();
+
+        // 1. /local-api/status exposes boolean ffmpeg_available.
+        let status_resp = client
+            .get(format!("http://{addr}/local-api/status"))
+            .header(header::AUTHORIZATION, "Bearer upload-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_json: serde_json::Value = status_resp.json().await.unwrap();
+        assert!(status_json["ffmpeg_available"].is_boolean());
+
+        // 2. /local-api/fs/upload accepts streaming application/octet-stream with Bearer auth.
+        let upload_resp = client
+            .post(format!("http://{addr}/local-api/fs/upload"))
+            .query(&[
+                ("peer", "upload-test-node"),
+                ("path", dest_path.to_str().unwrap()),
+            ])
+            .header(header::AUTHORIZATION, "Bearer upload-secret")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(payload.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::OK);
+        let upload_json: serde_json::Value = upload_resp.json().await.unwrap();
+        assert_eq!(upload_json["ok"], true);
+        assert_eq!(upload_json["bytes_written"], payload.len());
+        assert_eq!(std::fs::read(&dest_path).unwrap(), payload);
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

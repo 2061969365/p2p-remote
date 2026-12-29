@@ -60,6 +60,11 @@ pub async fn build_router(state: AppState) -> Router {
         .route("/api/v1/links", get(api::list_links))
         .route("/api/v1/install/:platform", get(api::get_install_payload))
         .route("/api/v1/releases", get(api::list_releases))
+        .route("/api/v1/app/version", get(api::get_app_version))
+        .route(
+            "/api/v1/releases/android/latest.apk",
+            get(api::download_android_latest_apk).head(api::head_android_latest_apk),
+        )
         .route("/api/v1/proxy-fs/roots", get(proxy_fs::proxy_fs_roots))
         .route(
             "/api/v1/proxy-fs/shortcuts",

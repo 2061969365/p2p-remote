@@ -5,12 +5,16 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows_sys::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, COLORREF, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT,
+    POINT, WPARAM,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, BITMAPINFO, BITMAPINFOHEADER,
     BI_RGB, DIB_RGB_COLORS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
     NIM_MODIFY, NOTIFYICONDATAW,
@@ -40,6 +44,21 @@ const IDM_MOONLIGHT: usize = 1005;
 const IDM_EXIT: usize = 1006;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3);
+const SINGLETON_MUTEX_NAME: &str = "Local\\P2PRemoteTraySingleton";
+const TRAY_ADD_MAX_ATTEMPTS: usize = 10;
+const TRAY_ADD_RETRY_DELAY: Duration = Duration::from_millis(300);
+
+struct SingletonMutexGuard(HANDLE);
+
+impl Drop for SingletonMutexGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct SharedTrayState {
@@ -86,9 +105,32 @@ fn copy_tip(buf: &mut [u16; 128], text: &str) {
     buf[..n].copy_from_slice(&wide[..n]);
 }
 
-/// Creates a 16x16 32-bit ARGB colored dot icon using GDI without external `.ico` assets.
-unsafe fn create_dot_icon(r: u8, g: u8, b: u8) -> HICON {
-    let size: i32 = 16;
+fn sdf_rounded_box(px: f32, py: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = px.abs() - (hx - r);
+    let qy = py.abs() - (hy - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+fn blend_rgba(dst: [f32; 4], src_r: f32, src_g: f32, src_b: f32, src_a: f32) -> [f32; 4] {
+    let sa = src_a.clamp(0.0, 1.0);
+    if sa <= 0.0 {
+        return dst;
+    }
+    let da = dst[3].clamp(0.0, 1.0);
+    let out_a = sa + da * (1.0 - sa);
+    if out_a <= 1e-6 {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let out_r = (src_r * sa + dst[0] * da * (1.0 - sa)) / out_a;
+    let out_g = (src_g * sa + dst[1] * da * (1.0 - sa)) / out_a;
+    let out_b = (src_b * sa + dst[2] * da * (1.0 - sa)) / out_a;
+    [out_r, out_g, out_b, out_a]
+}
+
+/// Creates a crisp 32x32 ARGB rounded-square Cobalt blue (#0071E3) badge icon
+/// with a white link glyph and bottom-right status dot without external `.ico` assets.
+unsafe fn create_badge_icon(dot_r: u8, dot_g: u8, dot_b: u8) -> HICON {
+    let size: i32 = 32;
     let mut bmi: BITMAPINFO = std::mem::zeroed();
     bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
     bmi.bmiHeader.biWidth = size;
@@ -118,23 +160,60 @@ unsafe fn create_dot_icon(r: u8, g: u8, b: u8) -> HICON {
 
     if !bits_ptr.is_null() {
         let pixels = std::slice::from_raw_parts_mut(bits_ptr as *mut u32, (size * size) as usize);
-        let center = (size as f32 - 1.0) / 2.0;
-        let radius = 6.2_f32;
-        let border = 7.2_f32;
+        let badge_center = 15.5_f32;
+        let glyph_center = 14.5_f32;
+        let dot_cx = 24.8_f32;
+        let dot_cy = 24.8_f32;
+        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
 
         for y in 0..size {
             for x in 0..size {
-                let dx = x as f32 - center;
-                let dy = y as f32 - center;
-                let dist = (dx * dx + dy * dy).sqrt();
-                let pixel = if dist <= radius {
-                    0xFF00_0000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
-                } else if dist <= border {
-                    0xFF22_2222
-                } else {
-                    0x0000_0000
-                };
-                pixels[(y * size + x) as usize] = pixel;
+                let fx = x as f32;
+                let fy = y as f32;
+
+                let mut rgba = [0.0_f32; 4];
+
+                // 1. Rounded-square Cobalt blue (#0071E3) badge.
+                let d_badge =
+                    sdf_rounded_box(fx - badge_center, fy - badge_center, 14.2, 14.2, 6.8);
+                let badge_a = (0.5 - d_badge).clamp(0.0, 1.0);
+                if badge_a > 0.0 {
+                    let t = (fy / 31.0).clamp(0.0, 1.0);
+                    let r = 0x0A as f32 * (1.0 - t) + 0x00 as f32 * t;
+                    let g = 0x7A as f32 * (1.0 - t) + 0x68 as f32 * t;
+                    let b = 0xEE as f32 * (1.0 - t) + 0xD6 as f32 * t;
+                    rgba = blend_rgba(rgba, r, g, b, badge_a);
+                }
+
+                // 2. White interlocking link glyph rotated 45 degrees.
+                let dx = fx - glyph_center;
+                let dy = fy - glyph_center;
+                let u = (dx + dy) * inv_sqrt2;
+                let v = (-dx + dy) * inv_sqrt2;
+                let d_left = sdf_rounded_box(u + 3.4, v, 4.4, 2.7, 2.7).abs() - 0.95;
+                let d_right = sdf_rounded_box(u - 3.4, v, 4.4, 2.7, 2.7).abs() - 0.95;
+                let d_link = d_left.min(d_right);
+                let link_a = (0.55 - d_link).clamp(0.0, 1.0) * badge_a;
+                if link_a > 0.0 {
+                    rgba = blend_rgba(rgba, 255.0, 255.0, 255.0, link_a);
+                }
+
+                // 3. Bottom-right status dot with crisp white halo.
+                let dist_dot = (fx - dot_cx).hypot(fy - dot_cy);
+                let halo_a = (6.0 - dist_dot).clamp(0.0, 1.0);
+                if halo_a > 0.0 {
+                    rgba = blend_rgba(rgba, 255.0, 255.0, 255.0, halo_a);
+                }
+                let dot_a = (4.5 - dist_dot).clamp(0.0, 1.0);
+                if dot_a > 0.0 {
+                    rgba = blend_rgba(rgba, dot_r as f32, dot_g as f32, dot_b as f32, dot_a);
+                }
+
+                let a = (rgba[3].clamp(0.0, 1.0) * 255.0).round() as u32;
+                let r = rgba[0].clamp(0.0, 255.0).round() as u32;
+                let g = rgba[1].clamp(0.0, 255.0).round() as u32;
+                let b = rgba[2].clamp(0.0, 255.0).round() as u32;
+                pixels[(y * size + x) as usize] = (a << 24) | (r << 16) | (g << 8) | b;
             }
         }
     }
@@ -464,6 +543,17 @@ pub fn run_tray(
     master_token: Option<String>,
 ) -> Result<(), String> {
     unsafe {
+        let mutex_name = to_wide(SINGLETON_MUTEX_NAME);
+        let mutex_handle = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+        if mutex_handle.is_null() {
+            return Err("CreateMutexW failed for tray singleton".to_string());
+        }
+        let _singleton_guard = SingletonMutexGuard(mutex_handle);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            tracing::info!("p2p-tray instance already running; exiting cleanly");
+            return Ok(());
+        }
+
         let taskbar_created = RegisterWindowMessageW(to_wide("TaskbarCreated").as_ptr());
         TASKBAR_CREATED_MSG.store(taskbar_created, Ordering::Relaxed);
 
@@ -502,9 +592,9 @@ pub fn run_tray(
             return Err("CreateWindowExW failed for tray window".to_string());
         }
 
-        let icon_green = create_dot_icon(0x22, 0xC5, 0x5E);
-        let icon_yellow = create_dot_icon(0xF5, 0x9E, 0x0B);
-        let icon_red = create_dot_icon(0xEF, 0x44, 0x44);
+        let icon_green = create_badge_icon(0x22, 0xC5, 0x5E);
+        let icon_yellow = create_badge_icon(0xF5, 0x9E, 0x0B);
+        let icon_red = create_badge_icon(0xEF, 0x44, 0x44);
 
         let initial_tooltip = summarize_tooltip(None);
         let state = Arc::new(Mutex::new(SharedTrayState {
@@ -524,7 +614,17 @@ pub fn run_tray(
         nid.hIcon = icon_red;
         copy_tip(&mut nid.szTip, &initial_tooltip);
 
-        if Shell_NotifyIconW(NIM_ADD, &nid) == 0 {
+        let mut added = false;
+        for attempt in 0..TRAY_ADD_MAX_ATTEMPTS {
+            if Shell_NotifyIconW(NIM_ADD, &nid) != 0 {
+                added = true;
+                break;
+            }
+            if attempt + 1 < TRAY_ADD_MAX_ATTEMPTS {
+                std::thread::sleep(TRAY_ADD_RETRY_DELAY);
+            }
+        }
+        if !added {
             DestroyIcon(icon_green);
             DestroyIcon(icon_yellow);
             DestroyIcon(icon_red);

@@ -199,6 +199,7 @@ pub struct AppState {
     pub public_url: String,
     public_url_dynamic: bool,
     pub web_dir: PathBuf,
+    pub releases_dir: PathBuf,
     pub stun_public_addr: Option<String>,
     pub events_tx: broadcast::Sender<String>,
     shutdown_tx: watch::Sender<bool>,
@@ -228,6 +229,7 @@ impl AppState {
             public_url: public_url.trim_end_matches('/').to_string(),
             public_url_dynamic: false,
             web_dir,
+            releases_dir: PathBuf::from("releases"),
             stun_public_addr: None,
             events_tx,
             shutdown_tx,
@@ -243,6 +245,11 @@ impl AppState {
 
     pub fn with_stun_public_addr(mut self, stun_public_addr: Option<String>) -> Self {
         self.stun_public_addr = stun_public_addr;
+        self
+    }
+
+    pub fn with_releases_dir(mut self, releases_dir: PathBuf) -> Self {
+        self.releases_dir = releases_dir;
         self
     }
 

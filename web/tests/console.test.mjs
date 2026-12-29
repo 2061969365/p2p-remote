@@ -11,18 +11,23 @@ import {
   DEFAULT_UDP_FEC_K,
   OFFICE_PREVIEW_MAX_BYTES,
   OFFICE_XLSX_MAX_ROWS,
+  HOST_CUSTOM_SHORTCUTS_STORAGE_KEY,
+  HOST_HOME_DIRS_STORAGE_KEY,
   UDP_FEC_MAX,
   UDP_FEC_MIN,
+  addHostCustomShortcut,
   buildBindUri,
   buildSunshinePreset,
   buildSshPreset,
   buildRdpPreset,
   buildNetworkPayload,
+  classifyFileFilterKind,
   classifyPreviewKind,
   columnRefToIndex,
   computeBufferedAhead,
   evaluateSunshineTarget,
   explainError,
+  filterFileEntries,
   findActiveRoot,
   findMappingRuleConflicts,
   findOtherLinks,
@@ -34,11 +39,15 @@ import {
   formatRtt,
   formatSpeed,
   formatTopbarFleetSummary,
+  getHostCustomShortcuts,
+  getHostHomeDir,
   humanizeError,
   isLocalAgentUnreachable,
   isRootActive,
   isSafeHttpUrl,
   joinRemotePath,
+  loadHostCustomShortcuts,
+  loadHostHomeDirs,
   mappingRuleDedupeKey,
   normalizeMappingAddr,
   normalizeUdpFecK,
@@ -48,7 +57,10 @@ import {
   parseZipEntries,
   parentRemotePath,
   peerDeviceIdForLink,
+  removeHostCustomShortcut,
+  setHostHomeDir,
   shouldAutoFallbackToProxy,
+  sortFileEntries,
   splitBreadcrumbs,
   summarizePresetRules,
   unwrapNetworkResponse,
@@ -181,11 +193,11 @@ test("D1 top bar capsule nav, CSS tokens, zero-relay banners, and zero secrets",
   assert.equal(html.includes('class="sidebar"'), false, "Heavy dark sidebar should be removed");
   assert.ok(app.includes('rawRoute === "devices" ? "home" : rawRoute'), "Missing #devices -> #home redirect");
 
-  // D1 Cloud Precision CSS tokens
-  assert.ok(css.includes("--canvas: #F5F6F8;"));
+  // Apple macOS / Google Workspace Precision CSS tokens
+  assert.ok(css.includes("--canvas: #F5F5F7;"));
   assert.ok(css.includes("--surface: #FFFFFF;"));
   assert.ok(css.includes("--ink: #111318;"));
-  assert.ok(css.includes("--accent: #2563EB;"));
+  assert.ok(css.includes("--accent: #0071E3;"));
   assert.ok(css.includes("--live: #16A34A;"));
 
   assert.ok(html.includes("仅直连 · 零中继"));
@@ -1649,7 +1661,7 @@ test("Wave 24b video codec fallback, buffered %, Office XSS-safe preview, and te
 
   // Video codec fallback & buffered-% indicator
   assert.ok(app.includes("VIDEO_CODEC_FALLBACK_EXTS"));
-  assert.ok(app.includes("复制流媒体直链 (VLC / PotPlayer 播放)"));
+  assert.ok(app.includes("复制直链 (VLC / PotPlayer)"));
   assert.ok(app.includes("previewCodecHint"));
   assert.ok(app.includes("video.videoTracks.length === 0"));
   assert.ok(app.includes("video.videoWidth > 0 && video.videoHeight > 0"));
@@ -1683,4 +1695,190 @@ test("Wave 24b video codec fallback, buffered %, Office XSS-safe preview, and te
   assert.ok(app.includes("复制音频直链"));
   assert.ok(css.includes(".preview-audio-hud"));
   assert.ok(css.includes(".preview-audio-codec-hint"));
+});
+
+// ---- Wave 25 tests: mpegts.js MSE, 4K compat=1, file sort/filter/search, per-host home/shortcuts, HIG accordions ----
+
+test("Wave 25 sortFileEntries sorts by name/modified/size/type in asc/desc while keeping folders grouped first", () => {
+  const entries = [
+    { name: "z_movie.mp4", is_dir: false, size: 500, modified_unix: 100 },
+    { name: "FolderB", is_dir: true, size: 0, modified_unix: 200 },
+    { name: "a_note.txt", is_dir: false, size: 2000, modified_unix: 300 },
+    { name: "FolderA", is_dir: true, size: 0, modified_unix: 50 },
+    { name: "b_clip.mkv", is_dir: false, size: 100, modified_unix: 250 },
+  ];
+
+  const byNameAsc = sortFileEntries(entries, "name", "asc");
+  assert.deepEqual(
+    byNameAsc.map((e) => e.name),
+    ["FolderA", "FolderB", "a_note.txt", "b_clip.mkv", "z_movie.mp4"],
+  );
+  // Original array is never mutated
+  assert.equal(entries[0].name, "z_movie.mp4");
+
+  const byNameDesc = sortFileEntries(entries, "name", "desc");
+  assert.deepEqual(
+    byNameDesc.map((e) => e.name),
+    ["FolderB", "FolderA", "z_movie.mp4", "b_clip.mkv", "a_note.txt"],
+  );
+
+  const bySizeDesc = sortFileEntries(entries, "size", "desc");
+  assert.deepEqual(
+    bySizeDesc.map((e) => e.name),
+    ["FolderB", "FolderA", "a_note.txt", "z_movie.mp4", "b_clip.mkv"],
+  );
+
+  const byModDesc = sortFileEntries(entries, "modified", "desc");
+  assert.deepEqual(
+    byModDesc.map((e) => e.name),
+    ["FolderB", "FolderA", "a_note.txt", "b_clip.mkv", "z_movie.mp4"],
+  );
+
+  const byTypeAsc = sortFileEntries(entries, "type", "asc");
+  assert.deepEqual(
+    byTypeAsc.map((e) => e.name),
+    ["FolderA", "FolderB", "b_clip.mkv", "z_movie.mp4", "a_note.txt"],
+  );
+});
+
+test("Wave 25 filterFileEntries filters by kind (all/dir/video/audio/image/doc/other) and search query", () => {
+  const entries = [
+    { name: "Movies", is_dir: true },
+    { name: "4K_Demo.mp4", is_dir: false },
+    { name: "stream.ts", is_dir: false },
+    { name: "song.flac", is_dir: false },
+    { name: "cover.png", is_dir: false },
+    { name: "Spec.docx", is_dir: false },
+    { name: "notes.md", is_dir: false },
+    { name: "archive.zip", is_dir: false },
+  ];
+
+  assert.equal(classifyFileFilterKind(entries[0]), "dir");
+  assert.equal(classifyFileFilterKind(entries[1]), "video");
+  assert.equal(classifyFileFilterKind(entries[3]), "audio");
+  assert.equal(classifyFileFilterKind(entries[4]), "image");
+  assert.equal(classifyFileFilterKind(entries[5]), "doc");
+  assert.equal(classifyFileFilterKind(entries[7]), "other");
+
+  assert.equal(filterFileEntries(entries, "all", "").length, 8);
+  assert.deepEqual(filterFileEntries(entries, "dir").map((e) => e.name), ["Movies"]);
+  assert.deepEqual(filterFileEntries(entries, "video").map((e) => e.name), ["4K_Demo.mp4", "stream.ts"]);
+  assert.deepEqual(filterFileEntries(entries, "audio").map((e) => e.name), ["song.flac"]);
+  assert.deepEqual(filterFileEntries(entries, "image").map((e) => e.name), ["cover.png"]);
+  assert.deepEqual(filterFileEntries(entries, "doc").map((e) => e.name), ["Spec.docx", "notes.md"]);
+  assert.deepEqual(filterFileEntries(entries, "other").map((e) => e.name), ["archive.zip"]);
+
+  assert.deepEqual(filterFileEntries(entries, "all", "4k").map((e) => e.name), ["4K_Demo.mp4"]);
+  assert.deepEqual(filterFileEntries(entries, "video", "TS").map((e) => e.name), ["stream.ts"]);
+  assert.deepEqual(filterFileEntries(entries, "audio", "4k").map((e) => e.name), []);
+});
+
+test("Wave 25 per-host defaultHomeDir and customShortcuts persist cleanly in localStorage", () => {
+  const store = new Map();
+  const origStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, String(v)),
+    removeItem: (k) => store.delete(k),
+  };
+
+  try {
+    assert.equal(HOST_HOME_DIRS_STORAGE_KEY, "p2p_host_home_dirs");
+    assert.equal(HOST_CUSTOM_SHORTCUTS_STORAGE_KEY, "p2p_host_custom_shortcuts");
+
+    assert.equal(getHostHomeDir("win-01"), "");
+    setHostHomeDir("win-01", "D:\\Media");
+    setHostHomeDir("nas-01", "/srv/videos");
+    assert.equal(getHostHomeDir("win-01"), "D:\\Media");
+    assert.equal(getHostHomeDir("nas-01"), "/srv/videos");
+    assert.deepEqual(loadHostHomeDirs(), { "win-01": "D:\\Media", "nas-01": "/srv/videos" });
+
+    // Resetting clears only that host
+    setHostHomeDir("win-01", "");
+    assert.equal(getHostHomeDir("win-01"), "");
+    assert.equal(getHostHomeDir("nas-01"), "/srv/videos");
+
+    // Custom shortcuts per host with dedupe and remove
+    addHostCustomShortcut("win-01", "D:\\Games");
+    addHostCustomShortcut("win-01", "D:\\Games");
+    addHostCustomShortcut("win-01", "E:\\Projects", "项目");
+    const list = getHostCustomShortcuts("win-01");
+    assert.equal(list.length, 2);
+    assert.equal(list[0].label, "Games");
+    assert.equal(list[1].label, "项目");
+    assert.equal(loadHostCustomShortcuts()["win-01"].length, 2);
+
+    removeHostCustomShortcut("win-01", "D:\\Games");
+    assert.deepEqual(getHostCustomShortcuts("win-01").map((s) => s.path), ["E:\\Projects"]);
+  } finally {
+    globalThis.localStorage = origStorage;
+  }
+});
+
+test("Wave 25 mpegts.js vendor bundle, .ts MSE wiring, and 4K HEVC compat=1 fallback", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+  const vendor = await readFile(resolve(DIST_DIR, "vendor/mpegts.min.js"), "utf8");
+
+  assert.ok(vendor.length > 50_000, "Vendored mpegts.min.js must exist and be non-empty");
+  assert.ok(
+    html.includes('<script src="./vendor/mpegts.min.js" defer></script>'),
+    "index.html must reference vendored mpegts.min.js with defer",
+  );
+  assert.equal(html.includes("cdn.jsdelivr.net"), false, "No runtime CDN links allowed");
+  assert.equal(html.includes("unpkg.com"), false, "No runtime CDN links allowed");
+
+  // mpegts.js .ts/.m2ts/.mts MSE playback and clean teardown
+  assert.ok(app.includes('const MPEGTS_EXTS = new Set(["ts", "m2ts", "mts"]);'));
+  assert.ok(app.includes("window.mpegts.isSupported()"));
+  assert.ok(app.includes("window.mpegts.createPlayer"));
+  assert.ok(app.includes('type: "mpegts"'));
+  assert.ok(app.includes("stashInitialSize: 512 * 1024"));
+  assert.ok(app.includes("tsPlayer.unload()"));
+  assert.ok(app.includes("tsPlayer.detachMediaElement()"));
+  assert.ok(app.includes("tsPlayer.destroy()"));
+
+  // 4K MP4 / HEVC audio-only videoWidth === 0 detection + compat=1 fallback
+  assert.ok(app.includes("video.videoWidth === 0"));
+  assert.ok(app.includes('video.addEventListener("loadeddata", onLoadedData)'));
+  assert.ok(app.includes("scheduleTrackCheck(1500)"));
+  assert.ok(app.includes("开启兼容转码播放 (修复无画面)"));
+  assert.ok(app.includes("&compat=1"));
+  assert.ok(app.includes("destroyMpegtsPlayer();"));
+  assert.ok(app.includes("复制直链 (VLC / PotPlayer)"));
+  assert.ok(app.includes("下载文件"));
+});
+
+test("Wave 25 Apple/Google HIG visual system, Finder toolbar, per-host home UI, and collapsible settings", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  // Collapsible settings accordions
+  assert.ok(html.includes('<details class="settings-accordion" id="accTransportAdvanced">'));
+  assert.ok(html.includes('<details class="settings-accordion" id="accFileProxySettings">'));
+  assert.ok(html.includes('<details class="settings-accordion" id="accInstallDetails"'));
+  assert.ok(html.includes('id="accTransportSummary"'));
+  assert.ok(html.includes('id="accFileProxySummary"'));
+
+  // Finder / Drive single-row toolbar & per-host home / shortcuts UI
+  assert.ok(html.includes('id="fileToolbar"'));
+  assert.ok(html.includes('id="fileFilterPills"'));
+  assert.ok(html.includes('id="fileSortSelect"'));
+  assert.ok(html.includes('id="btnFileSortDir"'));
+  assert.ok(html.includes('id="fileSearchInput"'));
+  assert.ok(html.includes('id="btnSetHomeDir"'));
+  assert.ok(html.includes('id="btnResetHomeDir"'));
+  assert.ok(html.includes('id="btnToggleBookmarkDir"'));
+  assert.ok(app.includes("★ 当前主目录"));
+  assert.ok(app.includes("getHostHomeDir(deviceId)"));
+  assert.ok(app.includes("data-remove-custom-shortcut"));
+
+  // Apple / Google HIG visual tokens
+  assert.ok(css.includes("backdrop-filter: blur(18px);"));
+  assert.ok(css.includes("rgba(255, 255, 255, 0.82)"));
+  assert.ok(css.includes('"SF Pro Text"'));
+  assert.ok(css.includes(".settings-accordion"));
+  assert.ok(css.includes(".file-toolbar"));
+  assert.ok(css.includes(".shortcut-chip-wrap"));
 });

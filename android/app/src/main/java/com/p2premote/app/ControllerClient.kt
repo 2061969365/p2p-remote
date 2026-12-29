@@ -16,7 +16,48 @@ import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
+
+data class AppUpdateInfo(
+    val available: Boolean,
+    val versionCode: Int,
+    val versionName: String,
+    val downloadUrl: String,
+    val sha256: String = "",
+    val changelog: String = "",
+    val source: String = ""
+)
+
+internal fun isNewerAppVersion(
+    localCode: Int,
+    localName: String,
+    remoteCode: Int,
+    remoteName: String
+): Boolean {
+    if (remoteCode > 0 && localCode > 0 && remoteCode != localCode) {
+        return remoteCode > localCode
+    }
+    val localParts = parseSemverParts(localName)
+    val remoteParts = parseSemverParts(remoteName)
+    if (localParts.isEmpty() || remoteParts.isEmpty()) {
+        return remoteCode > localCode
+    }
+    val maxLen = maxOf(localParts.size, remoteParts.size)
+    for (i in 0 until maxLen) {
+        val l = localParts.getOrElse(i) { 0 }
+        val r = remoteParts.getOrElse(i) { 0 }
+        if (r != l) return r > l
+    }
+    return false
+}
+
+private fun parseSemverParts(raw: String): List<Int> {
+    val cleaned = raw.trim().removePrefix("v").removePrefix("V").substringBefore('-')
+    if (cleaned.isBlank()) return emptyList()
+    return cleaned.split('.').mapNotNull { it.trim().toIntOrNull() }
+}
 
 /**
  * Lightweight zero-bloat controller HTTP client using `HttpURLConnection`.
@@ -515,6 +556,320 @@ object ControllerClient {
         }
     }
 
+    suspend fun localApiDownloadToFile(
+        localApiUrl: String,
+        peerDeviceId: String,
+        remotePath: String,
+        destFile: File,
+        resumeFromPart: Boolean = false,
+        shouldContinue: () -> Boolean = { true },
+        onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> }
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanBase = localApiUrl.trim().trimEnd('/')
+            require(cleanBase.isNotEmpty()) { "localApiUrl must not be blank" }
+            val reqPath = "/local-api/fs/download?peer=${encodeQuery(peerDeviceId)}&path=${encodeQuery(remotePath)}"
+            val existingOffset = if (resumeFromPart && destFile.exists()) destFile.length().coerceAtLeast(0L) else 0L
+            val conn = (URL("$cleanBase$reqPath").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = PROXY_READ_TIMEOUT_MS
+                useCaches = false
+                if (existingOffset > 0L) {
+                    setRequestProperty("Range", "bytes=$existingOffset-")
+                }
+            }
+            try {
+                val statusCode = conn.responseCode
+                if (statusCode == 416 && existingOffset > 0L) {
+                    onProgress(existingOffset, existingOffset, 0.0)
+                    return@runCatching existingOffset
+                }
+                if (statusCode !in 200..299) {
+                    val errBody = conn.errorStream?.let { input ->
+                        BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
+                    }.orEmpty()
+                    requireSuccess(statusCode, errBody)
+                }
+                val isPartial = statusCode == HttpURLConnection.HTTP_PARTIAL && existingOffset > 0L
+                val startOffset = if (isPartial) existingOffset else 0L
+                val contentRangeTotal = conn.getHeaderField("Content-Range")
+                    ?.substringAfter('/', "")
+                    ?.trim()
+                    ?.toLongOrNull()
+                    ?.takeIf { it > 0L }
+                val expectedLength = conn.contentLengthLong
+                val totalBytes = contentRangeTotal
+                    ?: if (expectedLength > 0L) startOffset + expectedLength else 0L
+
+                destFile.parentFile?.mkdirs()
+                val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                var bytesDone = startOffset
+                val startNs = System.nanoTime()
+                var lastReportNs = startNs
+                if (startOffset > 0L) {
+                    onProgress(bytesDone, totalBytes, 0.0)
+                }
+
+                conn.inputStream.use { input ->
+                    FileOutputStream(destFile, isPartial).use { output ->
+                        while (true) {
+                            if (!shouldContinue()) {
+                                output.flush()
+                                throw TransferInterruptedException()
+                            }
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            output.write(buffer, 0, read)
+                            bytesDone += read
+                            val nowNs = System.nanoTime()
+                            if ((nowNs - lastReportNs) / 1_000_000L >= PROGRESS_INTERVAL_MS) {
+                                val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                                onProgress(bytesDone, totalBytes, (bytesDone - startOffset) / elapsedSec)
+                                lastReportNs = nowNs
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                if (totalBytes > 0L && bytesDone < totalBytes) {
+                    if (!resumeFromPart) {
+                        runCatching { destFile.delete() }
+                    }
+                    throw IOException("下载不完整: 已接收 $bytesDone / $totalBytes 字节")
+                }
+                val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                onProgress(bytesDone, totalBytes.coerceAtLeast(bytesDone), (bytesDone - startOffset) / finalElapsedSec)
+                bytesDone
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    suspend fun localApiUploadFile(
+        localApiUrl: String,
+        peerDeviceId: String,
+        remotePath: String,
+        inputStream: InputStream,
+        totalBytes: Long,
+        shouldContinue: () -> Boolean = { true },
+        onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> }
+    ): Result<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanBase = localApiUrl.trim().trimEnd('/')
+            require(cleanBase.isNotEmpty()) { "localApiUrl must not be blank" }
+            val reqPath = "/local-api/fs/upload?peer=${encodeQuery(peerDeviceId)}&path=${encodeQuery(remotePath)}"
+            val conn = (URL("$cleanBase$reqPath").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = PROXY_READ_TIMEOUT_MS
+                useCaches = false
+                doOutput = true
+                setRequestProperty("Accept", "application/json")
+                setRequestProperty("Content-Type", "application/octet-stream")
+                if (totalBytes >= 0L) {
+                    setFixedLengthStreamingMode(totalBytes)
+                } else {
+                    setChunkedStreamingMode(STREAM_BUFFER_SIZE)
+                }
+            }
+            try {
+                val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                var bytesDone = 0L
+                val expectedTotal = totalBytes.coerceAtLeast(0L)
+                val startNs = System.nanoTime()
+                var lastReportNs = startNs
+
+                conn.outputStream.use { output ->
+                    while (true) {
+                        if (!shouldContinue()) {
+                            throw TransferInterruptedException()
+                        }
+                        val read = inputStream.read(buffer)
+                        if (read < 0) break
+                        if (read == 0) continue
+                        output.write(buffer, 0, read)
+                        bytesDone += read
+                        val nowNs = System.nanoTime()
+                        if ((nowNs - lastReportNs) / 1_000_000L >= PROGRESS_INTERVAL_MS) {
+                            val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                            onProgress(bytesDone, expectedTotal, bytesDone / elapsedSec)
+                            lastReportNs = nowNs
+                        }
+                    }
+                    output.flush()
+                }
+                val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                onProgress(bytesDone, expectedTotal.coerceAtLeast(bytesDone), bytesDone / finalElapsedSec)
+
+                val statusCode = conn.responseCode
+                val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.let { input ->
+                    BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
+                }.orEmpty()
+                requireSuccess(statusCode, body)
+                JSONObject(body).optString("sha256", "")
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    suspend fun checkAppUpdate(
+        controllerUrl: String,
+        token: String,
+        githubFallbackUrl: String = "https://api.github.com/repos/2061969365/p2p-remote/releases/latest"
+    ): Result<AppUpdateInfo> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanBase = controllerUrl.trim().trimEnd('/')
+            if (cleanBase.isNotEmpty()) {
+                val controllerAttempt = runCatching {
+                    val (code, body) = executeRequest(
+                        method = "GET",
+                        baseUrl = cleanBase,
+                        path = "/api/v1/app/version",
+                        token = token
+                    )
+                    if (code in 200..299) {
+                        val obj = JSONObject(body)
+                        val available = obj.optBoolean("available", false)
+                        val dl = obj.optString("download_url", "").trim()
+                        val vName = obj.optString("version_name", "").trim()
+                        val vCode = obj.optInt("version_code", 0)
+                        if (available && dl.isNotEmpty() && (vName.isNotEmpty() || vCode > 0)) {
+                            AppUpdateInfo(
+                                available = true,
+                                versionCode = vCode,
+                                versionName = vName,
+                                downloadUrl = if (dl.startsWith("http://") || dl.startsWith("https://")) dl else "$cleanBase/${dl.trimStart('/')}",
+                                sha256 = obj.optString("sha256", "").trim(),
+                                changelog = obj.optString("changelog", "").trim(),
+                                source = "controller"
+                            )
+                        } else {
+                            null
+                        }
+                    } else {
+                        null
+                    }
+                }.getOrNull()
+                if (controllerAttempt != null) {
+                    return@runCatching controllerAttempt
+                }
+            }
+
+            // Fallback to GitHub Releases
+            val conn = (URL(githubFallbackUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = CONNECT_TIMEOUT_MS
+                readTimeout = READ_TIMEOUT_MS
+                useCaches = false
+                setRequestProperty("Accept", "application/vnd.github+json")
+                setRequestProperty("User-Agent", "P2P-Remote-Android")
+            }
+            try {
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                val body = stream?.let { input ->
+                    BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
+                }.orEmpty()
+                if (code !in 200..299) {
+                    error("检查更新失败 (HTTP $code)")
+                }
+                val obj = JSONObject(body)
+                val tag = obj.optString("tag_name", "").trim()
+                val versionName = tag.removePrefix("v").removePrefix("V")
+                val assets = obj.optJSONArray("assets")
+                var apkUrl = ""
+                if (assets != null) {
+                    for (i in 0 until assets.length()) {
+                        val a = assets.optJSONObject(i) ?: continue
+                        val name = a.optString("name", "")
+                        if (name.endsWith(".apk", ignoreCase = true)) {
+                            apkUrl = a.optString("browser_download_url", "").trim()
+                            if (apkUrl.isNotEmpty()) break
+                        }
+                    }
+                }
+                AppUpdateInfo(
+                    available = apkUrl.isNotEmpty() && versionName.isNotEmpty(),
+                    versionCode = 0,
+                    versionName = versionName,
+                    downloadUrl = apkUrl,
+                    sha256 = "",
+                    changelog = obj.optString("body", "").trim(),
+                    source = "github"
+                )
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
+    suspend fun downloadUpdateApk(
+        downloadUrl: String,
+        destFile: File,
+        expectedSha256: String = "",
+        onProgress: (Long, Long) -> Unit = { _, _ -> }
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            destFile.parentFile?.mkdirs()
+            val partFile = File(destFile.parentFile, "${destFile.name}.part")
+            val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 10_000
+                readTimeout = PROXY_READ_TIMEOUT_MS
+                instanceFollowRedirects = true
+                useCaches = false
+            }
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) error("下载安装包失败 (HTTP $code)")
+                val total = conn.contentLengthLong.coerceAtLeast(0L)
+                val digest = MessageDigest.getInstance("SHA-256")
+                val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                var done = 0L
+                var lastReport = 0L
+                conn.inputStream.use { input ->
+                    FileOutputStream(partFile).use { output ->
+                        while (true) {
+                            val read = input.read(buffer)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            output.write(buffer, 0, read)
+                            digest.update(buffer, 0, read)
+                            done += read
+                            val now = System.currentTimeMillis()
+                            if (now - lastReport >= PROGRESS_INTERVAL_MS) {
+                                onProgress(done, total)
+                                lastReport = now
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+                onProgress(done, total.coerceAtLeast(done))
+                if (expectedSha256.isNotBlank()) {
+                    val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                    if (!actual.equals(expectedSha256.trim(), ignoreCase = true)) {
+                        runCatching { partFile.delete() }
+                        error("安装包 SHA-256 校验失败")
+                    }
+                }
+                if (destFile.exists()) destFile.delete()
+                if (!partFile.renameTo(destFile)) {
+                    partFile.copyTo(destFile, overwrite = true)
+                    partFile.delete()
+                }
+                destFile
+            } finally {
+                conn.disconnect()
+            }
+        }
+    }
+
     fun buildProxyDownloadUrl(
         controllerUrl: String,
         token: String,
@@ -724,6 +1079,25 @@ class BindStore(context: Context) {
         }
     }
 
+    fun loadDefaultHomeDir(hostId: String): String? {
+        val cleanHost = hostId.trim()
+        if (cleanHost.isEmpty()) return null
+        return prefs.getString("$KEY_DEFAULT_HOME_PREFIX$cleanHost", null)?.trim()?.takeIf { it.isNotEmpty() }
+    }
+
+    fun saveDefaultHomeDir(hostId: String, path: String) {
+        val cleanHost = hostId.trim()
+        val cleanPath = path.trim()
+        if (cleanHost.isEmpty() || cleanPath.isEmpty()) return
+        prefs.edit().putString("$KEY_DEFAULT_HOME_PREFIX$cleanHost", cleanPath).apply()
+    }
+
+    fun clearDefaultHomeDir(hostId: String) {
+        val cleanHost = hostId.trim()
+        if (cleanHost.isEmpty()) return
+        prefs.edit().remove("$KEY_DEFAULT_HOME_PREFIX$cleanHost").apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "p2p_remote_bind"
         private const val KEY_CONTROLLER_URL = "controller_url"
@@ -735,5 +1109,6 @@ class BindStore(context: Context) {
         private const val KEY_ENABLE_FEC = "enable_fec"
         private const val KEY_ENABLE_VPN_MODE = "enable_vpn_mode"
         private const val KEY_CUSTOM_SHORTCUTS_PREFIX = "custom_shortcuts_"
+        private const val KEY_DEFAULT_HOME_PREFIX = "default_home_dir_"
     }
 }

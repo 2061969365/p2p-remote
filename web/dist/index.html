@@ -301,28 +301,6 @@
               <input class="input mono" id="netCidr" type="text" value="10.3.2.0/24" placeholder="10.3.2.0/24" />
             </div>
             <div class="field">
-              <label for="netTransport">传输方式</label>
-              <select class="select" id="netTransport">
-                <option value="ipv6_first">IPv6 优先</option>
-                <option value="ipv4_only">仅 IPv4</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="netFec">UDP FEC</label>
-              <select class="select" id="netFec">
-                <option value="4">k=4 (推荐)</option>
-                <option value="8">k=8</option>
-                <option value="16">k=16</option>
-              </select>
-            </div>
-            <div class="field">
-              <label for="netFileProxy">应急文件代理（无客户端浏览器）</label>
-              <select class="select" id="netFileProxy">
-                <option value="false">关闭（仅本机直连）</option>
-                <option value="true">开启（仅限文件传输，支持 IDM）</option>
-              </select>
-            </div>
-            <div class="field">
               <label>隧道中继</label>
               <div class="locked-pill" aria-disabled="true" title="架构级安全约束：永远禁止中继">
                 <svg class="icon icon-xs" viewBox="0 0 24 24">
@@ -333,6 +311,61 @@
               </div>
             </div>
           </div>
+
+          <div class="settings-accordion-stack">
+            <details class="settings-accordion" id="accTransportAdvanced">
+              <summary class="settings-accordion-summary">
+                <span class="accordion-title">传输与 FEC 高级参数</span>
+                <span class="accordion-summary-right">
+                  <span class="accordion-chip tabular" id="accTransportSummary">IPv6 优先 · FEC k=4</span>
+                  <svg class="icon icon-xs accordion-chevron" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6" /></svg>
+                </span>
+              </summary>
+              <div class="settings-accordion-body">
+                <div class="control-bar control-bar-compact">
+                  <div class="field">
+                    <label for="netTransport">传输方式</label>
+                    <select class="select" id="netTransport">
+                      <option value="ipv6_first">IPv6 优先</option>
+                      <option value="ipv4_only">仅 IPv4</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="netFec">UDP FEC</label>
+                    <select class="select" id="netFec">
+                      <option value="4">k=4 (推荐)</option>
+                      <option value="8">k=8</option>
+                      <option value="16">k=16</option>
+                    </select>
+                  </div>
+                </div>
+                <p class="accordion-caption">IPv6 优先自动探测公网与局域网直连；FEC k 值越小抗丢包越强、带宽开销略增。</p>
+              </div>
+            </details>
+
+            <details class="settings-accordion" id="accFileProxySettings">
+              <summary class="settings-accordion-summary">
+                <span class="accordion-title">应急文件代理（无客户端浏览器）</span>
+                <span class="accordion-summary-right">
+                  <span class="accordion-chip" id="accFileProxySummary">关闭 · 仅本机直连</span>
+                  <svg class="icon icon-xs accordion-chevron" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6" /></svg>
+                </span>
+              </summary>
+              <div class="settings-accordion-body">
+                <div class="control-bar control-bar-compact">
+                  <div class="field">
+                    <label for="netFileProxy">应急文件代理（无客户端浏览器）</label>
+                    <select class="select" id="netFileProxy">
+                      <option value="false">关闭（仅本机直连）</option>
+                      <option value="true">开启（仅限文件传输，支持 IDM）</option>
+                    </select>
+                  </div>
+                </div>
+                <p class="accordion-caption">仅在无本地 Agent 的浏览器中用于文件传输与 IDM 拉取；P2P 隧道中继始终禁止。</p>
+              </div>
+            </details>
+          </div>
+
           <div class="save-bar">
             <span class="muted" id="networkDirtyHint">配置已同步 · allow_relay = false</span>
             <span class="muted tabular" id="networkUpdatedAt"></span>
@@ -509,8 +542,47 @@
           <!-- Quick-access shortcut folders & drives -->
           <div class="shortcuts-bar" id="fileShortcutsBar" aria-label="快捷目录与磁盘"></div>
 
-          <div class="breadcrumb-bar" id="fileBreadcrumbs">
-            <span class="muted">请先选择在线设备</span>
+          <div class="file-location-row">
+            <div class="breadcrumb-bar" id="fileBreadcrumbs">
+              <span class="muted">请先选择在线设备</span>
+            </div>
+            <div class="file-location-actions" id="fileLocationActions">
+              <button type="button" class="btn btn-sm home-dir-btn" id="btnSetHomeDir" disabled>设为主目录</button>
+              <button type="button" class="btn btn-sm" id="btnResetHomeDir" hidden>重置主目录</button>
+              <button type="button" class="btn btn-sm bookmark-dir-btn" id="btnToggleBookmarkDir" disabled>★ 收藏目录</button>
+            </div>
+          </div>
+
+          <!-- Finder / Drive single-row filter, sort & search toolbar -->
+          <div class="file-toolbar" id="fileToolbar" role="region" aria-label="文件筛选与排序">
+            <div class="filter-pills" id="fileFilterPills" role="group" aria-label="按类型筛选">
+              <button type="button" class="filter-pill active" data-file-filter="all">全部</button>
+              <button type="button" class="filter-pill" data-file-filter="dir">目录</button>
+              <button type="button" class="filter-pill" data-file-filter="video">视频</button>
+              <button type="button" class="filter-pill" data-file-filter="audio">音频</button>
+              <button type="button" class="filter-pill" data-file-filter="image">图片</button>
+              <button type="button" class="filter-pill" data-file-filter="doc">文档</button>
+              <button type="button" class="filter-pill" data-file-filter="other">其他</button>
+            </div>
+            <div class="file-toolbar-right">
+              <div class="file-sort-group">
+                <select class="select select-compact" id="fileSortSelect" aria-label="排序方式">
+                  <option value="name">按名称</option>
+                  <option value="modified">按修改时间</option>
+                  <option value="size">按大小</option>
+                  <option value="type">按类型</option>
+                </select>
+                <button type="button" class="btn btn-sm sort-dir-btn" id="btnFileSortDir" title="切换升序 / 降序" aria-label="切换升序 / 降序">↑ 升序</button>
+              </div>
+              <div class="file-search-wrap">
+                <svg class="icon icon-xs file-search-icon" viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="M20 20l-3.5-3.5" />
+                </svg>
+                <input type="search" class="input file-search-input" id="fileSearchInput" placeholder="搜索当前目录…" autocomplete="off" aria-label="搜索当前目录" />
+                <button type="button" class="file-search-clear" id="btnFileSearchClear" title="清空搜索" aria-label="清空搜索" hidden>×</button>
+              </div>
+            </div>
           </div>
 
           <div class="proxy-token-hint" id="fileProxyTokenHint" hidden>
@@ -518,7 +590,7 @@
               <circle cx="12" cy="12" r="9" />
               <path d="M12 8v4M12 16h.01" />
             </svg>
-            <span>当前为应急文件代理模式：「复制直链」包含你的 Master Token（供 IDM 直接拉取），请勿外传链接。</span>
+            <span>应急代理模式：「复制直链」含 Master Token（供 IDM 拉取），请勿外传。</span>
           </div>
 
           <div class="file-batch-bar" id="fileBatchBar" hidden>
@@ -579,8 +651,8 @@
                 <button type="button" class="btn btn-primary" id="btnCopyInstallCmd">复制命令</button>
                 <button type="button" class="btn" id="btnReloadInstall">重新获取</button>
               </div>
-              <p class="muted" id="installNote" style="margin-top:12px;">
-                注意：一键安装命令与绑定二维码会携带你的 Master Token，请妥善保管，仅在受信任的设备上运行或扫码。
+              <p class="muted" id="installNote" style="margin-top:10px;font-size:12.5px;">
+                命令与二维码含 Master Token，仅在受信任设备上使用。
               </p>
             </div>
 
@@ -592,6 +664,23 @@
               </div>
             </div>
           </div>
+
+          <details class="settings-accordion" id="accInstallDetails" style="margin-top:16px;">
+            <summary class="settings-accordion-summary">
+              <span class="accordion-title">各平台安装脚本与绑定细节</span>
+              <span class="accordion-summary-right">
+                <span class="accordion-chip">Windows · Linux · Android</span>
+                <svg class="icon icon-xs accordion-chevron" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6" /></svg>
+              </span>
+            </summary>
+            <div class="settings-accordion-body">
+              <ul class="accordion-list">
+                <li><strong>Windows：</strong>在管理员 PowerShell 运行一键命令，自动安装托盘与本机 Agent（127.0.0.1:18800）。</li>
+                <li><strong>Linux：</strong>以 root 或 sudo 运行一键命令，自动注册 systemd 服务并开机自启。</li>
+                <li><strong>Android：</strong>扫描右侧二维码或复制 <code>p2p-remote://bind</code> 链接完成零中继节点绑定。</li>
+              </ul>
+            </div>
+          </details>
         </div>
 
         <div class="card">
@@ -832,6 +921,7 @@
 
   <div class="toast-container" id="toastContainer" aria-live="polite"></div>
 
+  <script src="./vendor/mpegts.min.js" defer></script>
   <script type="module" src="./app.js"></script>
 </body>
 </html>

@@ -47,6 +47,15 @@ const IPV6_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const IPV6_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(50);
+const LAN_OVER_IPV6_HEADSTART: Duration = Duration::from_millis(40);
+
+fn compute_v6_headstart(same_lan_24: bool, has_lan_path: bool) -> Duration {
+    if same_lan_24 && has_lan_path {
+        LAN_OVER_IPV6_HEADSTART
+    } else {
+        Duration::ZERO
+    }
+}
 const TUNNEL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(2000);
 const ZOMBIE_SESSION_RX_STALE: Duration = Duration::from_millis(1500);
 const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -1967,8 +1976,9 @@ impl SessionManager {
             )
         };
 
-        // True three-way race on physically disjoint sockets: 0ms LAN, 0ms IPv6,
-        // and WAN starting at 0ms (or after an 80ms headstart only when IPv6 is usable).
+        // True three-way race on physically disjoint sockets: 0ms LAN, 0ms IPv6
+        // (or 40ms headstart for LAN when peers share a /24 subnet), and WAN
+        // starting at 0ms (or after a headstart only when IPv6 is usable).
         let race_v6_enabled = race_v6_pair.is_some();
         let has_lan_path = lan_socket.is_some() && !lan_targets.is_empty();
         if race_v6_enabled || has_lan_path {
@@ -1978,33 +1988,39 @@ impl SessionManager {
                 None
             };
             let v6_target_opt = race_v6_pair.as_ref().map(|(_, addr)| *addr);
+            let v6_headstart = compute_v6_headstart(same_lan_24, has_lan_path);
             let wan_headstart = if race_v6_enabled {
                 HAPPY_EYEBALLS_WAN_HEADSTART
             } else {
                 Duration::ZERO
             };
             let target_is_lan = same_lan_24 && is_lan_ipv4(target_addr.ip());
+            let prefer_lan_label = has_lan_path && !v6_headstart.is_zero();
             self.set_peer_phase(
                 from_device_id,
-                if race_v6_enabled {
+                if race_v6_enabled && !prefer_lan_label {
                     "punching_ipv6"
                 } else {
                     "punching_lan"
                 },
-                if race_v6_enabled {
+                if race_v6_enabled && !prefer_lan_label {
                     LinkPathKind::DirectIpv6
                 } else {
                     LinkPathKind::DirectLan
                 },
-                v6_target_opt
-                    .or(lan_target_opt)
-                    .unwrap_or(target_addr)
-                    .to_string(),
+                if prefer_lan_label {
+                    lan_target_opt.or(v6_target_opt)
+                } else {
+                    v6_target_opt.or(lan_target_opt)
+                }
+                .unwrap_or(target_addr)
+                .to_string(),
                 format!(
-                    "three-way race LAN={:?} IPv6={:?} WAN={} (wan_headstart={}ms)",
+                    "three-way race LAN={:?} IPv6={:?} WAN={} (v6_headstart={}ms wan_headstart={}ms)",
                     lan_target_opt,
                     v6_target_opt,
                     target_addr,
+                    v6_headstart.as_millis(),
                     wan_headstart.as_millis()
                 ),
                 false,
@@ -2061,6 +2077,9 @@ impl SessionManager {
             let v6_fut: Option<RaceFuture> =
                 race_v6_pair.map(|(v6_sock, v6_target)| -> RaceFuture {
                     Box::pin(async move {
+                        if !v6_headstart.is_zero() {
+                            tokio::time::sleep(v6_headstart).await;
+                        }
                         let transport: Arc<dyn TunnelTransport> =
                             Arc::new(UdpTransport::single(v6_sock, v6_target));
                         let tcfg = TunnelConfig {
@@ -7176,6 +7195,14 @@ mod tests {
             assert!(!should_yield_glare("node-a", local_nat, "node-b", peer_nat));
             assert!(should_yield_glare("node-b", peer_nat, "node-a", local_nat));
         }
+    }
+
+    #[test]
+    fn compute_v6_headstart_prefers_lan_only_on_same_subnet() {
+        assert_eq!(compute_v6_headstart(true, true), LAN_OVER_IPV6_HEADSTART);
+        assert_eq!(compute_v6_headstart(true, false), Duration::ZERO);
+        assert_eq!(compute_v6_headstart(false, true), Duration::ZERO);
+        assert_eq!(compute_v6_headstart(false, false), Duration::ZERO);
     }
 
     #[test]

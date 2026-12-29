@@ -6,6 +6,7 @@ import {
   DEFAULT_UDP_FEC_K,
   OFFICE_PREVIEW_MAX_BYTES,
   OFFICE_XLSX_MAX_ROWS,
+  addHostCustomShortcut,
   buildBindUri,
   buildNetworkPayload,
   buildRdpPreset,
@@ -14,6 +15,7 @@ import {
   classifyPreviewKind,
   computeBufferedAhead,
   evaluateSunshineTarget,
+  filterFileEntries,
   findActiveRoot,
   findMappingRuleConflicts,
   findOtherLinks,
@@ -27,6 +29,8 @@ import {
   formatRtt,
   formatSpeed,
   formatTopbarFleetSummary,
+  getHostCustomShortcuts,
+  getHostHomeDir,
   humanizeError,
   isLocalAgentUnreachable,
   isSafeHttpUrl,
@@ -37,7 +41,10 @@ import {
   parseXlsxPackage,
   parseZipEntries,
   peerDeviceIdForLink,
+  removeHostCustomShortcut,
+  setHostHomeDir,
   shouldAutoFallbackToProxy,
+  sortFileEntries,
   splitBreadcrumbs,
   summarizePresetRules,
   unwrapNetworkResponse,
@@ -58,6 +65,7 @@ const AUTO_BUFFER_RESUME_SECS = 2.5;
 const TEXT_PREVIEW_MAX_BYTES = 512 * 1024;
 const VIDEO_PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2];
 const VIDEO_CODEC_FALLBACK_EXTS = new Set(["mkv", "ts", "m2ts", "mts", "flv"]);
+const MPEGTS_EXTS = new Set(["ts", "m2ts", "mts"]);
 
 const state = {
   route: "home",
@@ -88,6 +96,10 @@ const state = {
   fileShortcuts: [],
   filePath: "",
   fileEntries: [],
+  fileSortBy: "name",
+  fileSortDir: "asc",
+  fileFilterKind: "all",
+  fileSearchQuery: "",
   fileLoading: false,
   fileLoadingText: "",
   fileRequestSeq: 0,
@@ -1996,12 +2008,26 @@ function markNetworkDirty(dirty = true) {
   $("networkDirtyHint").textContent = networkStatusHint(dirty);
 }
 
+function updateNetworkAccordionSummaries() {
+  const transportEl = $("accTransportSummary");
+  if (transportEl) {
+    const tLabel = state.network.transport_pref === "ipv4_only" ? "仅 IPv4" : "IPv6 优先";
+    const fecNum = normalizeUdpFecK(state.network.udp_fec_k, DEFAULT_UDP_FEC_K);
+    transportEl.textContent = `${tLabel} · FEC k=${fecNum}`;
+  }
+  const proxyEl = $("accFileProxySummary");
+  if (proxyEl) {
+    proxyEl.textContent = state.network.allow_file_proxy ? "开启 · 支持 IDM" : "关闭 · 仅本机直连";
+  }
+}
+
 function syncNetworkFormToState() {
   state.network.mode = $("netMode").value;
   state.network.virtual_cidr = $("netCidr").value;
   state.network.transport_pref = $("netTransport").value;
   state.network.udp_fec_k = normalizeUdpFecK($("netFec").value, DEFAULT_UDP_FEC_K);
   state.network.allow_file_proxy = $("netFileProxy").value === "true";
+  updateNetworkAccordionSummaries();
   markNetworkDirty(true);
 }
 
@@ -2010,6 +2036,7 @@ function renderNetwork() {
   $("netCidr").value = state.network.virtual_cidr;
   $("netTransport").value = state.network.transport_pref;
   $("netFileProxy").value = state.network.allow_file_proxy ? "true" : "false";
+  updateNetworkAccordionSummaries();
 
   const fecSelect = $("netFec");
   const fecNum = normalizeUdpFecK(state.network.udp_fec_k, DEFAULT_UDP_FEC_K);
@@ -2400,7 +2427,9 @@ async function loadFileRoots(deviceId) {
   const applyAndLoad = async (channel, data) => {
     state.fileRoots = data.roots;
     state.fileShortcuts = data.shortcuts;
-    const initialPath = data.shortcuts[0]?.path || data.roots[0] || "";
+    const defaultHomeDir = getHostHomeDir(deviceId);
+    const fallbackPath = data.shortcuts[0]?.path || data.roots[0] || "";
+    const initialPath = defaultHomeDir || fallbackPath;
     if (!initialPath) {
       setFileLoading(false, "", reqSeq);
       state.filePath = "";
@@ -2410,6 +2439,17 @@ async function loadFileRoots(deviceId) {
     }
     setFileLoading(true, "正在读取远端目录内容…", reqSeq);
     renderFiles();
+    if (defaultHomeDir && fallbackPath && defaultHomeDir !== fallbackPath) {
+      try {
+        await loadFileList(deviceId, defaultHomeDir, reqSeq, channel, { rethrow: true });
+      } catch (homeErr) {
+        if (reqSeq !== state.fileRequestSeq) return;
+        if (homeErr?.status === 401) throw homeErr;
+        toast(`自定义主目录暂不可访问，已回退默认目录`, "warn");
+        await loadFileList(deviceId, fallbackPath, reqSeq, channel, { rethrow: true });
+      }
+      return;
+    }
     await loadFileList(deviceId, initialPath, reqSeq, channel, { rethrow: true });
   };
 
@@ -2620,12 +2660,22 @@ function pruneSelectedFilePaths() {
   }
 }
 
+function getVisibleFileEntries() {
+  const filtered = filterFileEntries(
+    state.fileEntries,
+    state.fileFilterKind,
+    state.fileSearchQuery,
+  );
+  return sortFileEntries(filtered, state.fileSortBy, state.fileSortDir);
+}
+
 function syncSelectAllCheckbox() {
   const selectAll = $("fileSelectAll");
   if (!selectAll) return;
-  const total = state.fileEntries.length;
+  const visible = getVisibleFileEntries();
+  const total = visible.length;
   let selectedCount = 0;
-  for (const e of state.fileEntries) {
+  for (const e of visible) {
     if (state.selectedFilePaths.has(e.path)) selectedCount += 1;
   }
   selectAll.disabled = total === 0 || state.fileLoading || state.batchDeleting;
@@ -2683,8 +2733,9 @@ function clearFileSelection() {
 }
 
 function selectAllCurrentFiles() {
-  state.selectedFilePaths = new Set(state.fileEntries.map((e) => e.path));
-  state.lastSelectedIndex = state.fileEntries.length ? state.fileEntries.length - 1 : -1;
+  const visible = getVisibleFileEntries();
+  state.selectedFilePaths = new Set(visible.map((e) => e.path));
+  state.lastSelectedIndex = visible.length ? visible.length - 1 : -1;
   renderFiles();
 }
 
@@ -2804,6 +2855,9 @@ async function loadFileList(
     if (switchingLocation) {
       state.selectedFilePaths.clear();
       state.lastSelectedIndex = -1;
+      state.fileSearchQuery = "";
+      const searchInput = $("fileSearchInput");
+      if (searchInput) searchInput.value = "";
     }
     setFileLoading(true, "正在读取远端目录内容…", reqSeq);
     renderFiles();
@@ -2908,7 +2962,7 @@ function previewKindLabel(kind) {
 }
 
 function getPreviewableEntries() {
-  return state.fileEntries.filter(
+  return getVisibleFileEntries().filter(
     (entry) => !entry.is_dir && classifyPreviewKind(entry.name) !== "none",
   );
 }
@@ -2985,8 +3039,17 @@ function excelColLabel(index) {
 
 function renderVideoPreview(body, entry, inlineUrl, ctx) {
   const ext = filenameExt(entry.name);
+  const isMpegTs = MPEGTS_EXTS.has(ext);
   const isFallbackCandidate = VIDEO_CODEC_FALLBACK_EXTS.has(ext);
+  const canUseMpegts = Boolean(
+    isMpegTs &&
+    typeof window !== "undefined" &&
+    window.mpegts &&
+    typeof window.mpegts.isSupported === "function" &&
+    window.mpegts.isSupported(),
+  );
   const rawUrl = ctx.rawUrl || buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false });
+  const compatUrl = inlineUrl.includes("?") ? `${inlineUrl}&compat=1` : `${inlineUrl}?compat=1`;
   const ratesHtml = VIDEO_PLAYBACK_RATES.map(
     (r) => `<button type="button" class="preview-rate-chip${r === 1 ? " active" : ""}" data-playback-rate="${r}">${r}x</button>`,
   ).join("");
@@ -2994,7 +3057,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   body.innerHTML = `
     <div class="preview-video-wrap">
       <div class="preview-video-stage">
-        <video id="previewVideo" class="preview-video-el" controls playsinline preload="auto" src="${escapeHtml(inlineUrl)}"></video>
+        <video id="previewVideo" class="preview-video-el" controls playsinline preload="auto"${canUseMpegts ? "" : ` src="${escapeHtml(inlineUrl)}"`}></video>
         <div class="preview-buffer-overlay" id="previewBufferOverlay" hidden>
           <div class="preview-buffer-pill">
             <span class="btn-spinner" aria-hidden="true"></span>
@@ -3006,7 +3069,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
         <div class="preview-hud-row">
           <div class="preview-hud-status">
             <span class="preview-buffer-badge tabular" id="previewBufferBadge">已缓冲 0.0s (0%)</span>
-            <span class="muted tabular" id="previewVideoHint">自动平滑缓冲保护（目标 ≥ ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s）</span>
+            <span class="muted tabular" id="previewVideoHint">${canUseMpegts ? "MPEG-TS MSE 软解封装 · 自动平滑缓冲保护" : `自动平滑缓冲保护（目标 ≥ ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s）`}</span>
           </div>
           <div class="preview-rate-chips" role="group" aria-label="倍速">
             ${ratesHtml}
@@ -3018,13 +3081,14 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       </div>
       <div class="preview-codec-hint" id="previewCodecHint" hidden>
         <div class="preview-codec-hint-body">
-          <div class="preview-codec-hint-title" id="previewCodecHintTitle">当前浏览器可能无法原生解码该视频格式</div>
+          <div class="preview-codec-hint-title" id="previewCodecHintTitle">检测到视频无画面或编码不受支持</div>
           <div class="preview-codec-hint-desc" id="previewCodecHintDesc">
-            .mkv / .ts / .flv 等封装常含 HEVC (H.265)、AC-3 或 MPEG-TS 音视频轨，受浏览器内置解码器限制可能出现黑屏、无画面或播放报错。推荐使用本地播放器直接串流播放。
+            4K HEVC (H.265)、.ts / .mkv 等高规格封装可能因浏览器解码限制出现仅有声音无画面。可切换兼容转码播放，或复制直链用本地播放器串流。
           </div>
         </div>
         <div class="btn-group">
-          <button type="button" class="btn btn-sm btn-primary" id="btnPreviewCopyStreamUrl">复制流媒体直链 (VLC / PotPlayer 播放)</button>
+          <button type="button" class="btn btn-sm btn-primary" id="btnPreviewCompatPlay">开启兼容转码播放 (修复无画面)</button>
+          <button type="button" class="btn btn-sm preview-ghost-btn" id="btnPreviewCopyStreamUrl">复制直链 (VLC / PotPlayer)</button>
           <a href="${escapeHtml(rawUrl)}" download="${escapeHtml(entry.name)}" class="btn btn-sm preview-ghost-btn">下载文件</a>
         </div>
       </div>
@@ -3040,6 +3104,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   const codecHint = $("previewCodecHint");
   const codecHintTitle = $("previewCodecHintTitle");
   const codecHintDesc = $("previewCodecHintDesc");
+  const compatPlayBtn = $("btnPreviewCompatPlay");
   const copyStreamBtn = $("btnPreviewCopyStreamUrl");
   if (!video) return;
 
@@ -3048,6 +3113,33 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   let shouldResume = false;
   let canPlayThroughSeen = false;
   let trackCheckTimer = null;
+  let compatMode = false;
+  let tsPlayer = null;
+
+  const destroyMpegtsPlayer = () => {
+    if (!tsPlayer) return;
+    try {
+      tsPlayer.pause?.();
+    } catch {
+      // Ignore pause errors.
+    }
+    try {
+      tsPlayer.unload();
+    } catch {
+      // Ignore unload errors.
+    }
+    try {
+      tsPlayer.detachMediaElement();
+    } catch {
+      // Ignore detach errors.
+    }
+    try {
+      tsPlayer.destroy();
+    } catch {
+      // Ignore destroy errors.
+    }
+    tsPlayer = null;
+  };
 
   const showCodecHint = (title, desc) => {
     if (!codecHint) return;
@@ -3061,7 +3153,6 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   };
 
   const checkVideoTrackPresence = () => {
-    if (!isFallbackCandidate) return;
     if (video.videoWidth > 0 && video.videoHeight > 0) {
       hideCodecHint();
       return;
@@ -3069,23 +3160,84 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     const explicitEmptyTracks = Boolean(
       video.videoTracks && typeof video.videoTracks.length === "number" && video.videoTracks.length === 0,
     );
-    if (explicitEmptyTracks || video.readyState >= 1) {
+    if (video.videoWidth === 0 && (explicitEmptyTracks || video.readyState >= 1)) {
       showCodecHint(
-        `检测到 .${ext} 视频轨为空或无法解码`,
-        "浏览器原生播放器未解析出视频画面（常见于 .mkv / .ts / .flv 中的 HEVC、MPEG-2 或私有音轨）。可复制直链粘贴到 VLC / PotPlayer 无损串流播放，或直接下载。",
+        compatMode
+          ? "兼容转码模式仍未检测到视频画面"
+          : isFallbackCandidate
+            ? `检测到 .${ext} 视频轨为空或无法原生解码`
+            : "检测到有声无画面（可能为 4K HEVC / H.265 编码）",
+        compatMode
+          ? "远端可能未安装转码组件或编码不受支持。可复制直链粘贴到 VLC / PotPlayer 无损串流，或直接下载。"
+          : "浏览器未能解码出视频画面。点击「开启兼容转码播放 (修复无画面)」可切换兼容流，或复制直链用 VLC / PotPlayer 播放。",
       );
     }
   };
 
-  const scheduleTrackCheck = () => {
-    if (!isFallbackCandidate) return;
+  const scheduleTrackCheck = (delayMs = 1500) => {
     if (trackCheckTimer) clearTimeout(trackCheckTimer);
     trackCheckTimer = setTimeout(() => {
       trackCheckTimer = null;
       if (state.previewCtx !== ctx) return;
       checkVideoTrackPresence();
-    }, 650);
+    }, delayMs);
   };
+
+  const switchToCompatPlayback = () => {
+    if (compatMode) return;
+    compatMode = true;
+    if (trackCheckTimer) {
+      clearTimeout(trackCheckTimer);
+      trackCheckTimer = null;
+    }
+    destroyMpegtsPlayer();
+    hideCodecHint();
+    if (compatPlayBtn) {
+      compatPlayBtn.disabled = true;
+      compatPlayBtn.textContent = "已开启兼容转码";
+    }
+    if (hint) hint.textContent = "已切换兼容转码流（compat=1），正在加载画面…";
+    if (badge) {
+      badge.textContent = "兼容转码中…";
+      badge.className = "preview-buffer-badge is-buffering tabular";
+    }
+    try {
+      video.pause();
+      video.removeAttribute("src");
+      video.src = compatUrl;
+      video.load();
+      video.play()?.catch(() => {});
+    } catch {
+      // Ignore playback start errors.
+    }
+    if (!ctx.bufferTimer) {
+      ctx.bufferTimer = setInterval(updateBufferHud, 250);
+    }
+    scheduleTrackCheck(1500);
+  };
+
+  if (canUseMpegts) {
+    try {
+      tsPlayer = window.mpegts.createPlayer(
+        { type: "mpegts", isLive: false, url: inlineUrl },
+        { enableWorker: false, enableStashBuffer: true, stashInitialSize: 512 * 1024, lazyLoad: false },
+      );
+      tsPlayer.attachMediaElement(video);
+      if (window.mpegts.Events?.ERROR && typeof tsPlayer.on === "function") {
+        tsPlayer.on(window.mpegts.Events.ERROR, () => {
+          if (state.previewCtx !== ctx || compatMode) return;
+          showCodecHint(
+            `MPEG-TS 播放异常 (.${ext})`,
+            "该 .ts / .m2ts 流可能包含 HEVC 或 AC-3 音视频轨。可尝试开启兼容转码播放，或复制直链用 VLC / PotPlayer 播放。",
+          );
+        });
+      }
+      tsPlayer.load();
+    } catch {
+      destroyMpegtsPlayer();
+      video.src = inlineUrl;
+    }
+  }
 
   const updateBufferHud = () => {
     const current = Number(video.currentTime) || 0;
@@ -3175,20 +3327,28 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     if (overlay) overlay.hidden = true;
     if (video.videoWidth > 0 && video.videoHeight > 0) {
       hideCodecHint();
-    } else if (isFallbackCandidate) {
-      scheduleTrackCheck();
+    } else if (video.videoWidth === 0) {
+      checkVideoTrackPresence();
+      scheduleTrackCheck(1500);
     }
     updateBufferHud();
   };
 
   const onLoadedMetadata = () => {
     updateBufferHud();
-    if (isFallbackCandidate) {
-      if (video.videoWidth > 0 && video.videoHeight > 0) {
-        hideCodecHint();
-      } else {
-        scheduleTrackCheck();
-      }
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      hideCodecHint();
+    } else if (video.videoWidth === 0) {
+      scheduleTrackCheck(isFallbackCandidate ? 650 : 1500);
+    }
+  };
+
+  const onLoadedData = () => {
+    updateBufferHud();
+    if (video.videoWidth > 0 && video.videoHeight > 0) {
+      hideCodecHint();
+    } else if (video.videoWidth === 0) {
+      checkVideoTrackPresence();
     }
   };
 
@@ -3214,7 +3374,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       ctx.bufferTimer = null;
     }
     if (overlay) overlay.hidden = true;
-    if (hint) hint.textContent = "浏览器原生解码失败，请使用外部播放器或下载到本地观看";
+    if (hint) hint.textContent = "浏览器原生解码失败，可开启兼容转码或用外部播放器观看";
     if (badge) {
       badge.textContent = "解码受限";
       badge.className = "preview-buffer-badge is-buffering tabular";
@@ -3223,9 +3383,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       isFallbackCandidate
         ? `当前浏览器不支持在线解码 .${ext} 封装或编码格式`
         : "视频无法在浏览器内直接解码播放",
-      isFallbackCandidate
-        ? "浏览器对 .mkv / .ts / .flv 及 HEVC、AC-3 等编码支持有限。可直接复制直链粘贴到 VLC / PotPlayer 进行流媒体播放，或下载到本地。"
-        : "浏览器可能不支持该视频编码格式，或直连通道已中断。可复制直链用 VLC / PotPlayer 播放，或下载到本地观看。",
+      "可尝试「开启兼容转码播放 (修复无画面)」，或复制直链粘贴到 VLC / PotPlayer 进行流媒体播放。",
     );
   };
 
@@ -3262,11 +3420,13 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   video.addEventListener("progress", updateBufferHud);
   video.addEventListener("timeupdate", updateBufferHud);
   video.addEventListener("loadedmetadata", onLoadedMetadata);
+  video.addEventListener("loadeddata", onLoadedData);
   video.addEventListener("canplay", onLoadedMetadata);
   video.addEventListener("resize", onResize);
   video.addEventListener("canplaythrough", onCanPlayThrough);
   video.addEventListener("error", onError);
   body.addEventListener("click", onRateClick);
+  compatPlayBtn?.addEventListener("click", switchToCompatPlayback);
   copyStreamBtn?.addEventListener("click", onCopyStreamUrl);
 
   ctx.bufferTimer = setInterval(updateBufferHud, 250);
@@ -3275,17 +3435,20 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       clearTimeout(trackCheckTimer);
       trackCheckTimer = null;
     }
+    destroyMpegtsPlayer();
     video.removeEventListener("waiting", onWaiting);
     video.removeEventListener("pause", onPause);
     video.removeEventListener("playing", onPlaying);
     video.removeEventListener("progress", updateBufferHud);
     video.removeEventListener("timeupdate", updateBufferHud);
     video.removeEventListener("loadedmetadata", onLoadedMetadata);
+    video.removeEventListener("loadeddata", onLoadedData);
     video.removeEventListener("canplay", onLoadedMetadata);
     video.removeEventListener("resize", onResize);
     video.removeEventListener("canplaythrough", onCanPlayThrough);
     video.removeEventListener("error", onError);
     body.removeEventListener("click", onRateClick);
+    compatPlayBtn?.removeEventListener("click", switchToCompatPlayback);
     copyStreamBtn?.removeEventListener("click", onCopyStreamUrl);
   };
   updateBufferHud();
@@ -4117,24 +4280,87 @@ function navigatePreview(delta) {
 
 function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
   const shortcutsBar = $("fileShortcutsBar");
+  const customShortcuts = state.fileDeviceId ? getHostCustomShortcuts(state.fileDeviceId) : [];
+  const defaultHomeDir = state.fileDeviceId ? getHostHomeDir(state.fileDeviceId) : "";
   const rootPaths = state.fileRoots.length
     ? state.fileRoots
     : state.fileShortcuts.map((s) => s.path);
   const activeRoot = findActiveRoot(rootPaths, state.filePath);
 
-  shortcutsBar.innerHTML = state.fileShortcuts
+  const systemHtml = state.fileShortcuts
     .map((sc) => {
       const isExact = sc.path === state.filePath;
       const isMatchedRoot = sc.path === activeRoot && !state.fileShortcuts.some((o) => o !== sc && o.path === state.filePath);
       const isActive = isExact || isMatchedRoot;
+      const isHome = Boolean(defaultHomeDir && defaultHomeDir === sc.path);
       return `
         <button type="button" class="shortcut-pill ${isActive ? "active" : ""}" data-root="${escapeHtml(sc.path)}" title="${escapeHtml(sc.path)}">
           ${shortcutIconSvg(sc.kind)}
-          <span>${escapeHtml(sc.label)}</span>
+          <span>${isHome ? "★ " : ""}${escapeHtml(sc.label)}</span>
         </button>
       `;
     })
     .join("");
+
+  const customHtml = customShortcuts
+    .map((sc) => {
+      const isActive = sc.path === state.filePath;
+      return `
+        <span class="shortcut-chip-wrap ${isActive ? "active" : ""}" data-custom-shortcut="1">
+          <button type="button" class="shortcut-pill ${isActive ? "active" : ""}" data-root="${escapeHtml(sc.path)}" title="${escapeHtml(sc.path)}">
+            ${shortcutIconSvg("folder")}
+            <span>★ ${escapeHtml(sc.label)}</span>
+          </button>
+          <button type="button" class="shortcut-remove-btn" data-remove-custom-shortcut="${escapeHtml(sc.path)}" title="移除收藏目录" aria-label="移除收藏 ${escapeHtml(sc.label)}">×</button>
+        </span>
+      `;
+    })
+    .join("");
+
+  shortcutsBar.innerHTML = systemHtml + customHtml;
+
+  // Update per-host home dir & bookmark buttons
+  const setHomeBtn = $("btnSetHomeDir");
+  const resetHomeBtn = $("btnResetHomeDir");
+  const bookmarkBtn = $("btnToggleBookmarkDir");
+  const hasLocation = Boolean(state.fileDeviceId && state.filePath);
+  const isCurrentHome = Boolean(hasLocation && defaultHomeDir && defaultHomeDir === state.filePath);
+  const isCurrentBookmarked = Boolean(
+    hasLocation && customShortcuts.some((sc) => sc.path === state.filePath),
+  );
+  if (setHomeBtn) {
+    setHomeBtn.disabled = !hasLocation;
+    setHomeBtn.textContent = isCurrentHome ? "★ 当前主目录" : "设为主目录";
+    setHomeBtn.classList.toggle("is-active", isCurrentHome);
+    setHomeBtn.title = isCurrentHome
+      ? "当前目录已是该设备的默认主目录（点击可重置）"
+      : "将当前目录设为该设备的默认主目录";
+  }
+  if (resetHomeBtn) {
+    resetHomeBtn.hidden = !defaultHomeDir;
+  }
+  if (bookmarkBtn) {
+    bookmarkBtn.disabled = !hasLocation;
+    bookmarkBtn.textContent = isCurrentBookmarked ? "★ 已收藏" : "★ 收藏目录";
+    bookmarkBtn.classList.toggle("is-active", isCurrentBookmarked);
+  }
+
+  // Sync filter, sort & search toolbar UI
+  document.querySelectorAll("#fileFilterPills [data-file-filter]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.fileFilter === state.fileFilterKind);
+  });
+  const sortSelect = $("fileSortSelect");
+  if (sortSelect && sortSelect.value !== state.fileSortBy) {
+    sortSelect.value = state.fileSortBy;
+  }
+  const sortDirBtn = $("btnFileSortDir");
+  if (sortDirBtn) {
+    sortDirBtn.textContent = state.fileSortDir === "desc" ? "↓ 降序" : "↑ 升序";
+  }
+  const searchClearBtn = $("btnFileSearchClear");
+  if (searchClearBtn) {
+    searchClearBtn.hidden = !state.fileSearchQuery;
+  }
 
   const crumbsEl = $("fileBreadcrumbs");
   if (!state.fileDeviceId) {
@@ -4177,9 +4403,16 @@ function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
     return;
   }
 
+  const visibleEntries = getVisibleFileEntries();
+  if (!visibleEntries.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">没有匹配当前筛选或搜索条件的项目 <button type="button" class="btn btn-sm" data-reset-file-filters="1" style="margin-left:8px;">重置筛选</button></td></tr>`;
+    renderBatchBar();
+    return;
+  }
+
   const isProxy = activeFsChannel() === "proxy";
 
-  tbody.innerHTML = state.fileEntries
+  tbody.innerHTML = visibleEntries
     .map((entry, idx) => {
       const isSelected = state.selectedFilePaths.has(entry.path);
       const previewKind = entry.is_dir ? "none" : classifyPreviewKind(entry.name);
@@ -4827,8 +5060,74 @@ function bindEvents() {
     });
   });
   $("fileShortcutsBar").addEventListener("click", (e) => {
+    const removeBtn = e.target.closest("[data-remove-custom-shortcut]");
+    if (removeBtn && state.fileDeviceId) {
+      e.preventDefault();
+      e.stopPropagation();
+      removeHostCustomShortcut(state.fileDeviceId, removeBtn.dataset.removeCustomShortcut);
+      toast("已移除收藏目录");
+      renderFiles();
+      return;
+    }
     const btn = e.target.closest("[data-root]");
     if (btn && state.fileDeviceId) loadFileList(state.fileDeviceId, btn.dataset.root);
+  });
+  $("btnSetHomeDir")?.addEventListener("click", () => {
+    if (!state.fileDeviceId || !state.filePath) return;
+    const currentHome = getHostHomeDir(state.fileDeviceId);
+    if (currentHome === state.filePath) {
+      setHostHomeDir(state.fileDeviceId, "");
+      toast("已取消该设备的自定义主目录");
+    } else {
+      setHostHomeDir(state.fileDeviceId, state.filePath);
+      toast(`已设为默认主目录：${state.filePath}`);
+    }
+    renderFiles();
+  });
+  $("btnResetHomeDir")?.addEventListener("click", () => {
+    if (!state.fileDeviceId) return;
+    setHostHomeDir(state.fileDeviceId, "");
+    toast("已重置为设备默认主目录");
+    renderFiles();
+  });
+  $("btnToggleBookmarkDir")?.addEventListener("click", () => {
+    if (!state.fileDeviceId || !state.filePath) return;
+    const list = getHostCustomShortcuts(state.fileDeviceId);
+    if (list.some((item) => item.path === state.filePath)) {
+      removeHostCustomShortcut(state.fileDeviceId, state.filePath);
+      toast("已取消收藏当前目录");
+    } else {
+      addHostCustomShortcut(state.fileDeviceId, state.filePath);
+      toast(`已收藏目录：${state.filePath}`);
+    }
+    renderFiles();
+  });
+  $("fileFilterPills")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-file-filter]");
+    if (!btn) return;
+    state.fileFilterKind = btn.dataset.fileFilter || "all";
+    renderFiles();
+  });
+  $("fileSortSelect")?.addEventListener("change", (e) => {
+    state.fileSortBy = e.target.value || "name";
+    renderFiles();
+  });
+  $("btnFileSortDir")?.addEventListener("click", () => {
+    state.fileSortDir = state.fileSortDir === "asc" ? "desc" : "asc";
+    renderFiles();
+  });
+  $("fileSearchInput")?.addEventListener("input", (e) => {
+    state.fileSearchQuery = e.target.value || "";
+    renderFiles();
+  });
+  $("btnFileSearchClear")?.addEventListener("click", () => {
+    state.fileSearchQuery = "";
+    const input = $("fileSearchInput");
+    if (input) {
+      input.value = "";
+      input.focus();
+    }
+    renderFiles();
   });
   $("fileBreadcrumbs").addEventListener("click", (e) => {
     const up = e.target.closest("[data-nav-up]");
@@ -4964,22 +5263,32 @@ function bindEvents() {
     });
   });
   $("filesTableBody").addEventListener("click", async (e) => {
+    const resetFiltersBtn = e.target.closest("[data-reset-file-filters]");
+    if (resetFiltersBtn) {
+      state.fileFilterKind = "all";
+      state.fileSearchQuery = "";
+      const input = $("fileSearchInput");
+      if (input) input.value = "";
+      renderFiles();
+      return;
+    }
     const check = e.target.closest(".file-row-check[data-fs-select]");
     if (check) {
+      const visible = getVisibleFileEntries();
       const idx = Number(check.dataset.rowIndex);
       const checked = Boolean(check.checked);
       if (
         e.shiftKey &&
         state.lastSelectedIndex >= 0 &&
-        state.lastSelectedIndex < state.fileEntries.length &&
+        state.lastSelectedIndex < visible.length &&
         Number.isInteger(idx) &&
         idx >= 0 &&
-        idx < state.fileEntries.length
+        idx < visible.length
       ) {
         const start = Math.min(state.lastSelectedIndex, idx);
         const end = Math.max(state.lastSelectedIndex, idx);
         for (let i = start; i <= end; i += 1) {
-          const itemPath = state.fileEntries[i].path;
+          const itemPath = visible[i].path;
           if (checked) {
             state.selectedFilePaths.add(itemPath);
           } else {

@@ -11,6 +11,7 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Xml
+import android.view.LayoutInflater
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.BorderStroke
@@ -109,9 +110,11 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
@@ -445,6 +448,8 @@ internal fun ExoVideoPreviewPlayer(
     var durationMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
     var isBuffering by remember(streamUrl, retryTick) { mutableStateOf(true) }
     var playerError by remember(streamUrl, retryTick) { mutableStateOf<String?>(null) }
+    var videoWidth by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
+    var noVideoPlayingMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
 
     val exoPlayer = remember(streamUrl, retryTick) {
         val loadControl = DefaultLoadControl.Builder()
@@ -463,8 +468,11 @@ internal fun ExoVideoPreviewPlayer(
             )
         }
         val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
+        val renderersFactory = DefaultRenderersFactory(context)
+            .setEnableDecoderFallback(true)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
 
-        ExoPlayer.Builder(context)
+        ExoPlayer.Builder(context, renderersFactory)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
@@ -511,6 +519,13 @@ internal fun ExoVideoPreviewPlayer(
                 }
             }
 
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                videoWidth = videoSize.width
+                if (videoSize.width > 0) {
+                    noVideoPlayingMs = 0L
+                }
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
                 playerError = "播放失败：${error.errorCodeName}（${error.message ?: "格式或网络异常"}）"
@@ -536,6 +551,15 @@ internal fun ExoVideoPreviewPlayer(
             bufferedPct = exoPlayer.bufferedPercentage.coerceIn(0, 100)
             bufferedAheadSec = ((bufPos - pos).coerceAtLeast(0L)) / 1000f
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+            if (!isAudioOnly &&
+                videoWidth == 0 &&
+                exoPlayer.playbackState == Player.STATE_READY &&
+                exoPlayer.isPlaying
+            ) {
+                noVideoPlayingMs += 250L
+            } else if (videoWidth > 0) {
+                noVideoPlayingMs = 0L
+            }
             delay(250L)
         }
     }
@@ -573,7 +597,7 @@ internal fun ExoVideoPreviewPlayer(
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { ctx ->
-                        PlayerView(ctx).apply {
+                        (LayoutInflater.from(ctx).inflate(R.layout.exo_texture_player_view, null) as PlayerView).apply {
                             player = exoPlayer
                             useController = true
                             controllerAutoShow = true
@@ -588,6 +612,46 @@ internal fun ExoVideoPreviewPlayer(
                         }
                     }
                 )
+
+                if (!isAudioOnly && videoWidth == 0 && noVideoPlayingMs >= 2_500L && !isBuffering) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xD90F172A),
+                        border = BorderStroke(0.75.dp, Color(0x44FFFFFF)),
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 20.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "当前视频编码暂不支持画面解码（如 4K 10-bit HEVC）",
+                                fontSize = 12.sp,
+                                color = Color.White,
+                                textAlign = TextAlign.Center
+                            )
+                            Button(
+                                onClick = {
+                                    openStreamWithExternalPlayer(context, streamUrl, false, onNotify)
+                                },
+                                colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.OpenInNew,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text("外部播放器打开", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
 
                 if (isAudioOnly) {
                     Text(

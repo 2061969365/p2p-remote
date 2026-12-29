@@ -9,6 +9,8 @@ export const DEFAULT_LOCAL_AGENT_ORIGIN = "http://127.0.0.1:18800";
 
 export const TOKEN_STORAGE_KEY = "p2p_remote_master_token";
 export const LOCAL_AGENT_STORAGE_KEY = "p2p_remote_local_agent_origin";
+export const HOST_HOME_DIRS_STORAGE_KEY = "p2p_host_home_dirs";
+export const HOST_CUSTOM_SHORTCUTS_STORAGE_KEY = "p2p_host_custom_shortcuts";
 
 export const NETWORK_MODES = Object.freeze({
   PORT_FORWARD: "port_forward",
@@ -2349,4 +2351,234 @@ export function computeBufferedAhead(ranges, currentTime = 0) {
     }
   }
   return Math.max(0, bestEnd - t);
+}
+
+const FILTER_DOC_EXTRA_EXTS = new Set([
+  "doc",
+  "xls",
+  "ppt",
+  "pptx",
+  "rtf",
+  "odt",
+  "ods",
+  "odp",
+  "epub",
+  "pages",
+  "numbers",
+  "key",
+]);
+
+function fileExtLower(filename) {
+  const base = String(filename ?? "").split(/[/\\]/).pop()?.trim().toLowerCase() || "";
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx < 0 || dotIdx === base.length - 1) return "";
+  return base.slice(dotIdx + 1);
+}
+
+/**
+ * Classifies a file entry into a filter bucket:
+ * "dir" | "video" | "audio" | "image" | "doc" | "other".
+ */
+export function classifyFileFilterKind(entry) {
+  if (!entry || typeof entry !== "object") return "other";
+  if (entry.is_dir) return "dir";
+  const preview = classifyPreviewKind(entry.name);
+  if (preview === "video" || preview === "audio" || preview === "image") {
+    return preview;
+  }
+  if (preview === "pdf" || preview === "docx" || preview === "xlsx" || preview === "text") {
+    return "doc";
+  }
+  if (FILTER_DOC_EXTRA_EXTS.has(fileExtLower(entry.name))) {
+    return "doc";
+  }
+  return "other";
+}
+
+/**
+ * Sorts remote file entries while keeping directories cleanly grouped first.
+ * sortBy: "name" | "modified" | "size" | "type"
+ * sortDir: "asc" | "desc"
+ */
+export function sortFileEntries(entries, sortBy = "name", sortDir = "asc") {
+  const list = Array.isArray(entries) ? [...entries] : [];
+  const field = ["name", "modified", "size", "type"].includes(sortBy) ? sortBy : "name";
+  const dir = sortDir === "desc" ? -1 : 1;
+
+  const cmpName = (a, b) =>
+    String(a?.name || "").localeCompare(String(b?.name || ""), undefined, {
+      numeric: true,
+      sensitivity: "base",
+    });
+
+  return list.sort((a, b) => {
+    const dirDiff = Number(Boolean(b?.is_dir)) - Number(Boolean(a?.is_dir));
+    if (dirDiff !== 0) return dirDiff;
+
+    let cmp = 0;
+    if (field === "modified") {
+      cmp = (Number(a?.modified_unix) || 0) - (Number(b?.modified_unix) || 0);
+    } else if (field === "size") {
+      if (a?.is_dir && b?.is_dir) {
+        cmp = cmpName(a, b);
+      } else {
+        cmp = (Number(a?.size) || 0) - (Number(b?.size) || 0);
+      }
+    } else if (field === "type") {
+      const ta = a?.is_dir ? "" : (fileExtLower(a?.name) || classifyFileFilterKind(a));
+      const tb = b?.is_dir ? "" : (fileExtLower(b?.name) || classifyFileFilterKind(b));
+      cmp = ta.localeCompare(tb, undefined, { sensitivity: "base" });
+    } else {
+      cmp = cmpName(a, b);
+    }
+
+    if (cmp !== 0) return cmp * dir;
+    return cmpName(a, b);
+  });
+}
+
+/**
+ * Filters remote file entries by kind ("all"|"dir"|"video"|"audio"|"image"|"doc"|"other")
+ * and case-insensitive substring search query on filename.
+ */
+export function filterFileEntries(entries, filterKind = "all", query = "") {
+  const list = Array.isArray(entries) ? entries : [];
+  const kind = ["all", "dir", "video", "audio", "image", "doc", "other"].includes(filterKind)
+    ? filterKind
+    : "all";
+  const q = String(query ?? "").trim().toLowerCase();
+
+  return list.filter((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    if (kind !== "all" && classifyFileFilterKind(entry) !== kind) {
+      return false;
+    }
+    if (q) {
+      const name = String(entry.name || "").toLowerCase();
+      if (!name.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function readJsonStorageMap(key) {
+  try {
+    const raw = globalThis.localStorage?.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeJsonStorageMap(key, map) {
+  try {
+    globalThis.localStorage?.setItem(key, JSON.stringify(map || {}));
+  } catch {
+    // Ignore storage errors (private mode, non-browser environments).
+  }
+}
+
+export function loadHostHomeDirs() {
+  const raw = readJsonStorageMap(HOST_HOME_DIRS_STORAGE_KEY);
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const host = String(k || "").trim();
+    const path = String(v || "").trim();
+    if (host && path) out[host] = path;
+  }
+  return out;
+}
+
+export function getHostHomeDir(deviceId) {
+  const id = String(deviceId || "").trim();
+  if (!id) return "";
+  return loadHostHomeDirs()[id] || "";
+}
+
+export function setHostHomeDir(deviceId, path) {
+  const id = String(deviceId || "").trim();
+  if (!id) return "";
+  const map = loadHostHomeDirs();
+  const cleanPath = String(path || "").trim();
+  if (cleanPath) {
+    map[id] = cleanPath;
+  } else {
+    delete map[id];
+  }
+  writeJsonStorageMap(HOST_HOME_DIRS_STORAGE_KEY, map);
+  return cleanPath;
+}
+
+function defaultShortcutLabel(path) {
+  const clean = String(path || "").trim();
+  if (!clean) return "";
+  if (clean === "/") return "/";
+  const trimmed = clean.replace(/[/\\]+$/, "");
+  if (/^[A-Za-z]:$/.test(trimmed)) return `${trimmed}\\`;
+  const parts = trimmed.split(/[/\\]/).filter(Boolean);
+  return parts[parts.length - 1] || clean;
+}
+
+export function loadHostCustomShortcuts() {
+  const raw = readJsonStorageMap(HOST_CUSTOM_SHORTCUTS_STORAGE_KEY);
+  const out = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const host = String(k || "").trim();
+    if (!host || !Array.isArray(v)) continue;
+    const seen = new Set();
+    const items = [];
+    for (const item of v) {
+      const path = String(item?.path || "").trim();
+      if (!path || seen.has(path)) continue;
+      seen.add(path);
+      items.push({
+        path,
+        label: String(item?.label || "").trim() || defaultShortcutLabel(path),
+        kind: "custom",
+      });
+    }
+    if (items.length) out[host] = items;
+  }
+  return out;
+}
+
+export function getHostCustomShortcuts(deviceId) {
+  const id = String(deviceId || "").trim();
+  if (!id) return [];
+  return loadHostCustomShortcuts()[id] || [];
+}
+
+export function addHostCustomShortcut(deviceId, path, label = "") {
+  const id = String(deviceId || "").trim();
+  const cleanPath = String(path || "").trim();
+  if (!id || !cleanPath) return getHostCustomShortcuts(id);
+  const map = loadHostCustomShortcuts();
+  const list = Array.isArray(map[id]) ? [...map[id]] : [];
+  if (!list.some((item) => item.path === cleanPath)) {
+    list.push({
+      path: cleanPath,
+      label: String(label || "").trim() || defaultShortcutLabel(cleanPath),
+      kind: "custom",
+    });
+    map[id] = list;
+    writeJsonStorageMap(HOST_CUSTOM_SHORTCUTS_STORAGE_KEY, map);
+  }
+  return list;
+}
+
+export function removeHostCustomShortcut(deviceId, path) {
+  const id = String(deviceId || "").trim();
+  const cleanPath = String(path || "").trim();
+  if (!id) return [];
+  const map = loadHostCustomShortcuts();
+  const list = (Array.isArray(map[id]) ? map[id] : []).filter((item) => item.path !== cleanPath);
+  if (list.length) {
+    map[id] = list;
+  } else {
+    delete map[id];
+  }
+  writeJsonStorageMap(HOST_CUSTOM_SHORTCUTS_STORAGE_KEY, map);
+  return list;
 }

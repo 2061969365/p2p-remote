@@ -15,6 +15,8 @@ import {
   buildSshPreset,
   buildRdpPreset,
   buildNetworkPayload,
+  classifyPreviewKind,
+  computeBufferedAhead,
   evaluateSunshineTarget,
   explainError,
   findActiveRoot,
@@ -1220,4 +1222,169 @@ test("Wave 23g same-origin loopback console binds port 18800 and offers safe loc
   assert.ok(app.includes("打开本机零中继控制台"));
   assert.ok(app.includes('rel="noopener noreferrer"'));
   assert.ok(app.includes("/#files"));
+});
+
+test("Wave 24a fsDownloadUrl and proxyFsDownloadUrl append inline=1 only when inline=true", () => {
+  const api = new ConsoleApi({ baseUrl: "https://ctrl.example.com" });
+  api.localAgentOrigin = "http://127.0.0.1:18800";
+  api.setToken("tok-inline-test");
+
+  const directDefault = new URL(api.fsDownloadUrl("peer-1", "/videos/demo.mp4"));
+  assert.equal(directDefault.searchParams.get("inline"), null);
+  assert.equal(directDefault.searchParams.get("peer"), "peer-1");
+  assert.equal(directDefault.searchParams.get("path"), "/videos/demo.mp4");
+
+  const directInline = new URL(api.fsDownloadUrl("peer-1", "/videos/demo.mp4", { inline: true }));
+  assert.equal(directInline.searchParams.get("inline"), "1");
+  assert.equal(directInline.searchParams.get("token"), "tok-inline-test");
+
+  const directExplicitFalse = new URL(api.fsDownloadUrl("peer-1", "/videos/demo.mp4", { inline: false }));
+  assert.equal(directExplicitFalse.searchParams.get("inline"), null);
+
+  const proxyDefault = new URL(api.proxyFsDownloadUrl("dev-9", "D:\\Movies\\clip.webm"));
+  assert.equal(proxyDefault.searchParams.get("inline"), null);
+  assert.equal(proxyDefault.searchParams.get("device"), "dev-9");
+
+  const proxyInline = new URL(api.proxyFsDownloadUrl("dev-9", "D:\\Movies\\clip.webm", { inline: true }));
+  assert.equal(proxyInline.searchParams.get("inline"), "1");
+  assert.equal(proxyInline.searchParams.get("device"), "dev-9");
+  assert.equal(proxyInline.searchParams.get("path"), "D:\\Movies\\clip.webm");
+  assert.equal(proxyInline.searchParams.get("token"), "tok-inline-test");
+});
+
+test("Wave 24a classifyPreviewKind classifies media, documents, code, and unknown files", () => {
+  assert.equal(classifyPreviewKind("movie.mp4"), "video");
+  assert.equal(classifyPreviewKind("C:\\Videos\\CLIP.MKV"), "video");
+  assert.equal(classifyPreviewKind("/media/stream.webm"), "video");
+  assert.equal(classifyPreviewKind("clip.mov"), "video");
+  assert.equal(classifyPreviewKind("recording.m2ts"), "video");
+
+  assert.equal(classifyPreviewKind("track.mp3"), "audio");
+  assert.equal(classifyPreviewKind("voice.OPUS"), "audio");
+  assert.equal(classifyPreviewKind("album/lossless.flac"), "audio");
+  assert.equal(classifyPreviewKind("note.m4a"), "audio");
+
+  assert.equal(classifyPreviewKind("photo.png"), "image");
+  assert.equal(classifyPreviewKind("scan.JPG"), "image");
+  assert.equal(classifyPreviewKind("diagram.svg"), "image");
+  assert.equal(classifyPreviewKind("banner.webp"), "image");
+  assert.equal(classifyPreviewKind("icon.avif"), "image");
+
+  assert.equal(classifyPreviewKind("manual.pdf"), "pdf");
+  assert.equal(classifyPreviewKind("REPORT.PDF"), "pdf");
+
+  assert.equal(classifyPreviewKind("notes.txt"), "text");
+  assert.equal(classifyPreviewKind("config.yaml"), "text");
+  assert.equal(classifyPreviewKind("app.log"), "text");
+  assert.equal(classifyPreviewKind("index.ts"), "text");
+  assert.equal(classifyPreviewKind("main.rs"), "text");
+  assert.equal(classifyPreviewKind("/repo/README"), "text");
+  assert.equal(classifyPreviewKind("C:\\src\\Dockerfile"), "text");
+  assert.equal(classifyPreviewKind("Makefile"), "text");
+
+  assert.equal(classifyPreviewKind("archive.zip"), "none");
+  assert.equal(classifyPreviewKind("installer.exe"), "none");
+  assert.equal(classifyPreviewKind("firmware.bin"), "none");
+  assert.equal(classifyPreviewKind(""), "none");
+  assert.equal(classifyPreviewKind("noextfile"), "none");
+  assert.equal(classifyPreviewKind("trailingdot."), "none");
+});
+
+test("Wave 24a computeBufferedAhead computes contiguous ahead buffer accurately", () => {
+  const ranges = [
+    [0, 5.2],
+    [10, 18.5],
+  ];
+  assert.equal(computeBufferedAhead(ranges, 0), 5.2);
+  assert.ok(Math.abs(computeBufferedAhead(ranges, 2.2) - 3.0) < 1e-6);
+  assert.equal(computeBufferedAhead(ranges, 6.0), 0);
+  assert.ok(Math.abs(computeBufferedAhead(ranges, 9.8) - 8.7) < 1e-6);
+  assert.equal(computeBufferedAhead(ranges, 20), 0);
+
+  const timeRangesLike = {
+    length: 2,
+    start: (i) => ranges[i][0],
+    end: (i) => ranges[i][1],
+  };
+  assert.ok(Math.abs(computeBufferedAhead(timeRangesLike, 1.0) - 4.2) < 1e-6);
+  assert.equal(computeBufferedAhead(null, 3), 0);
+  assert.equal(computeBufferedAhead([], 3), 0);
+  assert.equal(computeBufferedAhead(ranges, -1), 0);
+});
+
+test("Wave 24a preserveView, batch select, sticky batch bar, and smooth video preview modal", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  // 1. Preserve directory & scroll position after mutations
+  assert.ok(app.includes("{ rethrow = false, preserveView = false } = {}"));
+  assert.ok(app.includes("window.scrollY"));
+  assert.ok(app.includes("scrollTop"));
+  assert.ok(app.includes("restoreFilesScroll(scrollSnap)"));
+  assert.ok(
+    (app.match(/preserveView:\s*true/g) || []).length >= 5,
+    "mkdir, upload, rename, single delete, and batch delete must refresh with preserveView: true",
+  );
+  assert.ok(app.includes("state.fileEntries = state.fileEntries.filter((item) => item.path !== path)"));
+
+  // 2. Left checkboxes, tri-state select-all, shift-click range, sticky batch bar
+  assert.ok(html.includes('id="fileSelectAll"'));
+  assert.ok(html.includes('aria-label="全选"'));
+  assert.ok(html.includes('class="col-check"'));
+  assert.ok(html.includes('id="fileBatchBar"'));
+  assert.ok(html.includes('id="btnBatchSelectAll"'));
+  assert.ok(html.includes('id="btnBatchClear"'));
+  assert.ok(html.includes('id="btnBatchDownload"'));
+  assert.ok(html.includes('id="btnBatchDelete"'));
+  assert.ok(html.includes('colspan="6"'));
+
+  assert.ok(app.includes("selectedFilePaths: new Set()"));
+  assert.ok(app.includes("selectAll.indeterminate ="));
+  assert.ok(app.includes("e.shiftKey"));
+  assert.ok(app.includes("data-fs-select="));
+  assert.ok(app.includes("正在删除 ${i + 1}/${total}…"));
+  assert.ok(app.includes("triggerStaggeredBatchDownload"));
+  assert.ok(app.includes("runBatchDelete"));
+
+  // 3. Preview modal & smooth auto-buffering video player
+  assert.ok(html.includes('id="filePreviewModal"'));
+  assert.ok(html.includes('id="btnPreviewPrev"'));
+  assert.ok(html.includes('id="btnPreviewNext"'));
+  assert.ok(html.includes('id="btnPreviewDownload"'));
+  assert.ok(html.includes('id="btnPreviewCopyLink"'));
+  assert.ok(html.includes('id="btnPreviewClose"'));
+
+  assert.ok(app.includes('id="previewVideo"'));
+  assert.ok(app.includes('controls playsinline preload="auto"'));
+  assert.ok(app.includes("AUTO_BUFFER_RESUME_SECS = 2.5"));
+  assert.ok(app.includes("正在自动缓冲…"));
+  assert.ok(app.includes("已缓冲 ${ahead.toFixed(1)}s"));
+  assert.ok(app.includes("[0.75, 1, 1.25, 1.5, 2]"));
+  assert.ok(app.includes("canplaythrough"));
+  assert.ok(app.includes('media.removeAttribute("src")'));
+  assert.ok(app.includes("media.pause()"));
+  assert.ok(app.includes("media.load()"));
+  assert.ok(app.includes("TEXT_PREVIEW_MAX_BYTES = 512 * 1024"));
+  assert.ok(app.includes("已截断：仅显示前 512 KiB 内容"));
+  assert.ok(app.includes("preview-pdf-frame"));
+  assert.ok(app.includes("preview-image-el"));
+  assert.ok(app.includes("is-zoomed"));
+  assert.ok(app.includes("ArrowLeft") && app.includes("ArrowRight"));
+  assert.ok(app.includes("data-fs-preview="));
+  assert.ok(app.includes("inline: true"));
+
+  // 4. D1 Cloud Precision CSS polish
+  assert.ok(css.includes(".file-batch-bar"));
+  assert.ok(css.includes("position: sticky;"));
+  assert.ok(css.includes(".file-type-chip.is-folder"));
+  assert.ok(css.includes(".file-type-chip.is-video"));
+  assert.ok(css.includes(".file-type-chip.is-image"));
+  assert.ok(css.includes(".file-type-chip.is-audio"));
+  assert.ok(css.includes(".file-type-chip.is-pdf"));
+  assert.ok(css.includes(".file-type-chip.is-text"));
+  assert.ok(css.includes(".file-row.is-selected"));
+  assert.ok(css.includes(".preview-modal"));
+  assert.ok(css.includes(".preview-buffer-bar"));
+  assert.ok(css.includes(".preview-rate-chip"));
 });

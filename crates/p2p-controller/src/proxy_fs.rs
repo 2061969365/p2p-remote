@@ -25,8 +25,12 @@ use crate::api::{unauthorized, TokenQuery};
 use crate::auth::is_authorized;
 use crate::state::{AppState, ProxyError};
 
-/// Chunk size used for in-memory streaming over the emergency file proxy (64 KiB).
+/// Chunk size used for in-memory streaming uploads/default ops over the emergency file proxy (64 KiB).
 pub const PROXY_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Chunk size and bounded read-ahead depth for streaming downloads (`2 MiB` lookahead).
+const PROXY_STREAM_CHUNK_SIZE: usize = 256 * 1024;
+const PROXY_STREAM_READ_AHEAD_CHUNKS: usize = 8;
 
 /// Maximum upload size accepted by `/api/v1/proxy-fs/upload` (128 MiB).
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
@@ -65,6 +69,8 @@ pub struct DevicePathQuery {
     pub device: String,
     pub path: String,
     pub token: Option<String>,
+    #[serde(default)]
+    pub inline: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -109,6 +115,7 @@ struct DownloadPlan {
     total_size: u64,
     is_range: bool,
     etag: String,
+    content_type: &'static str,
     disposition: String,
 }
 
@@ -298,7 +305,46 @@ fn build_upload_temp_path(target_path: &str) -> Result<String, (StatusCode, Stri
     }
 }
 
-fn build_content_disposition(raw_path: &str) -> String {
+fn is_inline_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn infer_mime_type(path: &str) -> &'static str {
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "json" | "log" | "toml" | "yaml" | "yml" | "csv" | "xml" | "js" | "mjs"
+        | "ts" | "rs" | "kt" | "py" | "css" | "html" | "sh" | "ps1" | "ini" | "conf" => {
+            "text/plain; charset=utf-8"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
+fn build_content_disposition_with_mode(raw_path: &str, inline: bool) -> String {
     let base = raw_path
         .rsplit(['/', '\\'])
         .find(|seg| !seg.is_empty())
@@ -341,13 +387,19 @@ fn build_content_disposition(raw_path: &str) -> String {
         }
     }
 
-    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    let kind = if inline { "inline" } else { "attachment" };
+    format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+#[cfg(test)]
+fn build_content_disposition(raw_path: &str) -> String {
+    build_content_disposition_with_mode(raw_path, false)
 }
 
 fn build_download_response(plan: &DownloadPlan, body: Body) -> Response {
     let mut builder = Response::builder()
         .status(plan.status)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_TYPE, plan.content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, plan.len.to_string())
         .header(header::ETAG, &plan.etag)
@@ -536,7 +588,13 @@ async fn prepare_download(
 
     let total_size = entry.size;
     let etag = format!("\"{}-{}\"", entry.size, entry.modified_unix);
-    let disposition = build_content_disposition(&q.path);
+    let inline = is_inline_flag(q.inline.as_deref());
+    let content_type = if inline {
+        infer_mime_type(&q.path)
+    } else {
+        "application/octet-stream"
+    };
+    let disposition = build_content_disposition_with_mode(&q.path, inline);
 
     let if_range_allows = headers
         .get(header::IF_RANGE)
@@ -560,6 +618,7 @@ async fn prepare_download(
                         total_size,
                         is_range: true,
                         etag,
+                        content_type,
                         disposition,
                     });
                 }
@@ -579,6 +638,7 @@ async fn prepare_download(
         total_size,
         is_range: false,
         etag,
+        content_type,
         disposition,
     })
 }
@@ -875,7 +935,7 @@ pub async fn proxy_fs_download_head(
 fn build_virtual_download_response(plan: &DownloadPlan, body: Body) -> Response {
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_TYPE, plan.content_type)
         .header(header::ACCEPT_RANGES, "none")
         .header(header::CONTENT_DISPOSITION, &plan.disposition)
         .body(body)
@@ -1016,7 +1076,8 @@ pub async fn proxy_fs_download(
         return build_download_response(&plan, Body::empty());
     }
 
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(PROXY_STREAM_READ_AHEAD_CHUNKS);
     let device = q.device;
     let path = q.path;
     let start = plan.start;
@@ -1026,7 +1087,7 @@ pub async fn proxy_fs_download(
         let mut offset = start;
         let mut remaining = remaining_init;
         while remaining > 0 {
-            let want = remaining.min(PROXY_CHUNK_SIZE as u64) as u32;
+            let want = remaining.min(PROXY_STREAM_CHUNK_SIZE as u64) as u32;
             let read_res = tokio::select! {
                 _ = tx.closed() => break,
                 res = state.send_file_proxy_request(
@@ -1616,5 +1677,53 @@ mod tests {
                 "Music"
             ]
         );
+    }
+
+    #[test]
+    fn infer_mime_type_and_inline_headers() {
+        assert_eq!(infer_mime_type("/movies/clip.MP4"), "video/mp4");
+        assert_eq!(infer_mime_type("a/b/demo.webm"), "video/webm");
+        assert_eq!(infer_mime_type("song.flac"), "audio/flac");
+        assert_eq!(infer_mime_type("pic.webp"), "image/webp");
+        assert_eq!(infer_mime_type("doc.pdf"), "application/pdf");
+        assert_eq!(infer_mime_type("main.rs"), "text/plain; charset=utf-8");
+        assert_eq!(infer_mime_type("archive.bin"), "application/octet-stream");
+
+        assert!(is_inline_flag(Some("1")));
+        assert!(is_inline_flag(Some("true")));
+        assert!(is_inline_flag(Some(" TRUE ")));
+        assert!(!is_inline_flag(Some("0")));
+        assert!(!is_inline_flag(None));
+
+        let inline_disp = build_content_disposition_with_mode("/movies/clip.mp4", true);
+        assert!(inline_disp.starts_with("inline; filename=\"clip.mp4\""));
+
+        let attach_disp = build_content_disposition_with_mode("/movies/clip.mp4", false);
+        assert!(attach_disp.starts_with("attachment; filename=\"clip.mp4\""));
+
+        let plan = DownloadPlan {
+            status: StatusCode::OK,
+            start: 0,
+            end: 9,
+            len: 10,
+            total_size: 10,
+            is_range: false,
+            etag: "\"10-1\"".to_string(),
+            content_type: infer_mime_type("/movies/clip.mp4"),
+            disposition: inline_disp,
+        };
+        let resp = build_download_response(&plan, Body::empty());
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+        assert!(resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .starts_with("inline;"));
     }
 }

@@ -124,7 +124,8 @@ data class P2pStatus(
     val forwardsCount: Int = 0,
     val udpFecK: Int = 0,
     val stats: LinkStats? = null,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val localApiUrl: String? = null
 ) {
     fun isPeerConnected(deviceId: String): Boolean {
         if (deviceId.isBlank()) return false
@@ -379,7 +380,8 @@ object P2pJsonParser {
             forwardsCount = obj.optInt("forwards_count", 0),
             udpFecK = obj.optInt("udp_fec_k", 0),
             stats = stats,
-            lastError = if (obj.isNull("last_error")) null else obj.optString("last_error")
+            lastError = if (obj.isNull("last_error")) null else obj.optString("last_error"),
+            localApiUrl = if (obj.isNull("local_api_url")) null else obj.optString("local_api_url").takeIf { it.isNotBlank() }
         )
     }
 

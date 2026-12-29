@@ -46,6 +46,10 @@ const RPC_OP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Range requests and files larger than this stream chunks directly without buffering.
 const SHA256_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
 
+/// Chunk size and bounded read-ahead depth for streaming downloads (`4 MiB` buffer).
+const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+const STREAM_READ_AHEAD_CHUNKS: usize = 16;
+
 const X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-sha256");
 const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
@@ -302,6 +306,19 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
             origin_guard_and_pna_middleware,
         ))
         .with_state(state)
+}
+
+/// Spawn the loopback management API on an ephemeral `127.0.0.1:0` port.
+pub async fn spawn_ephemeral_local_api(
+    state: LocalApiState,
+) -> std::io::Result<(std::net::SocketAddr, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = build_local_api_router(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok((addr, handle))
 }
 
 async fn get_health() -> Json<serde_json::Value> {
@@ -575,8 +592,47 @@ fn is_loopback_origin(normalized_origin: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+fn is_inline_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn infer_mime_type(path: &str) -> &'static str {
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    let ext = file_name
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "mp4" | "m4v" => "video/mp4",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
+        "avi" => "video/x-msvideo",
+        "ogv" => "video/ogg",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        "pdf" => "application/pdf",
+        "txt" | "md" | "json" | "log" | "toml" | "yaml" | "yml" | "csv" | "xml" | "js" | "mjs"
+        | "ts" | "rs" | "kt" | "py" | "css" | "html" | "sh" | "ps1" | "ini" | "conf" => {
+            "text/plain; charset=utf-8"
+        }
+        _ => "application/octet-stream",
+    }
+}
+
 /// Build an RFC 5987 `Content-Disposition` header value with ASCII fallback and UTF-8 name.
-fn build_content_disposition(raw_path: &str) -> String {
+fn build_content_disposition_with_mode(raw_path: &str, inline: bool) -> String {
     let base = raw_path
         .rsplit(['/', '\\'])
         .find(|seg| !seg.is_empty())
@@ -619,7 +675,13 @@ fn build_content_disposition(raw_path: &str) -> String {
         }
     }
 
-    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+    let kind = if inline { "inline" } else { "attachment" };
+    format!("{kind}; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
+}
+
+#[cfg(test)]
+fn build_content_disposition(raw_path: &str) -> String {
+    build_content_disposition_with_mode(raw_path, false)
 }
 
 #[derive(Debug, Serialize)]
@@ -641,6 +703,8 @@ struct PeerQuery {
 struct PeerPathQuery {
     peer: String,
     path: String,
+    #[serde(default)]
+    inline: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -841,6 +905,7 @@ struct DownloadPlan {
     modified_unix: u64,
     is_range: bool,
     etag: String,
+    content_type: &'static str,
     disposition: String,
 }
 
@@ -971,7 +1036,7 @@ async fn cleanup_temp_file(rpc: &mut RpcTarget, temp_path: &str) {
 fn build_virtual_download_response(plan: &DownloadPlan, body: Body) -> Response {
     Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_TYPE, plan.content_type)
         .header(header::ACCEPT_RANGES, "none")
         .header(header::CONTENT_DISPOSITION, &plan.disposition)
         .body(body)
@@ -992,7 +1057,7 @@ fn build_download_response(plan: &DownloadPlan, sha256: Option<&str>, body: Body
     let content_len = plan.len;
     let mut builder = Response::builder()
         .status(plan.status)
-        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header(header::CONTENT_TYPE, plan.content_type)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, content_len.to_string())
         .header(header::ETAG, &plan.etag)
@@ -1102,7 +1167,13 @@ async fn prepare_download(
     let total_size = entry.size;
     let modified_unix = entry.modified_unix;
     let etag = format!("\"{}-{}\"", entry.size, entry.modified_unix);
-    let disposition = build_content_disposition(&q.path);
+    let inline = is_inline_flag(q.inline.as_deref());
+    let content_type = if inline {
+        infer_mime_type(&q.path)
+    } else {
+        "application/octet-stream"
+    };
+    let disposition = build_content_disposition_with_mode(&q.path, inline);
 
     let if_range_allows = headers
         .get(header::IF_RANGE)
@@ -1126,6 +1197,7 @@ async fn prepare_download(
                     modified_unix,
                     is_range: true,
                     etag,
+                    content_type,
                     disposition,
                 },
                 RangeParse::Unsatisfiable => {
@@ -1141,6 +1213,7 @@ async fn prepare_download(
                     modified_unix,
                     is_range: false,
                     etag,
+                    content_type,
                     disposition,
                 },
             }
@@ -1154,6 +1227,7 @@ async fn prepare_download(
                 modified_unix,
                 is_range: false,
                 etag,
+                content_type,
                 disposition,
             }
         }
@@ -1167,6 +1241,7 @@ async fn prepare_download(
             modified_unix,
             is_range: false,
             etag,
+            content_type,
             disposition,
         }
     };
@@ -1724,8 +1799,9 @@ async fn fs_download(
         return build_download_response(&plan, Some(&sha), Body::from(content));
     }
 
-    // Stream Range requests and files > 2 MiB chunk-by-chunk with bounded memory.
-    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(8);
+    // Stream Range requests and files > 2 MiB chunk-by-chunk with 4 MiB read-ahead buffer.
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_READ_AHEAD_CHUNKS);
     let path = q.path.clone();
     let start = plan.start;
     let remaining_init = plan.len;
@@ -1734,7 +1810,7 @@ async fn fs_download(
         let mut offset = start;
         let mut remaining = remaining_init;
         while remaining > 0 {
-            let want = remaining.min(DEFAULT_CHUNK_SIZE as u64) as u32;
+            let want = remaining.min(STREAM_CHUNK_SIZE as u64) as u32;
             let read_res = tokio::select! {
                 _ = tx.closed() => break,
                 res = tokio::time::timeout(
@@ -2424,5 +2500,91 @@ mod tests {
 
         proxy_handle.abort();
         upstream_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn inline_video_download_and_range_206_streaming() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("p2p-local-api-inline-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let video_path = tmp_dir.join("sample.mp4");
+        let payload = b"0123456789abcdef_video_payload_bytes".to_vec();
+        std::fs::write(&video_path, &payload).unwrap();
+
+        let cfg = crate::config::AgentConfig {
+            device_id: "inline-test-node".to_string(),
+            master_token: "inline-secret".to_string(),
+            fs_enabled: true,
+            fs_allowed_roots: vec![tmp_dir.clone()],
+            ..crate::config::AgentConfig::default()
+        };
+        let manager = Arc::new(SessionManager::new(cfg).unwrap());
+        let state = LocalApiState {
+            manager,
+            controller: None,
+            master_token: "inline-secret".to_string(),
+        };
+        let (addr, handle) = spawn_ephemeral_local_api(state).await.unwrap();
+        let client = reqwest::Client::new();
+
+        // 1. ?inline=1 returns video/mp4 + inline Content-Disposition.
+        let resp = client
+            .get(format!("http://{addr}/local-api/fs/download"))
+            .query(&[
+                ("peer", "inline-test-node"),
+                ("path", video_path.to_str().unwrap()),
+                ("inline", "1"),
+                ("token", "inline-secret"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+        let disp = resp
+            .headers()
+            .get(header::CONTENT_DISPOSITION)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(disp.starts_with("inline; filename=\"sample.mp4\""));
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), payload.as_slice());
+
+        // 2. Range request with ?inline=1 returns 206 Partial Content with video/mp4.
+        let range_resp = client
+            .get(format!("http://{addr}/local-api/fs/download"))
+            .query(&[
+                ("peer", "inline-test-node"),
+                ("path", video_path.to_str().unwrap()),
+                ("inline", "true"),
+                ("token", "inline-secret"),
+            ])
+            .header(header::RANGE, "bytes=10-15")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            range_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            range_resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok()),
+            Some("bytes 10-15/36")
+        );
+        assert_eq!(range_resp.bytes().await.unwrap().as_ref(), b"abcdef");
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

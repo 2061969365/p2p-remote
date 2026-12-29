@@ -482,6 +482,21 @@ object ControllerClient {
         }
     }
 
+    fun buildProxyDownloadUrl(
+        controllerUrl: String,
+        token: String,
+        deviceId: String,
+        remotePath: String,
+        inline: Boolean = false
+    ): String {
+        val cleanBase = controllerUrl.trim().trimEnd('/')
+        val base = "$cleanBase/api/v1/proxy-fs/download" +
+            "?device=${encodeQuery(deviceId)}" +
+            "&path=${encodeQuery(remotePath)}" +
+            "&token=${encodeQuery(token.trim())}"
+        return if (inline) "$base&inline=1" else base
+    }
+
     private fun encodeQuery(value: String): String {
         return URLEncoder.encode(value, "UTF-8").replace("+", "%20")
     }

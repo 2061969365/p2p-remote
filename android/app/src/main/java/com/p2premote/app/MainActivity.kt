@@ -6,6 +6,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaPlayer
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
@@ -14,6 +17,8 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
+import android.widget.MediaController
+import android.widget.VideoView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,9 +26,11 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,14 +40,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Devices
@@ -72,6 +84,9 @@ import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.LaptopMac
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -88,11 +103,16 @@ import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.WarningAmber
+import androidx.compose.material.icons.rounded.ZoomIn
+import androidx.compose.material.icons.rounded.ZoomOut
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -127,7 +147,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -139,6 +161,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -153,7 +178,11 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
 import java.util.Locale
 import java.util.UUID
 
@@ -172,6 +201,10 @@ private val D1Amber = Color(0xFFD97706)
 private val D1AmberSoft = Color(0xFFFFFBEB)
 private val D1Danger = Color(0xFFDC2626)
 private val D1DangerSoft = Color(0xFFFEF2F2)
+private val D1Violet = Color(0xFF7C3AED)
+private val D1VioletSoft = Color(0xFFF5F3FF)
+private val D1Slate = Color(0xFF475569)
+private val D1SlateSoft = Color(0xFFF1F5F9)
 
 private val D1ColorScheme = lightColorScheme(
     primary = D1Cobalt,
@@ -2884,6 +2917,7 @@ private fun TransferTab(
     var shortcuts by remember(activeHost?.deviceId, activeChannel) { mutableStateOf<List<ShortcutEntry>>(emptyList()) }
     var isLoadingRoots by remember(activeHost?.deviceId, activeChannel) { mutableStateOf(false) }
     var isLoadingDir by remember(activeHost?.deviceId, activeChannel) { mutableStateOf(false) }
+    var isSilentRefreshing by remember(activeHost?.deviceId, activeChannel) { mutableStateOf(false) }
     var isMutatingFs by remember(activeHost?.deviceId) { mutableStateOf(false) }
     var rootsError by remember(activeHost?.deviceId, activeChannel) { mutableStateOf<String?>(null) }
     var browserError by remember(activeHost?.deviceId, activeChannel) { mutableStateOf<String?>(null) }
@@ -2891,6 +2925,11 @@ private fun TransferTab(
     var showPullDialog by remember { mutableStateOf(false) }
     var showMkdirDialog by remember { mutableStateOf(false) }
     var pendingDeleteEntry by remember { mutableStateOf<FileEntry?>(null) }
+    var selectedPaths by remember(activeHost?.deviceId, browsingPath) { mutableStateOf(setOf<String>()) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var batchProgressText by remember(activeHost?.deviceId, browsingPath) { mutableStateOf<String?>(null) }
+    var previewEntry by remember(activeHost?.deviceId, activeChannel) { mutableStateOf<FileEntry?>(null) }
+    val browserListState = remember(activeHost?.deviceId, browsingPath) { LazyListState() }
 
     val defaultUploadBasePath = remember(browsingPath, shortcuts, diskRoots, isWindowsHost) {
         browsingPath
@@ -2900,34 +2939,101 @@ private fun TransferTab(
             ?: if (isWindowsHost) "C:\\" else "/"
     }
 
+    val reloadCurrentFolderSilent: (String) -> Unit = { path ->
+        val hostId = activeHost?.deviceId.orEmpty()
+        if (hostId.isNotBlank()) {
+            when (activeChannel) {
+                "proxy" -> {
+                    scope.launch {
+                        isSilentRefreshing = true
+                        val res = ControllerClient.proxyFsList(controllerUrl, masterToken, hostId, path)
+                        if (browsingPath == path) {
+                            res.onSuccess { list ->
+                                val sorted = list
+                                    .distinctBy { it.path }
+                                    .sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase(Locale.US) })
+                                entries = sorted
+                                val validPaths = sorted.map { it.path }.toSet()
+                                selectedPaths = selectedPaths.filter { it in validPaths }.toSet()
+                                browserError = null
+                                browserMessage = "共 ${sorted.size} 项（应急代理）"
+                            }
+                        }
+                        isSilentRefreshing = false
+                    }
+                }
+                "direct" -> {
+                    if (P2pForegroundService.isEngineActive() && isDirectConnected) {
+                        scope.launch {
+                            isSilentRefreshing = true
+                            val raw = withContext(Dispatchers.IO) {
+                                P2pForegroundService.withActiveHandle { h ->
+                                    P2pNative.nativeFsListPeer(h, hostId, path)
+                                }
+                            }
+                            if (browsingPath == path && raw != null && parseNativeError(raw) == null) {
+                                runCatching {
+                                    val sorted = P2pJsonParser.parseFileList(raw)
+                                        .distinctBy { it.path }
+                                        .sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase(Locale.US) })
+                                    entries = sorted
+                                    val validPaths = sorted.map { it.path }.toSet()
+                                    selectedPaths = selectedPaths.filter { it in validPaths }.toSet()
+                                    browserError = null
+                                    browserMessage = "共 ${sorted.size} 项（直连）"
+                                }
+                            }
+                            isSilentRefreshing = false
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     val openFolder: (String) -> Unit = { path ->
         val hostId = activeHost?.deviceId.orEmpty()
         if (hostId.isBlank()) {
             onNotify("请先选择目标主机", true)
+        } else if (path == browsingPath && entries.isNotEmpty() && browserError == null) {
+            reloadCurrentFolderSilent(path)
         } else if (activeChannel == "proxy") {
+            val changingDir = browsingPath != path
             browsingPath = path
+            if (changingDir) {
+                entries = emptyList()
+            }
             scope.launch {
                 isLoadingDir = true
                 browserError = null
                 browserMessage = "通过应急代理读取目录中..."
                 val res = ControllerClient.proxyFsList(controllerUrl, masterToken, hostId, path)
-                res.onSuccess { list ->
-                    entries = list.sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
-                    browserMessage = "共 ${list.size} 项（应急代理）"
-                }.onFailure { err ->
-                    entries = emptyList()
-                    browserError = err.message ?: "读取失败"
-                    browserMessage = "读取失败: ${err.message}"
-                    onNotify("应急代理读取失败: ${err.message}", true)
+                if (browsingPath == path) {
+                    res.onSuccess { list ->
+                        val sorted = list
+                            .distinctBy { it.path }
+                            .sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase(Locale.US) })
+                        entries = sorted
+                        browserMessage = "共 ${sorted.size} 项（应急代理）"
+                    }.onFailure { err ->
+                        entries = emptyList()
+                        browserError = err.message ?: "读取失败"
+                        browserMessage = "读取失败: ${err.message}"
+                        onNotify("应急代理读取失败: ${err.message}", true)
+                    }
+                    isLoadingDir = false
                 }
-                isLoadingDir = false
             }
         } else if (activeChannel == "direct") {
             if (!P2pForegroundService.isEngineActive() || !isDirectConnected) {
                 browserError = "尚未与该主机建立直连隧道"
                 onNotify("尚未连接直连隧道", true)
             } else {
+                val changingDir = browsingPath != path
                 browsingPath = path
+                if (changingDir) {
+                    entries = emptyList()
+                }
                 scope.launch {
                     isLoadingDir = true
                     browserError = null
@@ -2937,30 +3043,34 @@ private fun TransferTab(
                             P2pNative.nativeFsListPeer(h, hostId, path)
                         }
                     }
-                    if (raw == null) {
-                        entries = emptyList()
-                        browserError = "直连隧道已断开"
-                        browserMessage = "直连隧道已断开"
-                        onNotify("直连隧道已断开", true)
-                    } else {
-                        val nativeErr = parseNativeError(raw)
-                        if (nativeErr != null) {
+                    if (browsingPath == path) {
+                        if (raw == null) {
                             entries = emptyList()
-                            browserError = nativeErr
-                            browserMessage = "读取失败: $nativeErr"
+                            browserError = "直连隧道已断开"
+                            browserMessage = "直连隧道已断开"
+                            onNotify("直连隧道已断开", true)
                         } else {
-                            runCatching {
-                                val list = P2pJsonParser.parseFileList(raw)
-                                entries = list.sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase() })
-                                browserMessage = "共 ${list.size} 项（直连）"
-                            }.onFailure { err ->
+                            val nativeErr = parseNativeError(raw)
+                            if (nativeErr != null) {
                                 entries = emptyList()
-                                browserError = err.message ?: "解析目录失败"
-                                browserMessage = "读取失败: ${err.message}"
+                                browserError = nativeErr
+                                browserMessage = "读取失败: $nativeErr"
+                            } else {
+                                runCatching {
+                                    val sorted = P2pJsonParser.parseFileList(raw)
+                                        .distinctBy { it.path }
+                                        .sortedWith(compareByDescending<FileEntry> { it.isDir }.thenBy { it.name.lowercase(Locale.US) })
+                                    entries = sorted
+                                    browserMessage = "共 ${sorted.size} 项（直连）"
+                                }.onFailure { err ->
+                                    entries = emptyList()
+                                    browserError = err.message ?: "解析目录失败"
+                                    browserMessage = "读取失败: ${err.message}"
+                                }
                             }
                         }
+                        isLoadingDir = false
                     }
-                    isLoadingDir = false
                 }
             }
         } else {
@@ -3124,7 +3234,7 @@ private fun TransferTab(
                         if (accepted) {
                             withContext(Dispatchers.Main) {
                                 onNotify("已通过应急代理上传 $fileName", false)
-                                if (browsingPath != null) openFolder(targetFolder)
+                                if (browsingPath == targetFolder) reloadCurrentFolderSilent(targetFolder)
                             }
                         }
                     }.onFailure { err ->
@@ -3174,7 +3284,7 @@ private fun TransferTab(
                             if (accepted) {
                                 withContext(Dispatchers.Main) {
                                     onNotify("已上传 $fileName 至 $hostDisplayName", false)
-                                    if (browsingPath != null) openFolder(targetFolder)
+                                    if (browsingPath == targetFolder) reloadCurrentFolderSilent(targetFolder)
                                 }
                             }
                         } else {
@@ -4039,10 +4149,10 @@ private fun TransferTab(
                             )
                         }
                         IconButton(
-                            onClick = { openFolder(activeBrowsePath) },
-                            enabled = !isLoadingDir && !isMutatingFs
+                            onClick = { reloadCurrentFolderSilent(activeBrowsePath) },
+                            enabled = !isLoadingDir && !isSilentRefreshing && !isMutatingFs
                         ) {
-                            if (isLoadingDir) {
+                            if (isLoadingDir || isSilentRefreshing) {
                                 CircularProgressIndicator(
                                     modifier = Modifier.size(18.dp),
                                     strokeWidth = 2.dp,
@@ -4167,17 +4277,132 @@ private fun TransferTab(
                     } else {
                         HorizontalDivider(color = D1Border, thickness = 0.5.dp)
                     }
+
+                    // Top Selection Bar: master Checkbox + "全选" + "已选 N 项"
+                    if (entries.isNotEmpty()) {
+                        val allSelected = entries.isNotEmpty() && selectedPaths.size >= entries.size &&
+                            entries.all { it.path in selectedPaths }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(if (selectedPaths.isNotEmpty()) D1CobaltSoft else D1Card)
+                                .padding(horizontal = 8.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = allSelected,
+                                onCheckedChange = { checked ->
+                                    selectedPaths = if (checked) {
+                                        entries.map { it.path }.toSet()
+                                    } else {
+                                        emptySet()
+                                    }
+                                },
+                                enabled = !isMutatingFs && batchProgressText == null,
+                                colors = CheckboxDefaults.colors(
+                                    checkedColor = D1Cobalt,
+                                    uncheckedColor = D1InkMuted,
+                                    checkmarkColor = Color.White
+                                )
+                            )
+                            Text(
+                                text = "全选",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = D1InkPrimary,
+                                modifier = Modifier.clickable(enabled = !isMutatingFs && batchProgressText == null) {
+                                    selectedPaths = if (allSelected) {
+                                        emptySet()
+                                    } else {
+                                        entries.map { it.path }.toSet()
+                                    }
+                                }
+                            )
+                            Spacer(Modifier.width(10.dp))
+                            Text(
+                                text = "已选 ${selectedPaths.size} 项",
+                                fontSize = 12.sp,
+                                fontWeight = if (selectedPaths.isNotEmpty()) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selectedPaths.isNotEmpty()) D1Cobalt else D1InkMuted,
+                                style = TnumStyle
+                            )
+                            Spacer(Modifier.weight(1f))
+                            batchProgressText?.let { progress ->
+                                Text(
+                                    text = progress,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = D1Cobalt,
+                                    style = TnumStyle,
+                                    modifier = Modifier.padding(end = 8.dp)
+                                )
+                            }
+                        }
+                        HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+                    }
+
+                    // Batch Action Bar (visible when any item is selected)
+                    AnimatedVisibility(visible = selectedPaths.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(D1CobaltSoft)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    val filesToDownload = entries.filter { !it.isDir && it.path in selectedPaths }
+                                    if (filesToDownload.isEmpty()) {
+                                        onNotify("所选项目中没有可下载的文件", true)
+                                    } else {
+                                        filesToDownload.forEach { pullRemoteFile(it.path) }
+                                        onNotify("已加入 ${filesToDownload.size} 个下载任务", false)
+                                        selectedPaths = emptySet()
+                                    }
+                                },
+                                enabled = !isMutatingFs && batchProgressText == null,
+                                shape = RoundedCornerShape(9.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Rounded.Download, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("批量下载", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Button(
+                                onClick = { showBatchDeleteConfirm = true },
+                                enabled = !isMutatingFs && batchProgressText == null,
+                                shape = RoundedCornerShape(9.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = D1Danger),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Rounded.DeleteOutline, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("批量删除", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                            Spacer(Modifier.weight(1f))
+                            TextButton(
+                                onClick = { selectedPaths = emptySet() },
+                                enabled = !isMutatingFs && batchProgressText == null,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("取消", fontSize = 12.sp, color = D1InkSecondary, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                    }
                 }
             }
 
-            // Directory Entries List
+            // Directory Entries List (keyed LazyListState preserves exact scroll position)
             LazyColumn(
+                state = browserListState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
             ) {
                 if (browserError != null) {
-                    item {
+                    item(key = "__error__") {
                         D1SurfaceCard {
                             Row(
                                 modifier = Modifier
@@ -4200,7 +4425,7 @@ private fun TransferTab(
                         }
                     }
                 } else if (!isLoadingDir && entries.isEmpty()) {
-                    item {
+                    item(key = "__empty__") {
                         D1SurfaceCard {
                             Column(
                                 modifier = Modifier
@@ -4241,84 +4466,165 @@ private fun TransferTab(
                         }
                     }
                 } else {
-                    item {
-                        D1SurfaceCard {
+                    itemsIndexed(
+                        items = entries,
+                        key = { _, entry -> entry.path }
+                    ) { idx, entry ->
+                        val isFirst = idx == 0
+                        val isLast = idx == entries.lastIndex
+                        val isSelected = entry.path in selectedPaths
+                        val previewKind = if (entry.isDir) "none" else classifyAndroidPreviewKind(entry.name)
+                        val badge = fileBadgeStyle(entry.isDir, previewKind)
+                        val rowShape = when {
+                            isFirst && isLast -> RoundedCornerShape(16.dp)
+                            isFirst -> RoundedCornerShape(topStart = 16.dp, topEnd = 16.dp)
+                            isLast -> RoundedCornerShape(bottomStart = 16.dp, bottomEnd = 16.dp)
+                            else -> RoundedCornerShape(0.dp)
+                        }
+
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = rowShape,
+                            color = if (isSelected) D1CobaltSoft else D1Card,
+                            border = BorderStroke(0.5.dp, if (isSelected) Color(0xFFBFDBFE) else D1Border)
+                        ) {
                             Column {
-                                entries.forEachIndexed { idx, entry ->
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable(enabled = !isLoadingDir && !isMutatingFs) {
-                                                if (entry.isDir) {
-                                                    openFolder(entry.path)
-                                                } else {
-                                                    pullRemoteFile(entry.path)
-                                                }
-                                            }
-                                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        Surface(
-                                            shape = RoundedCornerShape(8.dp),
-                                            color = if (entry.isDir) D1CobaltSoft else D1Canvas,
-                                            modifier = Modifier.size(34.dp)
-                                        ) {
-                                            Box(contentAlignment = Alignment.Center) {
-                                                Icon(
-                                                    imageVector = if (entry.isDir) Icons.Rounded.Folder else Icons.Rounded.InsertDriveFile,
-                                                    contentDescription = null,
-                                                    tint = if (entry.isDir) D1Cobalt else D1InkSecondary,
-                                                    modifier = Modifier.size(18.dp)
-                                                )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable(enabled = !isLoadingDir && !isMutatingFs) {
+                                            when {
+                                                entry.isDir -> openFolder(entry.path)
+                                                previewKind != "none" -> previewEntry = entry
+                                                else -> pullRemoteFile(entry.path)
                                             }
                                         }
-                                        Column(modifier = Modifier.weight(1f)) {
-                                            Text(
-                                                text = entry.name,
-                                                fontSize = 13.sp,
-                                                fontWeight = if (entry.isDir) FontWeight.Medium else FontWeight.Normal,
-                                                color = D1InkPrimary,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
+                                        .padding(start = 4.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = isSelected,
+                                        onCheckedChange = { checked ->
+                                            selectedPaths = if (checked) {
+                                                selectedPaths + entry.path
+                                            } else {
+                                                selectedPaths - entry.path
+                                            }
+                                        },
+                                        enabled = !isMutatingFs && batchProgressText == null,
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = D1Cobalt,
+                                            uncheckedColor = D1InkMuted,
+                                            checkmarkColor = Color.White
+                                        ),
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(9.dp),
+                                        color = badge.bg,
+                                        modifier = Modifier.size(34.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = badge.icon,
+                                                contentDescription = null,
+                                                tint = badge.fg,
+                                                modifier = Modifier.size(18.dp)
                                             )
+                                        }
+                                    }
+                                    Column(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .padding(start = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = entry.name,
+                                            fontSize = 13.sp,
+                                            fontWeight = if (entry.isDir || isSelected) FontWeight.Medium else FontWeight.Normal,
+                                            color = D1InkPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
                                             Text(
                                                 text = if (entry.isDir) "文件夹" else formatBytes(entry.size),
                                                 fontSize = 11.sp,
                                                 color = D1InkMuted,
                                                 style = TnumStyle
                                             )
-                                        }
-                                        if (!entry.isDir) {
-                                            IconButton(
-                                                onClick = { pullRemoteFile(entry.path) },
-                                                enabled = !isMutatingFs,
-                                                modifier = Modifier.size(30.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Download,
-                                                    contentDescription = "下载",
-                                                    tint = D1Cobalt,
-                                                    modifier = Modifier.size(17.dp)
-                                                )
+                                            if (previewKind != "none") {
+                                                Surface(
+                                                    shape = RoundedCornerShape(4.dp),
+                                                    color = badge.bg
+                                                ) {
+                                                    Text(
+                                                        text = when (previewKind) {
+                                                            "video" -> "视频"
+                                                            "audio" -> "音频"
+                                                            "image" -> "图片"
+                                                            else -> "文本"
+                                                        },
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = badge.fg,
+                                                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                                    )
+                                                }
                                             }
                                         }
+                                    }
+                                    if (!entry.isDir && previewKind != "none") {
                                         IconButton(
-                                            onClick = { pendingDeleteEntry = entry },
+                                            onClick = { previewEntry = entry },
                                             enabled = !isMutatingFs,
                                             modifier = Modifier.size(30.dp)
                                         ) {
                                             Icon(
-                                                imageVector = Icons.Rounded.DeleteOutline,
-                                                contentDescription = "删除",
-                                                tint = D1InkMuted,
+                                                imageVector = if (previewKind == "video" || previewKind == "audio") {
+                                                    Icons.Rounded.PlayArrow
+                                                } else {
+                                                    Icons.Rounded.Visibility
+                                                },
+                                                contentDescription = "预览",
+                                                tint = badge.fg,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                    if (!entry.isDir) {
+                                        IconButton(
+                                            onClick = { pullRemoteFile(entry.path) },
+                                            enabled = !isMutatingFs,
+                                            modifier = Modifier.size(30.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Download,
+                                                contentDescription = "下载",
+                                                tint = D1Cobalt,
                                                 modifier = Modifier.size(17.dp)
                                             )
                                         }
                                     }
-                                    if (idx < entries.lastIndex) {
-                                        HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+                                    IconButton(
+                                        onClick = { pendingDeleteEntry = entry },
+                                        enabled = !isMutatingFs,
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "删除",
+                                            tint = D1InkMuted,
+                                            modifier = Modifier.size(17.dp)
+                                        )
                                     }
+                                }
+                                if (!isLast) {
+                                    HorizontalDivider(color = D1Border, thickness = 0.5.dp)
                                 }
                             }
                         }
@@ -4394,7 +4700,7 @@ private fun TransferTab(
                                         ControllerClient.proxyFsMkdir(controllerUrl, masterToken, hostId, fullPath)
                                             .onSuccess {
                                                 onNotify("已创建文件夹 $name", false)
-                                                if (browsingPath != null) openFolder(targetDir)
+                                                if (browsingPath == targetDir) reloadCurrentFolderSilent(targetDir)
                                             }
                                             .onFailure { err ->
                                                 onNotify("创建失败: ${err.message}", true)
@@ -4407,7 +4713,7 @@ private fun TransferTab(
                                         }
                                         if (code == P2pNative.ERR_OK) {
                                             onNotify("已创建文件夹 $name", false)
-                                            if (browsingPath != null) openFolder(targetDir)
+                                            if (browsingPath == targetDir) reloadCurrentFolderSilent(targetDir)
                                         } else {
                                             onNotify("创建失败 (code=$code)", true)
                                         }
@@ -4452,6 +4758,12 @@ private fun TransferTab(
                         val hostId = activeHost?.deviceId.orEmpty()
                         val targetDir = browsingPath
                         if (hostId.isNotBlank()) {
+                            // Optimistically remove immediately to preserve exact scroll position without blankout
+                            val previousEntries = entries
+                            entries = entries.filterNot { it.path == entry.path }
+                            selectedPaths = selectedPaths - entry.path
+                            val chLabel = if (activeChannel == "proxy") "应急代理" else "直连"
+                            browserMessage = "共 ${entries.size} 项（$chLabel）"
                             scope.launch {
                                 isMutatingFs = true
                                 try {
@@ -4464,8 +4776,15 @@ private fun TransferTab(
                                             recursive = entry.isDir
                                         ).onSuccess {
                                             onNotify("已删除 ${entry.name}", false)
-                                            if (targetDir != null) openFolder(targetDir)
+                                            if (targetDir != null && browsingPath == targetDir) {
+                                                reloadCurrentFolderSilent(targetDir)
+                                            }
                                         }.onFailure { err ->
+                                            if (browsingPath == targetDir) {
+                                                entries = previousEntries
+                                                browserMessage = "共 ${previousEntries.size} 项（$chLabel）"
+                                                if (targetDir != null) reloadCurrentFolderSilent(targetDir)
+                                            }
                                             onNotify("删除失败: ${err.message}", true)
                                         }
                                     } else if (activeChannel == "direct" && P2pForegroundService.isEngineActive()) {
@@ -4476,11 +4795,22 @@ private fun TransferTab(
                                         }
                                         if (code == P2pNative.ERR_OK) {
                                             onNotify("已删除 ${entry.name}", false)
-                                            if (targetDir != null) openFolder(targetDir)
+                                            if (targetDir != null && browsingPath == targetDir) {
+                                                reloadCurrentFolderSilent(targetDir)
+                                            }
                                         } else {
+                                            if (browsingPath == targetDir) {
+                                                entries = previousEntries
+                                                browserMessage = "共 ${previousEntries.size} 项（$chLabel）"
+                                                if (targetDir != null) reloadCurrentFolderSilent(targetDir)
+                                            }
                                             onNotify("删除失败：${UserFacingMessages.transferErrorToChinese(null, code)}", true)
                                         }
                                     } else {
+                                        if (browsingPath == targetDir) {
+                                            entries = previousEntries
+                                            browserMessage = "共 ${previousEntries.size} 项（$chLabel）"
+                                        }
                                         onNotify("当前通道不可用，无法删除", true)
                                     }
                                 } finally {
@@ -4499,6 +4829,132 @@ private fun TransferTab(
                     Text("取消", color = D1InkSecondary)
                 }
             }
+        )
+    }
+
+    if (showBatchDeleteConfirm) {
+        val targets = entries.filter { it.path in selectedPaths }
+        val dirCount = targets.count { it.isDir }
+        AlertDialog(
+            onDismissRequest = { showBatchDeleteConfirm = false },
+            containerColor = D1Card,
+            title = { Text("确认批量删除", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = if (dirCount > 0) {
+                        "确定删除已选的 ${targets.size} 项（含 $dirCount 个文件夹，将递归删除）吗？此操作不可撤销。"
+                    } else {
+                        "确定删除已选的 ${targets.size} 个文件吗？此操作不可撤销。"
+                    },
+                    fontSize = 13.sp,
+                    color = D1InkSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showBatchDeleteConfirm = false
+                        val hostId = activeHost?.deviceId.orEmpty()
+                        val targetDir = browsingPath
+                        if (hostId.isNotBlank() && targets.isNotEmpty()) {
+                            val chLabel = if (activeChannel == "proxy") "应急代理" else "直连"
+                            scope.launch {
+                                isMutatingFs = true
+                                var okCount = 0
+                                var failCount = 0
+                                try {
+                                    targets.forEachIndexed { idx, item ->
+                                        batchProgressText = "正在删除 ${idx + 1}/${targets.size}…"
+                                        val deleted = when {
+                                            activeChannel == "proxy" -> {
+                                                ControllerClient.proxyFsDelete(
+                                                    controllerUrl = controllerUrl,
+                                                    token = masterToken,
+                                                    deviceId = hostId,
+                                                    path = item.path,
+                                                    recursive = item.isDir
+                                                ).isSuccess
+                                            }
+                                            activeChannel == "direct" && P2pForegroundService.isEngineActive() -> {
+                                                val code = withContext(Dispatchers.IO) {
+                                                    P2pForegroundService.withActiveHandle { h ->
+                                                        P2pNative.nativeFsDeletePeer(h, hostId, item.path, item.isDir)
+                                                    } ?: P2pNative.ERR_NOT_STARTED
+                                                }
+                                                code == P2pNative.ERR_OK
+                                            }
+                                            else -> false
+                                        }
+                                        if (deleted) {
+                                            okCount += 1
+                                            if (browsingPath == targetDir) {
+                                                entries = entries.filterNot { it.path == item.path }
+                                                selectedPaths = selectedPaths - item.path
+                                                browserMessage = "共 ${entries.size} 项（$chLabel）"
+                                            }
+                                        } else {
+                                            failCount += 1
+                                        }
+                                    }
+                                    if (failCount == 0) {
+                                        onNotify("已删除 $okCount 项", false)
+                                    } else {
+                                        onNotify("已删除 $okCount 项，失败 $failCount 项", true)
+                                    }
+                                    if (targetDir != null && browsingPath == targetDir) {
+                                        reloadCurrentFolderSilent(targetDir)
+                                    }
+                                } finally {
+                                    batchProgressText = null
+                                    isMutatingFs = false
+                                }
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = D1Danger)
+                ) {
+                    Text("确认删除 (${targets.size})")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showBatchDeleteConfirm = false }) {
+                    Text("取消", color = D1InkSecondary)
+                }
+            }
+        )
+    }
+
+    previewEntry?.let { entry ->
+        val hostId = activeHost?.deviceId.orEmpty()
+        val previewKind = classifyAndroidPreviewKind(entry.name)
+        val streamUrl = remember(hostId, entry.path, activeChannel, status.localApiUrl, controllerUrl, masterToken) {
+            resolveMediaStreamUrl(
+                activeChannel = activeChannel,
+                status = status,
+                controllerUrl = controllerUrl,
+                masterToken = masterToken,
+                hostId = hostId,
+                remotePath = entry.path
+            )
+        }
+        val channelLabel = when {
+            activeChannel == "direct" && !status.localApiUrl.isNullOrBlank() -> "零中继直连流"
+            activeChannel == "proxy" -> "应急代理流"
+            else -> "直连通道"
+        }
+        FilePreviewDialog(
+            entry = entry,
+            previewKind = previewKind,
+            streamUrl = streamUrl,
+            channelLabel = channelLabel,
+            authToken = masterToken,
+            activeChannel = activeChannel,
+            hostId = hostId,
+            onDownload = {
+                pullRemoteFile(entry.path)
+            },
+            onDismiss = { previewEntry = null },
+            onNotify = onNotify
         )
     }
 }
@@ -6281,4 +6737,1126 @@ private fun queryFileSize(context: Context, uri: Uri): Long? {
             if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
         }
     }.getOrNull()
+}
+
+private data class FileBadgeStyle(
+    val icon: ImageVector,
+    val fg: Color,
+    val bg: Color
+)
+
+private fun fileBadgeStyle(isDir: Boolean, previewKind: String): FileBadgeStyle = when {
+    isDir -> FileBadgeStyle(Icons.Rounded.Folder, D1Amber, D1AmberSoft)
+    previewKind == "video" -> FileBadgeStyle(Icons.Rounded.Movie, D1Cobalt, D1CobaltSoft)
+    previewKind == "image" -> FileBadgeStyle(Icons.Rounded.Image, D1Green, D1GreenSoft)
+    previewKind == "audio" -> FileBadgeStyle(Icons.Rounded.MusicNote, D1Violet, D1VioletSoft)
+    previewKind == "text" -> FileBadgeStyle(Icons.Rounded.Description, D1Slate, D1SlateSoft)
+    else -> FileBadgeStyle(Icons.Rounded.InsertDriveFile, D1InkSecondary, D1Canvas)
+}
+
+private fun classifyAndroidPreviewKind(name: String): String {
+    val lower = name.trim().lowercase(Locale.US)
+    if (lower.isEmpty()) return "none"
+    val ext = lower.substringAfterLast('.', "")
+    if (ext in setOf("mp4", "m4v", "webm", "mkv", "mov", "avi", "3gp", "flv", "m2ts")) {
+        return "video"
+    }
+    if (ext in setOf("mp3", "m4a", "aac", "wav", "ogg", "opus", "flac", "wma")) {
+        return "audio"
+    }
+    if (ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif")) {
+        return "image"
+    }
+    val textNames = setOf("dockerfile", "makefile", "readme", "license", ".gitignore", ".env", ".editorconfig")
+    if (lower in textNames || ext in setOf(
+            "txt", "md", "markdown", "log", "json", "yaml", "yml", "toml", "ini",
+            "cfg", "conf", "xml", "html", "htm", "css", "js", "mjs", "cjs", "ts",
+            "tsx", "jsx", "py", "rs", "go", "kt", "kts", "java", "c", "h", "cpp",
+            "hpp", "cs", "sh", "bat", "ps1", "sql", "csv", "env", "properties", "gradle"
+        )
+    ) {
+        return "text"
+    }
+    return "none"
+}
+
+private fun encodeUrlQueryValue(value: String): String {
+    return URLEncoder.encode(value, "UTF-8").replace("+", "%20")
+}
+
+private fun resolveMediaStreamUrl(
+    activeChannel: String,
+    status: P2pStatus,
+    controllerUrl: String,
+    masterToken: String,
+    hostId: String,
+    remotePath: String
+): String? {
+    if (hostId.isBlank() || remotePath.isBlank()) return null
+    val localApiUrl = status.localApiUrl?.trim()?.trimEnd('/')
+    if (activeChannel == "direct" && !localApiUrl.isNullOrBlank()) {
+        return "$localApiUrl/local-api/fs/download" +
+            "?peer=${encodeUrlQueryValue(hostId)}" +
+            "&path=${encodeUrlQueryValue(remotePath)}" +
+            "&token=${encodeUrlQueryValue(masterToken.trim())}" +
+            "&inline=1"
+    }
+    if (controllerUrl.isNotBlank() && masterToken.isNotBlank()) {
+        return ControllerClient.buildProxyDownloadUrl(
+            controllerUrl = controllerUrl,
+            token = masterToken,
+            deviceId = hostId,
+            remotePath = remotePath,
+            inline = true
+        )
+    }
+    return null
+}
+
+private fun formatDurationMs(ms: Int): String {
+    val totalSec = (ms.coerceAtLeast(0)) / 1000
+    val hours = totalSec / 3600
+    val mins = (totalSec % 3600) / 60
+    val secs = totalSec % 60
+    return if (hours > 0) {
+        String.format(Locale.US, "%d:%02d:%02d", hours, mins, secs)
+    } else {
+        String.format(Locale.US, "%02d:%02d", mins, secs)
+    }
+}
+
+private fun computeInSampleSize(width: Int, height: Int, maxDim: Int): Int {
+    var sample = 1
+    var w = width
+    var h = height
+    while (w > maxDim || h > maxDim) {
+        w /= 2
+        h /= 2
+        sample *= 2
+    }
+    return sample.coerceAtLeast(1)
+}
+
+private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int = 2048): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val opts = BitmapFactory.Options().apply {
+        inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+}
+
+private fun decodeSampledBitmapFromFile(file: File, maxDim: Int = 2048): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    val opts = BitmapFactory.Options().apply {
+        inSampleSize = computeInSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    return BitmapFactory.decodeFile(file.absolutePath, opts)
+}
+
+private fun fetchBoundedHttpBytes(
+    urlStr: String,
+    authToken: String,
+    maxBytes: Int,
+    useRangeHeader: Boolean
+): Pair<ByteArray, Boolean> {
+    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 8_000
+        readTimeout = 30_000
+        useCaches = false
+        if (authToken.isNotBlank()) {
+            setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
+        }
+        if (useRangeHeader) {
+            setRequestProperty("Range", "bytes=0-${maxBytes - 1}")
+        }
+    }
+    try {
+        val code = conn.responseCode
+        if (code !in 200..299) {
+            error("HTTP $code")
+        }
+        val contentRange = conn.getHeaderField("Content-Range").orEmpty()
+        val totalFromRange = contentRange.substringAfter('/', "").toLongOrNull() ?: -1L
+        val contentLen = conn.contentLengthLong
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(16 * 1024)
+        var totalRead = 0
+        var hitCap = false
+        conn.inputStream.use { input ->
+            while (true) {
+                val remaining = (maxBytes + 1) - totalRead
+                if (remaining <= 0) {
+                    hitCap = true
+                    break
+                }
+                val read = input.read(buf, 0, minOf(buf.size, remaining))
+                if (read <= 0) break
+                val toWrite = minOf(read, maxBytes - totalRead)
+                if (toWrite > 0) {
+                    out.write(buf, 0, toWrite)
+                    totalRead += toWrite
+                }
+                if (read > toWrite) {
+                    hitCap = true
+                    break
+                }
+            }
+        }
+        val truncated = hitCap ||
+            (totalFromRange > maxBytes.toLong()) ||
+            (contentLen > maxBytes.toLong())
+        return out.toByteArray() to truncated
+    } finally {
+        conn.disconnect()
+    }
+}
+
+@Composable
+private fun FilePreviewDialog(
+    entry: FileEntry,
+    previewKind: String,
+    streamUrl: String?,
+    channelLabel: String,
+    authToken: String,
+    activeChannel: String,
+    hostId: String,
+    onDownload: () -> Unit,
+    onDismiss: () -> Unit,
+    onNotify: (String, Boolean) -> Unit
+) {
+    val badge = fileBadgeStyle(isDir = false, previewKind = previewKind)
+    val isDarkStage = previewKind == "video" || previewKind == "image"
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 20.dp),
+            shape = RoundedCornerShape(20.dp),
+            color = if (isDarkStage) Color(0xFF0F172A) else D1Card,
+            tonalElevation = 0.dp,
+            shadowElevation = 12.dp
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                // Header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(D1Card)
+                        .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(9.dp),
+                        color = badge.bg,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = badge.icon,
+                                contentDescription = null,
+                                tint = badge.fg,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = entry.name,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = D1InkPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${formatBytes(entry.size)} · $channelLabel",
+                            fontSize = 11.sp,
+                            color = D1InkMuted,
+                            style = TnumStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = onDownload) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = "下载",
+                            tint = D1Cobalt
+                        )
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭",
+                            tint = D1InkSecondary
+                        )
+                    }
+                }
+                HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+
+                // Body by preview kind
+                when (previewKind) {
+                    "video" -> VideoPreviewBody(
+                        streamUrl = streamUrl,
+                        authToken = authToken,
+                        onDownload = onDownload
+                    )
+                    "audio" -> AudioPreviewBody(
+                        fileName = entry.name,
+                        streamUrl = streamUrl,
+                        authToken = authToken,
+                        onDownload = onDownload
+                    )
+                    "image" -> ImagePreviewBody(
+                        entry = entry,
+                        streamUrl = streamUrl,
+                        authToken = authToken,
+                        activeChannel = activeChannel,
+                        hostId = hostId,
+                        onDownload = onDownload
+                    )
+                    else -> TextPreviewBody(
+                        entry = entry,
+                        streamUrl = streamUrl,
+                        authToken = authToken,
+                        activeChannel = activeChannel,
+                        hostId = hostId,
+                        onDownload = onDownload,
+                        onNotify = onNotify
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VideoPreviewBody(
+    streamUrl: String?,
+    authToken: String,
+    onDownload: () -> Unit
+) {
+    if (streamUrl.isNullOrBlank()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = D1Amber, modifier = Modifier.size(32.dp))
+            Text(
+                text = "当前通道暂不支持流式预览，可直接下载到本地观看。",
+                fontSize = 13.sp,
+                color = Color.White,
+                textAlign = TextAlign.Center
+            )
+            Button(
+                onClick = onDownload,
+                colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("下载到本地")
+            }
+        }
+        return
+    }
+
+    var retryTick by remember(streamUrl) { mutableIntStateOf(0) }
+    var isPrepared by remember(streamUrl, retryTick) { mutableStateOf(false) }
+    var isBuffering by remember(streamUrl, retryTick) { mutableStateOf(true) }
+    var bufferPct by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
+    var videoError by remember(streamUrl, retryTick) { mutableStateOf<String?>(null) }
+    val viewHolder = remember(streamUrl, retryTick) { arrayOfNulls<VideoView>(1) }
+
+    DisposableEffect(streamUrl, retryTick) {
+        onDispose {
+            runCatching { viewHolder[0]?.stopPlayback() }
+            viewHolder[0] = null
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(300.dp)
+                .background(Color.Black),
+            contentAlignment = Alignment.Center
+        ) {
+            if (videoError == null) {
+                androidx.compose.runtime.key(streamUrl, retryTick) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            VideoView(ctx).apply {
+                                val controller = MediaController(ctx)
+                                controller.setAnchorView(this)
+                                setMediaController(controller)
+                                setOnPreparedListener { mp ->
+                                    isPrepared = true
+                                    isBuffering = false
+                                    videoError = null
+                                    mp.setOnBufferingUpdateListener { _, percent ->
+                                        bufferPct = percent.coerceIn(0, 100)
+                                    }
+                                    mp.setOnInfoListener { _, what, _ ->
+                                        when (what) {
+                                            MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
+                                                isBuffering = true
+                                                true
+                                            }
+                                            MediaPlayer.MEDIA_INFO_BUFFERING_END,
+                                            MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
+                                                isBuffering = false
+                                                true
+                                            }
+                                            else -> false
+                                        }
+                                    }
+                                    start()
+                                }
+                                setOnErrorListener { _, what, extra ->
+                                    isBuffering = false
+                                    videoError = "视频播放失败 (代码 $what/$extra)"
+                                    true
+                                }
+                                val headers = if (authToken.isNotBlank()) {
+                                    mapOf("Authorization" to "Bearer ${authToken.trim()}")
+                                } else {
+                                    emptyMap()
+                                }
+                                setVideoURI(Uri.parse(streamUrl), headers)
+                                requestFocus()
+                                viewHolder[0] = this
+                            }
+                        }
+                    )
+                }
+
+                if (!isPrepared || isBuffering) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = Color(0xCC0F172A),
+                        border = BorderStroke(0.75.dp, Color(0x44FFFFFF))
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(26.dp),
+                                strokeWidth = 2.5.dp,
+                                color = D1Cobalt
+                            )
+                            Text(
+                                text = "正在自动缓冲… ${bufferPct}%",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = Color.White,
+                                style = TnumStyle
+                            )
+                            LinearProgressIndicator(
+                                progress = { (bufferPct / 100f).coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .width(150.dp)
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                                color = D1Cobalt,
+                                trackColor = Color(0x44FFFFFF)
+                            )
+                        }
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = D1Amber, modifier = Modifier.size(30.dp))
+                    Text(
+                        text = videoError.orEmpty(),
+                        fontSize = 12.sp,
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedButton(
+                            onClick = { retryTick += 1 },
+                            border = BorderStroke(1.dp, Color(0x66FFFFFF)),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("重试", color = Color.White, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = onDownload,
+                            colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("下载到本地", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Bottom live buffer strip
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF0F172A))
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = when {
+                    videoError != null -> "播放中断"
+                    !isPrepared || isBuffering -> "正在自动缓冲… ${bufferPct}%"
+                    else -> "缓冲进度 ${bufferPct}%"
+                },
+                fontSize = 11.sp,
+                color = Color(0xFFCBD5E1),
+                style = TnumStyle
+            )
+            LinearProgressIndicator(
+                progress = { (bufferPct / 100f).coerceIn(0f, 1f) },
+                modifier = Modifier
+                    .weight(1f)
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(999.dp)),
+                color = D1Cobalt,
+                trackColor = Color(0x33FFFFFF)
+            )
+        }
+    }
+}
+
+@Composable
+private fun AudioPreviewBody(
+    fileName: String,
+    streamUrl: String?,
+    authToken: String,
+    onDownload: () -> Unit
+) {
+    val context = LocalContext.current
+    if (streamUrl.isNullOrBlank()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "当前通道暂不支持音频流预览，请下载到本地播放。",
+                fontSize = 13.sp,
+                color = D1InkSecondary,
+                textAlign = TextAlign.Center
+            )
+            Button(
+                onClick = onDownload,
+                colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("下载到本地")
+            }
+        }
+        return
+    }
+
+    var retryTick by remember(streamUrl) { mutableIntStateOf(0) }
+    var isPreparing by remember(streamUrl, retryTick) { mutableStateOf(true) }
+    var isBuffering by remember(streamUrl, retryTick) { mutableStateOf(true) }
+    var isPlaying by remember(streamUrl, retryTick) { mutableStateOf(false) }
+    var bufferPct by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
+    var positionMs by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
+    var durationMs by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
+    var audioError by remember(streamUrl, retryTick) { mutableStateOf<String?>(null) }
+
+    val playerHolder = remember(streamUrl, retryTick) { arrayOfNulls<MediaPlayer>(1) }
+    val disposedFlag = remember(streamUrl, retryTick) { BooleanArray(1) }
+
+    DisposableEffect(streamUrl, retryTick) {
+        disposedFlag[0] = false
+        val player = MediaPlayer()
+        playerHolder[0] = player
+        runCatching {
+            val headers = if (authToken.isNotBlank()) {
+                mapOf("Authorization" to "Bearer ${authToken.trim()}")
+            } else {
+                emptyMap()
+            }
+            player.setDataSource(context, Uri.parse(streamUrl), headers)
+            player.setOnBufferingUpdateListener { _, pct ->
+                if (!disposedFlag[0]) bufferPct = pct.coerceIn(0, 100)
+            }
+            player.setOnInfoListener { _, what, _ ->
+                if (!disposedFlag[0]) {
+                    when (what) {
+                        MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
+                            isBuffering = true
+                            true
+                        }
+                        MediaPlayer.MEDIA_INFO_BUFFERING_END -> {
+                            isBuffering = false
+                            true
+                        }
+                        else -> false
+                    }
+                } else {
+                    false
+                }
+            }
+            player.setOnPreparedListener { mp ->
+                if (!disposedFlag[0]) {
+                    isPreparing = false
+                    isBuffering = false
+                    durationMs = mp.duration.coerceAtLeast(0)
+                    mp.start()
+                    isPlaying = true
+                }
+            }
+            player.setOnCompletionListener {
+                if (!disposedFlag[0]) {
+                    isPlaying = false
+                    positionMs = durationMs
+                }
+            }
+            player.setOnErrorListener { _, what, extra ->
+                if (!disposedFlag[0]) {
+                    isPreparing = false
+                    isBuffering = false
+                    isPlaying = false
+                    audioError = "音频播放失败 (代码 $what/$extra)"
+                }
+                true
+            }
+            player.prepareAsync()
+        }.onFailure { err ->
+            isPreparing = false
+            isBuffering = false
+            audioError = "初始化音频播放器失败: ${err.message}"
+        }
+
+        onDispose {
+            disposedFlag[0] = true
+            playerHolder[0] = null
+            runCatching { player.stop() }
+            runCatching { player.release() }
+        }
+    }
+
+    LaunchedEffect(streamUrl, retryTick, isPlaying) {
+        while (isPlaying && !disposedFlag[0]) {
+            val p = playerHolder[0]
+            if (p != null) {
+                positionMs = runCatching { p.currentPosition }.getOrDefault(positionMs)
+            }
+            delay(300L)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(22.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = D1VioletSoft,
+            modifier = Modifier.size(68.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.MusicNote,
+                    contentDescription = null,
+                    tint = D1Violet,
+                    modifier = Modifier.size(34.dp)
+                )
+            }
+        }
+        Text(
+            text = fileName,
+            fontSize = 14.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = D1InkPrimary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+
+        if (audioError != null) {
+            Text(
+                text = audioError.orEmpty(),
+                fontSize = 12.sp,
+                color = D1Danger,
+                textAlign = TextAlign.Center
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedButton(
+                    onClick = { retryTick += 1 },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, D1Border)
+                ) {
+                    Text("重试", fontSize = 12.sp, color = D1InkPrimary)
+                }
+                Button(
+                    onClick = onDownload,
+                    colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text("下载到本地", fontSize = 12.sp)
+                }
+            }
+        } else {
+            val playFraction = if (durationMs > 0) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+            Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                LinearProgressIndicator(
+                    progress = { playFraction },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(999.dp)),
+                    color = D1Violet,
+                    trackColor = D1VioletSoft
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text(
+                        text = formatDurationMs(positionMs),
+                        fontSize = 11.sp,
+                        color = D1InkMuted,
+                        style = TnumStyle
+                    )
+                    Text(
+                        text = if (isPreparing || isBuffering) {
+                            "正在自动缓冲… ${bufferPct}%"
+                        } else {
+                            "已缓冲 ${bufferPct}%"
+                        },
+                        fontSize = 11.sp,
+                        color = D1Violet,
+                        fontWeight = FontWeight.Medium,
+                        style = TnumStyle
+                    )
+                    Text(
+                        text = if (durationMs > 0) formatDurationMs(durationMs) else "--:--",
+                        fontSize = 11.sp,
+                        color = D1InkMuted,
+                        style = TnumStyle
+                    )
+                }
+            }
+
+            Button(
+                onClick = {
+                    val p = playerHolder[0] ?: return@Button
+                    if (!isPreparing && !disposedFlag[0]) {
+                        if (isPlaying) {
+                            runCatching { p.pause() }
+                            isPlaying = false
+                        } else {
+                            runCatching { p.start() }
+                            isPlaying = true
+                        }
+                    }
+                },
+                enabled = !isPreparing,
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                contentPadding = PaddingValues(0.dp),
+                modifier = Modifier.size(54.dp)
+            ) {
+                if (isPreparing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White
+                    )
+                } else {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isPlaying) "暂停" else "播放",
+                        tint = Color.White,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ImagePreviewBody(
+    entry: FileEntry,
+    streamUrl: String?,
+    authToken: String,
+    activeChannel: String,
+    hostId: String,
+    onDownload: () -> Unit
+) {
+    val context = LocalContext.current
+    var bitmap by remember(entry.path, streamUrl) { mutableStateOf<Bitmap?>(null) }
+    var isLoading by remember(entry.path, streamUrl) { mutableStateOf(true) }
+    var loadError by remember(entry.path, streamUrl) { mutableStateOf<String?>(null) }
+    var isZoomed by remember(entry.path, streamUrl) { mutableStateOf(false) }
+
+    LaunchedEffect(entry.path, streamUrl) {
+        isLoading = true
+        loadError = null
+        bitmap = null
+        val loaded = withContext(Dispatchers.IO) {
+            val httpAttempt = if (!streamUrl.isNullOrBlank()) {
+                runCatching {
+                    val (bytes, _) = fetchBoundedHttpBytes(
+                        urlStr = streamUrl,
+                        authToken = authToken,
+                        maxBytes = 32 * 1024 * 1024,
+                        useRangeHeader = false
+                    )
+                    decodeSampledBitmap(bytes, 2048) ?: error("无法解码图片")
+                }
+            } else {
+                Result.failure(IllegalStateException("无可用预览流地址"))
+            }
+
+            if (httpAttempt.isSuccess) {
+                httpAttempt
+            } else if (activeChannel == "direct" && hostId.isNotBlank() && P2pForegroundService.isEngineActive()) {
+                val tempFile = File(context.cacheDir, "p2p_preview_${UUID.randomUUID()}.img")
+                try {
+                    runCatching {
+                        val raw = P2pForegroundService.withActiveHandle { h ->
+                            P2pNative.nativeFsDownloadPeer(h, hostId, entry.path, tempFile.absolutePath)
+                        } ?: error("直连隧道已断开")
+                        val tr = P2pJsonParser.parseTransfer(raw)
+                        if (!tr.ok || !tempFile.exists()) {
+                            error(UserFacingMessages.transferErrorToChinese(tr.error, tr.errorCode))
+                        }
+                        decodeSampledBitmapFromFile(tempFile, 2048) ?: error("无法解码图片")
+                    }
+                } finally {
+                    runCatching { tempFile.delete() }
+                }
+            } else {
+                httpAttempt
+            }
+        }
+        loaded.onSuccess { bmp ->
+            bitmap = bmp
+        }.onFailure { err ->
+            loadError = err.message ?: "加载图片失败"
+        }
+        isLoading = false
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 260.dp, max = 520.dp)
+            .background(Color(0xFF0F172A)),
+        contentAlignment = Alignment.Center
+    ) {
+        when {
+            isLoading -> {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(28.dp),
+                        strokeWidth = 2.5.dp,
+                        color = D1Cobalt
+                    )
+                    Text("正在加载图片…", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                }
+            }
+            loadError != null -> {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = D1Amber, modifier = Modifier.size(30.dp))
+                    Text(
+                        text = loadError.orEmpty(),
+                        fontSize = 12.sp,
+                        color = Color.White,
+                        textAlign = TextAlign.Center
+                    )
+                    Button(
+                        onClick = onDownload,
+                        colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("下载到本地", fontSize = 12.sp)
+                    }
+                }
+            }
+            bitmap != null -> {
+                val bmp = bitmap!!
+                if (isZoomed) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(480.dp)
+                            .verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState())
+                            .clickable { isZoomed = false },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = entry.name,
+                            contentScale = ContentScale.None,
+                            modifier = Modifier.padding(8.dp)
+                        )
+                    }
+                } else {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = entry.name,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 240.dp, max = 480.dp)
+                            .clickable { isZoomed = true }
+                            .padding(8.dp)
+                    )
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xB30F172A),
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(12.dp)
+                        .clickable { isZoomed = !isZoomed }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isZoomed) Icons.Rounded.ZoomOut else Icons.Rounded.ZoomIn,
+                            contentDescription = if (isZoomed) "还原" else "放大",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isZoomed) "点击还原" else "点击放大",
+                            fontSize = 11.sp,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TextPreviewBody(
+    entry: FileEntry,
+    streamUrl: String?,
+    authToken: String,
+    activeChannel: String,
+    hostId: String,
+    onDownload: () -> Unit,
+    onNotify: (String, Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var content by remember(entry.path, streamUrl) { mutableStateOf("") }
+    var truncated by remember(entry.path, streamUrl) { mutableStateOf(false) }
+    var isLoading by remember(entry.path, streamUrl) { mutableStateOf(true) }
+    var loadError by remember(entry.path, streamUrl) { mutableStateOf<String?>(null) }
+
+    val maxPreviewBytes = 256 * 1024
+
+    LaunchedEffect(entry.path, streamUrl) {
+        isLoading = true
+        loadError = null
+        content = ""
+        truncated = false
+        val loaded = withContext(Dispatchers.IO) {
+            val httpAttempt = if (!streamUrl.isNullOrBlank()) {
+                runCatching {
+                    val (bytes, isCut) = fetchBoundedHttpBytes(
+                        urlStr = streamUrl,
+                        authToken = authToken,
+                        maxBytes = maxPreviewBytes,
+                        useRangeHeader = true
+                    )
+                    bytes.toString(Charsets.UTF_8) to isCut
+                }
+            } else {
+                Result.failure(IllegalStateException("无可用预览流地址"))
+            }
+
+            if (httpAttempt.isSuccess) {
+                httpAttempt
+            } else if (
+                activeChannel == "direct" &&
+                hostId.isNotBlank() &&
+                P2pForegroundService.isEngineActive() &&
+                entry.size <= 16L * 1024L * 1024L
+            ) {
+                val tempFile = File(context.cacheDir, "p2p_preview_${UUID.randomUUID()}.txt")
+                try {
+                    runCatching {
+                        val raw = P2pForegroundService.withActiveHandle { h ->
+                            P2pNative.nativeFsDownloadPeer(h, hostId, entry.path, tempFile.absolutePath)
+                        } ?: error("直连隧道已断开")
+                        val tr = P2pJsonParser.parseTransfer(raw)
+                        if (!tr.ok || !tempFile.exists()) {
+                            error(UserFacingMessages.transferErrorToChinese(tr.error, tr.errorCode))
+                        }
+                        val len = tempFile.length()
+                        val toRead = minOf(len, maxPreviewBytes.toLong()).toInt()
+                        val buf = ByteArray(toRead)
+                        tempFile.inputStream().use { input ->
+                            var off = 0
+                            while (off < toRead) {
+                                val r = input.read(buf, off, toRead - off)
+                                if (r <= 0) break
+                                off += r
+                            }
+                        }
+                        buf.toString(Charsets.UTF_8) to (len > maxPreviewBytes.toLong())
+                    }
+                } finally {
+                    runCatching { tempFile.delete() }
+                }
+            } else {
+                httpAttempt
+            }
+        }
+        loaded.onSuccess { (text, isCut) ->
+            content = text
+            truncated = isCut
+        }.onFailure { err ->
+            loadError = err.message ?: "读取文本失败"
+        }
+        isLoading = false
+    }
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        when {
+            isLoading -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    horizontalArrangement = Arrangement.Center,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        strokeWidth = 2.5.dp,
+                        color = D1Cobalt
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text("正在读取文本预览…", fontSize = 12.sp, color = D1InkSecondary)
+                }
+            }
+            loadError != null -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = D1Amber, modifier = Modifier.size(28.dp))
+                    Text(
+                        text = loadError.orEmpty(),
+                        fontSize = 12.sp,
+                        color = D1Danger,
+                        textAlign = TextAlign.Center
+                    )
+                    Button(
+                        onClick = onDownload,
+                        colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("下载到本地", fontSize = 12.sp)
+                    }
+                }
+            }
+            else -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(D1SlateSoft)
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (truncated) "仅显示前 256 KiB 内容" else "UTF-8 · ${formatBytes(content.toByteArray(Charsets.UTF_8).size.toLong())}",
+                        fontSize = 11.sp,
+                        color = D1Slate,
+                        style = TnumStyle,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(
+                        onClick = {
+                            clipboard.setText(AnnotatedString(content))
+                            onNotify("已复制文本内容", false)
+                        },
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = "复制",
+                            tint = D1Cobalt,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        Text("复制", fontSize = 11.sp, color = D1Cobalt, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+                Surface(
+                    color = Color(0xFFF8FAFC),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 180.dp, max = 460.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState())
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = content.ifEmpty { "（空文件）" },
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = D1InkPrimary
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

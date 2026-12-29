@@ -521,19 +521,33 @@
             <span>当前为应急文件代理模式：「复制直链」包含你的 Master Token（供 IDM 直接拉取），请勿外传链接。</span>
           </div>
 
-          <div class="table-wrap">
+          <div class="file-batch-bar" id="fileBatchBar" hidden>
+            <div class="batch-bar-left">
+              <span class="batch-summary tabular" id="fileBatchSummary">已选 0 项</span>
+              <span class="batch-progress tabular" id="fileBatchProgress" hidden></span>
+            </div>
+            <div class="batch-bar-actions">
+              <button type="button" class="btn btn-sm" id="btnBatchSelectAll">全选本页</button>
+              <button type="button" class="btn btn-sm" id="btnBatchClear">取消选择</button>
+              <button type="button" class="btn btn-sm" id="btnBatchDownload">批量下载</button>
+              <button type="button" class="btn btn-sm btn-danger-solid" id="btnBatchDelete">批量删除</button>
+            </div>
+          </div>
+
+          <div class="table-wrap files-table-wrap" id="filesTableWrap">
             <table class="files-table">
               <thead>
                 <tr>
-                  <th>名称</th>
-                  <th>类型</th>
-                  <th>大小</th>
-                  <th>修改时间</th>
-                  <th>操作</th>
+                  <th class="col-check"><input type="checkbox" id="fileSelectAll" aria-label="全选" /></th>
+                  <th class="col-name">名称</th>
+                  <th class="col-type">类型</th>
+                  <th class="col-size">大小</th>
+                  <th class="col-mtime">修改时间</th>
+                  <th class="col-actions">操作</th>
                 </tr>
               </thead>
               <tbody id="filesTableBody">
-                <tr><td colspan="5" class="empty-state">选择目标设备后加载远端文件列表</td></tr>
+                <tr><td colspan="6" class="empty-state">选择目标设备后加载远端文件列表</td></tr>
               </tbody>
             </table>
           </div>
@@ -781,6 +795,38 @@
           <button type="submit" class="btn btn-primary">确认</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- File Preview & Smooth Auto-Buffering Video Player Modal -->
+  <div class="modal-overlay preview-overlay" id="filePreviewModal" role="dialog" aria-modal="true" aria-labelledby="previewModalTitle">
+    <div class="preview-modal" id="previewModalDialog">
+      <div class="preview-header">
+        <div class="preview-title-wrap">
+          <span class="preview-kind-chip" id="previewKindChip">预览</span>
+          <div class="preview-title-text">
+            <h3 id="previewModalTitle" title="">文件预览</h3>
+            <span class="preview-meta tabular" id="previewModalMeta"></span>
+          </div>
+        </div>
+        <div class="preview-header-actions">
+          <button type="button" class="btn btn-sm preview-ghost-btn" id="btnPreviewPrev" title="上一个 (←)" aria-label="上一个">
+            <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M15 18l-6-6 6-6"/></svg>
+            <span>上一个</span>
+          </button>
+          <span class="preview-counter tabular" id="previewCounter">1 / 1</span>
+          <button type="button" class="btn btn-sm preview-ghost-btn" id="btnPreviewNext" title="下一个 (→)" aria-label="下一个">
+            <span>下一个</span>
+            <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M9 18l6-6-6-6"/></svg>
+          </button>
+          <a href="#" download="" class="btn btn-sm btn-primary" id="btnPreviewDownload">下载</a>
+          <button type="button" class="btn btn-sm preview-ghost-btn" id="btnPreviewCopyLink">复制直链</button>
+          <button type="button" class="ghost-icon-btn preview-close-btn" id="btnPreviewClose" title="关闭 (Esc)" aria-label="关闭">
+            <svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M18 6L6 18M6 6l12 12"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="preview-body" id="previewModalBody"></div>
     </div>
   </div>
 

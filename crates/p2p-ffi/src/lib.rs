@@ -159,6 +159,8 @@ pub struct P2pStatusSnapshot {
     pub controller_connected: bool,
     pub connected_peers: Vec<String>,
     #[serde(default)]
+    pub local_api_url: Option<String>,
+    #[serde(default)]
     pub links: Vec<P2pLinkSnapshot>,
     pub rpc_connected: bool,
     pub forwards_count: usize,
@@ -184,6 +186,8 @@ struct HandleInner {
     agent_manager: Option<Arc<SessionManager>>,
     agent_controller: Option<ControllerHandle>,
     agent_ws_task: Option<tokio::task::JoinHandle<()>>,
+    agent_local_api_url: Option<String>,
+    agent_local_api_task: Option<tokio::task::JoinHandle<()>>,
     local_addr: Option<String>,
     tun_config: Option<TunConfig>,
     attached_tun: Option<(i32, u16)>,
@@ -396,6 +400,8 @@ impl P2pHandle {
                 agent_manager: None,
                 agent_controller: None,
                 agent_ws_task: None,
+                agent_local_api_url: None,
+                agent_local_api_task: None,
                 local_addr: None,
                 tun_config,
                 attached_tun: None,
@@ -510,12 +516,28 @@ impl P2pHandle {
                 .runtime
                 .block_on(async { run_controller_client(Arc::clone(&manager)) });
 
+            let local_api_state = p2p_agent::local_api::LocalApiState {
+                manager: Arc::clone(&manager),
+                controller: Some(ctrl.clone()),
+                master_token: token.to_string(),
+            };
+            let local_api_opt = self.runtime.block_on(async {
+                match p2p_agent::local_api::spawn_ephemeral_local_api(local_api_state).await {
+                    Ok((addr, task)) => Some((format!("http://{addr}"), task)),
+                    Err(_) => None,
+                }
+            });
+
             if let Ok(mut inner) = self.inner.lock() {
                 inner.started = true;
                 inner.state = "connecting".to_string();
                 inner.agent_manager = Some(manager);
                 inner.agent_controller = Some(ctrl);
                 inner.agent_ws_task = Some(ws_task);
+                if let Some((api_url, api_task)) = local_api_opt {
+                    inner.agent_local_api_url = Some(api_url);
+                    inner.agent_local_api_task = Some(api_task);
+                }
                 inner.last_error = None;
             }
             return P2pErrorCode::Ok;
@@ -644,13 +666,22 @@ impl P2pHandle {
     }
 
     fn stop(&self) -> P2pErrorCode {
-        let (session, rpc_client, shutdown_tx, agent_manager, agent_controller, agent_ws_task) = {
+        let (
+            session,
+            rpc_client,
+            shutdown_tx,
+            agent_manager,
+            agent_controller,
+            agent_ws_task,
+            agent_local_api_task,
+        ) = {
             let mut inner = match self.inner.lock() {
                 Ok(g) => g,
                 Err(_) => return P2pErrorCode::RuntimeError,
             };
             inner.started = false;
             inner.state = "stopped".to_string();
+            inner.agent_local_api_url = None;
             (
                 inner.session.take(),
                 inner.rpc_client.take(),
@@ -658,6 +689,7 @@ impl P2pHandle {
                 inner.agent_manager.take(),
                 inner.agent_controller.take(),
                 inner.agent_ws_task.take(),
+                inner.agent_local_api_task.take(),
             )
         };
 
@@ -666,6 +698,9 @@ impl P2pHandle {
         }
         if let Some(ctrl) = agent_controller {
             ctrl.shutdown();
+        }
+        if let Some(api_task) = agent_local_api_task {
+            api_task.abort();
         }
 
         self.runtime.block_on(async move {
@@ -697,6 +732,7 @@ impl P2pHandle {
         let (
             state,
             local_addr,
+            local_api_url,
             tun_attached,
             tun_mtu,
             rpc_connected,
@@ -707,6 +743,7 @@ impl P2pHandle {
             Ok(inner) => (
                 inner.state.clone(),
                 inner.local_addr.clone(),
+                inner.agent_local_api_url.clone(),
                 inner.attached_tun.is_some(),
                 inner
                     .attached_tun
@@ -722,6 +759,7 @@ impl P2pHandle {
             ),
             Err(_) => (
                 "error".to_string(),
+                None,
                 None,
                 false,
                 None,
@@ -860,6 +898,7 @@ impl P2pHandle {
             tun_mtu,
             controller_connected,
             connected_peers,
+            local_api_url,
             links,
             rpc_connected,
             forwards_count: self.parsed_forwards.len(),

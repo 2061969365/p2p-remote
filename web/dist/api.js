@@ -1511,8 +1511,11 @@ export class ConsoleApi {
     });
   }
 
-  fsDownloadUrl(deviceId, path) {
+  fsDownloadUrl(deviceId, path, { inline = false } = {}) {
     const q = new URLSearchParams({ peer: deviceId, path });
+    if (inline) {
+      q.set("inline", "1");
+    }
     if (this.token) {
       q.set("token", this.token);
     }
@@ -1579,8 +1582,11 @@ export class ConsoleApi {
     });
   }
 
-  proxyFsDownloadUrl(deviceId, path) {
+  proxyFsDownloadUrl(deviceId, path, { inline = false } = {}) {
     const q = new URLSearchParams({ device: deviceId, path });
+    if (inline) {
+      q.set("inline", "1");
+    }
     if (this.token) {
       q.set("token", this.token);
     }
@@ -1593,4 +1599,165 @@ export class ConsoleApi {
     }
     return relPath;
   }
+}
+
+const PREVIEW_VIDEO_EXTS = new Set([
+  "mp4",
+  "webm",
+  "mkv",
+  "mov",
+  "avi",
+  "m4v",
+  "ogv",
+  "flv",
+  "wmv",
+  "m2ts",
+  "mts",
+]);
+
+const PREVIEW_AUDIO_EXTS = new Set([
+  "mp3",
+  "wav",
+  "flac",
+  "aac",
+  "m4a",
+  "ogg",
+  "opus",
+  "wma",
+]);
+
+const PREVIEW_IMAGE_EXTS = new Set([
+  "png",
+  "jpg",
+  "jpeg",
+  "gif",
+  "webp",
+  "bmp",
+  "svg",
+  "avif",
+  "ico",
+]);
+
+const PREVIEW_TEXT_EXTS = new Set([
+  "txt",
+  "md",
+  "markdown",
+  "log",
+  "json",
+  "jsonl",
+  "yaml",
+  "yml",
+  "toml",
+  "ini",
+  "cfg",
+  "conf",
+  "xml",
+  "html",
+  "htm",
+  "css",
+  "scss",
+  "js",
+  "mjs",
+  "cjs",
+  "ts",
+  "tsx",
+  "jsx",
+  "py",
+  "rs",
+  "go",
+  "c",
+  "h",
+  "cpp",
+  "hpp",
+  "cc",
+  "java",
+  "kt",
+  "swift",
+  "rb",
+  "php",
+  "sh",
+  "bash",
+  "zsh",
+  "ps1",
+  "bat",
+  "cmd",
+  "sql",
+  "csv",
+  "tsv",
+  "env",
+  "gitignore",
+  "editorconfig",
+  "diff",
+  "patch",
+  "properties",
+  "lock",
+  "srt",
+  "vtt",
+  "ass",
+]);
+
+const PREVIEW_TEXT_BASENAMES = new Set([
+  "readme",
+  "license",
+  "changelog",
+  "dockerfile",
+  "makefile",
+  "procfile",
+  "gemfile",
+  "rakefile",
+  "jenkinsfile",
+]);
+
+/**
+ * Classifies a filename or path into a preview kind:
+ * "video" | "audio" | "image" | "pdf" | "text" | "none".
+ */
+export function classifyPreviewKind(filename) {
+  const raw = String(filename ?? "").trim();
+  if (!raw) return "none";
+  const base = raw.split(/[/\\]/).pop()?.trim().toLowerCase() || "";
+  if (!base) return "none";
+  if (PREVIEW_TEXT_BASENAMES.has(base)) return "text";
+
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx < 0 || dotIdx === base.length - 1) return "none";
+  const ext = base.slice(dotIdx + 1);
+  if (PREVIEW_VIDEO_EXTS.has(ext)) return "video";
+  if (PREVIEW_AUDIO_EXTS.has(ext)) return "audio";
+  if (PREVIEW_IMAGE_EXTS.has(ext)) return "image";
+  if (ext === "pdf") return "pdf";
+  if (PREVIEW_TEXT_EXTS.has(ext)) return "text";
+  return "none";
+}
+
+/**
+ * Computes contiguous buffered seconds ahead of `currentTime` from a TimeRanges-like object
+ * or an array of [start, end] pairs.
+ */
+export function computeBufferedAhead(ranges, currentTime = 0) {
+  const t = Number(currentTime);
+  if (!Number.isFinite(t) || t < 0 || !ranges) return 0;
+
+  let segments = [];
+  if (Array.isArray(ranges)) {
+    segments = ranges
+      .filter((pair) => Array.isArray(pair) && pair.length >= 2)
+      .map(([start, end]) => [Number(start), Number(end)]);
+  } else if (typeof ranges.length === "number" && typeof ranges.start === "function" && typeof ranges.end === "function") {
+    for (let i = 0; i < ranges.length; i += 1) {
+      segments.push([Number(ranges.start(i)), Number(ranges.end(i))]);
+    }
+  } else {
+    return 0;
+  }
+
+  let bestEnd = t;
+  const eps = 0.25;
+  for (const [start, end] of segments) {
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    if (start <= t + eps && end >= t) {
+      if (end > bestEnd) bestEnd = end;
+    }
+  }
+  return Math.max(0, bestEnd - t);
 }

@@ -9,6 +9,8 @@ import {
   buildRdpPreset,
   buildSshPreset,
   buildSunshinePreset,
+  classifyPreviewKind,
+  computeBufferedAhead,
   evaluateSunshineTarget,
   findActiveRoot,
   findMappingRuleConflicts,
@@ -47,6 +49,9 @@ const SSE_BACKOFF_MS = [1000, 2000, 5000];
 const POLL_FAST_MS = 2000;
 const POLL_SAFE_MS = 10000;
 const LIVE_REFRESH_MIN_INTERVAL_MS = 1000;
+const AUTO_BUFFER_RESUME_SECS = 2.5;
+const TEXT_PREVIEW_MAX_BYTES = 512 * 1024;
+const VIDEO_PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2];
 
 const state = {
   route: "home",
@@ -80,6 +85,11 @@ const state = {
   fileLoading: false,
   fileLoadingText: "",
   fileRequestSeq: 0,
+  selectedFilePaths: new Set(),
+  lastSelectedIndex: -1,
+  batchDeleting: false,
+  batchDeleteProgress: "",
+  previewCtx: null,
   transfers: [],
   transferSeq: 0,
   installPlatform: "windows",
@@ -503,6 +513,8 @@ const FOCUS_KEY_ATTRS = [
   "data-select-device",
   "data-reconnect-device",
   "data-fs-open",
+  "data-fs-preview",
+  "data-fs-select",
   "data-fs-rename",
   "data-fs-delete",
   "data-root",
@@ -2326,6 +2338,9 @@ function syncFileDeviceSelect() {
       state.fileEntries = [];
       state.fileLoading = false;
       state.fileLoadingText = "";
+      state.selectedFilePaths.clear();
+      state.lastSelectedIndex = -1;
+      closePreviewModal();
       renderFiles("目标设备已离线，请切换至其他在线设备");
     }
   }
@@ -2349,6 +2364,9 @@ async function loadFileRoots(deviceId) {
   state.fileShortcuts = [];
   state.fileEntries = [];
   state.filePath = "";
+  state.selectedFilePaths.clear();
+  state.lastSelectedIndex = -1;
+  closePreviewModal();
 
   if (!deviceId) {
     setFileLoading(false, "", reqSeq);
@@ -2552,22 +2570,248 @@ async function loadFileRoots(deviceId) {
   }
 }
 
+function getFilesTableWrap() {
+  if (typeof document === "undefined") return null;
+  return document.getElementById("filesTableWrap") || document.querySelector("#view-files .table-wrap");
+}
+
+function captureFilesScroll() {
+  const wrap = getFilesTableWrap();
+  return {
+    winY: typeof window !== "undefined" ? window.scrollY || 0 : 0,
+    wrapTop: wrap ? wrap.scrollTop || 0 : 0,
+  };
+}
+
+function restoreFilesScroll(snapshot) {
+  if (!snapshot) return;
+  const apply = () => {
+    const wrap = getFilesTableWrap();
+    if (wrap) wrap.scrollTop = snapshot.wrapTop;
+    if (typeof window !== "undefined" && typeof window.scrollTo === "function") {
+      try {
+        window.scrollTo({ top: snapshot.winY, behavior: "instant" });
+      } catch {
+        window.scrollTo(0, snapshot.winY);
+      }
+    }
+  };
+  apply();
+  if (typeof requestAnimationFrame === "function") {
+    requestAnimationFrame(apply);
+  }
+}
+
+function pruneSelectedFilePaths() {
+  const valid = new Set(state.fileEntries.map((e) => e.path));
+  for (const p of Array.from(state.selectedFilePaths)) {
+    if (!valid.has(p)) {
+      state.selectedFilePaths.delete(p);
+    }
+  }
+  if (state.lastSelectedIndex >= state.fileEntries.length) {
+    state.lastSelectedIndex = state.fileEntries.length - 1;
+  }
+}
+
+function syncSelectAllCheckbox() {
+  const selectAll = $("fileSelectAll");
+  if (!selectAll) return;
+  const total = state.fileEntries.length;
+  let selectedCount = 0;
+  for (const e of state.fileEntries) {
+    if (state.selectedFilePaths.has(e.path)) selectedCount += 1;
+  }
+  selectAll.disabled = total === 0 || state.fileLoading || state.batchDeleting;
+  selectAll.checked = total > 0 && selectedCount === total;
+  selectAll.indeterminate = selectedCount > 0 && selectedCount < total;
+}
+
+function renderBatchBar() {
+  syncSelectAllCheckbox();
+  const bar = $("fileBatchBar");
+  const summaryEl = $("fileBatchSummary");
+  const progressEl = $("fileBatchProgress");
+  const dlBtn = $("btnBatchDownload");
+  const delBtn = $("btnBatchDelete");
+  const allBtn = $("btnBatchSelectAll");
+  const clearBtn = $("btnBatchClear");
+  if (!bar) return;
+
+  const selectedEntries = state.fileEntries.filter((e) => state.selectedFilePaths.has(e.path));
+  const total = selectedEntries.length;
+  const showBar = total > 0 || state.batchDeleting;
+  bar.hidden = !showBar;
+  if (!showBar) return;
+
+  const folderCount = selectedEntries.filter((e) => e.is_dir).length;
+  const fileCount = total - folderCount;
+  const breakdown = [];
+  if (fileCount > 0) breakdown.push(`${fileCount} 个文件`);
+  if (folderCount > 0) breakdown.push(`${folderCount} 个目录`);
+  if (summaryEl) {
+    summaryEl.textContent = breakdown.length
+      ? `已选 ${total} 项（${breakdown.join("，")}）`
+      : `已选 ${total} 项`;
+  }
+  if (progressEl) {
+    if (state.batchDeleting && state.batchDeleteProgress) {
+      progressEl.textContent = state.batchDeleteProgress;
+      progressEl.hidden = false;
+    } else {
+      progressEl.textContent = "";
+      progressEl.hidden = true;
+    }
+  }
+  const allSelected = state.fileEntries.length > 0 && total === state.fileEntries.length;
+  if (allBtn) allBtn.disabled = state.batchDeleting || allSelected || state.fileEntries.length === 0;
+  if (clearBtn) clearBtn.disabled = state.batchDeleting || total === 0;
+  if (dlBtn) dlBtn.disabled = state.batchDeleting || fileCount === 0;
+  if (delBtn) delBtn.disabled = state.batchDeleting || total === 0;
+}
+
+function clearFileSelection() {
+  state.selectedFilePaths.clear();
+  state.lastSelectedIndex = -1;
+  renderFiles();
+}
+
+function selectAllCurrentFiles() {
+  state.selectedFilePaths = new Set(state.fileEntries.map((e) => e.path));
+  state.lastSelectedIndex = state.fileEntries.length ? state.fileEntries.length - 1 : -1;
+  renderFiles();
+}
+
+function buildFsDownloadUrl(deviceId, path, channel = activeFsChannel(), { inline = false } = {}) {
+  return channel === "proxy"
+    ? api.proxyFsDownloadUrl(deviceId, path, { inline })
+    : api.fsDownloadUrl(deviceId, path, { inline });
+}
+
+function triggerStaggeredBatchDownload() {
+  const selectedFiles = state.fileEntries.filter(
+    (e) => state.selectedFilePaths.has(e.path) && !e.is_dir,
+  );
+  if (!selectedFiles.length) {
+    toast("所选项目中没有可下载的文件", "warn");
+    return;
+  }
+  const deviceId = state.fileDeviceId;
+  const channel = activeFsChannel();
+  selectedFiles.forEach((entry, idx) => {
+    setTimeout(() => {
+      const a = document.createElement("a");
+      a.href = buildFsDownloadUrl(deviceId, entry.path, channel, { inline: false });
+      a.download = entry.name;
+      a.rel = "noopener";
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => a.remove(), 250);
+    }, idx * 260);
+  });
+  toast(`已依次发起 ${selectedFiles.length} 个文件下载`);
+}
+
+async function runBatchDelete() {
+  if (state.batchDeleting) return;
+  const targets = state.fileEntries.filter((e) => state.selectedFilePaths.has(e.path));
+  if (!targets.length) return;
+
+  const total = targets.length;
+  const hasDir = targets.some((e) => e.is_dir);
+  const sampleNames = targets.slice(0, 5).map((e) => e.name);
+  const sampleText = `${sampleNames.join("、")}${total > 5 ? ` 等 ${total} 项` : ""}`;
+  const confirmMsg = hasDir
+    ? `确定批量删除选中的 ${total} 项吗？\n${sampleText}\n警告：其中包含目录，将递归删除且无法恢复。`
+    : `确定批量删除选中的 ${total} 项吗？\n${sampleText}`;
+  if (!window.confirm(confirmMsg)) return;
+
+  const deviceId = state.fileDeviceId;
+  const dirPath = state.filePath;
+  const channel = activeFsChannel();
+  const scrollSnap = captureFilesScroll();
+
+  state.batchDeleting = true;
+  state.batchDeleteProgress = `正在删除 0/${total}…`;
+  renderBatchBar();
+
+  let okCount = 0;
+  let failCount = 0;
+  let firstErr = null;
+
+  try {
+    for (let i = 0; i < targets.length; i += 1) {
+      const entry = targets[i];
+      state.batchDeleteProgress = `正在删除 ${i + 1}/${total}…`;
+      renderBatchBar();
+      try {
+        if (channel === "proxy") {
+          await api.proxyFsDelete(deviceId, entry.path, Boolean(entry.is_dir));
+        } else {
+          await api.fsDelete(deviceId, entry.path, Boolean(entry.is_dir));
+        }
+        okCount += 1;
+        state.fileEntries = state.fileEntries.filter((e) => e.path !== entry.path);
+        state.selectedFilePaths.delete(entry.path);
+        pruneSelectedFilePaths();
+        if (state.previewCtx?.entry?.path === entry.path) {
+          closePreviewModal();
+        }
+        renderFiles();
+        restoreFilesScroll(scrollSnap);
+      } catch (err) {
+        failCount += 1;
+        if (!firstErr) firstErr = err;
+      }
+    }
+  } finally {
+    state.batchDeleting = false;
+    state.batchDeleteProgress = "";
+    renderBatchBar();
+  }
+
+  if (failCount === 0) {
+    toast(`已删除 ${okCount} 项`);
+  } else {
+    toast(
+      `已删除 ${okCount} 项，${failCount} 项失败：${humanizeError(firstErr, "部分删除失败")}`,
+      okCount > 0 ? "warn" : "error",
+    );
+  }
+
+  if (state.fileDeviceId === deviceId && state.filePath === dirPath) {
+    await loadFileList(deviceId, dirPath, ++state.fileRequestSeq, channel, { preserveView: true });
+  }
+}
+
 async function loadFileList(
   deviceId,
   path,
   reqSeq = ++state.fileRequestSeq,
   channel = activeFsChannel(),
-  { rethrow = false } = {},
+  { rethrow = false, preserveView = false } = {},
 ) {
-  setFileLoading(true, "正在读取远端目录内容…", reqSeq);
-  renderFiles();
+  const scrollSnap = preserveView ? captureFilesScroll() : null;
+  const switchingLocation = deviceId !== state.fileDeviceId || path !== state.filePath;
+  if (!preserveView) {
+    if (switchingLocation) {
+      state.selectedFilePaths.clear();
+      state.lastSelectedIndex = -1;
+    }
+    setFileLoading(true, "正在读取远端目录内容…", reqSeq);
+    renderFiles();
+  }
   beginBusy();
   try {
     const res = channel === "proxy"
       ? await api.proxyFsList(deviceId, path)
       : await api.fsList(deviceId, path);
     if (reqSeq !== state.fileRequestSeq) return;
-    setFileLoading(false, "", reqSeq);
+    if (preserveView && (state.fileDeviceId !== deviceId || state.filePath !== path)) return;
+    if (!preserveView) {
+      setFileLoading(false, "", reqSeq);
+    }
     state.filePath = path;
     const rawEntries = Array.isArray(res?.entries) ? res.entries : Array.isArray(res) ? res : [];
     state.fileEntries = [...rawEntries].sort((a, b) => {
@@ -2575,15 +2819,25 @@ async function loadFileList(
       if (dirDiff !== 0) return dirDiff;
       return String(a.name || "").localeCompare(String(b.name || ""));
     });
+    pruneSelectedFilePaths();
     renderFiles();
+    if (preserveView && scrollSnap) {
+      restoreFilesScroll(scrollSnap);
+    }
   } catch (err) {
     if (reqSeq !== state.fileRequestSeq) return;
     if (rethrow) {
       throw err;
     }
+    if (preserveView) {
+      if (channel === "proxy" && err.status === 401) return;
+      toast(`刷新目录失败：${humanizeError(err, "读取目录失败")}`, "warn");
+      return;
+    }
     setFileLoading(false, "", reqSeq);
     if (channel === "proxy" && err.status === 401) return;
     state.fileEntries = [];
+    pruneSelectedFilePaths();
     renderFiles(`读取目录失败：${humanizeError(err, "读取目录失败")}`);
   } finally {
     endBusy();
@@ -2595,6 +2849,508 @@ function shortcutIconSvg(kind) {
     return `<svg class="icon icon-xs" viewBox="0 0 24 24"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 14h.01M11 14h6"/></svg>`;
   }
   return `<svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>`;
+}
+
+function fileTypeChipHtml(entry) {
+  if (entry.is_dir) {
+    return `<span class="file-type-chip is-folder" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg></span>`;
+  }
+  const kind = classifyPreviewKind(entry.name);
+  if (kind === "video") {
+    return `<span class="file-type-chip is-video" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="14" height="14" rx="2"/><path d="M17 10l4-2.5v9L17 14"/></svg></span>`;
+  }
+  if (kind === "image") {
+    return `<span class="file-type-chip is-image" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-8 8"/></svg></span>`;
+  }
+  if (kind === "audio") {
+    return `<span class="file-type-chip is-audio" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></span>`;
+  }
+  if (kind === "pdf") {
+    return `<span class="file-type-chip is-pdf" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/><path d="M8 14h8M8 17h5"/></svg></span>`;
+  }
+  if (kind === "text") {
+    return `<span class="file-type-chip is-text" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/><path d="M9 13h6M9 16.5h4"/></svg></span>`;
+  }
+  return `<span class="file-type-chip" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/></svg></span>`;
+}
+
+function previewKindLabel(kind) {
+  switch (kind) {
+    case "video":
+      return "视频";
+    case "audio":
+      return "音频";
+    case "image":
+      return "图片";
+    case "pdf":
+      return "PDF";
+    case "text":
+      return "文本";
+    default:
+      return "预览";
+  }
+}
+
+function getPreviewableEntries() {
+  return state.fileEntries.filter(
+    (entry) => !entry.is_dir && classifyPreviewKind(entry.name) !== "none",
+  );
+}
+
+function teardownPreviewMedia() {
+  const ctx = state.previewCtx;
+  if (!ctx) return;
+  if (ctx.bufferTimer) {
+    clearInterval(ctx.bufferTimer);
+    ctx.bufferTimer = null;
+  }
+  if (ctx.abortController) {
+    try {
+      ctx.abortController.abort();
+    } catch {
+      // Ignore abort errors.
+    }
+    ctx.abortController = null;
+  }
+  if (typeof ctx.videoCleanup === "function") {
+    ctx.videoCleanup();
+    ctx.videoCleanup = null;
+  }
+  const body = $("previewModalBody");
+  if (body) {
+    body.querySelectorAll("video, audio").forEach((media) => {
+      try {
+        media.pause();
+        media.removeAttribute("src");
+        media.load();
+      } catch {
+        // Ignore teardown errors.
+      }
+    });
+    body.innerHTML = "";
+  }
+}
+
+function closePreviewModal() {
+  teardownPreviewMedia();
+  state.previewCtx = null;
+  closeModal("filePreviewModal");
+}
+
+function renderVideoPreview(body, entry, inlineUrl, ctx) {
+  const ratesHtml = VIDEO_PLAYBACK_RATES.map(
+    (r) => `<button type="button" class="preview-rate-chip${r === 1 ? " active" : ""}" data-playback-rate="${r}">${r}x</button>`,
+  ).join("");
+
+  body.innerHTML = `
+    <div class="preview-video-wrap">
+      <div class="preview-video-stage">
+        <video id="previewVideo" class="preview-video-el" controls playsinline preload="auto" src="${escapeHtml(inlineUrl)}"></video>
+        <div class="preview-buffer-overlay" id="previewBufferOverlay" hidden>
+          <div class="preview-buffer-pill">
+            <span class="btn-spinner" aria-hidden="true"></span>
+            <span id="previewBufferOverlayText">正在自动缓冲…</span>
+          </div>
+        </div>
+      </div>
+      <div class="preview-video-hud">
+        <div class="preview-hud-row">
+          <div class="preview-hud-status">
+            <span class="preview-buffer-badge tabular" id="previewBufferBadge">已缓冲 0.0s</span>
+            <span class="muted tabular" id="previewVideoHint">自动平滑缓冲保护（目标 ≥ ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s）</span>
+          </div>
+          <div class="preview-rate-chips" role="group" aria-label="倍速">
+            ${ratesHtml}
+          </div>
+        </div>
+        <div class="preview-buffer-bar" id="previewBufferBar" aria-hidden="true">
+          <div class="preview-buffer-playhead" id="previewBufferPlayhead" style="width:0%;"></div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const video = $("previewVideo");
+  const overlay = $("previewBufferOverlay");
+  const overlayText = $("previewBufferOverlayText");
+  const badge = $("previewBufferBadge");
+  const hint = $("previewVideoHint");
+  const bar = $("previewBufferBar");
+  if (!video) return;
+
+  let isAutoBuffering = false;
+  let guardPaused = false;
+  let shouldResume = false;
+  let canPlayThroughSeen = false;
+
+  const updateBufferHud = () => {
+    const current = Number(video.currentTime) || 0;
+    const duration = Number(video.duration);
+    const ahead = computeBufferedAhead(video.buffered, current);
+
+    if (badge) {
+      badge.textContent = `已缓冲 ${ahead.toFixed(1)}s`;
+      badge.className = isAutoBuffering
+        ? "preview-buffer-badge is-buffering tabular"
+        : ahead >= AUTO_BUFFER_RESUME_SECS || canPlayThroughSeen
+          ? "preview-buffer-badge is-healthy tabular"
+          : "preview-buffer-badge tabular";
+    }
+    if (overlayText && isAutoBuffering) {
+      overlayText.textContent = `正在自动缓冲… (${ahead.toFixed(1)}s / ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s)`;
+    }
+
+    if (bar) {
+      const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
+      const playheadPct = total > 0 ? Math.min(100, (current / total) * 100) : 0;
+      let rangeHtml = "";
+      if (total > 0 && video.buffered) {
+        for (let i = 0; i < video.buffered.length; i += 1) {
+          const s = (video.buffered.start(i) / total) * 100;
+          const e = (video.buffered.end(i) / total) * 100;
+          rangeHtml += `<div class="preview-buffer-range" style="left:${Math.max(0, s).toFixed(2)}%;width:${Math.max(0, e - s).toFixed(2)}%;"></div>`;
+        }
+      }
+      bar.innerHTML = `${rangeHtml}<div class="preview-buffer-playhead" style="width:${playheadPct.toFixed(2)}%;"></div>`;
+    }
+
+    if (isAutoBuffering) {
+      const nearEnd = Number.isFinite(duration) && duration > 0 && current + ahead >= duration - 0.5;
+      if (ahead >= AUTO_BUFFER_RESUME_SECS || canPlayThroughSeen || nearEnd) {
+        isAutoBuffering = false;
+        if (overlay) overlay.hidden = true;
+        if (hint) hint.textContent = `缓冲充足 · 自动平滑缓冲保护（≥ ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s）`;
+        if (shouldResume && video.paused) {
+          shouldResume = false;
+          guardPaused = false;
+          video.play()?.catch(() => {});
+        }
+      }
+    }
+  };
+
+  const onWaiting = () => {
+    if (video.ended) return;
+    isAutoBuffering = true;
+    canPlayThroughSeen = false;
+    if (!video.paused) {
+      shouldResume = true;
+      guardPaused = true;
+      try {
+        video.pause();
+      } catch {
+        guardPaused = false;
+      }
+    }
+    if (overlay) overlay.hidden = false;
+    if (hint) hint.textContent = "等待连续缓冲达到安全阈值后自动恢复播放…";
+    updateBufferHud();
+  };
+
+  const onPause = () => {
+    if (guardPaused) {
+      guardPaused = false;
+      return;
+    }
+    shouldResume = false;
+  };
+
+  const onPlaying = () => {
+    isAutoBuffering = false;
+    guardPaused = false;
+    if (overlay) overlay.hidden = true;
+    updateBufferHud();
+  };
+
+  const onCanPlayThrough = () => {
+    canPlayThroughSeen = true;
+    updateBufferHud();
+  };
+
+  const onError = () => {
+    isAutoBuffering = false;
+    if (ctx.bufferTimer) {
+      clearInterval(ctx.bufferTimer);
+      ctx.bufferTimer = null;
+    }
+    if (overlay) overlay.hidden = true;
+    body.innerHTML = `
+      <div class="preview-status-box">
+        <div>视频无法在线解码播放（浏览器可能不支持该编码格式，或直连通道已中断）。</div>
+        <div class="muted">${escapeHtml(entry.name)}</div>
+        <div class="btn-group">
+          <a href="${escapeHtml(buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false }))}" download="${escapeHtml(entry.name)}" class="btn btn-sm btn-primary">下载到本地播放</a>
+        </div>
+      </div>
+    `;
+  };
+
+  const onRateClick = (e) => {
+    const chip = e.target.closest("[data-playback-rate]");
+    if (!chip) return;
+    const rate = Number(chip.dataset.playbackRate);
+    if (!Number.isFinite(rate) || rate <= 0) return;
+    video.playbackRate = rate;
+    body.querySelectorAll("[data-playback-rate]").forEach((el) => {
+      el.classList.toggle("active", el === chip);
+    });
+  };
+
+  video.addEventListener("waiting", onWaiting);
+  video.addEventListener("pause", onPause);
+  video.addEventListener("playing", onPlaying);
+  video.addEventListener("progress", updateBufferHud);
+  video.addEventListener("timeupdate", updateBufferHud);
+  video.addEventListener("loadedmetadata", updateBufferHud);
+  video.addEventListener("canplay", updateBufferHud);
+  video.addEventListener("canplaythrough", onCanPlayThrough);
+  video.addEventListener("error", onError);
+  body.addEventListener("click", onRateClick);
+
+  ctx.bufferTimer = setInterval(updateBufferHud, 250);
+  ctx.videoCleanup = () => {
+    video.removeEventListener("waiting", onWaiting);
+    video.removeEventListener("pause", onPause);
+    video.removeEventListener("playing", onPlaying);
+    video.removeEventListener("progress", updateBufferHud);
+    video.removeEventListener("timeupdate", updateBufferHud);
+    video.removeEventListener("loadedmetadata", updateBufferHud);
+    video.removeEventListener("canplay", updateBufferHud);
+    video.removeEventListener("canplaythrough", onCanPlayThrough);
+    video.removeEventListener("error", onError);
+    body.removeEventListener("click", onRateClick);
+  };
+  updateBufferHud();
+}
+
+function renderAudioPreview(body, entry, inlineUrl) {
+  body.innerHTML = `
+    <div class="preview-audio-card">
+      <div class="preview-audio-icon" aria-hidden="true">
+        <svg class="icon" style="width:28px;height:28px;" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+      </div>
+      <div class="preview-audio-title">${escapeHtml(entry.name)}</div>
+      <div class="preview-audio-meta tabular">${escapeHtml(formatBytes(entry.size))} · ${escapeHtml(formatDateTime(entry.modified_unix))}</div>
+      <audio id="previewAudio" class="preview-audio-el" controls preload="auto" src="${escapeHtml(inlineUrl)}"></audio>
+    </div>
+  `;
+}
+
+function renderImagePreview(body, entry, inlineUrl) {
+  body.innerHTML = `
+    <div class="preview-image-wrap">
+      <img class="preview-image-el" id="previewImage" src="${escapeHtml(inlineUrl)}" alt="${escapeHtml(entry.name)}" title="点击切换 1:1 / 适应窗口" />
+    </div>
+  `;
+  const img = $("previewImage");
+  if (!img) return;
+  img.addEventListener("click", () => {
+    img.classList.toggle("is-zoomed");
+  });
+  img.addEventListener("load", () => {
+    const metaEl = $("previewModalMeta");
+    if (metaEl && state.previewCtx?.entry?.path === entry.path) {
+      metaEl.textContent = `${formatBytes(entry.size)} · ${img.naturalWidth} × ${img.naturalHeight} · ${formatDateTime(entry.modified_unix)}`;
+    }
+  });
+  img.addEventListener("error", () => {
+    body.innerHTML = `<div class="preview-status-box">图片加载失败，请尝试刷新或下载后查看。</div>`;
+  });
+}
+
+function renderPdfPreview(body, entry, inlineUrl) {
+  body.innerHTML = `<iframe class="preview-pdf-frame" src="${escapeHtml(inlineUrl)}" title="${escapeHtml(entry.name)}"></iframe>`;
+}
+
+async function renderTextPreview(body, entry, inlineUrl, ctx) {
+  body.innerHTML = `<div class="preview-status-box"><span class="file-loading-state"><span class="btn-spinner" aria-hidden="true"></span><span>正在加载文本内容…</span></span></div>`;
+  const controller = new AbortController();
+  ctx.abortController = controller;
+
+  try {
+    let res = await fetch(inlineUrl, {
+      signal: controller.signal,
+      headers: { Range: `bytes=0-${TEXT_PREVIEW_MAX_BYTES - 1}` },
+    });
+    if (res.status === 416) {
+      res = await fetch(inlineUrl, { signal: controller.signal });
+    }
+    if (!res.ok && res.status !== 206) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+
+    const contentRange = res.headers.get("content-range") || "";
+    const totalMatch = contentRange.match(/\/(\d+)$/);
+    const totalFromRange = totalMatch ? Number(totalMatch[1]) : 0;
+    const contentLength = Number(res.headers.get("content-length")) || 0;
+    let truncated =
+      res.status === 206 ||
+      totalFromRange > TEXT_PREVIEW_MAX_BYTES ||
+      contentLength > TEXT_PREVIEW_MAX_BYTES ||
+      Number(entry.size) > TEXT_PREVIEW_MAX_BYTES;
+
+    let text = "";
+    let byteCount = 0;
+    if (res.body && typeof res.body.getReader === "function") {
+      const reader = res.body.getReader();
+      const chunks = [];
+      let received = 0;
+      while (received < TEXT_PREVIEW_MAX_BYTES) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const remaining = TEXT_PREVIEW_MAX_BYTES - received;
+        if (value.byteLength > remaining) {
+          chunks.push(value.subarray(0, remaining));
+          received += remaining;
+          truncated = true;
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancel error.
+          }
+          break;
+        }
+        chunks.push(value);
+        received += value.byteLength;
+      }
+      const merged = new Uint8Array(received);
+      let offset = 0;
+      for (const c of chunks) {
+        merged.set(c, offset);
+        offset += c.byteLength;
+      }
+      byteCount = received;
+      text = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+    } else {
+      const buf = new Uint8Array(await res.arrayBuffer());
+      if (buf.byteLength > TEXT_PREVIEW_MAX_BYTES) {
+        truncated = true;
+        byteCount = TEXT_PREVIEW_MAX_BYTES;
+        text = new TextDecoder("utf-8", { fatal: false }).decode(buf.subarray(0, TEXT_PREVIEW_MAX_BYTES));
+      } else {
+        byteCount = buf.byteLength;
+        text = new TextDecoder("utf-8", { fatal: false }).decode(buf);
+      }
+    }
+
+    if (state.previewCtx !== ctx || controller.signal.aborted) return;
+    ctx.textContent = text;
+    body.innerHTML = `
+      <div class="preview-text-wrap">
+        <div class="preview-text-toolbar">
+          <div class="btn-group">
+            ${truncated ? `<span class="preview-trunc-badge">已截断：仅显示前 512 KiB 内容</span>` : `<span class="muted tabular">${escapeHtml(formatBytes(byteCount))} 文本预览</span>`}
+          </div>
+          <button type="button" class="btn btn-sm preview-ghost-btn" id="btnPreviewCopyText">复制内容</button>
+        </div>
+        <pre class="preview-text-pre" id="previewTextPre"></pre>
+      </div>
+    `;
+    const pre = $("previewTextPre");
+    if (pre) pre.textContent = text;
+    $("btnPreviewCopyText")?.addEventListener("click", async (evt) => {
+      try {
+        await copyText(text);
+        const btn = evt.currentTarget;
+        const orig = btn.textContent;
+        btn.textContent = "已复制";
+        setTimeout(() => {
+          btn.textContent = orig;
+        }, 1600);
+        toast("已复制文本内容");
+      } catch {
+        toast("浏览器拒绝剪贴板访问", "warn");
+      }
+    });
+  } catch (err) {
+    if (err?.name === "AbortError" || state.previewCtx !== ctx) return;
+    body.innerHTML = `<div class="preview-status-box">文本读取失败：${escapeHtml(humanizeError(err, "加载预览失败"))}</div>`;
+  }
+}
+
+function openFilePreview(entryOrPath) {
+  const path = typeof entryOrPath === "string" ? entryOrPath : entryOrPath?.path;
+  if (!path) return;
+  const list = getPreviewableEntries();
+  const idx = list.findIndex((e) => e.path === path);
+  if (idx < 0) return;
+
+  teardownPreviewMedia();
+  const entry = list[idx];
+  const kind = classifyPreviewKind(entry.name);
+  const deviceId = state.fileDeviceId;
+  const channel = activeFsChannel();
+  const inlineUrl = buildFsDownloadUrl(deviceId, entry.path, channel, { inline: true });
+  const rawUrl = buildFsDownloadUrl(deviceId, entry.path, channel, { inline: false });
+
+  const ctx = {
+    entry,
+    kind,
+    index: idx,
+    list,
+    deviceId,
+    channel,
+    rawUrl,
+    inlineUrl,
+    abortController: null,
+    bufferTimer: null,
+    videoCleanup: null,
+    textContent: "",
+  };
+  state.previewCtx = ctx;
+
+  const chip = $("previewKindChip");
+  if (chip) {
+    chip.textContent = previewKindLabel(kind);
+    chip.className = `preview-kind-chip is-${kind}`;
+  }
+  const titleEl = $("previewModalTitle");
+  if (titleEl) {
+    titleEl.textContent = entry.name;
+    titleEl.title = entry.name;
+  }
+  const metaEl = $("previewModalMeta");
+  if (metaEl) {
+    metaEl.textContent = `${formatBytes(entry.size)} · ${formatDateTime(entry.modified_unix)}`;
+  }
+  const counterEl = $("previewCounter");
+  if (counterEl) {
+    counterEl.textContent = `${idx + 1} / ${list.length}`;
+  }
+  const prevBtn = $("btnPreviewPrev");
+  const nextBtn = $("btnPreviewNext");
+  if (prevBtn) prevBtn.disabled = idx <= 0;
+  if (nextBtn) nextBtn.disabled = idx >= list.length - 1;
+
+  const dlBtn = $("btnPreviewDownload");
+  if (dlBtn) {
+    dlBtn.href = rawUrl;
+    dlBtn.setAttribute("download", entry.name);
+  }
+
+  openModal("filePreviewModal");
+  const body = $("previewModalBody");
+  if (!body) return;
+
+  if (kind === "video") {
+    renderVideoPreview(body, entry, inlineUrl, ctx);
+  } else if (kind === "audio") {
+    renderAudioPreview(body, entry, inlineUrl);
+  } else if (kind === "image") {
+    renderImagePreview(body, entry, inlineUrl);
+  } else if (kind === "pdf") {
+    renderPdfPreview(body, entry, inlineUrl);
+  } else if (kind === "text") {
+    renderTextPreview(body, entry, inlineUrl, ctx);
+  }
+}
+
+function navigatePreview(delta) {
+  const ctx = state.previewCtx;
+  if (!ctx || !Array.isArray(ctx.list) || !ctx.list.length) return;
+  const nextIdx = ctx.index + delta;
+  if (nextIdx < 0 || nextIdx >= ctx.list.length) return;
+  openFilePreview(ctx.list[nextIdx]);
 }
 
 function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
@@ -2634,56 +3390,64 @@ function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
 
   const tbody = $("filesTableBody");
   if (state.fileLoading) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-state"><span class="file-loading-state"><span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(state.fileLoadingText || "正在加载远端目录…")}</span></span></td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state"><span class="file-loading-state"><span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(state.fileLoadingText || "正在加载远端目录…")}</span></span></td></tr>`;
+    renderBatchBar();
     return;
   }
   if (emptyHtml) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">${emptyHtml}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">${emptyHtml}</td></tr>`;
+    renderBatchBar();
     return;
   }
   if (errorMsg) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-state" style="color:var(--danger);">${escapeHtml(errorMsg)}</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:var(--danger);">${escapeHtml(errorMsg)}</td></tr>`;
+    renderBatchBar();
     return;
   }
   if (!state.fileDeviceId) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">选择目标设备后加载远端文件列表</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">选择目标设备后加载远端文件列表</td></tr>`;
+    renderBatchBar();
     return;
   }
   if (!state.fileEntries.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty-state">此目录为空</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">此目录为空</td></tr>`;
+    renderBatchBar();
     return;
   }
 
-  const folderSvg = `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>`;
-  const fileSvg = `<svg class="icon icon-sm" viewBox="0 0 24 24"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/></svg>`;
   const isProxy = activeFsChannel() === "proxy";
 
   tbody.innerHTML = state.fileEntries
-    .map((entry) => {
-      const typeLabel = entry.is_dir ? "目录" : "文件";
+    .map((entry, idx) => {
+      const isSelected = state.selectedFilePaths.has(entry.path);
+      const previewKind = entry.is_dir ? "none" : classifyPreviewKind(entry.name);
+      const canPreview = previewKind !== "none";
+      const typeLabel = entry.is_dir ? "目录" : canPreview ? previewKindLabel(previewKind) : "文件";
       const sizeLabel = entry.is_dir ? "—" : formatBytes(entry.size);
       const dlUrl = entry.is_dir
         ? ""
-        : isProxy
-          ? api.proxyFsDownloadUrl(state.fileDeviceId, entry.path)
-          : api.fsDownloadUrl(state.fileDeviceId, entry.path);
+        : buildFsDownloadUrl(state.fileDeviceId, entry.path, isProxy ? "proxy" : "direct", { inline: false });
+      const previewBtnLabel = previewKind === "video" || previewKind === "audio" ? "播放" : "预览";
       const primaryActions = entry.is_dir
         ? `<button type="button" class="btn btn-sm" data-fs-open="${escapeHtml(entry.path)}">打开</button>`
-        : `<a href="${escapeHtml(dlUrl)}" download="${escapeHtml(entry.name)}" class="btn btn-sm">下载</a><button type="button" class="btn btn-sm" data-fs-copy-link="${escapeHtml(dlUrl)}">复制直链</button>`;
+        : `${canPreview ? `<button type="button" class="btn btn-sm btn-primary" data-fs-preview="${escapeHtml(entry.path)}">${previewBtnLabel}</button>` : ""}<a href="${escapeHtml(dlUrl)}" download="${escapeHtml(entry.name)}" class="btn btn-sm">下载</a><button type="button" class="btn btn-sm" data-fs-copy-link="${escapeHtml(dlUrl)}">复制直链</button>`;
+
+      const nameCellHtml = entry.is_dir
+        ? `<button type="button" class="fs-dir-btn" data-fs-open="${escapeHtml(entry.path)}" title="${escapeHtml(entry.name)}">${fileTypeChipHtml(entry)}<span>${escapeHtml(entry.name)}</span></button>`
+        : canPreview
+          ? `<button type="button" class="fs-preview-btn" data-fs-preview="${escapeHtml(entry.path)}" title="${escapeHtml(entry.name)}">${fileTypeChipHtml(entry)}<span>${escapeHtml(entry.name)}</span></button>`
+          : `<span class="fs-entry-name" title="${escapeHtml(entry.name)}">${fileTypeChipHtml(entry)}<span>${escapeHtml(entry.name)}</span></span>`;
 
       return `
-        <tr>
-          <td>
-            ${
-              entry.is_dir
-                ? `<button type="button" class="fs-dir-btn" data-fs-open="${escapeHtml(entry.path)}" title="${escapeHtml(entry.name)}">${folderSvg}<span>${escapeHtml(entry.name)}</span></button>`
-                : `<span class="fs-entry-name" title="${escapeHtml(entry.name)}">${fileSvg}<span>${escapeHtml(entry.name)}</span></span>`
-            }
+        <tr class="file-row${isSelected ? " is-selected" : ""}" data-row-index="${idx}">
+          <td class="col-check">
+            <input type="checkbox" class="file-row-check" data-fs-select="${escapeHtml(entry.path)}" data-row-index="${idx}" ${isSelected ? "checked" : ""} aria-label="选择 ${escapeHtml(entry.name)}" />
           </td>
-          <td>${typeLabel}</td>
-          <td class="mono tabular">${escapeHtml(sizeLabel)}</td>
-          <td class="mono tabular">${escapeHtml(formatDateTime(entry.modified_unix))}</td>
-          <td>
+          <td class="col-name">${nameCellHtml}</td>
+          <td class="col-type">${typeLabel}</td>
+          <td class="col-size mono tabular">${escapeHtml(sizeLabel)}</td>
+          <td class="col-mtime mono tabular">${escapeHtml(formatDateTime(entry.modified_unix))}</td>
+          <td class="col-actions">
             <div class="btn-group">
               ${primaryActions}
               <button type="button" class="btn btn-sm" data-fs-rename="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">重命名</button>
@@ -2694,6 +3458,7 @@ function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
       `;
     })
     .join("");
+  renderBatchBar();
 }
 
 function openPromptModal(title, label, initialValue, onConfirm, validator = null) {
@@ -3020,7 +3785,7 @@ function bindEvents() {
     btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
   });
 
-  // Backdrop click & Escape key to close modals
+  // Backdrop click & Escape / Arrow navigation for modals
   document.querySelectorAll(".modal-overlay").forEach((overlay) => {
     overlay.addEventListener("click", (e) => {
       if (e.target !== overlay) return;
@@ -3029,11 +3794,24 @@ function bindEvents() {
         cancelPowerModal();
         return;
       }
+      if (overlay.id === "filePreviewModal") {
+        closePreviewModal();
+        return;
+      }
       closeModal(overlay.id);
     });
   });
 
   document.addEventListener("keydown", (e) => {
+    const previewOpen = $("filePreviewModal")?.classList.contains("open");
+    if (previewOpen && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      const tag = String(e.target?.tagName || "").toUpperCase();
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT" && tag !== "VIDEO" && tag !== "AUDIO") {
+        e.preventDefault();
+        navigatePreview(e.key === "ArrowLeft" ? -1 : 1);
+      }
+      return;
+    }
     if (e.key !== "Escape") return;
     const openOverlays = Array.from(document.querySelectorAll(".modal-overlay.open"));
     if (!openOverlays.length) return;
@@ -3043,7 +3821,34 @@ function bindEvents() {
       cancelPowerModal();
       return;
     }
+    if (top.id === "filePreviewModal") {
+      closePreviewModal();
+      return;
+    }
     closeModal(top.id);
+  });
+
+  $("btnPreviewClose")?.addEventListener("click", closePreviewModal);
+  $("btnPreviewPrev")?.addEventListener("click", () => navigatePreview(-1));
+  $("btnPreviewNext")?.addEventListener("click", () => navigatePreview(1));
+  $("btnPreviewCopyLink")?.addEventListener("click", async () => {
+    const ctx = state.previewCtx;
+    if (!ctx?.rawUrl) return;
+    const url = typeof window !== "undefined" && window.location?.origin
+      ? new URL(ctx.rawUrl, window.location.origin).toString()
+      : ctx.rawUrl;
+    const isProxy = ctx.channel === "proxy";
+    try {
+      await copyText(url);
+      toast(
+        isProxy
+          ? "IDM 直链已复制（包含 Master Token，请勿外传）"
+          : "IDM 直链已复制到剪贴板",
+        isProxy ? "warn" : "success",
+      );
+    } catch {
+      toast("浏览器拒绝剪贴板访问，请右键下载按钮复制", "warn");
+    }
   });
 
   // Power Modal
@@ -3272,23 +4077,37 @@ function bindEvents() {
     const crumb = e.target.closest("[data-path]");
     if (crumb && state.fileDeviceId) loadFileList(state.fileDeviceId, crumb.dataset.path);
   });
+  $("fileSelectAll")?.addEventListener("change", (e) => {
+    if (e.target.checked) {
+      selectAllCurrentFiles();
+    } else {
+      clearFileSelection();
+    }
+  });
+  $("btnBatchSelectAll")?.addEventListener("click", selectAllCurrentFiles);
+  $("btnBatchClear")?.addEventListener("click", clearFileSelection);
+  $("btnBatchDownload")?.addEventListener("click", triggerStaggeredBatchDownload);
+  $("btnBatchDelete")?.addEventListener("click", runBatchDelete);
+
   $("btnFileMkdir").addEventListener("click", () => {
     if (!state.fileDeviceId) return toast("请先选择目标设备", "warn");
     if (!state.filePath) return toast("当前无有效目录，请先加载设备根目录", "warn");
     const channel = activeFsChannel();
+    const deviceId = state.fileDeviceId;
+    const dirPath = state.filePath;
     openPromptModal(
       "新建目录",
       "目录名称",
       "",
       async (name) => {
-        const target = joinRemotePath(state.filePath, name);
+        const target = joinRemotePath(dirPath, name);
         if (channel === "proxy") {
-          await api.proxyFsMkdir(state.fileDeviceId, target);
+          await api.proxyFsMkdir(deviceId, target);
         } else {
-          await api.fsMkdir(state.fileDeviceId, target);
+          await api.fsMkdir(deviceId, target);
         }
         toast("目录已创建");
-        await loadFileList(state.fileDeviceId, state.filePath, ++state.fileRequestSeq, channel);
+        await loadFileList(deviceId, dirPath, ++state.fileRequestSeq, channel, { preserveView: true });
       },
       validateSingleSegmentName,
     );
@@ -3367,7 +4186,7 @@ function bindEvents() {
         );
 
         if (state.fileDeviceId === deviceId && state.filePath === dirPath) {
-          await loadFileList(deviceId, dirPath, ++state.fileRequestSeq, channel);
+          await loadFileList(deviceId, dirPath, ++state.fileRequestSeq, channel, { preserveView: true });
         }
       } catch (err) {
         transfer.status = "error";
@@ -3383,6 +4202,46 @@ function bindEvents() {
     });
   });
   $("filesTableBody").addEventListener("click", async (e) => {
+    const check = e.target.closest(".file-row-check[data-fs-select]");
+    if (check) {
+      const idx = Number(check.dataset.rowIndex);
+      const checked = Boolean(check.checked);
+      if (
+        e.shiftKey &&
+        state.lastSelectedIndex >= 0 &&
+        state.lastSelectedIndex < state.fileEntries.length &&
+        Number.isInteger(idx) &&
+        idx >= 0 &&
+        idx < state.fileEntries.length
+      ) {
+        const start = Math.min(state.lastSelectedIndex, idx);
+        const end = Math.max(state.lastSelectedIndex, idx);
+        for (let i = start; i <= end; i += 1) {
+          const itemPath = state.fileEntries[i].path;
+          if (checked) {
+            state.selectedFilePaths.add(itemPath);
+          } else {
+            state.selectedFilePaths.delete(itemPath);
+          }
+        }
+        state.lastSelectedIndex = idx;
+        renderFiles();
+      } else {
+        const path = check.dataset.fsSelect;
+        if (checked) {
+          state.selectedFilePaths.add(path);
+        } else {
+          state.selectedFilePaths.delete(path);
+        }
+        if (Number.isInteger(idx) && idx >= 0) {
+          state.lastSelectedIndex = idx;
+        }
+        const row = check.closest("tr.file-row");
+        row?.classList.toggle("is-selected", checked);
+        renderBatchBar();
+      }
+      return;
+    }
     const gotoProxyBtn = e.target.closest("[data-goto-enable-proxy]");
     if (gotoProxyBtn) {
       navigate("network");
@@ -3391,6 +4250,11 @@ function bindEvents() {
         el?.scrollIntoView?.({ behavior: "smooth", block: "center" });
         el?.focus?.();
       }, 60);
+      return;
+    }
+    const previewBtn = e.target.closest("[data-fs-preview]");
+    if (previewBtn) {
+      openFilePreview(previewBtn.dataset.fsPreview);
       return;
     }
     const openBtn = e.target.closest("[data-fs-open]");
@@ -3432,6 +4296,8 @@ function bindEvents() {
       const oldPath = renameBtn.dataset.fsRename;
       const oldName = renameBtn.dataset.name;
       const channel = activeFsChannel();
+      const deviceId = state.fileDeviceId;
+      const dirPath = state.filePath;
       openPromptModal(
         "重命名",
         "新名称",
@@ -3439,12 +4305,16 @@ function bindEvents() {
         async (newName) => {
           const newPath = joinRemotePath(parentRemotePath(oldPath), newName);
           if (channel === "proxy") {
-            await api.proxyFsRename(state.fileDeviceId, oldPath, newPath);
+            await api.proxyFsRename(deviceId, oldPath, newPath);
           } else {
-            await api.fsRename(state.fileDeviceId, oldPath, newPath);
+            await api.fsRename(deviceId, oldPath, newPath);
+          }
+          if (state.selectedFilePaths.has(oldPath)) {
+            state.selectedFilePaths.delete(oldPath);
+            state.selectedFilePaths.add(newPath);
           }
           toast("重命名成功");
-          await loadFileList(state.fileDeviceId, state.filePath, ++state.fileRequestSeq, channel);
+          await loadFileList(deviceId, dirPath, ++state.fileRequestSeq, channel, { preserveView: true });
         },
         validateSingleSegmentName,
       );
@@ -3455,19 +4325,31 @@ function bindEvents() {
       const path = delBtn.dataset.fsDelete;
       const isDir = delBtn.dataset.dir === "1";
       const channel = activeFsChannel();
+      const deviceId = state.fileDeviceId;
+      const dirPath = state.filePath;
       const confirmMsg = isDir
         ? `确定删除目录 ${path} 吗？\n警告：将递归删除目录及其全部内容，且无法恢复。`
         : `确定删除文件 ${path} 吗？`;
       if (!window.confirm(confirmMsg)) return;
+      const scrollSnap = captureFilesScroll();
       await withButtonLoading(delBtn, "删除中…", async () => {
         try {
           if (channel === "proxy") {
-            await api.proxyFsDelete(state.fileDeviceId, path, isDir);
+            await api.proxyFsDelete(deviceId, path, isDir);
           } else {
-            await api.fsDelete(state.fileDeviceId, path, isDir);
+            await api.fsDelete(deviceId, path, isDir);
           }
+          // Optimistically remove deleted item and preserve exact folder & scroll position.
+          state.fileEntries = state.fileEntries.filter((item) => item.path !== path);
+          state.selectedFilePaths.delete(path);
+          pruneSelectedFilePaths();
+          if (state.previewCtx?.entry?.path === path) {
+            closePreviewModal();
+          }
+          renderFiles();
+          restoreFilesScroll(scrollSnap);
           toast("已删除");
-          await loadFileList(state.fileDeviceId, state.filePath, ++state.fileRequestSeq, channel);
+          await loadFileList(deviceId, dirPath, ++state.fileRequestSeq, channel, { preserveView: true });
         } catch (err) {
           toast(humanizeError(err, "删除失败"), "error");
         }

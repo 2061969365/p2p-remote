@@ -84,6 +84,7 @@ fn compute_v6_headstart(same_lan_24: bool, has_lan_path: bool) -> Duration {
 }
 const TUNNEL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1000);
 const ZOMBIE_SESSION_RX_STALE: Duration = Duration::from_millis(5000);
+const OFFER_GLARE_PROTECTION_WINDOW: Duration = Duration::from_secs(2);
 const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const IPV6_DEGRADATION_MIN_AGE_SECS: u64 = 10;
 const IPV6_DEGRADATION_SAMPLES: u32 = 3;
@@ -1832,22 +1833,32 @@ impl SessionManager {
                         .get(&from_device_id)
                         .copied();
                     let rx_elapsed = existing.session.last_rx_elapsed();
+                    let session_age = existing.established_at.elapsed();
                     let peer_restarted =
                         reconnected_at.is_some_and(|t| t >= existing.established_at);
-                    if rx_elapsed >= ZOMBIE_SESSION_RX_STALE || peer_restarted {
+                    if session_age >= OFFER_GLARE_PROTECTION_WINDOW
+                        || rx_elapsed >= ZOMBIE_SESSION_RX_STALE
+                        || peer_restarted
+                    {
                         info!(
                             peer = %from_device_id,
                             session_id = %session_id,
                             session_gen = existing.session_gen,
+                            session_age_ms = session_age.as_millis() as u64,
                             rx_elapsed_ms = rx_elapsed.as_millis() as u64,
                             peer_restarted,
-                            "Evicting zombie session on fresh PunchOffer"
+                            "Evicting existing session on fresh PunchOffer"
                         );
                         let _ = self
                             .evict_session_for_peer(&from_device_id, existing.session_gen)
                             .await;
                     } else {
-                        debug!(peer = %from_device_id, session_id = %session_id, "Ignoring PunchOffer for already-connected alive peer");
+                        debug!(
+                            peer = %from_device_id,
+                            session_id = %session_id,
+                            session_age_ms = session_age.as_millis() as u64,
+                            "Ignoring simultaneous-glare PunchOffer for freshly established peer session"
+                        );
                         return;
                     }
                 }
@@ -7900,6 +7911,102 @@ mod tests {
             kept.map(|e| e.session_gen),
             Some(entry.session_gen),
             "genuinely active session must be preserved on duplicate PunchOffer"
+        );
+        sess_b.close().await;
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn punch_offer_evicts_established_session_past_glare_window() {
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let psk = [0x77u8; 32];
+        let tr_a = Arc::new(p2p_tunnel::UdpTransport::single(sock_a, addr_b));
+        let tr_b = Arc::new(p2p_tunnel::UdpTransport::single(sock_b, addr_a));
+        let tcfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(3),
+            heartbeat_interval: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(30),
+            ..TunnelConfig::default()
+        };
+        let (ra, rb) = tokio::join!(
+            TunnelSession::connect_initiator(tr_a, tcfg.clone()),
+            TunnelSession::accept_responder(tr_b, tcfg),
+        );
+        let (sess_a, rx_a) = ra.unwrap();
+        let (sess_b, _rx_b) = rb.unwrap();
+
+        let cfg = AgentConfig {
+            device_id: "node-a".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        let entry = mgr
+            .register_session(
+                "peer-b".to_string(),
+                sess_a,
+                rx_a,
+                LinkPathKind::DirectIpv4,
+                addr_b.to_string(),
+            )
+            .await;
+
+        let session_gen = entry.session_gen;
+        assert!(entry.established_at.elapsed() < OFFER_GLARE_PROTECTION_WINDOW);
+        assert!(entry.session.last_rx_elapsed() < ZOMBIE_SESSION_RX_STALE);
+
+        // Fresh session (< 2s old) with recent RX must ignore a simultaneous-glare duplicate.
+        mgr.handle_peer_candidates(
+            "peer-b".to_string(),
+            "peer-b-node-a-glare".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "cone".to_string(),
+            1,
+        )
+        .await;
+        assert_eq!(
+            mgr.sessions.read().await.get("peer-b").map(|e| e.session_gen),
+            Some(session_gen),
+            "fresh session within OFFER_GLARE_PROTECTION_WINDOW must ignore glare duplicate"
+        );
+
+        // Drop our local Arc clone so we can unwrap and age `established_at` beyond the glare window.
+        drop(entry);
+        {
+            let mut sessions = mgr.sessions.write().await;
+            let removed = sessions.remove("peer-b").unwrap();
+            let mut owned = match Arc::try_unwrap(removed) {
+                Ok(entry) => entry,
+                Err(_) => panic!("test should hold the only Arc to PeerSessionEntry"),
+            };
+            owned.established_at = Instant::now() - Duration::from_secs(3);
+            assert!(owned.session.last_rx_elapsed() < ZOMBIE_SESSION_RX_STALE);
+            sessions.insert("peer-b".to_string(), Arc::new(owned));
+        }
+
+        mgr.handle_peer_candidates(
+            "peer-b".to_string(),
+            "peer-b-node-a-repunch".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "cone".to_string(),
+            1,
+        )
+        .await;
+
+        assert!(
+            mgr.sessions.read().await.get("peer-b").is_none(),
+            "established session older than OFFER_GLARE_PROTECTION_WINDOW must be evicted on fresh PunchOffer"
         );
         sess_b.close().await;
         mgr.shutdown().await;

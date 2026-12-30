@@ -1059,7 +1059,7 @@ async fn get_status(State(state): State<LocalApiState>) -> Json<StatusSnapshot> 
 
 async fn post_reconnect(State(state): State<LocalApiState>) -> Response {
     if let Some(ctrl) = &state.controller {
-        if ctrl.is_freshly_alive(Duration::from_secs(10)) {
+        if ctrl.is_freshly_alive(Duration::from_secs(30)) {
             let manager = Arc::clone(&state.manager);
             tokio::spawn(async move {
                 manager.force_repunch_peers().await;
@@ -3032,7 +3032,7 @@ mod tests {
     async fn post_reconnect_uses_fast_repunch_when_fresh_and_ws_reconnect_when_stale() {
         let client = reqwest::Client::new();
 
-        // Case 1: Freshly alive WS (<10s) -> fast_repunch, WS reconnect_notify NOT triggered.
+        // Case 1: Freshly alive WS (<30s) -> fast_repunch, WS reconnect_notify NOT triggered.
         let cfg_fresh = crate::config::AgentConfig {
             device_id: "reconnect-fresh".to_string(),
             controller_url: "http://127.0.0.1:9".to_string(),
@@ -3041,7 +3041,7 @@ mod tests {
         };
         let mgr_fresh = Arc::new(SessionManager::new(cfg_fresh).unwrap());
         let (ctrl_fresh, reconnect_notify_fresh) =
-            ControllerHandle::new_for_test(true, Duration::from_secs(1));
+            ControllerHandle::new_for_test(true, Duration::from_secs(20));
         let state_fresh = LocalApiState {
             manager: mgr_fresh,
             controller: Some(ctrl_fresh),
@@ -3068,7 +3068,7 @@ mod tests {
         );
         handle_fresh.abort();
 
-        // Case 2: Stale WS (>=10s) -> ws_reconnect, reconnect_notify triggered.
+        // Case 2: Stale WS (>=30s) -> ws_reconnect, reconnect_notify triggered.
         let cfg_stale = crate::config::AgentConfig {
             device_id: "reconnect-stale".to_string(),
             controller_url: "http://127.0.0.1:9".to_string(),
@@ -3077,7 +3077,7 @@ mod tests {
         };
         let mgr_stale = Arc::new(SessionManager::new(cfg_stale).unwrap());
         let (ctrl_stale, reconnect_notify_stale) =
-            ControllerHandle::new_for_test(true, Duration::from_secs(15));
+            ControllerHandle::new_for_test(true, Duration::from_secs(35));
         let state_stale = LocalApiState {
             manager: mgr_stale,
             controller: Some(ctrl_stale),

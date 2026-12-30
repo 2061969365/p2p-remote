@@ -1529,7 +1529,13 @@ impl SessionWorker {
                                 .send_frame_all_pairs(&Frame::Heartbeat { ts_us })
                                 .await;
                         }
-                        Some(SessionCmd::Close) | None => {
+                        Some(SessionCmd::Close) => {
+                            let _ = self.send_frame(&Frame::Close).await;
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            let _ = self.send_frame(&Frame::Close).await;
+                            break;
+                        }
+                        None => {
                             let _ = self.send_frame(&Frame::Close).await;
                             break;
                         }

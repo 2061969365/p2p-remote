@@ -19,7 +19,17 @@ use crate::crypto::{
 use crate::frame::{decode_frame, encode_frame, Frame, MAX_STREAM_CHUNK};
 use crate::transport::TunnelTransport;
 
+const HANDSHAKE_EARLY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+const HANDSHAKE_EARLY_RETRY_ROUNDS: u32 = 3;
 const HANDSHAKE_RETRY_INTERVAL: Duration = Duration::from_millis(150);
+
+fn handshake_retry_interval(attempt: u32) -> Duration {
+    if attempt < HANDSHAKE_EARLY_RETRY_ROUNDS {
+        HANDSHAKE_EARLY_RETRY_INTERVAL
+    } else {
+        HANDSHAKE_RETRY_INTERVAL
+    }
+}
 const REQUEST_MAGIC: [u8; 4] = [0x05, 0x84, 0x95, 0x04];
 const RESPONSE_MAGIC: [u8; 4] = [0xFE, 0x73, 0xA4, 0xC6];
 const STREAM_RECV_CHANNEL_CAP: usize = 256;
@@ -978,6 +988,7 @@ impl TunnelSession {
         let hs = HandshakeState::new_initiator(config.psk);
         let init_pkt = hs.build_init();
         let deadline = Instant::now() + config.handshake_timeout;
+        let mut attempt: u32 = 0;
 
         let cipher = loop {
             if Instant::now() >= deadline {
@@ -986,7 +997,7 @@ impl TunnelSession {
             let _ = transport.send_all_pairs(&init_pkt).await;
 
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait = remaining.min(HANDSHAKE_RETRY_INTERVAL);
+            let wait = remaining.min(handshake_retry_interval(attempt));
             let recv_res = tokio::time::timeout(wait, transport.recv_with_pair()).await;
             match recv_res {
                 Ok(Ok((pkt, addr, pair_idx))) => {
@@ -1024,7 +1035,10 @@ impl TunnelSession {
                     }
                 }
                 Ok(Err(e)) => return Err(TunnelError::Io(e)),
-                Err(_) => continue,
+                Err(_) => {
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
             }
         };
 
@@ -1038,6 +1052,7 @@ impl TunnelSession {
     ) -> Result<(Self, mpsc::Receiver<IncomingStreamEvent>), TunnelError> {
         let hs = HandshakeState::new_responder(config.psk);
         let deadline = Instant::now() + config.handshake_timeout;
+        let mut attempt: u32 = 0;
 
         let (cipher, cached_init_resp) = loop {
             if Instant::now() >= deadline {
@@ -1046,7 +1061,7 @@ impl TunnelSession {
             let _ = transport.send_all_pairs(&RESPONSE_MAGIC).await;
 
             let remaining = deadline.saturating_duration_since(Instant::now());
-            let wait = remaining.min(HANDSHAKE_RETRY_INTERVAL);
+            let wait = remaining.min(handshake_retry_interval(attempt));
             match tokio::time::timeout(wait, transport.recv_with_pair()).await {
                 Ok(Ok((pkt, addr, pair_idx))) => {
                     if pkt == REQUEST_MAGIC {
@@ -1076,7 +1091,10 @@ impl TunnelSession {
                     }
                 }
                 Ok(Err(e)) => return Err(TunnelError::Io(e)),
-                Err(_) => continue,
+                Err(_) => {
+                    attempt = attempt.saturating_add(1);
+                    continue;
+                }
             }
         };
 
@@ -3201,6 +3219,81 @@ mod tests {
         assert!(
             migrated,
             "probe_path must send authenticated Heartbeat across all pairs and trigger peer migration"
+        );
+
+        init_sess.close().await;
+        resp_sess.close().await;
+    }
+
+    #[test]
+    fn handshake_retry_interval_uses_fast_early_rounds_then_steady_interval() {
+        assert_eq!(handshake_retry_interval(0), Duration::from_millis(50));
+        assert_eq!(handshake_retry_interval(1), Duration::from_millis(50));
+        assert_eq!(handshake_retry_interval(2), Duration::from_millis(50));
+        assert_eq!(handshake_retry_interval(3), Duration::from_millis(150));
+        assert_eq!(handshake_retry_interval(10), Duration::from_millis(150));
+    }
+
+    #[tokio::test]
+    async fn handshake_recovers_fast_when_first_init_packet_is_dropped() {
+        struct DropFirstHandshakeTransport {
+            inner: InMemoryTransport,
+            dropped_first: AtomicBool,
+        }
+
+        impl TunnelTransport for DropFirstHandshakeTransport {
+            fn send<'a>(&'a self, data: &'a [u8]) -> crate::transport::BoxFuture<'a, IoResult<()>> {
+                Box::pin(async move {
+                    if is_handshake_packet(data)
+                        && !self.dropped_first.swap(true, Ordering::AcqRel)
+                    {
+                        return Ok(());
+                    }
+                    self.inner.send(data).await
+                })
+            }
+
+            fn recv<'a>(
+                &'a self,
+            ) -> crate::transport::BoxFuture<'a, IoResult<(Vec<u8>, Option<std::net::SocketAddr>)>>
+            {
+                self.inner.recv()
+            }
+
+            fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+                self.inner.peer_addr()
+            }
+
+            fn set_peer_addr(&self, addr: std::net::SocketAddr) {
+                self.inner.set_peer_addr(addr);
+            }
+        }
+
+        let (a, b) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+        let ta = Arc::new(DropFirstHandshakeTransport {
+            inner: a,
+            dropped_first: AtomicBool::new(false),
+        });
+        let tb = Arc::new(b);
+        let cfg = TunnelConfig {
+            psk: [0x77u8; 32],
+            handshake_timeout: Duration::from_secs(3),
+            ..TunnelConfig::default()
+        };
+
+        let start = Instant::now();
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(ta.clone(), cfg.clone()),
+            TunnelSession::accept_responder(tb, cfg),
+        );
+        let elapsed = start.elapsed();
+
+        assert!(ta.dropped_first.load(Ordering::Acquire));
+        let (init_sess, _init_rx) = init_res.expect("initiator should recover from dropped init");
+        let (resp_sess, _resp_rx) = resp_res.expect("responder should complete handshake");
+        assert!(
+            elapsed < Duration::from_millis(135),
+            "expected fast 50ms early retry recovery (<135ms), got {elapsed:?}"
         );
 
         init_sess.close().await;

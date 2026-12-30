@@ -425,6 +425,8 @@ pub struct SessionManager {
     known_peer_nats: Arc<RwLock<HashMap<String, String>>>,
     /// Latest peer endpoint metadata pushed by the controller via `ConfigPush`.
     known_peers: Arc<RwLock<HashMap<String, PeerEndpointInfo>>>,
+    /// Notifier waking deferred cold-start reconcile once `ConfigPush` populates `known_peers`.
+    known_peers_notify: Arc<Notify>,
     /// Instant of the last observed `online` state transition (`true -> false` or `false -> true`).
     peer_reconnected_at: Arc<RwLock<HashMap<String, Instant>>>,
     /// Consecutive severely-degraded health samples per IPv6 session `(session_gen, count)`.
@@ -475,6 +477,7 @@ impl SessionManager {
             warm_pool,
             known_peer_nats: Arc::new(RwLock::new(HashMap::new())),
             known_peers: Arc::new(RwLock::new(HashMap::new())),
+            known_peers_notify: Arc::new(Notify::new()),
             peer_reconnected_at: Arc::new(RwLock::new(HashMap::new())),
             ipv6_degraded_samples: Arc::new(RwLock::new(HashMap::new())),
         })
@@ -541,6 +544,9 @@ impl SessionManager {
             }
             drop(reconnected_guard);
             drop(nats_guard);
+        }
+        if !pushed_ids.is_empty() {
+            self.known_peers_notify.notify_waiters();
         }
         offline_ids.sort();
         offline_ids.dedup();
@@ -690,6 +696,35 @@ impl SessionManager {
 
         self.link_report_notify.notify_one();
         self.heartbeat_notify.notify_one();
+    }
+
+    /// Fast-reconnect path when the controller WebSocket is already freshly alive:
+    /// clears stale punch state and gracefully closes existing peer sessions while
+    /// keeping hot `warm_pool` sockets and the open WebSocket intact, then
+    /// immediately triggers `reconcile_peers()` over the existing signaling channel.
+    pub async fn force_repunch_peers(&self) {
+        self.in_flight_peers.write().await.clear();
+        self.pending_offers.write().await.clear();
+        self.peer_phases.write().await.clear();
+
+        let old_sessions: Vec<Arc<PeerSessionEntry>> = {
+            let mut sessions = self.sessions.write().await;
+            sessions.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in old_sessions {
+            info!(
+                peer = %entry.peer_device_id,
+                session_gen = entry.session_gen,
+                "Closing peer session for fast repunch"
+            );
+            entry.abort_tasks();
+            entry.session.close().await;
+        }
+
+        // Preserve hot warm_pool sockets; only nudge background refill if needed.
+        self.warm_pool.trigger_refill();
+        self.link_report_notify.notify_one();
+        self.reconcile_peers().await;
     }
 
     /// Attach or detach the controller WebSocket outbound channel.
@@ -1736,8 +1771,18 @@ impl SessionManager {
                 && !is_loopback_controller(&self.config.controller_url)
                 && self.known_peers.read().await.is_empty();
             if should_defer {
+                let peers_notify = Arc::clone(&self.known_peers_notify);
+                let known_peers = Arc::clone(&self.known_peers);
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    let notified = peers_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    if known_peers.read().await.is_empty() {
+                        tokio::select! {
+                            _ = &mut notified => {}
+                            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+                        }
+                    }
                     ctx.reconcile().await;
                 });
             } else {
@@ -8456,5 +8501,256 @@ mod tests {
 
         sess_b.close().await;
         mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn force_repunch_peers_clears_state_preserves_warm_pool_and_reconciles() {
+        let cfg = AgentConfig {
+            device_id: "device-a".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            master_token: "repunch-secret".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        let (ws_tx, mut ws_rx) = mpsc::channel(16);
+        mgr.set_ws_sender(Some(ws_tx)).await;
+
+        mgr.apply_network_config(NetworkConfig {
+            mode: NetworkMode::PortForward,
+            members: vec![
+                p2p_proto::MemberConfig {
+                    device_id: "device-a".to_string(),
+                    name: "device-a".to_string(),
+                    virtual_ip: None,
+                    shared_routes: Vec::new(),
+                    role_hint: Some("guest".to_string()),
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "device-b".to_string(),
+                    name: "device-b".to_string(),
+                    virtual_ip: None,
+                    shared_routes: Vec::new(),
+                    role_hint: Some("host".to_string()),
+                },
+            ],
+            ..NetworkConfig::default()
+        })
+        .await
+        .unwrap();
+
+        // Drain initial reconcile offer.
+        let _ = tokio::time::timeout(Duration::from_millis(200), ws_rx.recv()).await;
+        while ws_rx.try_recv().is_ok() {}
+
+        // Seed an active peer session, stale in_flight/pending_offers/peer_phases, and warm_pool socket.
+        let (t_a, t_b) = p2p_tunnel::in_memory_pair(
+            p2p_tunnel::FaultConfig::default(),
+            p2p_tunnel::FaultConfig::default(),
+        );
+        let tcfg = mgr.tunnel_config().await;
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(t_a), tcfg.clone()),
+            TunnelSession::accept_responder(Arc::new(t_b), tcfg),
+        );
+        let (sess_a, events_a) = init_res.unwrap();
+        let (sess_b, _events_b) = resp_res.unwrap();
+
+        let old_entry = mgr
+            .register_session(
+                "device-b".to_string(),
+                sess_a,
+                events_a,
+                LinkPathKind::DirectIpv4,
+                "198.51.100.2:40000".to_string(),
+            )
+            .await;
+        mgr.in_flight_peers.write().await.insert(
+            "stale-peer".to_string(),
+            ("stale-session-id".to_string(), Instant::now()),
+        );
+        mgr.insert_pending_offer_for_test("stale-offer-id".to_string(), None, None)
+            .await;
+        mgr.peer_phases.write().await.insert(
+            "stale-peer".to_string(),
+            PeerPunchPhase {
+                state: "punching".to_string(),
+                path_kind: LinkPathKind::DirectIpv4,
+                peer_endpoint: String::new(),
+                phase_detail: "stale".to_string(),
+                attempt_count: 1,
+                updated_at_unix: now_unix(),
+                updated_instant: Instant::now(),
+            },
+        );
+        let warm_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let warm_addr = warm_sock.local_addr().unwrap();
+        mgr.warm_pool().insert_for_test(warm_sock, warm_addr);
+        assert_eq!(mgr.warm_pool().len(), 1);
+
+        // Execute fast repunch.
+        mgr.force_repunch_peers().await;
+
+        // Old session must be drained and closed, stale state cleared, warm_pool preserved.
+        assert!(
+            old_entry.session.is_closed(),
+            "old peer session should be closed"
+        );
+        assert!(
+            !mgr.in_flight_peers.read().await.contains_key("stale-peer"),
+            "stale in_flight_peers entry should be cleared"
+        );
+        assert!(
+            !mgr.pending_offers
+                .read()
+                .await
+                .contains_key("stale-offer-id"),
+            "stale pending_offers entry should be cleared"
+        );
+        assert!(
+            !mgr.peer_phases.read().await.contains_key("stale-peer"),
+            "stale peer_phases entry should be cleared"
+        );
+        assert_eq!(
+            mgr.warm_pool().len(),
+            1,
+            "warm_pool hot sockets must remain intact during force_repunch_peers"
+        );
+
+        // Fresh PunchOffer must be emitted immediately over the already-open WS.
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("force_repunch_peers should reconcile immediately")
+            .expect("ws channel open");
+        assert!(
+            matches!(msg, AgentToController::PunchOffer { ref to_device_id, .. } if to_device_id == "device-b"),
+            "expected PunchOffer for device-b, got {msg:?}"
+        );
+
+        sess_b.close().await;
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cold_welcome_reconcile_wakes_on_peer_endpoints_and_caps_at_150ms() {
+        // Part 1: Event-driven wakeup when ConfigPush delivers peer_endpoints.
+        let cfg = AgentConfig {
+            device_id: "node-a".to_string(),
+            controller_url: "https://controller.example.invalid:18080".to_string(),
+            master_token: "cold-wake-secret".to_string(),
+            disable_ipv6_discovery: true,
+            ..AgentConfig::default()
+        };
+        let mgr = Arc::new(SessionManager::new(cfg).unwrap());
+        mgr.warm_pool().stop();
+
+        // Pre-seed discovery cache and a warm socket so reconcile never blocks on external STUN.
+        *mgr.discovered_cache.write().await = Some(DiscoveredCandidates {
+            ipv4_candidates: vec!["198.51.100.1:41000".to_string()],
+            ipv6_candidates: Vec::new(),
+            nat_type: "Cone".to_string(),
+            port_step: 0,
+            updated_at: Instant::now(),
+        });
+        for _ in 0..3 {
+            let s = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let a = s.local_addr().unwrap();
+            mgr.warm_pool().insert_for_test(s, a);
+        }
+
+        let (ws_tx, mut ws_rx) = mpsc::channel(16);
+        mgr.set_ws_sender(Some(ws_tx)).await;
+
+        let net = NetworkConfig {
+            mode: NetworkMode::PortForward,
+            members: vec![
+                p2p_proto::MemberConfig {
+                    device_id: "node-a".to_string(),
+                    name: "node-a".to_string(),
+                    virtual_ip: None,
+                    shared_routes: Vec::new(),
+                    role_hint: Some("guest".to_string()),
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "node-b".to_string(),
+                    name: "node-b".to_string(),
+                    virtual_ip: None,
+                    shared_routes: Vec::new(),
+                    role_hint: Some("host".to_string()),
+                },
+            ],
+            ..NetworkConfig::default()
+        };
+
+        let start = Instant::now();
+        mgr.apply_welcome_network_config(net.clone()).await.unwrap();
+
+        // Push peer_endpoints shortly after Welcome to wake the deferred reconcile.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        mgr.update_peer_endpoints(vec![PeerEndpointInfo {
+            device_id: "node-b".to_string(),
+            online: true,
+            nat_type: "Cone".to_string(),
+            ipv4_candidates: vec!["198.51.100.2:42000".to_string()],
+            ipv6_candidates: Vec::new(),
+            port_step: 0,
+        }])
+        .await;
+
+        let msg = tokio::time::timeout(Duration::from_millis(120), ws_rx.recv())
+            .await
+            .expect("deferred cold reconcile should wake promptly on update_peer_endpoints")
+            .expect("ws channel open");
+        assert!(
+            matches!(msg, AgentToController::PunchOffer { ref to_device_id, .. } if to_device_id == "node-b"),
+            "expected PunchOffer for node-b, got {msg:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_millis(140),
+            "expected event-driven wakeup before 150ms fallback, elapsed={:?}",
+            start.elapsed()
+        );
+        mgr.shutdown().await;
+
+        // Part 2: Without ConfigPush, fallback cap fires around 150ms (well below legacy 400ms).
+        let cfg2 = AgentConfig {
+            device_id: "node-a".to_string(),
+            controller_url: "https://controller.example.invalid:18080".to_string(),
+            master_token: "cold-cap-secret".to_string(),
+            disable_ipv6_discovery: true,
+            ..AgentConfig::default()
+        };
+        let mgr2 = Arc::new(SessionManager::new(cfg2).unwrap());
+        mgr2.warm_pool().stop();
+        *mgr2.discovered_cache.write().await = Some(DiscoveredCandidates {
+            ipv4_candidates: vec!["198.51.100.1:41000".to_string()],
+            ipv6_candidates: Vec::new(),
+            nat_type: "Cone".to_string(),
+            port_step: 0,
+            updated_at: Instant::now(),
+        });
+        for _ in 0..3 {
+            let s = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let a = s.local_addr().unwrap();
+            mgr2.warm_pool().insert_for_test(s, a);
+        }
+        let (ws_tx2, mut ws_rx2) = mpsc::channel(16);
+        mgr2.set_ws_sender(Some(ws_tx2)).await;
+
+        let cap_start = Instant::now();
+        mgr2.apply_welcome_network_config(net).await.unwrap();
+        let msg2 = tokio::time::timeout(Duration::from_millis(350), ws_rx2.recv())
+            .await
+            .expect("deferred cold reconcile should fire within 150ms fallback cap")
+            .expect("ws channel open");
+        assert!(
+            matches!(msg2, AgentToController::PunchOffer { ref to_device_id, .. } if to_device_id == "node-b"),
+            "expected PunchOffer for node-b, got {msg2:?}"
+        );
+        assert!(
+            cap_start.elapsed() < Duration::from_millis(350),
+            "expected fallback cap below legacy 400ms, elapsed={:?}",
+            cap_start.elapsed()
+        );
+        mgr2.shutdown().await;
     }
 }

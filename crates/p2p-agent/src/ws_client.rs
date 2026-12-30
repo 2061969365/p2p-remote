@@ -8,7 +8,7 @@
 //! controller WebSocket connection and MUST survive controller disconnects.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -112,6 +112,8 @@ fn read_liveness_expired(last_server_rx: Instant, now: Instant) -> bool {
 #[derive(Clone)]
 pub struct ControllerHandle {
     connected: Arc<AtomicBool>,
+    start_instant: Instant,
+    last_server_rx_ms: Arc<AtomicU64>,
     reconnect_notify: Arc<Notify>,
     shutdown_notify: Arc<Notify>,
 }
@@ -119,7 +121,18 @@ pub struct ControllerHandle {
 impl ControllerHandle {
     /// Whether the WebSocket signaling channel is currently connected.
     pub fn is_connected(&self) -> bool {
-        self.connected.load(Ordering::Relaxed)
+        self.connected.load(Ordering::Acquire)
+    }
+
+    /// Whether the WebSocket is currently connected and received a server frame
+    /// (message or Pong) strictly within `max_age`.
+    pub fn is_freshly_alive(&self, max_age: Duration) -> bool {
+        if !self.is_connected() {
+            return false;
+        }
+        let last_ms = self.last_server_rx_ms.load(Ordering::Acquire);
+        let now_ms = self.start_instant.elapsed().as_millis() as u64;
+        Duration::from_millis(now_ms.saturating_sub(last_ms)) < max_age
     }
 
     /// Wake the client loop to immediately attempt a fresh reconnect cycle.
@@ -130,6 +143,25 @@ impl ControllerHandle {
     /// Request graceful stop of the WebSocket client loop (does NOT close P2P tunnels).
     pub fn shutdown(&self) {
         self.shutdown_notify.notify_waiters();
+    }
+
+    /// Construct a `ControllerHandle` with synthetic liveness state for unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        connected: bool,
+        last_rx_age: Duration,
+    ) -> (Self, Arc<Notify>) {
+        let now = Instant::now();
+        let start_instant = now.checked_sub(last_rx_age).unwrap_or(now);
+        let reconnect_notify = Arc::new(Notify::new());
+        let handle = Self {
+            connected: Arc::new(AtomicBool::new(connected)),
+            start_instant,
+            last_server_rx_ms: Arc::new(AtomicU64::new(0)),
+            reconnect_notify: Arc::clone(&reconnect_notify),
+            shutdown_notify: Arc::new(Notify::new()),
+        };
+        (handle, reconnect_notify)
     }
 }
 
@@ -178,11 +210,15 @@ fn build_ws_request(
 /// Spawn the background controller WebSocket client loop and return its handle + task.
 pub fn run_controller_client(manager: Arc<SessionManager>) -> (ControllerHandle, JoinHandle<()>) {
     let connected = Arc::new(AtomicBool::new(false));
+    let start_instant = Instant::now();
+    let last_server_rx_ms = Arc::new(AtomicU64::new(0));
     let reconnect_notify = Arc::new(Notify::new());
     let shutdown_notify = Arc::new(Notify::new());
 
     let handle = ControllerHandle {
         connected: Arc::clone(&connected),
+        start_instant,
+        last_server_rx_ms: Arc::clone(&last_server_rx_ms),
         reconnect_notify: Arc::clone(&reconnect_notify),
         shutdown_notify: Arc::clone(&shutdown_notify),
     };
@@ -199,26 +235,28 @@ pub fn run_controller_client(manager: Arc<SessionManager>) -> (ControllerHandle,
                 &manager,
                 &ws_url,
                 &connected,
+                start_instant,
+                &last_server_rx_ms,
                 &reconnect_notify,
                 &shutdown_notify,
             )
             .await
             {
                 SessionExit::Shutdown => {
-                    connected.store(false, Ordering::Relaxed);
+                    connected.store(false, Ordering::Release);
                     manager.set_ws_sender(None).await;
                     info!("Controller WebSocket loop shutting down (direct tunnels preserved)");
                     break;
                 }
                 SessionExit::ReconnectRequested => {
-                    connected.store(false, Ordering::Relaxed);
+                    connected.store(false, Ordering::Release);
                     manager.set_ws_sender(None).await;
                     backoff = Duration::from_secs(1);
                     info!("Immediate controller reconnect requested");
                     continue;
                 }
                 SessionExit::Disconnected { was_connected } => {
-                    connected.store(false, Ordering::Relaxed);
+                    connected.store(false, Ordering::Release);
                     manager.set_ws_sender(None).await;
                     if was_connected {
                         backoff = Duration::from_secs(1);
@@ -258,6 +296,8 @@ async fn connect_once(
     manager: &Arc<SessionManager>,
     ws_url: &str,
     connected: &Arc<AtomicBool>,
+    start_instant: Instant,
+    last_server_rx_ms: &Arc<AtomicU64>,
     reconnect_notify: &Arc<Notify>,
     shutdown_notify: &Arc<Notify>,
 ) -> SessionExit {
@@ -284,7 +324,11 @@ async fn connect_once(
         _ = reconnect_notify.notified() => return SessionExit::ReconnectRequested,
     };
 
-    connected.store(true, Ordering::Relaxed);
+    last_server_rx_ms.store(
+        start_instant.elapsed().as_millis() as u64,
+        Ordering::Release,
+    );
+    connected.store(true, Ordering::Release);
     info!(device_id = %manager.device_id(), "Connected to controller WebSocket");
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
@@ -487,6 +531,10 @@ async fn connect_once(
                 match incoming {
                     Some(Ok(message)) => {
                         last_server_rx = Instant::now();
+                        last_server_rx_ms.store(
+                            start_instant.elapsed().as_millis() as u64,
+                            Ordering::Release,
+                        );
                         match message {
                             Message::Text(text) => {
                                 handle_server_message(
@@ -839,5 +887,17 @@ mod tests {
         // None -> Some fires immediately.
         assert!(evaluate_network_transition(dropped_all, wifi, &mut pending));
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn controller_handle_is_freshly_alive_checks_connection_and_age() {
+        let (fresh, _) = ControllerHandle::new_for_test(true, Duration::from_secs(2));
+        assert!(fresh.is_freshly_alive(Duration::from_secs(10)));
+
+        let (stale, _) = ControllerHandle::new_for_test(true, Duration::from_secs(12));
+        assert!(!stale.is_freshly_alive(Duration::from_secs(10)));
+
+        let (disconnected, _) = ControllerHandle::new_for_test(false, Duration::from_secs(0));
+        assert!(!disconnected.is_freshly_alive(Duration::from_secs(10)));
     }
 }

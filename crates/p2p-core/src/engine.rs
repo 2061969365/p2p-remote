@@ -39,6 +39,8 @@ const PACE_BATCH_SIZE: usize = 8;
 const PACE_INTERVAL_MS: u64 = 10;
 const MAX_PACE_CATCHUP_BATCHES: usize = 2;
 const MODE5_ROTATE_INTERVAL_MS: u64 = 2_000;
+const MODE5_PREPROBE_OFFSETS_MS: [u64; 3] = [0, 60, 120];
+const MODE5_PREPROBE_MAX_TARGETS: usize = 2;
 const MAX_MODE4_SPRAY_SOCKETS: usize = 2;
 const MODE4_PER_SOCKET_RANDOM_PORTS: usize = 600;
 const MAX_MODE5_TARGETS: usize = 5;
@@ -246,6 +248,8 @@ pub struct PunchEngine {
     next_fw_at: Option<Instant>,
     next_pace_at: Option<Instant>,
     next_rotate_at: Option<Instant>,
+    pending_extra_sockets: Option<usize>,
+    mode5_preprobe_times: VecDeque<Instant>,
     pace_queue: VecDeque<(Arc<UdpSocket>, SocketAddr)>,
     fw_handle: Option<JoinHandle<FirewallResult>>,
 
@@ -310,6 +314,8 @@ impl PunchEngine {
             next_fw_at: None,
             next_pace_at: None,
             next_rotate_at: None,
+            pending_extra_sockets: None,
+            mode5_preprobe_times: VecDeque::new(),
             pace_queue: VecDeque::new(),
             fw_handle: None,
             fid_tasks: BinaryHeap::new(),
@@ -936,8 +942,28 @@ impl PunchEngine {
         self.first_send_at = None;
         self.next_pace_at = None;
         self.next_rotate_at = None;
+        self.pending_extra_sockets = None;
+        self.mode5_preprobe_times.clear();
         self.pace_queue.clear();
-        self.ensure_extra_sockets(socket_count, false).await;
+
+        let defer_mode5_spray = !self.config.fidelity && mode == 5 && delay_ms > 0;
+        if defer_mode5_spray {
+            self.ensure_extra_sockets(0, false).await;
+            if socket_count > 0 {
+                self.pending_extra_sockets = Some(socket_count);
+            }
+            if has_targets {
+                for &offset_ms in &MODE5_PREPROBE_OFFSETS_MS {
+                    if offset_ms < delay_ms {
+                        self.mode5_preprobe_times.push_back(
+                            now + self.scaled_ms(extra_delay_ms.saturating_add(offset_ms)),
+                        );
+                    }
+                }
+            }
+        } else {
+            self.ensure_extra_sockets(socket_count, false).await;
+        }
 
         let total_lead = extra_delay_ms.saturating_add(delay_ms);
         let effective_rotate_ms = if mode == 9 && rotate_ms > 0 {
@@ -1348,6 +1374,43 @@ impl PunchEngine {
         }
     }
 
+    async fn send_mode5_preprobe(&mut self) -> u64 {
+        if self.stopped || self.established || self.config.fidelity {
+            return 0;
+        }
+        let targets: Vec<SocketAddr> = match self.plan.as_ref() {
+            Some(plan) if plan.mode == 5 && !plan.targets.is_empty() => {
+                Self::parse_plan_targets(plan)
+                    .into_iter()
+                    .take(MODE5_PREPROBE_MAX_TARGETS)
+                    .collect()
+            }
+            _ => return 0,
+        };
+        if targets.is_empty() || self.candidate_sockets.is_empty() {
+            return 0;
+        }
+        let senders = self.candidate_sockets.clone();
+        let mut sent = 0u64;
+        for sock in &senders {
+            for &target in &targets {
+                match sock.try_send_to(&REQUEST_MAGIC, target) {
+                    Ok(_) => sent += 1,
+                    Err(ref e) if e.kind() == ErrorKind::WouldBlock => {
+                        if sock.send_to(&REQUEST_MAGIC, target).await.is_ok() {
+                            sent += 1;
+                        }
+                    }
+                    Err(e) => {
+                        trace!(%target, error = %e, "mode5 pre-probe send error");
+                    }
+                }
+            }
+        }
+        self.stats.sent_requests += sent;
+        sent
+    }
+
     async fn run_due_timers(&mut self, now: Instant) {
         if self.stopped {
             return;
@@ -1443,10 +1506,27 @@ impl PunchEngine {
             }
         }
 
+        // 4b) Non-fidelity Mode 5 lightweight pre-probes on existing candidate_sockets only.
+        while !self.stopped && !self.established {
+            let is_due = self
+                .mode5_preprobe_times
+                .front()
+                .is_some_and(|&due| now >= due);
+            if !is_due {
+                break;
+            }
+            self.mode5_preprobe_times.pop_front();
+            self.send_mode5_preprobe().await;
+        }
+
         // 5) Periodic resend
         if let Some(due) = self.next_send_at {
             if now >= due {
                 self.next_send_at = None;
+                self.mode5_preprobe_times.clear();
+                if let Some(pending_count) = self.pending_extra_sockets.take() {
+                    self.ensure_extra_sockets(pending_count, false).await;
+                }
                 if self.pace_queue.is_empty() {
                     self.do_send().await;
                 }
@@ -1463,6 +1543,7 @@ impl PunchEngine {
             self.next_fw_at,
             self.next_pace_at,
             self.next_rotate_at,
+            self.mode5_preprobe_times.front().copied(),
         ]
         .into_iter()
         .flatten()
@@ -2002,6 +2083,7 @@ impl PunchEngine {
         }
         self.stats.established = true;
         self.next_rotate_at = None;
+        self.mode5_preprobe_times.clear();
     }
 
     fn request_stop(&mut self, reason: &str) {
@@ -2079,6 +2161,8 @@ impl PunchEngine {
         self.next_fw_at = None;
         self.next_pace_at = None;
         self.next_rotate_at = None;
+        self.pending_extra_sockets = None;
+        self.mode5_preprobe_times.clear();
         self.pace_queue.clear();
         self.fid_tasks.clear();
         self.fid_a_backup.clear();
@@ -2957,5 +3041,173 @@ mod tests {
         assert!(r2_s0_ports.is_disjoint(&r2_s1_ports));
         assert_ne!(r1_s1_ports, r2_s1_ports);
         assert_ne!(r1_s0_ports, r2_s0_ports);
+    }
+
+    #[tokio::test]
+    async fn mode5_non_fidelity_sends_early_preprobes_without_binding_extras_early() {
+        let cand = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let recv1 = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let recv2 = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let recv3 = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let r1 = recv1.local_addr().unwrap();
+        let r2 = recv2.local_addr().unwrap();
+        let r3 = recv3.local_addr().unwrap();
+
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "responder".to_string(),
+            local_candidates: vec![cand.local_addr().unwrap()],
+            remote_candidates: vec![r1, r2, r3],
+            local_nat: Some(NAT_RANDOM_SYMMETRIC),
+            remote_nat: Some(crate::constants::NAT_CONE),
+            time_scale: 1.0,
+            fidelity: false,
+            ..PunchConfig::default()
+        });
+        engine.candidate_sockets = vec![Arc::clone(&cand)];
+        engine.primary = Some(Arc::clone(&cand));
+        engine.rebuild_socket_list();
+
+        let mut plan = empty_mode_plan();
+        plan.mode = 5;
+        plan.socket_count = 4;
+        plan.sleep_before_ms = 300;
+        plan.repost_ms = 60_000;
+        plan.targets = vec![
+            (r1.ip().to_string(), r1.port()),
+            (r2.ip().to_string(), r2.port()),
+            (r3.ip().to_string(), r3.port()),
+        ];
+
+        let t0 = Instant::now();
+        engine.activate_plan(plan, t0, 0).await;
+
+        // Extra spray sockets must NOT be bound early during sleep_before_ms.
+        assert!(engine.extras.is_empty());
+        assert_eq!(engine.pending_extra_sockets, Some(4));
+        assert_eq!(engine.mode5_preprobe_times.len(), 3);
+        assert_eq!(engine.next_send_at, Some(t0 + Duration::from_millis(300)));
+
+        // t = 0ms: 1st pre-probe on candidate_sockets only toward up to 2 targets.
+        engine.run_due_timers(t0).await;
+        assert!(engine.extras.is_empty());
+        assert_eq!(engine.stats.sent_requests, 2);
+
+        // t = 60ms: 2nd pre-probe.
+        engine.run_due_timers(t0 + Duration::from_millis(60)).await;
+        assert!(engine.extras.is_empty());
+        assert_eq!(engine.stats.sent_requests, 4);
+
+        // t = 120ms: 3rd pre-probe.
+        engine.run_due_timers(t0 + Duration::from_millis(120)).await;
+        assert!(engine.extras.is_empty());
+        assert_eq!(engine.stats.sent_requests, 6);
+
+        // Target 3 must NOT have received any pre-probe.
+        let mut buf = [0u8; 64];
+        assert!(recv3.try_recv_from(&mut buf).is_err());
+
+        // t = 300ms: sleep_before_ms elapses -> extra sockets bind and normal spray runs.
+        engine.run_due_timers(t0 + Duration::from_millis(300)).await;
+        assert_eq!(engine.extras.len(), 4);
+        assert_eq!(engine.pending_extra_sockets, None);
+    }
+
+    #[tokio::test]
+    async fn mode5_non_fidelity_establishes_quickly_on_preprobe_before_sleep() {
+        let cand = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let cand_addr = cand.local_addr().unwrap();
+        let cone = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let cone_addr = cone.local_addr().unwrap();
+
+        let cone_task = tokio::spawn(async move {
+            let mut buf = [0u8; 128];
+            let (n, from) = tokio::time::timeout(Duration::from_secs(1), cone.recv_from(&mut buf))
+                .await
+                .expect("cone should receive pre-probe")
+                .expect("recv_from ok");
+            assert!(is_request(&buf[..n]));
+            cone.send_to(&RESPONSE_MAGIC, from).await.unwrap();
+            from
+        });
+
+        let cfg = PunchConfig {
+            role: "responder".to_string(),
+            local_candidates: vec![cand_addr],
+            remote_candidates: vec![cone_addr],
+            local_nat: Some(NAT_RANDOM_SYMMETRIC),
+            remote_nat: Some(crate::constants::NAT_CONE),
+            mode_override: Some(5),
+            startup_delay_ms: 0,
+            time_scale: 1.0,
+            firewall_check: false,
+            fidelity: false,
+            stop_on_established: true,
+            establish_on_request: true,
+            ..PunchConfig::default()
+        };
+
+        let mut engine = PunchEngine::new(cfg).with_prebound_sockets(vec![cand]);
+        let res = engine.run(Duration::from_secs(2)).await.unwrap();
+        let seen_from = cone_task.await.unwrap();
+
+        assert!(res.established);
+        assert_eq!(seen_from, cand_addr);
+        assert!(
+            res.elapsed_s < 0.25,
+            "expected establishment before 300ms Mode 5 sleep_before_ms, got {:.3}s",
+            res.elapsed_s
+        );
+    }
+
+    #[tokio::test]
+    async fn mode5_fidelity_does_not_send_early_preprobes_before_pre_sleep() {
+        let cand = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let cand_addr = cand.local_addr().unwrap();
+        let remote = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let remote_addr = remote.local_addr().unwrap();
+
+        let cfg = PunchConfig {
+            role: "responder".to_string(),
+            local_candidates: vec![cand_addr],
+            remote_candidates: vec![remote_addr],
+            local_nat: Some(NAT_RANDOM_SYMMETRIC),
+            remote_nat: Some(crate::constants::NAT_CONE),
+            mode_override: Some(5),
+            startup_delay_ms: 0,
+            time_scale: 1.0,
+            firewall_check: false,
+            fidelity: true,
+            stop_on_established: true,
+            establish_on_request: true,
+            ..PunchConfig::default()
+        };
+
+        let mut engine = PunchEngine::new(cfg).with_prebound_sockets(vec![cand]);
+        // Run for 180ms (< 300ms PRE_SLEEP_MS, > 0/60/120ms pre-probe offsets).
+        let res = engine.run(Duration::from_millis(180)).await.unwrap();
+
+        assert!(!res.established);
+        assert_eq!(
+            res.stats.sent_requests, 0,
+            "fidelity Mode 5 must not send early pre-probes before PRE_SLEEP_MS"
+        );
+        let mut buf = [0u8; 64];
+        assert!(remote.try_recv_from(&mut buf).is_err());
     }
 }

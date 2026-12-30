@@ -920,7 +920,7 @@ class P2pForegroundService : Service() {
         private const val PREFS_SERVICE_STATE = "p2p_service_state"
         private const val KEY_PERSISTED_CONFIG = "active_config_json"
         private const val KEY_EXPLICITLY_STOPPED = "explicitly_stopped"
-        private const val RECONNECT_DEBOUNCE_MS = 350L
+        private const val RECONNECT_DEBOUNCE_MS = 200L
         private const val SOFT_PROBE_DEBOUNCE_MS = 250L
         private const val SOFT_PROBE_VERIFY_DELAY_MS = 2_500L
         private const val NETWORK_RECONNECT_MIN_INTERVAL_MS = 1_000L

@@ -1059,8 +1059,26 @@ async fn get_status(State(state): State<LocalApiState>) -> Json<StatusSnapshot> 
 
 async fn post_reconnect(State(state): State<LocalApiState>) -> Response {
     if let Some(ctrl) = &state.controller {
-        ctrl.trigger_reconnect();
-        Json(serde_json::json!({ "ok": true, "reconnecting": true })).into_response()
+        if ctrl.is_freshly_alive(Duration::from_secs(10)) {
+            let manager = Arc::clone(&state.manager);
+            tokio::spawn(async move {
+                manager.force_repunch_peers().await;
+            });
+            Json(serde_json::json!({
+                "ok": true,
+                "reconnecting": true,
+                "mode": "fast_repunch",
+            }))
+            .into_response()
+        } else {
+            ctrl.trigger_reconnect();
+            Json(serde_json::json!({
+                "ok": true,
+                "reconnecting": true,
+                "mode": "ws_reconnect",
+            }))
+            .into_response()
+        }
     } else {
         api_err(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -3008,5 +3026,79 @@ mod tests {
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn post_reconnect_uses_fast_repunch_when_fresh_and_ws_reconnect_when_stale() {
+        let client = reqwest::Client::new();
+
+        // Case 1: Freshly alive WS (<10s) -> fast_repunch, WS reconnect_notify NOT triggered.
+        let cfg_fresh = crate::config::AgentConfig {
+            device_id: "reconnect-fresh".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            master_token: "reconnect-secret".to_string(),
+            ..crate::config::AgentConfig::default()
+        };
+        let mgr_fresh = Arc::new(SessionManager::new(cfg_fresh).unwrap());
+        let (ctrl_fresh, reconnect_notify_fresh) =
+            ControllerHandle::new_for_test(true, Duration::from_secs(1));
+        let state_fresh = LocalApiState {
+            manager: mgr_fresh,
+            controller: Some(ctrl_fresh),
+            master_token: "reconnect-secret".to_string(),
+        };
+        let (addr_fresh, handle_fresh) = spawn_ephemeral_local_api(state_fresh).await.unwrap();
+
+        let resp = client
+            .post(format!("http://{addr_fresh}/local-api/reconnect"))
+            .header(header::AUTHORIZATION, "Bearer reconnect-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["reconnecting"], true);
+        assert_eq!(body["mode"], "fast_repunch");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), reconnect_notify_fresh.notified())
+                .await
+                .is_err(),
+            "fast_repunch must preserve healthy WS and not trigger reconnect_notify"
+        );
+        handle_fresh.abort();
+
+        // Case 2: Stale WS (>=10s) -> ws_reconnect, reconnect_notify triggered.
+        let cfg_stale = crate::config::AgentConfig {
+            device_id: "reconnect-stale".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            master_token: "reconnect-secret".to_string(),
+            ..crate::config::AgentConfig::default()
+        };
+        let mgr_stale = Arc::new(SessionManager::new(cfg_stale).unwrap());
+        let (ctrl_stale, reconnect_notify_stale) =
+            ControllerHandle::new_for_test(true, Duration::from_secs(15));
+        let state_stale = LocalApiState {
+            manager: mgr_stale,
+            controller: Some(ctrl_stale),
+            master_token: "reconnect-secret".to_string(),
+        };
+        let (addr_stale, handle_stale) = spawn_ephemeral_local_api(state_stale).await.unwrap();
+
+        let resp_stale = client
+            .post(format!("http://{addr_stale}/local-api/reconnect"))
+            .header(header::AUTHORIZATION, "Bearer reconnect-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_stale.status(), StatusCode::OK);
+        let body_stale: serde_json::Value = resp_stale.json().await.unwrap();
+        assert_eq!(body_stale["ok"], true);
+        assert_eq!(body_stale["reconnecting"], true);
+        assert_eq!(body_stale["mode"], "ws_reconnect");
+        tokio::time::timeout(Duration::from_millis(200), reconnect_notify_stale.notified())
+            .await
+            .expect("stale WS should trigger reconnect_notify");
+        handle_stale.abort();
     }
 }

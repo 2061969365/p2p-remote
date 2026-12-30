@@ -43,6 +43,13 @@ pub const WS_READ_LIVENESS_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// Cadence of the local routing-table network fingerprint monitor.
 pub const LOCAL_NETWORK_MONITOR_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Maximum reconnect backoff cap (in seconds) between controller WebSocket attempts.
+pub const WS_MAX_BACKOFF_SECS: u64 = 15;
+
+/// Maximum time to wait for a controller WebSocket connect handshake before
+/// aborting and retrying, preventing blackholed SYNs from stalling recovery.
+pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 fn ipv6_prefix64(addr: Ipv6Addr) -> [u16; 4] {
     let s = addr.segments();
     [s[0], s[1], s[2], s[3]]
@@ -102,6 +109,20 @@ fn evaluate_network_transition(
 
 fn network_monitor_enabled(ws_url: &str) -> bool {
     !discovery::is_loopback_controller(ws_url)
+}
+
+fn next_reconnect_backoff_secs(current_secs: u64) -> u64 {
+    current_secs.max(1).saturating_mul(2).min(WS_MAX_BACKOFF_SECS)
+}
+
+/// Decide whether a local network fingerprint change observed during WebSocket
+/// disconnect backoff should immediately interrupt the backoff wait and trigger
+/// a fresh reconnect.
+fn should_interrupt_backoff_for_fingerprint(
+    prev: LocalNetworkFingerprint,
+    curr: LocalNetworkFingerprint,
+) -> bool {
+    curr != prev && (curr.ipv4.is_some() || curr.ipv6.is_some())
 }
 
 fn read_liveness_expired(last_server_rx: Instant, now: Instant) -> bool {
@@ -224,11 +245,12 @@ pub fn run_controller_client(manager: Arc<SessionManager>) -> (ControllerHandle,
     };
 
     let task = tokio::spawn(async move {
-        let mut backoff = Duration::from_secs(1);
-        let max_backoff = Duration::from_secs(30);
+        let mut backoff_secs: u64 = 1;
+        let mut last_backoff_network: Option<LocalNetworkFingerprint> = None;
 
-        loop {
+        'outer: loop {
             let ws_url = manager.config().controller_ws_url();
+            let monitor_network = network_monitor_enabled(&ws_url);
             debug!(device_id = %manager.device_id(), "Connecting to controller WebSocket");
 
             match connect_once(
@@ -251,7 +273,8 @@ pub fn run_controller_client(manager: Arc<SessionManager>) -> (ControllerHandle,
                 SessionExit::ReconnectRequested => {
                     connected.store(false, Ordering::Release);
                     manager.set_ws_sender(None).await;
-                    backoff = Duration::from_secs(1);
+                    backoff_secs = 1;
+                    last_backoff_network = None;
                     info!("Immediate controller reconnect requested");
                     continue;
                 }
@@ -259,25 +282,63 @@ pub fn run_controller_client(manager: Arc<SessionManager>) -> (ControllerHandle,
                     connected.store(false, Ordering::Release);
                     manager.set_ws_sender(None).await;
                     if was_connected {
-                        backoff = Duration::from_secs(1);
+                        backoff_secs = 1;
+                        last_backoff_network = if monitor_network {
+                            Some(LocalNetworkFingerprint::capture().await)
+                        } else {
+                            None
+                        };
+                    } else if monitor_network && last_backoff_network.is_none() {
+                        last_backoff_network = Some(LocalNetworkFingerprint::capture().await);
                     }
                     info!(
-                        backoff_secs = backoff.as_secs(),
+                        backoff_secs,
                         "Controller WebSocket disconnected; existing direct tunnels remain alive"
                     );
                 }
             }
 
-            tokio::select! {
-                _ = shutdown_notify.notified() => {
-                    info!("Controller WebSocket loop shutting down during backoff");
-                    break;
-                }
-                _ = reconnect_notify.notified() => {
-                    backoff = Duration::from_secs(1);
-                }
-                _ = tokio::time::sleep(backoff) => {
-                    backoff = (backoff * 2).min(max_backoff);
+            let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
+            tokio::pin!(sleep);
+            let mut network_tick = tokio::time::interval(LOCAL_NETWORK_MONITOR_INTERVAL);
+            network_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            network_tick.tick().await;
+
+            loop {
+                tokio::select! {
+                    _ = shutdown_notify.notified() => {
+                        info!("Controller WebSocket loop shutting down during backoff");
+                        break 'outer;
+                    }
+                    _ = reconnect_notify.notified() => {
+                        backoff_secs = 1;
+                        break;
+                    }
+                    _ = &mut sleep => {
+                        backoff_secs = next_reconnect_backoff_secs(backoff_secs);
+                        break;
+                    }
+                    _ = network_tick.tick(), if monitor_network => {
+                        let curr = LocalNetworkFingerprint::capture().await;
+                        let prev = last_backoff_network.replace(curr);
+                        if let Some(prev) = prev {
+                            if should_interrupt_backoff_for_fingerprint(prev, curr) {
+                                info!(
+                                    ipv4_changed = prev.ipv4 != curr.ipv4,
+                                    ipv6_changed = prev.ipv6 != curr.ipv6,
+                                    "Local network recovered/changed during WS backoff; reconnecting immediately"
+                                );
+                                manager.handle_network_change().await;
+                                let mgr = Arc::clone(&manager);
+                                tokio::spawn(async move {
+                                    let _ = mgr.refresh_discovery_now().await;
+                                    mgr.heartbeat_notify().notify_one();
+                                });
+                                backoff_secs = 1;
+                                break;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -311,12 +372,19 @@ async fn connect_once(
         }
     };
 
-    let connect_fut = connect_async(request);
+    let connect_fut = tokio::time::timeout(WS_CONNECT_TIMEOUT, connect_async(request));
     let ws_stream = tokio::select! {
         res = connect_fut => match res {
-            Ok((stream, _)) => stream,
-            Err(e) => {
+            Ok(Ok((stream, _))) => stream,
+            Ok(Err(e)) => {
                 debug!(error = %e, "Failed to connect to controller WebSocket");
+                return SessionExit::Disconnected { was_connected: false };
+            }
+            Err(_) => {
+                warn!(
+                    timeout_secs = WS_CONNECT_TIMEOUT.as_secs(),
+                    "Timed out connecting to controller WebSocket"
+                );
                 return SessionExit::Disconnected { was_connected: false };
             }
         },
@@ -899,5 +967,62 @@ mod tests {
 
         let (disconnected, _) = ControllerHandle::new_for_test(false, Duration::from_secs(0));
         assert!(!disconnected.is_freshly_alive(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn reconnect_backoff_progresses_and_caps_at_15s() {
+        assert_eq!(WS_MAX_BACKOFF_SECS, 15);
+        assert_eq!(WS_CONNECT_TIMEOUT, Duration::from_secs(10));
+
+        assert_eq!(next_reconnect_backoff_secs(0), 2);
+        assert_eq!(next_reconnect_backoff_secs(1), 2);
+        assert_eq!(next_reconnect_backoff_secs(2), 4);
+        assert_eq!(next_reconnect_backoff_secs(4), 8);
+        assert_eq!(next_reconnect_backoff_secs(8), 15);
+        assert_eq!(next_reconnect_backoff_secs(15), 15);
+        assert_eq!(next_reconnect_backoff_secs(30), 15);
+    }
+
+    #[test]
+    fn should_interrupt_backoff_for_fingerprint_detects_recovery_and_changes() {
+        let offline = LocalNetworkFingerprint::default();
+        let v4_a = LocalNetworkFingerprint {
+            ipv4: Some(Ipv4Addr::new(192, 168, 1, 10)),
+            ipv6: None,
+        };
+        let v4_b = LocalNetworkFingerprint {
+            ipv4: Some(Ipv4Addr::new(100, 64, 1, 20)),
+            ipv6: None,
+        };
+        let v6_only = LocalNetworkFingerprint {
+            ipv4: None,
+            ipv6: Some(ipv6_prefix64("2001:db8:1:2::1".parse().unwrap())),
+        };
+        let dual_a = LocalNetworkFingerprint {
+            ipv4: v4_a.ipv4,
+            ipv6: v6_only.ipv6,
+        };
+        let dual_b = LocalNetworkFingerprint {
+            ipv4: v4_a.ipv4,
+            ipv6: Some(ipv6_prefix64("2001:db8:1:3::1".parse().unwrap())),
+        };
+
+        // Still offline or unchanged: do not interrupt backoff.
+        assert!(!should_interrupt_backoff_for_fingerprint(offline, offline));
+        assert!(!should_interrupt_backoff_for_fingerprint(v4_a, v4_a));
+        assert!(!should_interrupt_backoff_for_fingerprint(dual_a, dual_a));
+        // Dropped to completely offline: no usable address to reconnect over.
+        assert!(!should_interrupt_backoff_for_fingerprint(v4_a, offline));
+        assert!(!should_interrupt_backoff_for_fingerprint(dual_a, offline));
+
+        // Offline -> usable IPv4 or IPv6 triggers immediate reconnect.
+        assert!(should_interrupt_backoff_for_fingerprint(offline, v4_a));
+        assert!(should_interrupt_backoff_for_fingerprint(offline, v6_only));
+        assert!(should_interrupt_backoff_for_fingerprint(offline, dual_a));
+
+        // IPv4 or IPv6 prefix change to a usable address triggers immediate reconnect.
+        assert!(should_interrupt_backoff_for_fingerprint(v4_a, v4_b));
+        assert!(should_interrupt_backoff_for_fingerprint(dual_a, dual_b));
+        assert!(should_interrupt_backoff_for_fingerprint(v4_a, dual_a));
     }
 }

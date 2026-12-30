@@ -36,6 +36,7 @@ const UNKNOWN_CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(10);
 const PRESERVE_STALE_CACHE_MAX_AGE: Duration = Duration::from_secs(600);
 const FAILED_PHASE_TTL: Duration = Duration::from_secs(2);
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(30);
+const INBOUND_DUPLICATE_OFFER_DEDUP_WINDOW: Duration = Duration::from_secs(6);
 const PENDING_OFFER_TTL: Duration = Duration::from_secs(30);
 const PENDING_OFFER_ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
 const PENDING_OFFER_YIELD_AGE: Duration = Duration::from_secs(4);
@@ -47,6 +48,8 @@ const IPV6_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const IPV6_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
 const IPV6_FAILURE_COOLDOWN_MAX: Duration = Duration::from_secs(600);
+const IPV6_FAILURE_COOLDOWN_DOUBLE_SYMMETRIC: Duration = Duration::from_secs(5);
+const IPV6_ESTABLISHED_NO_BLACKLIST_MIN_AGE: Duration = Duration::from_secs(5);
 const IPV6_WARMUP_MAGIC: &[u8; 8] = b"P2PV6PN\0";
 const IPV6_WARMUP_COUNT: usize = 4;
 const IPV6_WARMUP_INTERVAL: Duration = Duration::from_millis(60);
@@ -59,6 +62,30 @@ fn ipv6_cooldown_for_failures(failures: u32) -> Duration {
         2 => Duration::from_secs(120),
         _ => IPV6_FAILURE_COOLDOWN_MAX,
     }
+}
+
+fn ipv6_cooldown_for_pair(failures: u32, both_symmetric: bool) -> Duration {
+    let base = ipv6_cooldown_for_failures(failures);
+    if both_symmetric {
+        base.min(IPV6_FAILURE_COOLDOWN_DOUBLE_SYMMETRIC)
+    } else {
+        base
+    }
+}
+
+/// Returns `true` only when a closed `DirectIpv6` session died before proving
+/// established traffic (i.e. handshake/immediate path failure). An established
+/// session that lived `>= 5s` or received authenticated packets died due to
+/// roaming or network drop and must NOT blacklist IPv6.
+fn should_blacklist_ipv6_on_session_close(
+    established: bool,
+    rx_packets: u64,
+    uptime: Duration,
+) -> bool {
+    if !established {
+        return true;
+    }
+    rx_packets == 0 && uptime < IPV6_ESTABLISHED_NO_BLACKLIST_MIN_AGE
 }
 
 /// Send a bounded burst of 4 lightweight 8-byte IPv6 simultaneous-open warmup datagrams
@@ -333,11 +360,86 @@ struct PeerPunchPhase {
     updated_instant: Instant,
 }
 
+#[derive(Debug, Clone)]
+struct InFlightPunchMeta {
+    session_id: String,
+    is_inbound_responder: bool,
+    started_at: Instant,
+    remote_v4_ips: Vec<IpAddr>,
+}
+
+impl InFlightPunchMeta {
+    fn outbound(session_id: String, started_at: Instant) -> Self {
+        Self {
+            session_id,
+            is_inbound_responder: false,
+            started_at,
+            remote_v4_ips: Vec::new(),
+        }
+    }
+
+    fn inbound(session_id: String, started_at: Instant, remote_v4_ips: Vec<IpAddr>) -> Self {
+        Self {
+            session_id,
+            is_inbound_responder: true,
+            started_at,
+            remote_v4_ips,
+        }
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_broadcast()
+        && !ip.is_multicast()
+}
+
+fn extract_remote_v4_ips(candidates: &[String]) -> Vec<IpAddr> {
+    let parsed = parse_ipv4_candidates(candidates);
+    let mut public_ips: Vec<IpAddr> = parsed
+        .iter()
+        .filter_map(|addr| match addr.ip() {
+            IpAddr::V4(v4) if is_public_ipv4(v4) => Some(IpAddr::V4(v4)),
+            _ => None,
+        })
+        .collect();
+    public_ips.sort_unstable();
+    public_ips.dedup();
+    if !public_ips.is_empty() {
+        return public_ips;
+    }
+    let mut all_ips: Vec<IpAddr> = parsed.into_iter().map(|addr| addr.ip()).collect();
+    all_ips.sort_unstable();
+    all_ips.dedup();
+    all_ips
+}
+
+fn extract_ipv6_ips(candidates: &[String]) -> BTreeSet<std::net::Ipv6Addr> {
+    candidates
+        .iter()
+        .filter_map(|s| {
+            let trimmed = s.trim();
+            if let Ok(SocketAddr::V6(v6)) = trimmed.parse::<SocketAddr>() {
+                Some(*v6.ip())
+            } else {
+                trimmed
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .parse::<std::net::Ipv6Addr>()
+                    .ok()
+            }
+        })
+        .collect()
+}
+
 type GuestUdpClientState = Arc<RwLock<HashMap<u16, (Arc<UdpSocket>, Option<SocketAddr>)>>>;
 type HostUdpSockets = Arc<RwLock<HashMap<(String, u16), HostUdpSocketEntry>>>;
 type PendingClientPorts = Arc<RwLock<HashMap<(String, u16), u16>>>;
 type PendingOffers = Arc<RwLock<HashMap<String, PendingOffer>>>;
-type InFlightPeers = Arc<RwLock<HashMap<String, (String, Instant)>>>;
+type InFlightPeers = Arc<RwLock<HashMap<String, InFlightPunchMeta>>>;
 type Ipv6Cooldowns = Arc<RwLock<HashMap<String, Instant>>>;
 type Ipv6FailureCounts = Arc<RwLock<HashMap<String, u32>>>;
 type PeerPhases = Arc<RwLock<HashMap<String, PeerPunchPhase>>>;
@@ -507,6 +609,7 @@ impl SessionManager {
             std::collections::HashSet::with_capacity(peer_endpoints.len());
         let mut offline_ids: Vec<String> = Vec::new();
         let mut reconnected_ids: Vec<(String, Instant)> = Vec::new();
+        let mut v6_changed_ids: Vec<String> = Vec::new();
         let transition_now = Instant::now();
         {
             let mut peers_guard = self.known_peers.write().await;
@@ -517,6 +620,16 @@ impl SessionManager {
                     continue;
                 }
                 let prev_online = peers_guard.get(&info.device_id).map(|p| p.online);
+                let new_v6_ips = extract_ipv6_ips(&info.ipv6_candidates);
+                if !new_v6_ips.is_empty() {
+                    let prev_v6_ips = peers_guard
+                        .get(&info.device_id)
+                        .map(|p| extract_ipv6_ips(&p.ipv6_candidates))
+                        .unwrap_or_default();
+                    if new_v6_ips != prev_v6_ips {
+                        v6_changed_ids.push(info.device_id.clone());
+                    }
+                }
                 let nat = info.nat_type.trim();
                 if !nat.is_empty() && !nat.eq_ignore_ascii_case("unknown") {
                     nats_guard.insert(info.device_id.clone(), nat.to_string());
@@ -545,6 +658,20 @@ impl SessionManager {
             }
             drop(reconnected_guard);
             drop(nats_guard);
+        }
+        if !v6_changed_ids.is_empty() {
+            let mut cooldowns = self.ipv6_failed_until.write().await;
+            let mut counts = self.ipv6_failure_counts.write().await;
+            for peer_id in &v6_changed_ids {
+                let cleared_cd = cooldowns.remove(peer_id).is_some();
+                let cleared_cnt = counts.remove(peer_id).is_some();
+                if cleared_cd || cleared_cnt {
+                    info!(
+                        peer = %peer_id,
+                        "Peer IPv6 address set changed; cleared IPv6 failure cooldown"
+                    );
+                }
+            }
         }
         if !pushed_ids.is_empty() {
             self.known_peers_notify.notify_waiters();
@@ -815,7 +942,7 @@ impl SessionManager {
             .read()
             .await
             .iter()
-            .map(|(peer, (session_id, _))| (peer.clone(), session_id.clone()))
+            .map(|(peer, meta)| (peer.clone(), meta.session_id.clone()))
             .collect();
         entries.sort();
         entries
@@ -1871,15 +1998,43 @@ impl SessionManager {
                 .as_ref()
                 .map(|c| c.nat_type.clone())
                 .unwrap_or_else(|| "unknown".to_string());
+            let incoming_v4_ips = extract_remote_v4_ips(&candidates);
             let mut drop_pending_sid: Option<String> = None;
             let mut check_pending_sid: Option<String> = None;
             {
                 let mut in_flight = self.in_flight_peers.write().await;
-                in_flight.retain(|_, (_, started)| started.elapsed() < IN_FLIGHT_TTL);
-                if let Some((active_session_id, started_at)) =
-                    in_flight.get(&from_device_id).cloned()
-                {
-                    if should_yield_glare(
+                in_flight.retain(|_, meta| meta.started_at.elapsed() < IN_FLIGHT_TTL);
+                if let Some(active) = in_flight.get(&from_device_id).cloned() {
+                    if active.is_inbound_responder {
+                        let ips_unchanged = active.remote_v4_ips == incoming_v4_ips;
+                        let elapsed = active.started_at.elapsed();
+                        if ips_unchanged && elapsed < INBOUND_DUPLICATE_OFFER_DEDUP_WINDOW {
+                            info!(
+                                peer = %from_device_id,
+                                active_session_id = %active.session_id,
+                                incoming_session_id = %session_id,
+                                elapsed_ms = elapsed.as_millis() as u64,
+                                "Ignoring duplicate inbound PunchOffer while responder punch is already in flight"
+                            );
+                            return;
+                        }
+                        debug!(
+                            peer = %from_device_id,
+                            replaced_session_id = %active.session_id,
+                            incoming_session_id = %session_id,
+                            ips_unchanged,
+                            elapsed_ms = elapsed.as_millis() as u64,
+                            "Replacing in-flight inbound responder PunchOffer"
+                        );
+                        in_flight.insert(
+                            from_device_id.clone(),
+                            InFlightPunchMeta::inbound(
+                                session_id.clone(),
+                                Instant::now(),
+                                incoming_v4_ips.clone(),
+                            ),
+                        );
+                    } else if should_yield_glare(
                         &self.config.device_id,
                         &local_nat_label,
                         &from_device_id,
@@ -1887,21 +2042,34 @@ impl SessionManager {
                     ) {
                         debug!(
                             peer = %from_device_id,
-                            dropped_offer = %active_session_id,
+                            dropped_offer = %active.session_id,
                             incoming_offer = %session_id,
                             "Yielding outbound PunchOffer to resolve glare deterministically"
                         );
-                        in_flight
-                            .insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
-                        drop_pending_sid = Some(active_session_id);
-                    } else if started_at.elapsed() >= PENDING_OFFER_YIELD_AGE {
-                        check_pending_sid = Some(active_session_id);
+                        in_flight.insert(
+                            from_device_id.clone(),
+                            InFlightPunchMeta::inbound(
+                                session_id.clone(),
+                                Instant::now(),
+                                incoming_v4_ips.clone(),
+                            ),
+                        );
+                        drop_pending_sid = Some(active.session_id);
+                    } else if active.started_at.elapsed() >= PENDING_OFFER_YIELD_AGE {
+                        check_pending_sid = Some(active.session_id);
                     } else {
                         debug!(peer = %from_device_id, session_id = %session_id, "Ignoring duplicate responder PunchOffer while authoritative outbound punch is in flight");
                         return;
                     }
                 } else {
-                    in_flight.insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
+                    in_flight.insert(
+                        from_device_id.clone(),
+                        InFlightPunchMeta::inbound(
+                            session_id.clone(),
+                            Instant::now(),
+                            incoming_v4_ips.clone(),
+                        ),
+                    );
                 }
             }
             if let Some(active_session_id) = check_pending_sid {
@@ -1920,10 +2088,16 @@ impl SessionManager {
                     let mut in_flight = self.in_flight_peers.write().await;
                     if in_flight
                         .get(&from_device_id)
-                        .is_some_and(|(sid, _)| sid == &active_session_id)
+                        .is_some_and(|meta| meta.session_id == active_session_id)
                     {
-                        in_flight
-                            .insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
+                        in_flight.insert(
+                            from_device_id.clone(),
+                            InFlightPunchMeta::inbound(
+                                session_id.clone(),
+                                Instant::now(),
+                                incoming_v4_ips,
+                            ),
+                        );
                         true
                     } else {
                         false
@@ -1984,6 +2158,11 @@ impl SessionManager {
         let controller_loopback = is_loopback_controller(&self.config.controller_url);
         let peer_known_without_ipv6 =
             known_peer_online_without_ipv6(&self.known_peers, from_device_id).await;
+        let has_live_offered_v6 = ipv6_candidates.iter().any(|s| {
+            s.parse::<SocketAddr>()
+                .ok()
+                .is_some_and(|a| a.is_ipv6() && a.port() != 0)
+        });
         let offered_loopback_v6 = ipv6_candidates.iter().any(|s| {
             s.parse::<SocketAddr>()
                 .ok()
@@ -1996,6 +2175,7 @@ impl SessionManager {
             peer_known_without_ipv6,
             local_v6_available,
             offered_loopback_v6,
+            has_live_offered_v6,
         );
         let offered_v6: Option<SocketAddr> = if skip_ipv6 {
             debug!(
@@ -2889,14 +3069,23 @@ impl SessionManager {
                         false,
                     )
                     .await;
-                    warn!(peer = %from_device_id, error = %e, "three-way race failed");
+                    let race_punch_mode = p2p_core::modes::select_mode(local_nat, remote_nat);
+                    warn!(
+                        peer = %from_device_id,
+                        punch_mode = race_punch_mode,
+                        error = %e,
+                        "three-way race failed"
+                    );
                     mark_discovered_cache_stale(&self.discovered_cache).await;
                     self.warm_pool.trigger_refill();
                     if race_v6_enabled {
+                        let both_symmetric =
+                            is_symmetric_nat(local_nat) && is_symmetric_nat(remote_nat);
                         let _ = record_ipv6_failure(
                             &self.ipv6_failed_until,
                             &self.ipv6_failure_counts,
                             from_device_id,
+                            both_symmetric,
                         )
                         .await;
                         release_in_flight_if_matches(
@@ -2952,25 +3141,10 @@ impl SessionManager {
         )
         .await;
 
-        info!(
-            peer = %from_device_id,
-            session_id = %session_id,
-            is_answer,
-            ?path_kind,
-            %target_addr,
-            v4_candidate_count = offered_v4_all.len(),
-            same_lan_24,
-            is_loopback,
-            %nat_type,
-            port_step,
-            dense_window,
-            "Attempting direct P2P punch from signaling candidates"
-        );
-
-        let (final_pairs, punch_established) = if !is_loopback
+        let (local_nat_code, remote_nat_code) = if !is_loopback
             && path_kind == LinkPathKind::DirectIpv4
         {
-            let (local_nat, remote_nat) = if same_lan_24 && target_is_lan {
+            if same_lan_24 && target_is_lan {
                 (NAT_CONE, NAT_CONE)
             } else {
                 let local_cached = peek_or_trigger_discovery(
@@ -2986,7 +3160,43 @@ impl SessionManager {
                     effective_nat_for_punch(&local_cached.nat_type),
                     effective_nat_for_punch(&remote_nat_label),
                 )
-            };
+            }
+        } else {
+            let local_nat_label = self
+                .discovered_cache
+                .read()
+                .await
+                .as_ref()
+                .map(|c| c.nat_type.clone())
+                .unwrap_or_else(|| "unknown".to_string());
+            (
+                effective_nat_for_punch(&local_nat_label),
+                effective_nat_for_punch(&remote_nat_label),
+            )
+        };
+        let punch_mode = p2p_core::modes::select_mode(local_nat_code, remote_nat_code);
+
+        info!(
+            peer = %from_device_id,
+            session_id = %session_id,
+            is_answer,
+            ?path_kind,
+            %target_addr,
+            v4_candidate_count = offered_v4_all.len(),
+            same_lan_24,
+            is_loopback,
+            %nat_type,
+            port_step,
+            dense_window,
+            local_nat_code,
+            remote_nat_code,
+            punch_mode,
+            "Attempting direct P2P punch from signaling candidates"
+        );
+
+        let (final_pairs, punch_established) = if !is_loopback
+            && path_kind == LinkPathKind::DirectIpv4
+        {
             let punch_targets = if offered_v4_all.is_empty() {
                 vec![target_addr]
             } else {
@@ -2997,8 +3207,8 @@ impl SessionManager {
                 local_v4_advertised,
                 punch_targets,
                 is_answer,
-                local_nat,
-                remote_nat,
+                local_nat_code,
+                remote_nat_code,
                 port_step,
                 dense_window,
             )
@@ -3019,6 +3229,7 @@ impl SessionManager {
                 warn!(
                     peer = %from_device_id,
                     target = %primary_peer,
+                    punch_mode,
                     "PunchEngine did not establish bidirectional IPv4 pinhole; failing immediately"
                 );
                 return;
@@ -3101,15 +3312,19 @@ impl SessionManager {
                 )
                 .await;
                 if established_kind == LinkPathKind::DirectIpv6 {
+                    let both_symmetric =
+                        is_symmetric_nat(local_nat_code) && is_symmetric_nat(remote_nat_code);
                     let cooldown = record_ipv6_failure(
                         &self.ipv6_failed_until,
                         &self.ipv6_failure_counts,
                         from_device_id,
+                        both_symmetric,
                     )
                     .await;
                     warn!(
                         peer = %from_device_id,
                         cooldown_secs = cooldown.as_secs(),
+                        punch_mode,
                         error = %e,
                         "Direct IPv6 punch failed; cooling down IPv6 and falling back to IPv4"
                     );
@@ -3128,7 +3343,12 @@ impl SessionManager {
                 } else {
                     mark_discovered_cache_stale(&self.discovered_cache).await;
                     self.warm_pool.trigger_refill();
-                    warn!(peer = %from_device_id, error = %e, "Direct P2P punch failed");
+                    warn!(
+                        peer = %from_device_id,
+                        punch_mode,
+                        error = %e,
+                        "Direct P2P punch failed"
+                    );
                 }
             }
         }
@@ -3303,10 +3523,18 @@ impl SessionManager {
                 session_gen,
                 "Degraded DirectIpv6 session detected; cooling down IPv6 and switching back to IPv4"
             );
+            let both_symmetric = is_pair_both_symmetric(
+                &self.discovered_cache,
+                &self.known_peers,
+                &self.known_peer_nats,
+                &peer_id,
+            )
+            .await;
             let _ = record_ipv6_failure(
                 &self.ipv6_failed_until,
                 &self.ipv6_failure_counts,
                 &peer_id,
+                both_symmetric,
             )
             .await;
             entry.abort_tasks();
@@ -3637,12 +3865,36 @@ impl SessionManager {
             if let Some(entry) = removed {
                 peer_phases.write().await.remove(&peer_device_id);
                 if entry.path_kind == LinkPathKind::DirectIpv6 {
-                    let _ = record_ipv6_failure(
-                        &ipv6_failed_until,
-                        &ipv6_failure_counts,
-                        &peer_device_id,
-                    )
-                    .await;
+                    let stats = entry.session.stats().await;
+                    let uptime = entry.established_at.elapsed();
+                    if should_blacklist_ipv6_on_session_close(
+                        stats.established,
+                        stats.rx_packets,
+                        uptime,
+                    ) {
+                        let both_symmetric = is_pair_both_symmetric(
+                            &reconcile_ctx.discovered_cache,
+                            &reconcile_ctx.known_peers,
+                            &reconcile_ctx.known_peer_nats,
+                            &peer_device_id,
+                        )
+                        .await;
+                        let _ = record_ipv6_failure(
+                            &ipv6_failed_until,
+                            &ipv6_failure_counts,
+                            &peer_device_id,
+                            both_symmetric,
+                        )
+                        .await;
+                    } else {
+                        debug!(
+                            peer = %peer_device_id,
+                            session_gen,
+                            rx_packets = stats.rx_packets,
+                            uptime_secs = uptime.as_secs(),
+                            "Established DirectIpv6 session closed (roam/network drop); skipping IPv6 cooldown blacklist"
+                        );
+                    }
                     link_report_notify.notify_one();
                     let ctx = reconcile_ctx.clone();
                     tokio::spawn(async move {
@@ -3918,8 +4170,9 @@ impl ReconcileCtx {
         };
         {
             let mut in_flight = self.in_flight_peers.write().await;
-            in_flight.retain(|_, (sid, started)| {
-                started.elapsed() < IN_FLIGHT_TTL && !timed_out_sessions.contains(sid)
+            in_flight.retain(|_, meta| {
+                meta.started_at.elapsed() < IN_FLIGHT_TTL
+                    && !timed_out_sessions.contains(&meta.session_id)
             });
         }
         {
@@ -4026,7 +4279,10 @@ impl ReconcileCtx {
                 if in_flight.contains_key(&peer_id) {
                     continue;
                 }
-                in_flight.insert(peer_id.clone(), (session_id.clone(), Instant::now()));
+                in_flight.insert(
+                    peer_id.clone(),
+                    InFlightPunchMeta::outbound(session_id.clone(), Instant::now()),
+                );
             }
 
             let peer_v6 = if is_ipv6_in_cooldown(&self.ipv6_failed_until, &peer_id).await {
@@ -4613,6 +4869,7 @@ fn ipv6_path_allowed(
     peer_known_without_ipv6: bool,
     local_v6_available: bool,
     loopback_offered_v6: bool,
+    has_live_offered_v6: bool,
 ) -> bool {
     if cooldown || disabled {
         return false;
@@ -4620,7 +4877,7 @@ fn ipv6_path_allowed(
     if loopback_offered_v6 {
         return true;
     }
-    if peer_known_without_ipv6 {
+    if peer_known_without_ipv6 && !has_live_offered_v6 {
         return false;
     }
     local_v6_available
@@ -5357,7 +5614,7 @@ async fn release_in_flight_if_matches(
     let mut guard = in_flight_peers.write().await;
     if guard
         .get(peer_id)
-        .is_some_and(|(active_id, _)| active_id == session_id)
+        .is_some_and(|meta| meta.session_id == session_id)
     {
         guard.remove(peer_id);
     }
@@ -5370,10 +5627,29 @@ async fn is_ipv6_in_cooldown(cooldowns: &Ipv6Cooldowns, peer_id: &str) -> bool {
         .is_some_and(|&until| Instant::now() < until)
 }
 
+async fn is_pair_both_symmetric(
+    discovered_cache: &Arc<RwLock<Option<DiscoveredCandidates>>>,
+    known_peers: &Arc<RwLock<HashMap<String, PeerEndpointInfo>>>,
+    known_peer_nats: &Arc<RwLock<HashMap<String, String>>>,
+    peer_id: &str,
+) -> bool {
+    let local_nat_label = discovered_cache
+        .read()
+        .await
+        .as_ref()
+        .map(|c| c.nat_type.clone())
+        .unwrap_or_else(|| "unknown".to_string());
+    let peer_nat_label =
+        resolve_remote_nat_label("unknown", peer_id, known_peer_nats, known_peers).await;
+    is_symmetric_nat(discovery::parse_nat_type(&local_nat_label))
+        && is_symmetric_nat(discovery::parse_nat_type(&peer_nat_label))
+}
+
 async fn record_ipv6_failure(
     cooldowns: &Ipv6Cooldowns,
     failure_counts: &Ipv6FailureCounts,
     peer_id: &str,
+    both_symmetric: bool,
 ) -> Duration {
     let failures = {
         let mut counts = failure_counts.write().await;
@@ -5381,7 +5657,7 @@ async fn record_ipv6_failure(
         *count = count.saturating_add(1);
         *count
     };
-    let cooldown = ipv6_cooldown_for_failures(failures);
+    let cooldown = ipv6_cooldown_for_pair(failures, both_symmetric);
     cooldowns
         .write()
         .await
@@ -5412,12 +5688,32 @@ async fn evict_dead_sessions_inner(ctx: &ReconcileCtx) -> bool {
         ctx.peer_phases.write().await.remove(&entry.peer_device_id);
         if entry.path_kind == LinkPathKind::DirectIpv6 {
             any_v6_evicted = true;
-            let _ = record_ipv6_failure(
-                &ctx.ipv6_failed_until,
-                &ctx.ipv6_failure_counts,
-                &entry.peer_device_id,
-            )
-            .await;
+            let stats = entry.session.stats().await;
+            let uptime = entry.established_at.elapsed();
+            if should_blacklist_ipv6_on_session_close(stats.established, stats.rx_packets, uptime) {
+                let both_symmetric = is_pair_both_symmetric(
+                    &ctx.discovered_cache,
+                    &ctx.known_peers,
+                    &ctx.known_peer_nats,
+                    &entry.peer_device_id,
+                )
+                .await;
+                let _ = record_ipv6_failure(
+                    &ctx.ipv6_failed_until,
+                    &ctx.ipv6_failure_counts,
+                    &entry.peer_device_id,
+                    both_symmetric,
+                )
+                .await;
+            } else {
+                debug!(
+                    peer = %entry.peer_device_id,
+                    session_gen = entry.session_gen,
+                    rx_packets = stats.rx_packets,
+                    uptime_secs = uptime.as_secs(),
+                    "Evicted established DirectIpv6 session (roam/network drop); skipping IPv6 cooldown blacklist"
+                );
+            }
         }
     }
     ctx.link_report_notify.notify_one();
@@ -6881,13 +7177,13 @@ mod tests {
 
     #[test]
     fn wave22_ipv6_path_gate_skips_peer_without_ipv6_and_keeps_loopback_compat() {
-        assert!(!ipv6_path_allowed(true, false, false, true, false));
-        assert!(!ipv6_path_allowed(false, true, false, true, false));
-        assert!(!ipv6_path_allowed(false, false, true, true, false));
-        assert!(!ipv6_path_allowed(false, false, false, false, false));
-        assert!(ipv6_path_allowed(false, false, false, true, false));
-        assert!(ipv6_path_allowed(false, false, true, false, true));
-        assert!(ipv6_path_allowed(false, false, false, false, true));
+        assert!(!ipv6_path_allowed(true, false, false, true, false, false));
+        assert!(!ipv6_path_allowed(false, true, false, true, false, false));
+        assert!(!ipv6_path_allowed(false, false, true, true, false, false));
+        assert!(!ipv6_path_allowed(false, false, false, false, false, false));
+        assert!(ipv6_path_allowed(false, false, false, true, false, false));
+        assert!(ipv6_path_allowed(false, false, true, false, true, true));
+        assert!(ipv6_path_allowed(false, false, false, false, true, true));
     }
 
     #[tokio::test]
@@ -7138,7 +7434,7 @@ mod tests {
         });
         mgr.in_flight_peers.write().await.insert(
             "host-old".to_string(),
-            ("old-session".to_string(), Instant::now()),
+            InFlightPunchMeta::outbound("old-session".to_string(), Instant::now()),
         );
         let old_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         mgr.insert_pending_offer_for_test(
@@ -7217,7 +7513,10 @@ mod tests {
         .await;
         mgr.in_flight_peers.write().await.insert(
             "zzz-offline".to_string(),
-            ("guest-offline-zzz-offline-abcd".to_string(), Instant::now()),
+            InFlightPunchMeta::outbound(
+                "guest-offline-zzz-offline-abcd".to_string(),
+                Instant::now(),
+            ),
         );
         let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         mgr.insert_pending_offer_for_test(
@@ -7263,7 +7562,10 @@ mod tests {
         .await;
         mgr.in_flight_peers.write().await.insert(
             "yyy-peer".to_string(),
-            ("guest-offline-yyy-peer-abcd".to_string(), Instant::now()),
+            InFlightPunchMeta::outbound(
+                "guest-offline-yyy-peer-abcd".to_string(),
+                Instant::now(),
+            ),
         );
         mgr.update_peer_endpoints(Vec::new()).await;
         assert!(
@@ -7667,17 +7969,17 @@ mod tests {
                 lan_socket: None,
             },
         );
-        mgr.in_flight_peers
-            .write()
-            .await
-            .insert("peer-b".to_string(), (stale_sid.clone(), Instant::now()));
+        mgr.in_flight_peers.write().await.insert(
+            "peer-b".to_string(),
+            InFlightPunchMeta::outbound(stale_sid.clone(), Instant::now()),
+        );
 
         // Fresh answered session (not in pending_offers) must survive reconcile pruning.
         let answered_sid = "init-a-peer-c-active".to_string();
-        mgr.in_flight_peers
-            .write()
-            .await
-            .insert("peer-c".to_string(), (answered_sid.clone(), Instant::now()));
+        mgr.in_flight_peers.write().await.insert(
+            "peer-c".to_string(),
+            InFlightPunchMeta::outbound(answered_sid.clone(), Instant::now()),
+        );
 
         mgr.reconcile_peers().await;
 
@@ -7708,10 +8010,10 @@ mod tests {
                 lan_socket: None,
             },
         );
-        mgr.in_flight_peers
-            .write()
-            .await
-            .insert("peer-a".to_string(), (old_sid.clone(), Instant::now()));
+        mgr.in_flight_peers.write().await.insert(
+            "peer-a".to_string(),
+            InFlightPunchMeta::outbound(old_sid.clone(), Instant::now()),
+        );
 
         // Because "peer-z" > "peer-a", glare MUST yield our pending offer immediately.
         mgr.handle_peer_candidates(
@@ -7749,7 +8051,7 @@ mod tests {
         );
         mgr2.in_flight_peers.write().await.insert(
             "peer-z".to_string(),
-            (stale_sid.clone(), Instant::now() - Duration::from_secs(5)),
+            InFlightPunchMeta::outbound(stale_sid.clone(), Instant::now() - Duration::from_secs(5)),
         );
         mgr2.handle_peer_candidates(
             "peer-z".to_string(),
@@ -8199,11 +8501,10 @@ mod tests {
         let t_glare = tokio::spawn(async move {
             for i in 0..80 {
                 let sid = format!("onecloud-armv7-android-peer-stale-{i}");
-                mgr_glare
-                    .in_flight_peers
-                    .write()
-                    .await
-                    .insert("android-peer".to_string(), (sid.clone(), Instant::now()));
+                mgr_glare.in_flight_peers.write().await.insert(
+                    "android-peer".to_string(),
+                    InFlightPunchMeta::outbound(sid.clone(), Instant::now()),
+                );
                 mgr_glare
                     .insert_pending_offer_for_test(sid, None, None)
                     .await;
@@ -8717,7 +9018,7 @@ mod tests {
             .await;
         mgr.in_flight_peers.write().await.insert(
             "stale-peer".to_string(),
-            ("stale-session-id".to_string(), Instant::now()),
+            InFlightPunchMeta::outbound("stale-session-id".to_string(), Instant::now()),
         );
         mgr.insert_pending_offer_for_test("stale-offer-id".to_string(), None, None)
             .await;
@@ -9012,5 +9313,398 @@ mod tests {
         )
         .await;
         assert_eq!(unknown, "unknown");
+    }
+
+    #[tokio::test]
+    async fn wave28e_inbound_duplicate_punch_offer_deduplication() {
+        // Local ID "onecloud-z" > peer ID "android-a" so `should_yield_glare` returns true
+        // on equal/symmetric NAT. Duplicate inbound PunchOffer must still be ignored!
+        let cfg = AgentConfig {
+            device_id: "onecloud-z".to_string(),
+            master_token: "wave28e-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+        *mgr.discovered_cache.write().await = Some(DiscoveredCandidates {
+            nat_type: "RandomSymmetric".to_string(),
+            port_step: 0,
+            ipv4_candidates: vec!["198.51.100.1:41000".to_string()],
+            ipv6_candidates: Vec::new(),
+            updated_at: Instant::now(),
+        });
+
+        let active_sid = "android-a-onecloud-z-first".to_string();
+        let active_ips = extract_remote_v4_ips(&[
+            "203.0.113.10:40000".to_string(),
+            "192.168.1.50:40000".to_string(),
+        ]);
+        mgr.in_flight_peers.write().await.insert(
+            "android-a".to_string(),
+            InFlightPunchMeta::inbound(active_sid.clone(), Instant::now(), active_ips),
+        );
+
+        // 1) Duplicate inbound PunchOffer within 6s with same public IPv4 (different port):
+        //    MUST be ignored without replacing `active_sid`.
+        mgr.handle_peer_candidates(
+            "android-a".to_string(),
+            "android-a-onecloud-z-dup".to_string(),
+            false,
+            vec![
+                "203.0.113.10:40005".to_string(),
+                "192.168.1.50:40005".to_string(),
+            ],
+            Vec::new(),
+            "RandomSymmetric".to_string(),
+            0,
+        )
+        .await;
+        assert_eq!(
+            mgr.in_flight_session_ids_for_test().await,
+            vec![("android-a".to_string(), active_sid.clone())],
+            "duplicate inbound PunchOffer with unchanged public IPv4 within 6s must be ignored"
+        );
+
+        // 2) Inbound PunchOffer with CHANGED public IPv4:
+        //    MUST be allowed to proceed (replaces stale tracker and releases on completion).
+        mgr.handle_peer_candidates(
+            "android-a".to_string(),
+            "android-a-onecloud-z-roamed".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "RandomSymmetric".to_string(),
+            0,
+        )
+        .await;
+        assert!(
+            !mgr.in_flight_peers.read().await.contains_key("android-a"),
+            "inbound PunchOffer with changed IPv4 set must replace active entry and run"
+        );
+
+        // 3) Stale inbound responder entry (>= 6s old) with same IPv4:
+        //    MUST be allowed to proceed.
+        mgr.in_flight_peers.write().await.insert(
+            "android-a".to_string(),
+            InFlightPunchMeta::inbound(
+                "android-a-onecloud-z-old".to_string(),
+                Instant::now() - Duration::from_secs(7),
+                Vec::new(),
+            ),
+        );
+        mgr.handle_peer_candidates(
+            "android-a".to_string(),
+            "android-a-onecloud-z-fresh".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "RandomSymmetric".to_string(),
+            0,
+        )
+        .await;
+        assert!(
+            !mgr.in_flight_peers.read().await.contains_key("android-a"),
+            "stale inbound responder (>= 6s) must allow fresh offer to proceed"
+        );
+
+        // 4) True outbound glare (active entry is outbound + present in pending_offers):
+        //    `should_yield_glare` still yields and removes the outbound pending offer.
+        let outbound_sid = "onecloud-z-android-a-out".to_string();
+        mgr.insert_pending_offer_for_test(outbound_sid.clone(), None, None)
+            .await;
+        mgr.in_flight_peers.write().await.insert(
+            "android-a".to_string(),
+            InFlightPunchMeta::outbound(outbound_sid.clone(), Instant::now()),
+        );
+        mgr.handle_peer_candidates(
+            "android-a".to_string(),
+            "android-a-onecloud-z-glare".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "RandomSymmetric".to_string(),
+            0,
+        )
+        .await;
+        assert!(
+            !mgr.pending_offers.read().await.contains_key(&outbound_sid),
+            "true outbound glare must still yield and drop pending_offers entry"
+        );
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave28e_established_direct_ipv6_roam_drop_does_not_blacklist_ipv6() {
+        // Pure helper truth table.
+        assert!(should_blacklist_ipv6_on_session_close(
+            false,
+            0,
+            Duration::from_secs(0)
+        ));
+        assert!(should_blacklist_ipv6_on_session_close(
+            true,
+            0,
+            Duration::from_secs(1)
+        ));
+        assert!(!should_blacklist_ipv6_on_session_close(
+            true,
+            1,
+            Duration::from_secs(1)
+        ));
+        assert!(!should_blacklist_ipv6_on_session_close(
+            true,
+            0,
+            Duration::from_secs(5)
+        ));
+
+        // End-to-end: established DirectIpv6 session with received traffic closes ->
+        // eviction must NOT blacklist IPv6 or increment failure count.
+        let cfg = AgentConfig {
+            device_id: "node-v6-roam".to_string(),
+            master_token: "wave28e-v6-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        let (t_a, t_b) = p2p_tunnel::in_memory_pair(
+            p2p_tunnel::FaultConfig::default(),
+            p2p_tunnel::FaultConfig::default(),
+        );
+        let tcfg = mgr.tunnel_config().await;
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(t_a), tcfg.clone()),
+            TunnelSession::accept_responder(Arc::new(t_b), tcfg),
+        );
+        let (sess_a, events_a) = init_res.unwrap();
+        let (sess_b, _events_b) = resp_res.unwrap();
+
+        let entry = mgr
+            .register_session(
+                "peer-v6-phone".to_string(),
+                sess_a,
+                events_a,
+                LinkPathKind::DirectIpv6,
+                "[2409::1]:40000".to_string(),
+            )
+            .await;
+
+        // Prove established traffic on the tunnel before roaming drop.
+        sess_b.send_udp(1, b"keepalive").await.unwrap();
+        for _ in 0..50 {
+            if entry.session.stats().await.rx_packets > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            entry.session.stats().await.rx_packets > 0,
+            "session should have received authenticated traffic before drop"
+        );
+
+        // Simulate roam/network drop closing the session.
+        entry.session.close().await;
+        sess_b.close().await;
+        let _ = evict_dead_sessions_inner(&mgr.reconcile_ctx()).await;
+
+        assert!(
+            !is_ipv6_in_cooldown(&mgr.ipv6_failed_until, "peer-v6-phone").await,
+            "established DirectIpv6 roam-disconnect must NOT blacklist IPv6"
+        );
+        assert!(
+            mgr.ipv6_failure_counts
+                .read()
+                .await
+                .get("peer-v6-phone")
+                .is_none(),
+            "established DirectIpv6 roam-disconnect must NOT increment ipv6_failure_counts"
+        );
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave28e_update_peer_endpoints_ipv6_change_clears_cooldown() {
+        let cfg = AgentConfig {
+            device_id: "node-v6-clear".to_string(),
+            master_token: "wave28e-clear-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        // Seed initial known peer with IPv6 address A.
+        mgr.update_peer_endpoints(vec![PeerEndpointInfo {
+            device_id: "peer-roamer".to_string(),
+            nat_type: "Cone".to_string(),
+            port_step: 0,
+            ipv4_candidates: vec!["203.0.113.10:40000".to_string()],
+            ipv6_candidates: vec!["[240e::1]:40000".to_string()],
+            online: true,
+        }])
+        .await;
+
+        // Place peer into IPv6 cooldown.
+        let _ = record_ipv6_failure(
+            &mgr.ipv6_failed_until,
+            &mgr.ipv6_failure_counts,
+            "peer-roamer",
+            false,
+        )
+        .await;
+        assert!(is_ipv6_in_cooldown(&mgr.ipv6_failed_until, "peer-roamer").await);
+
+        // Same IPv6 IP with only port changed -> cooldown MUST remain.
+        mgr.update_peer_endpoints(vec![PeerEndpointInfo {
+            device_id: "peer-roamer".to_string(),
+            nat_type: "Cone".to_string(),
+            port_step: 0,
+            ipv4_candidates: vec!["203.0.113.10:40001".to_string()],
+            ipv6_candidates: vec!["[240e::1]:40001".to_string()],
+            online: true,
+        }])
+        .await;
+        assert!(
+            is_ipv6_in_cooldown(&mgr.ipv6_failed_until, "peer-roamer").await,
+            "unchanged IPv6 IP (port-only change) must not clear cooldown"
+        );
+
+        // Changed non-empty IPv6 IP -> cooldown and failure count MUST clear immediately.
+        mgr.update_peer_endpoints(vec![PeerEndpointInfo {
+            device_id: "peer-roamer".to_string(),
+            nat_type: "RandomSymmetric".to_string(),
+            port_step: 0,
+            ipv4_candidates: vec!["198.51.100.20:50000".to_string()],
+            ipv6_candidates: vec!["[2409::2]:50000".to_string()],
+            online: true,
+        }])
+        .await;
+        assert!(
+            !is_ipv6_in_cooldown(&mgr.ipv6_failed_until, "peer-roamer").await,
+            "changed peer IPv6 address must clear ipv6_failed_until"
+        );
+        assert!(
+            mgr.ipv6_failure_counts
+                .read()
+                .await
+                .get("peer-roamer")
+                .is_none(),
+            "changed peer IPv6 address must clear ipv6_failure_counts"
+        );
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave28e_double_symmetric_nat_caps_ipv6_cooldown_to_5s() {
+        // Pure helper checks.
+        assert_eq!(ipv6_cooldown_for_pair(1, true), Duration::from_secs(5));
+        assert_eq!(ipv6_cooldown_for_pair(2, true), Duration::from_secs(5));
+        assert_eq!(ipv6_cooldown_for_pair(3, true), Duration::from_secs(5));
+        assert_eq!(ipv6_cooldown_for_pair(10, true), Duration::from_secs(5));
+
+        assert_eq!(ipv6_cooldown_for_pair(1, false), Duration::from_secs(30));
+        assert_eq!(ipv6_cooldown_for_pair(2, false), Duration::from_secs(120));
+        assert_eq!(ipv6_cooldown_for_pair(3, false), Duration::from_secs(600));
+
+        // Verify `is_pair_both_symmetric` + `record_ipv6_failure` integration.
+        let cache: Arc<RwLock<Option<DiscoveredCandidates>>> =
+            Arc::new(RwLock::new(Some(DiscoveredCandidates {
+                nat_type: "LinearSymmetric".to_string(),
+                port_step: 1,
+                ipv4_candidates: Vec::new(),
+                ipv6_candidates: Vec::new(),
+                updated_at: Instant::now(),
+            })));
+        let known_peers: Arc<RwLock<HashMap<String, PeerEndpointInfo>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let known_peer_nats: Arc<RwLock<HashMap<String, String>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        known_peer_nats
+            .write()
+            .await
+            .insert("peer-sym".to_string(), "RandomSymmetric".to_string());
+        known_peer_nats
+            .write()
+            .await
+            .insert("peer-cone".to_string(), "Cone".to_string());
+
+        let cooldowns: Ipv6Cooldowns = Arc::new(RwLock::new(HashMap::new()));
+        let counts: Ipv6FailureCounts = Arc::new(RwLock::new(HashMap::new()));
+
+        let sym_both =
+            is_pair_both_symmetric(&cache, &known_peers, &known_peer_nats, "peer-sym").await;
+        assert!(sym_both);
+        assert_eq!(
+            record_ipv6_failure(&cooldowns, &counts, "peer-sym", sym_both).await,
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            record_ipv6_failure(&cooldowns, &counts, "peer-sym", sym_both).await,
+            Duration::from_secs(5)
+        );
+
+        let cone_pair =
+            is_pair_both_symmetric(&cache, &known_peers, &known_peer_nats, "peer-cone").await;
+        assert!(!cone_pair);
+        assert_eq!(
+            record_ipv6_failure(&cooldowns, &counts, "peer-cone", cone_pair).await,
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            record_ipv6_failure(&cooldowns, &counts, "peer-cone", cone_pair).await,
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            record_ipv6_failure(&cooldowns, &counts, "peer-cone", cone_pair).await,
+            Duration::from_secs(600)
+        );
+    }
+
+    #[tokio::test]
+    async fn wave28e_live_ipv6_candidates_override_stale_known_peer_without_ipv6() {
+        // Without live offered v6, stale known_peer_without_ipv6 blocks IPv6.
+        assert!(!ipv6_path_allowed(false, false, true, true, false, false));
+        // With live non-empty offered v6, stale known_peer_without_ipv6 must NOT reject IPv6.
+        assert!(ipv6_path_allowed(false, false, true, true, false, true));
+        // Cooldown, disabled, and missing local v6 still gate IPv6.
+        assert!(!ipv6_path_allowed(true, false, true, true, false, true));
+        assert!(!ipv6_path_allowed(false, true, true, true, false, true));
+        assert!(!ipv6_path_allowed(false, false, true, false, false, true));
+
+        // Verify `known_peer_online_without_ipv6` returns true for stale ConfigPush
+        // with empty IPv6, yet `ipv6_path_allowed` still allows live incoming IPv6.
+        let known_peers: Arc<RwLock<HashMap<String, PeerEndpointInfo>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        known_peers.write().await.insert(
+            "peer-stale-v6".to_string(),
+            PeerEndpointInfo {
+                device_id: "peer-stale-v6".to_string(),
+                online: true,
+                nat_type: "Cone".to_string(),
+                ipv4_candidates: vec!["203.0.113.5:40000".to_string()],
+                ipv6_candidates: Vec::new(),
+                port_step: 0,
+            },
+        );
+        let peer_known_without_ipv6 =
+            known_peer_online_without_ipv6(&known_peers, "peer-stale-v6").await;
+        assert!(peer_known_without_ipv6);
+        let incoming_v6 = vec!["[2409:8a00::1]:45000".to_string()];
+        let has_live_offered_v6 = incoming_v6.iter().any(|s| {
+            s.parse::<SocketAddr>()
+                .ok()
+                .is_some_and(|a| a.is_ipv6() && a.port() != 0)
+        });
+        assert!(has_live_offered_v6);
+        assert!(ipv6_path_allowed(
+            false,
+            false,
+            peer_known_without_ipv6,
+            true,
+            false,
+            has_live_offered_v6,
+        ));
     }
 }

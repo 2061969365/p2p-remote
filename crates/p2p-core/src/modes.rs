@@ -776,9 +776,15 @@ pub const NON_FIDELITY_MODE9_INITIATOR_SOCKETS: usize = 200;
 /// Max focused public targets kept for Mode 9 controller.
 pub const NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS: usize = 2;
 /// Non-fidelity Mode 9 controller socket rotation interval (ms).
-pub const NON_FIDELITY_MODE9_ROTATE_MS: u64 = 2_000;
+pub const NON_FIDELITY_MODE9_ROTATE_MS: u64 = 5_000;
 /// Total unique target budget per scan cycle for Mode 9 responder.
 pub const NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT: usize = 600;
+/// Maximum Tier 2 clustered neighbor ports in Mode 9 responder's 600-target budget.
+pub const NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET: usize = 280;
+/// Downward neighbor radius around responder's observed STUN port for Mode 9 initiator fanout.
+pub const NON_FIDELITY_MODE9_INITIATOR_CLUSTER_BACK: u16 = 32;
+/// Upward neighbor radius around responder's observed STUN port for Mode 9 initiator fanout.
+pub const NON_FIDELITY_MODE9_INITIATOR_CLUSTER_FORWARD: u16 = 160;
 /// Downward neighbor radius around observed STUN ports for Mode 7/8/9 responder.
 pub const NON_FIDELITY_MODE789_CLUSTER_BACK: u16 = 64;
 /// Upward neighbor radius around observed STUN ports for Mode 7/8/9 responder.
@@ -879,20 +885,31 @@ fn is_public_ip_str(ip: &str) -> bool {
     }
 }
 
-/// Builds a fresh set of Mode 9 responder targets (`NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT`):
-/// observed STUN candidates first, followed by fresh random ports in `[1024..=65535]`.
-pub fn build_mode9_responder_targets(
+/// Builds a tiered hybrid set of Mode 9 responder targets
+/// (`NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT`, deduplicated, capped at 600):
+/// - Tier 1: Direct observed STUN candidate ports from remote (public preferred first).
+/// - Tier 2: Bidirectional clustered neighbor window around observed remote STUN port(s)
+///   (`base - 64 ..= base + 192`, respecting `dense_window` if > 0, plus a tighter
+///   neighborhood around secondary distinct bases without exceeding
+///   `NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET`).
+/// - Tier 3: Remaining slots up to 600 filled with uniform random ports in `[1024..=65535]`.
+pub fn build_mode9_responder_targets_with_window(
     remote_candidates: &[(String, u16)],
+    dense_window: usize,
     rng: &mut dyn PortRng,
 ) -> (Vec<(String, u16)>, Vec<u16>) {
     let mut targets = Vec::with_capacity(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
     let mut random_ports = Vec::with_capacity(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
     let mut seen = HashSet::with_capacity(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
 
-    for (ip, port) in remote_candidates {
-        if *port == 0 {
-            continue;
-        }
+    // Tier 1: Direct observed STUN candidate ports (public candidates first).
+    let preferred = remote_candidates
+        .iter()
+        .filter(|(ip, port)| *port != 0 && is_public_ip_str(ip));
+    let others = remote_candidates
+        .iter()
+        .filter(|(ip, port)| *port != 0 && !is_public_ip_str(ip));
+    for (ip, port) in preferred.chain(others) {
         let key = (ip.clone(), *port);
         if seen.insert(key.clone()) {
             targets.push(key);
@@ -902,14 +919,124 @@ pub fn build_mode9_responder_targets(
         }
     }
 
+    // Tier 2: Bidirectional clustered neighbor window around observed remote STUN port(s).
     let has_public = remote_candidates
         .iter()
         .any(|(ip, port)| *port != 0 && is_public_ip_str(ip));
-    let fill_ip = remote_candidates
-        .iter()
-        .find(|(ip, port)| *port != 0 && (!has_public || is_public_ip_str(ip)))
-        .or_else(|| remote_candidates.iter().find(|(_, p)| *p != 0))
-        .map(|(ip, _)| ip.clone());
+    let mut bases: Vec<(String, u16)> = Vec::new();
+    let mut seen_bases: HashSet<(String, u16)> = HashSet::new();
+    for (ip, port) in remote_candidates {
+        if *port == 0 || (has_public && !is_public_ip_str(ip)) {
+            continue;
+        }
+        let key = (ip.clone(), *port);
+        if seen_bases.insert(key.clone()) {
+            bases.push(key);
+        }
+    }
+    // Primary base is the highest observed STUN port (most recent allocation).
+    bases.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let mut clustered_added = 0usize;
+    if let Some((primary_ip, primary_base)) = bases.first() {
+        let back = NON_FIDELITY_MODE789_CLUSTER_BACK;
+        let default_forward = NON_FIDELITY_MODE789_CLUSTER_FORWARD;
+        let max_primary_forward = if bases.len() == 1 && dense_window > default_forward as usize {
+            dense_window
+                .min(NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET.saturating_sub(back as usize))
+                as u16
+        } else {
+            default_forward
+        };
+        let max_radius = back.max(max_primary_forward);
+        for d in 1..=max_radius {
+            if targets.len() >= NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+                || clustered_added >= NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET
+            {
+                break;
+            }
+            if d <= max_primary_forward {
+                if let Some(port) = primary_base.checked_add(d) {
+                    if port != 0 {
+                        let key = (primary_ip.clone(), port);
+                        if seen.insert(key.clone()) {
+                            targets.push(key);
+                            clustered_added += 1;
+                        }
+                    }
+                }
+            }
+            if targets.len() >= NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+                || clustered_added >= NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET
+            {
+                break;
+            }
+            if d <= back {
+                if let Some(port) = primary_base.checked_sub(d) {
+                    if port != 0 {
+                        let key = (primary_ip.clone(), port);
+                        if seen.insert(key.clone()) {
+                            targets.push(key);
+                            clustered_added += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tighter neighborhood around secondary distinct STUN bases without overflowing
+        // NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET.
+        let secondary_bases = &bases[1..];
+        if !secondary_bases.is_empty()
+            && clustered_added < NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET
+            && targets.len() < NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+        {
+            const SECONDARY_MAX_RADIUS: u16 = 32;
+            'outer: for d in 1..=SECONDARY_MAX_RADIUS {
+                for (sec_ip, sec_base) in secondary_bases {
+                    if targets.len() >= NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+                        || clustered_added >= NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET
+                    {
+                        break 'outer;
+                    }
+                    if let Some(port) = sec_base.checked_add(d) {
+                        if port != 0 {
+                            let key = (sec_ip.clone(), port);
+                            if seen.insert(key.clone()) {
+                                targets.push(key);
+                                clustered_added += 1;
+                            }
+                        }
+                    }
+                    if targets.len() >= NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+                        || clustered_added >= NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET
+                    {
+                        break 'outer;
+                    }
+                    if let Some(port) = sec_base.checked_sub(d) {
+                        if port != 0 {
+                            let key = (sec_ip.clone(), port);
+                            if seen.insert(key.clone()) {
+                                targets.push(key);
+                                clustered_added += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 3: Uniform random fill in [1024..=65535] up to 600 total targets.
+    let fill_ip = bases
+        .first()
+        .map(|(ip, _)| ip.clone())
+        .or_else(|| {
+            remote_candidates
+                .iter()
+                .find(|(_, p)| *p != 0)
+                .map(|(ip, _)| ip.clone())
+        });
 
     if let Some(ip) = fill_ip {
         const RANDOM_MIN: u32 = 1024;
@@ -927,6 +1054,14 @@ pub fn build_mode9_responder_targets(
     }
 
     (targets, random_ports)
+}
+
+/// Builds a tiered hybrid set of Mode 9 responder targets using the default clustered window.
+pub fn build_mode9_responder_targets(
+    remote_candidates: &[(String, u16)],
+    rng: &mut dyn PortRng,
+) -> (Vec<(String, u16)>, Vec<u16>) {
+    build_mode9_responder_targets_with_window(remote_candidates, 0, rng)
 }
 
 /// Applies role-aware non-fidelity (`fidelity == false`) tuning for Modes 7, 8, and 9
@@ -1283,5 +1418,82 @@ mod non_fidelity_tests {
         apply_non_fidelity_mode789_role_tuning(&mut m6, &remote, 0, &mut rng);
         let fb = m6.fallback.as_ref().expect("mode 6 fallback");
         assert_eq!(fb.repost_ms, SAFE_SPRAY_MODE_457_REPOST_MS);
+    }
+
+    #[test]
+    fn mode9_responder_tiered_targets_cover_stun_cluster_secondary_and_random_headroom() {
+        let mut rng = StdPortRng::from_seed(2026);
+        let remote = vec![
+            ("203.0.113.10".to_string(), 47000u16),
+            ("203.0.113.10".to_string(), 52000u16),
+        ];
+        let (targets, random_ports) = build_mode9_responder_targets_with_window(&remote, 256, &mut rng);
+        assert_eq!(targets.len(), NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
+
+        let unique: HashSet<(String, u16)> = targets.iter().cloned().collect();
+        assert_eq!(unique.len(), NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
+
+        // Tier 1: Both observed STUN ports preserved.
+        assert!(unique.contains(&("203.0.113.10".to_string(), 47000)));
+        assert!(unique.contains(&("203.0.113.10".to_string(), 52000)));
+
+        // Tier 2 (primary base 52000): full [base - 64 ..= base + 192] window covered.
+        for port in (52000 - 64)..=(52000 + 192) {
+            assert!(
+                unique.contains(&("203.0.113.10".to_string(), port)),
+                "missing primary clustered port {port}"
+            );
+        }
+
+        // Tier 2 (secondary base 47000): tighter neighborhood covered without overflowing budget.
+        for d in 1..=12u16 {
+            assert!(
+                unique.contains(&("203.0.113.10".to_string(), 47000 + d)),
+                "missing secondary clustered port {}",
+                47000 + d
+            );
+            assert!(
+                unique.contains(&("203.0.113.10".to_string(), 47000 - d)),
+                "missing secondary clustered port {}",
+                47000 - d
+            );
+        }
+
+        // Tier 3: clustered budget <= 280 leaves >= 318 pure random ports in [1024..=65535].
+        let non_random = targets.len() - random_ports.len();
+        assert!(
+            non_random <= 2 + NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET,
+            "non_random={non_random} exceeded Tier1 + cluster budget"
+        );
+        assert!(
+            random_ports.len() >= 318,
+            "expected >= 318 random headroom ports, got {}",
+            random_ports.len()
+        );
+        assert!(random_ports.iter().all(|&p| p >= 1024));
+    }
+
+    #[test]
+    fn mode9_fidelity_plan_remains_unchanged() {
+        let mut rng = StdPortRng::from_seed(55);
+        let opts = PlanOptions {
+            ice_role: Some(1),
+            ..PlanOptions::default()
+        };
+        let plan = build_mode_plan(
+            9,
+            "192.0.2.1",
+            &[("203.0.113.10".to_string(), 58890)],
+            3,
+            3,
+            0,
+            &mut rng,
+            &opts,
+        );
+        assert_eq!(plan.mode, 9);
+        assert_eq!(plan.socket_count, 0);
+        assert_eq!(plan.rotate_ms, 0);
+        assert_eq!(plan.repost_ms, RETRY_LONG_MS);
+        assert_eq!(plan.targets.len(), MODE_7_RANDOM_COUNT);
     }
 }

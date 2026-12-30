@@ -279,6 +279,34 @@ class KeepaliveTest {
     }
 
     @Test
+    fun shouldSoftProbeOnAddressChangeOnlyWhenSamePhysicalNetworkAndActiveNonLanPeer() {
+        assertTrue(
+            KeepaliveAdvisor.shouldSoftProbeOnAddressChange(
+                samePhysicalNetwork = true,
+                hasActiveNonLanPeer = true
+            )
+        )
+        assertFalse(
+            KeepaliveAdvisor.shouldSoftProbeOnAddressChange(
+                samePhysicalNetwork = true,
+                hasActiveNonLanPeer = false
+            )
+        )
+        assertFalse(
+            KeepaliveAdvisor.shouldSoftProbeOnAddressChange(
+                samePhysicalNetwork = false,
+                hasActiveNonLanPeer = true
+            )
+        )
+        assertFalse(
+            KeepaliveAdvisor.shouldSoftProbeOnAddressChange(
+                samePhysicalNetwork = false,
+                hasActiveNonLanPeer = false
+            )
+        )
+    }
+
+    @Test
     fun persistedEngineRecoveryPredicate() {
         assertTrue(KeepaliveAdvisor.shouldRestorePersistedEngine(explicitlyStopped = false, persistedConfigJson = "{\"a\":1}"))
         assertFalse(KeepaliveAdvisor.shouldRestorePersistedEngine(explicitlyStopped = true, persistedConfigJson = "{\"a\":1}"))

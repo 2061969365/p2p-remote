@@ -21,6 +21,11 @@ use tracing::{debug, trace};
 use crate::warm_pool::{WarmUdpEntry, WarmUdpPool};
 
 const IPV6_PROBE_TARGETS: &[&str] = &["[2606:4700:4700::1111]:53", "[2400:3200::1]:53"];
+const IPV6_MULTI_PROBE_TARGETS: &[&str] = &[
+    "[2400:3200::1]:53",
+    "[2402:4e00::]:53",
+    "[2606:4700:4700::1111]:53",
+];
 const IPV4_PROBE_TARGETS: &[&str] = &["223.5.5.5:53", "1.1.1.1:53", "8.8.8.8:53"];
 const STUN_PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
 const STUN_SOCKET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -135,6 +140,35 @@ pub fn discover_global_ipv6() -> Option<Ipv6Addr> {
         }
     }
     None
+}
+
+/// Probe the OS IPv6 routing table across multiple domestic and global targets
+/// via non-sending UDP `connect` and return up to 2 deduplicated global unicast
+/// IPv6 addresses.
+pub fn discover_global_ipv6_candidates() -> Vec<Ipv6Addr> {
+    let mut out = Vec::with_capacity(2);
+    for target in IPV6_MULTI_PROBE_TARGETS {
+        if out.len() >= 2 {
+            break;
+        }
+        let Ok(socket) = StdUdpSocket::bind("[::]:0") else {
+            continue;
+        };
+        if socket.connect(target).is_err() {
+            continue;
+        }
+        if let Ok(SocketAddr::V6(local)) = socket.local_addr() {
+            let ip = *local.ip();
+            if is_global_unicast_ipv6(ip) {
+                if !out.contains(&ip) {
+                    out.push(ip);
+                }
+            } else {
+                trace!(%ip, target, "Ignoring non-global IPv6 route address");
+            }
+        }
+    }
+    out
 }
 
 /// Probe the OS IPv4 routing table via a non-sending UDP `connect` and return the
@@ -381,19 +415,20 @@ pub async fn discover_candidates_with_pool(
 
     let v6_fut = async {
         if disable_ipv6 {
-            None
+            Vec::new()
         } else {
-            tokio::task::spawn_blocking(discover_global_ipv6)
+            tokio::task::spawn_blocking(discover_global_ipv6_candidates)
                 .await
-                .ok()
-                .flatten()
+                .unwrap_or_default()
         }
     };
     let v4_fut = discover_ipv4_nat_with_pool(stun_servers, controller_stun_addr, warm_pool);
-    let (v6_opt, (nat_type, port_step, ipv4_candidates)) = tokio::join!(v6_fut, v4_fut);
-    let ipv6_candidates = v6_opt
-        .map(|v6| vec![format!("[{v6}]:0")])
-        .unwrap_or_default();
+    let (v6_addrs, (nat_type, port_step, ipv4_candidates)) = tokio::join!(v6_fut, v4_fut);
+    let ipv6_candidates = v6_addrs
+        .into_iter()
+        .take(2)
+        .map(|v6| format!("[{v6}]:0"))
+        .collect();
 
     DiscoveredCandidates {
         nat_type,
@@ -516,6 +551,27 @@ mod tests {
             assert!(
                 !ip.is_unspecified(),
                 "local IPv4 must not be unspecified: {ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn discover_global_ipv6_candidates_returns_at_most_two_unique_global_addrs() {
+        let addrs = discover_global_ipv6_candidates();
+        assert!(
+            addrs.len() <= 2,
+            "expected at most 2 IPv6 candidates, got {}",
+            addrs.len()
+        );
+        let mut seen = HashSet::new();
+        for addr in addrs {
+            assert!(
+                is_global_unicast_ipv6(addr),
+                "expected global unicast IPv6, got {addr}"
+            );
+            assert!(
+                seen.insert(addr),
+                "duplicate IPv6 candidate returned: {addr}"
             );
         }
     }

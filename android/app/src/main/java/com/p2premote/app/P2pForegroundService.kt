@@ -54,6 +54,7 @@ class P2pForegroundService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var systemStateReceiver: BroadcastReceiver? = null
     private var reconnectDebounceJob: Job? = null
+    private var softProbeJob: Job? = null
     private var watchdogJob: Job? = null
     private var transferObserverJob: Job? = null
     private var hadActiveTransfers: Boolean = false
@@ -64,6 +65,9 @@ class P2pForegroundService : Service() {
 
     @Volatile
     private var lastTransportSignature: String? = null
+
+    @Volatile
+    private var lastPhysicalNetworkHandle: Long? = null
 
     @Volatile
     private var lastLinkAddressSignature: String? = null
@@ -119,6 +123,8 @@ class P2pForegroundService : Service() {
                 lastConfigJson = null
                 reconnectDebounceJob?.cancel()
                 reconnectDebounceJob = null
+                softProbeJob?.cancel()
+                softProbeJob = null
                 watchdogJob?.cancel()
                 watchdogJob = null
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -262,6 +268,8 @@ class P2pForegroundService : Service() {
     override fun onDestroy() {
         reconnectDebounceJob?.cancel()
         reconnectDebounceJob = null
+        softProbeJob?.cancel()
+        softProbeJob = null
         watchdogJob?.cancel()
         watchdogJob = null
         transferObserverJob?.cancel()
@@ -520,6 +528,9 @@ class P2pForegroundService : Service() {
             if (label != "unknown") {
                 lastTransportSignature = "${initialNet.networkHandle}:$label"
                 lastNetworkIsVpnOnly = vpnOnly
+                if (!vpnOnly) {
+                    lastPhysicalNetworkHandle = initialNet.networkHandle
+                }
             }
         }
         val initialLinkProperties = initialNet?.let {
@@ -543,6 +554,9 @@ class P2pForegroundService : Service() {
                 if (!vpnOnly || prevSig == null) {
                     lastTransportSignature = nextSig
                     lastNetworkIsVpnOnly = vpnOnly
+                    if (!vpnOnly) {
+                        lastPhysicalNetworkHandle = network.networkHandle
+                    }
                     lastLinkAddressSignature = KeepaliveAdvisor.linkAddressSignature(
                         linkAddressesOf(runCatching { cm.getLinkProperties(network) }.getOrNull())
                     )
@@ -564,6 +578,9 @@ class P2pForegroundService : Service() {
                 if (prevSig == null) {
                     lastTransportSignature = nextSig
                     lastNetworkIsVpnOnly = vpnOnly
+                    if (!vpnOnly) {
+                        lastPhysicalNetworkHandle = network.networkHandle
+                    }
                     lastLinkAddressSignature = KeepaliveAdvisor.linkAddressSignature(
                         linkAddressesOf(runCatching { cm.getLinkProperties(network) }.getOrNull())
                     )
@@ -575,6 +592,9 @@ class P2pForegroundService : Service() {
                 }
                 lastTransportSignature = nextSig
                 lastNetworkIsVpnOnly = vpnOnly
+                if (!vpnOnly) {
+                    lastPhysicalNetworkHandle = network.networkHandle
+                }
                 lastLinkAddressSignature = KeepaliveAdvisor.linkAddressSignature(
                     linkAddressesOf(runCatching { cm.getLinkProperties(network) }.getOrNull())
                 )
@@ -600,7 +620,21 @@ class P2pForegroundService : Service() {
                     return
                 }
                 if (!explicitlyStopped) {
-                    scheduleDebouncedReconnect(reasonNetworkSwitch = true)
+                    val samePhysicalNetwork =
+                        lastPhysicalNetworkHandle != null &&
+                            lastPhysicalNetworkHandle == network.networkHandle
+                    val hasActiveNonLanPeer = _statusFlow.value.links.any {
+                        it.isConnected && !it.pathKind.equals("direct_lan", ignoreCase = true)
+                    }
+                    if (KeepaliveAdvisor.shouldSoftProbeOnAddressChange(
+                            samePhysicalNetwork = samePhysicalNetwork,
+                            hasActiveNonLanPeer = hasActiveNonLanPeer
+                        )
+                    ) {
+                        scheduleSoftPathProbe()
+                    } else {
+                        scheduleDebouncedReconnect(reasonNetworkSwitch = true)
+                    }
                 }
             }
 
@@ -619,7 +653,42 @@ class P2pForegroundService : Service() {
         runCatching { cm.registerDefaultNetworkCallback(cb) }
     }
 
+    private fun scheduleSoftPathProbe() {
+        softProbeJob?.cancel()
+        softProbeJob = scope.launch {
+            delay(SOFT_PROBE_DEBOUNCE_MS)
+            if (explicitlyStopped) return@launch
+            if (!isEngineActive()) {
+                val cfg = lastConfigJson ?: loadPersistedConfig(this@P2pForegroundService) ?: return@launch
+                startEngine(cfg)
+                return@launch
+            }
+            withActiveHandle { h -> runCatching { P2pNative.nativeProbePaths(h) } }
+            delay(SOFT_PROBE_VERIFY_DELAY_MS)
+            if (explicitlyStopped || !isEngineActive()) return@launch
+            val after = refreshStatus()
+            val hasConnectedPeer = after.links.any { it.isConnected } || after.connectedPeers.isNotEmpty()
+            if (!hasConnectedPeer) {
+                val nowMs = SystemClock.elapsedRealtime()
+                if (nowMs - lastAutoReconnectMs >= NETWORK_RECONNECT_MIN_INTERVAL_MS) {
+                    lastAutoReconnectMs = nowMs
+                    withActiveHandle { h -> runCatching { P2pNative.nativeNetworkChanged(h) } }
+                    val escalated = refreshStatus()
+                    updateNotificationIfChanged(
+                        KeepaliveAdvisor.formatNotificationText(escalated, true)
+                    )
+                    return@launch
+                }
+            }
+            updateNotificationIfChanged(
+                KeepaliveAdvisor.formatNotificationText(after, true)
+            )
+        }
+    }
+
     private fun scheduleDebouncedReconnect(reasonNetworkSwitch: Boolean) {
+        softProbeJob?.cancel()
+        softProbeJob = null
         reconnectDebounceJob?.cancel()
         reconnectDebounceJob = scope.launch {
             delay(RECONNECT_DEBOUNCE_MS)
@@ -852,6 +921,8 @@ class P2pForegroundService : Service() {
         private const val KEY_PERSISTED_CONFIG = "active_config_json"
         private const val KEY_EXPLICITLY_STOPPED = "explicitly_stopped"
         private const val RECONNECT_DEBOUNCE_MS = 350L
+        private const val SOFT_PROBE_DEBOUNCE_MS = 250L
+        private const val SOFT_PROBE_VERIFY_DELAY_MS = 2_500L
         private const val NETWORK_RECONNECT_MIN_INTERVAL_MS = 1_000L
         private const val WATCHDOG_ACTIVE_INTERVAL_MS = 2_500L
         private const val WATCHDOG_IDLE_INTERVAL_MS = 4_000L

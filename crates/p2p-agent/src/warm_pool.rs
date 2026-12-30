@@ -397,7 +397,9 @@ async fn refresh_and_refill(inner: &Arc<WarmPoolInner>) {
             let stun_servers = stun_servers.clone();
             let controller_stun = controller_stun.clone();
             async move {
-                let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await.ok()?);
+                let raw_sock = UdpSocket::bind("0.0.0.0:0").await.ok()?;
+                p2p_tunnel::tune_udp_socket_buffers(&raw_sock);
+                let sock = Arc::new(raw_sock);
                 let mapped = tokio::time::timeout(
                     WARM_STUN_TIMEOUT,
                     discovery::resolve_socket_public_addr_with_controller_stun(

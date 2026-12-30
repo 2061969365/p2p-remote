@@ -34,7 +34,7 @@ use crate::warm_pool::WarmUdpPool;
 const CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(60);
 const UNKNOWN_CANDIDATE_CACHE_TTL: Duration = Duration::from_secs(10);
 const PRESERVE_STALE_CACHE_MAX_AGE: Duration = Duration::from_secs(600);
-const FAILED_PHASE_TTL: Duration = Duration::from_secs(6);
+const FAILED_PHASE_TTL: Duration = Duration::from_secs(2);
 const IN_FLIGHT_TTL: Duration = Duration::from_secs(30);
 const PENDING_OFFER_TTL: Duration = Duration::from_secs(30);
 const PENDING_OFFER_ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
@@ -46,8 +46,34 @@ const FALLBACK_CONTROLLER_STUN_TIMEOUT: Duration = Duration::from_millis(2_500);
 const IPV6_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
 const IPV6_FAILURE_COOLDOWN: Duration = Duration::from_secs(30);
+const IPV6_FAILURE_COOLDOWN_MAX: Duration = Duration::from_secs(600);
+const IPV6_WARMUP_MAGIC: &[u8; 8] = b"P2PV6PN\0";
+const IPV6_WARMUP_COUNT: usize = 4;
+const IPV6_WARMUP_INTERVAL: Duration = Duration::from_millis(60);
 const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(50);
 const LAN_OVER_IPV6_HEADSTART: Duration = Duration::from_millis(40);
+
+fn ipv6_cooldown_for_failures(failures: u32) -> Duration {
+    match failures {
+        0 | 1 => IPV6_FAILURE_COOLDOWN,
+        2 => Duration::from_secs(120),
+        _ => IPV6_FAILURE_COOLDOWN_MAX,
+    }
+}
+
+/// Send a bounded burst of 4 lightweight 8-byte IPv6 simultaneous-open warmup datagrams
+/// (`b"P2PV6PN\0"`, every 60ms) so stateful IPv6 firewalls open a bidirectional pinhole
+/// on both initiator and responder sides before/during the tunnel handshake.
+fn spawn_ipv6_simultaneous_open_warmup(sock: Arc<UdpSocket>, target: SocketAddr) {
+    tokio::spawn(async move {
+        for idx in 0..IPV6_WARMUP_COUNT {
+            let _ = sock.send_to(IPV6_WARMUP_MAGIC, target).await;
+            if idx + 1 < IPV6_WARMUP_COUNT {
+                tokio::time::sleep(IPV6_WARMUP_INTERVAL).await;
+            }
+        }
+    });
+}
 
 fn compute_v6_headstart(same_lan_24: bool, has_lan_path: bool) -> Duration {
     if same_lan_24 && has_lan_path {
@@ -56,9 +82,9 @@ fn compute_v6_headstart(same_lan_24: bool, has_lan_path: bool) -> Duration {
         Duration::ZERO
     }
 }
-const TUNNEL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(2000);
-const ZOMBIE_SESSION_RX_STALE: Duration = Duration::from_millis(1500);
-const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(8);
+const TUNNEL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1000);
+const ZOMBIE_SESSION_RX_STALE: Duration = Duration::from_millis(5000);
+const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const IPV6_DEGRADATION_MIN_AGE_SECS: u64 = 10;
 const IPV6_DEGRADATION_SAMPLES: u32 = 3;
 const IPV6_DEGRADATION_LOSS_PCT: f64 = 25.0;
@@ -312,6 +338,7 @@ type PendingClientPorts = Arc<RwLock<HashMap<(String, u16), u16>>>;
 type PendingOffers = Arc<RwLock<HashMap<String, PendingOffer>>>;
 type InFlightPeers = Arc<RwLock<HashMap<String, (String, Instant)>>>;
 type Ipv6Cooldowns = Arc<RwLock<HashMap<String, Instant>>>;
+type Ipv6FailureCounts = Arc<RwLock<HashMap<String, u32>>>;
 type PeerPhases = Arc<RwLock<HashMap<String, PeerPunchPhase>>>;
 
 fn is_transient_udp_error(err: &std::io::Error) -> bool {
@@ -376,6 +403,8 @@ pub struct SessionManager {
     in_flight_peers: InFlightPeers,
     /// Per-peer IPv6 failure cooldown deadlines; during cooldown bypass IPv6 and punch IPv4.
     ipv6_failed_until: Ipv6Cooldowns,
+    /// Per-peer consecutive IPv6 failure counts driving exponential backoff (`30s -> 120s -> 600s`).
+    ipv6_failure_counts: Ipv6FailureCounts,
     /// Live per-peer punch/handshake/failure phase state for `link_statuses()`.
     peer_phases: PeerPhases,
     /// Notifier waking `ws_client` whenever link state or punch phase changes.
@@ -435,6 +464,7 @@ impl SessionManager {
             pending_offers: Arc::new(RwLock::new(HashMap::new())),
             in_flight_peers: Arc::new(RwLock::new(HashMap::new())),
             ipv6_failed_until: Arc::new(RwLock::new(HashMap::new())),
+            ipv6_failure_counts: Arc::new(RwLock::new(HashMap::new())),
             peer_phases: Arc::new(RwLock::new(HashMap::new())),
             link_report_notify: Arc::new(Notify::new()),
             heartbeat_notify: Arc::new(Notify::new()),
@@ -638,6 +668,7 @@ impl SessionManager {
         self.pending_offers.write().await.clear();
         self.in_flight_peers.write().await.clear();
         self.ipv6_failed_until.write().await.clear();
+        self.ipv6_failure_counts.write().await.clear();
         self.peer_phases.write().await.clear();
         self.ipv6_degraded_samples.write().await.clear();
         // Preserve active host_udp_sockets, guest_forwarders, and guest_udp_clients
@@ -915,6 +946,7 @@ impl SessionManager {
             pending_offers: Arc::clone(&self.pending_offers),
             in_flight_peers: Arc::clone(&self.in_flight_peers),
             ipv6_failed_until: Arc::clone(&self.ipv6_failed_until),
+            ipv6_failure_counts: Arc::clone(&self.ipv6_failure_counts),
             peer_phases: Arc::clone(&self.peer_phases),
             link_report_notify: Arc::clone(&self.link_report_notify),
             controller_stun_addr: Arc::clone(&self.controller_stun_addr),
@@ -969,6 +1001,34 @@ impl SessionManager {
     /// for disconnected target peers where `self.device_id < peer_id`.
     pub async fn reconcile_peers(&self) {
         self.reconcile_ctx().reconcile().await;
+    }
+
+    /// Actively probe non-LAN active tunnel paths and trigger `reconcile_peers()`
+    /// if any alive session has not received traffic for `>= 3s` or no alive sessions exist.
+    pub async fn probe_active_paths(&self) {
+        self.evict_dead_sessions().await;
+        let entries: Vec<Arc<PeerSessionEntry>> = self
+            .sessions
+            .read()
+            .await
+            .values()
+            .filter(|e| e.is_alive())
+            .cloned()
+            .collect();
+
+        let mut needs_reconcile = entries.is_empty();
+        for entry in &entries {
+            if entry.path_kind != LinkPathKind::DirectLan {
+                let _ = entry.session.probe_path().await;
+            }
+            if entry.session.last_rx_elapsed() >= Duration::from_secs(3) {
+                needs_reconcile = true;
+            }
+        }
+
+        if needs_reconcile {
+            self.reconcile_peers().await;
+        }
     }
 
     /// Current `NetworkConfig` pushed by the controller (or default).
@@ -1108,7 +1168,7 @@ impl SessionManager {
     }
 
     /// Build a `TunnelConfig` honoring the current `NetworkConfig::udp_fec_k`
-    /// and Ghidra-aligned keepalive/idle timings (`2500ms` / `15s`).
+    /// and 5G-resilient keepalive/idle timings (`1000ms` / `15s`).
     pub async fn tunnel_config(&self) -> TunnelConfig {
         let net = self.network_config.read().await;
         TunnelConfig {
@@ -1116,6 +1176,7 @@ impl SessionManager {
             heartbeat_interval: TUNNEL_HEARTBEAT_INTERVAL,
             idle_timeout: TUNNEL_IDLE_TIMEOUT,
             udp_fec_k: net.udp_fec_k,
+            adaptive_udp_fec: true,
             ..TunnelConfig::default()
         }
     }
@@ -1219,6 +1280,14 @@ impl SessionManager {
             prev.session.close().await;
         }
 
+        if path_kind == LinkPathKind::DirectIpv6 {
+            self.ipv6_failure_counts
+                .write()
+                .await
+                .remove(&peer_device_id);
+            self.ipv6_failed_until.write().await.remove(&peer_device_id);
+        }
+
         // Reconcile guest forwarders so any rule targeting this newly connected peer
         // re-binds cleanly to the new session generation.
         let cfg = self.network_config.read().await.clone();
@@ -1236,6 +1305,7 @@ impl SessionManager {
         peer_addr: SocketAddr,
     ) -> Result<Arc<PeerSessionEntry>, AgentError> {
         let socket = UdpSocket::bind(bind_addr).await?;
+        p2p_tunnel::tune_udp_socket_buffers(&socket);
         let transport: Arc<dyn TunnelTransport> =
             Arc::new(UdpTransport::single(Arc::new(socket), peer_addr));
         let tcfg = self.tunnel_config().await;
@@ -1260,6 +1330,7 @@ impl SessionManager {
         peer_addr: Option<SocketAddr>,
     ) -> Result<Arc<PeerSessionEntry>, AgentError> {
         let socket = UdpSocket::bind(bind_addr).await?;
+        p2p_tunnel::tune_udp_socket_buffers(&socket);
         let initial_peer = peer_addr.unwrap_or_else(|| {
             if bind_addr.is_ipv6() {
                 "[::]:0".parse().expect("valid ipv6")
@@ -2054,6 +2125,7 @@ impl SessionManager {
                     .await;
                     return;
                 };
+                p2p_tunnel::tune_udp_socket_buffers(&fresh);
                 let loopback = addr.ip().is_loopback();
                 let fresh = Arc::new(fresh);
                 let is_lan_target = kind == LinkPathKind::DirectIpv4 && lan_targets.contains(&addr);
@@ -2077,7 +2149,10 @@ impl SessionManager {
             } else {
                 SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 0)
             };
-            let v6_sock_opt = UdpSocket::bind(v6_bind).await.ok().map(Arc::new);
+            let v6_sock_opt = UdpSocket::bind(v6_bind).await.ok().map(|s| {
+                p2p_tunnel::tune_udp_socket_buffers(&s);
+                Arc::new(s)
+            });
             let is_v4_public = !v4_target.ip().is_loopback()
                 && !is_loopback_controller(&self.config.controller_url);
             let want_wan_sockets = is_v4_public && (!same_lan_24 || !wan_targets.is_empty());
@@ -2105,7 +2180,10 @@ impl SessionManager {
             let mut fresh_v4 = Vec::with_capacity(deficit);
             for idx in 0..deficit {
                 match UdpSocket::bind(v4_bind).await {
-                    Ok(s) => fresh_v4.push(Arc::new(s)),
+                    Ok(s) => {
+                        p2p_tunnel::tune_udp_socket_buffers(&s);
+                        fresh_v4.push(Arc::new(s));
+                    }
                     Err(e) => {
                         if bound_v4.is_empty() && idx == 0 {
                             warn!(error = %e, %v4_bind, "Failed to bind responder IPv4 UDP socket for Happy-Eyeballs");
@@ -2124,6 +2202,7 @@ impl SessionManager {
             if !loopback {
                 if let Some(ip) = local_lan_ip.filter(|ip| !ip.is_loopback()) {
                     if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
+                        p2p_tunnel::tune_udp_socket_buffers(&s);
                         if let Ok(local) = s.local_addr() {
                             lan_candidates.push(SocketAddr::new(IpAddr::V4(ip), local.port()));
                             lan_socket_opt = Some(Arc::new(s));
@@ -2322,7 +2401,10 @@ impl SessionManager {
             let mut fresh_sockets = Vec::with_capacity(deficit);
             for idx in 0..deficit {
                 match UdpSocket::bind(bind).await {
-                    Ok(s) => fresh_sockets.push(Arc::new(s)),
+                    Ok(s) => {
+                        p2p_tunnel::tune_udp_socket_buffers(&s);
+                        fresh_sockets.push(Arc::new(s));
+                    }
                     Err(e) => {
                         if bound_sockets.is_empty() && idx == 0 {
                             warn!(error = %e, %bind, "Failed to bind responder punch UDP socket");
@@ -2353,6 +2435,7 @@ impl SessionManager {
             if !loopback && kind == LinkPathKind::DirectIpv4 {
                 if let Some(ip) = local_lan_ip.filter(|ip| !ip.is_loopback()) {
                     if let Ok(s) = UdpSocket::bind("0.0.0.0:0").await {
+                        p2p_tunnel::tune_udp_socket_buffers(&s);
                         if let Ok(local) = s.local_addr() {
                             lan_candidates.push(SocketAddr::new(IpAddr::V4(ip), local.port()));
                             lan_socket_opt = Some(Arc::new(s));
@@ -2585,6 +2668,7 @@ impl SessionManager {
                             heartbeat_interval: TUNNEL_HEARTBEAT_INTERVAL,
                             idle_timeout: TUNNEL_IDLE_TIMEOUT,
                             udp_fec_k,
+                            adaptive_udp_fec: true,
                             ..TunnelConfig::default()
                         };
                         let res = if is_answer {
@@ -2605,6 +2689,7 @@ impl SessionManager {
                         if !v6_headstart.is_zero() {
                             tokio::time::sleep(v6_headstart).await;
                         }
+                        spawn_ipv6_simultaneous_open_warmup(Arc::clone(&v6_sock), v6_target);
                         let transport: Arc<dyn TunnelTransport> =
                             Arc::new(UdpTransport::single(v6_sock, v6_target));
                         let tcfg = TunnelConfig {
@@ -2613,6 +2698,7 @@ impl SessionManager {
                             heartbeat_interval: TUNNEL_HEARTBEAT_INTERVAL,
                             idle_timeout: TUNNEL_IDLE_TIMEOUT,
                             udp_fec_k,
+                            adaptive_udp_fec: true,
                             ..TunnelConfig::default()
                         };
                         let res = if is_answer {
@@ -2689,6 +2775,7 @@ impl SessionManager {
                         heartbeat_interval: TUNNEL_HEARTBEAT_INTERVAL,
                         idle_timeout: TUNNEL_IDLE_TIMEOUT,
                         udp_fec_k,
+                        adaptive_udp_fec: true,
                         ..TunnelConfig::default()
                     };
                     let transport: Arc<dyn TunnelTransport> = if final_pairs.len() > 1 {
@@ -2740,12 +2827,15 @@ impl SessionManager {
                     )
                     .await;
                     warn!(peer = %from_device_id, error = %e, "three-way race failed");
+                    *self.discovered_cache.write().await = None;
+                    self.warm_pool.trigger_refill();
                     if race_v6_enabled {
-                        let until = Instant::now() + IPV6_FAILURE_COOLDOWN;
-                        self.ipv6_failed_until
-                            .write()
-                            .await
-                            .insert(from_device_id.to_string(), until);
+                        let _ = record_ipv6_failure(
+                            &self.ipv6_failed_until,
+                            &self.ipv6_failure_counts,
+                            from_device_id,
+                        )
+                        .await;
                         release_in_flight_if_matches(
                             &self.in_flight_peers,
                             from_device_id,
@@ -2852,6 +2942,8 @@ impl SessionManager {
             .await;
             let primary_peer = res.0[0].1;
             if !res.1 && !target_is_lan && !same_lan_24 {
+                *self.discovered_cache.write().await = None;
+                self.warm_pool.trigger_refill();
                 self.set_peer_phase(
                     from_device_id,
                     "failed",
@@ -2896,8 +2988,12 @@ impl SessionManager {
             heartbeat_interval: TUNNEL_HEARTBEAT_INTERVAL,
             idle_timeout: TUNNEL_IDLE_TIMEOUT,
             udp_fec_k: net.udp_fec_k,
+            adaptive_udp_fec: true,
             ..TunnelConfig::default()
         };
+        if established_kind == LinkPathKind::DirectIpv6 {
+            spawn_ipv6_simultaneous_open_warmup(Arc::clone(&final_pairs[0].0), final_pairs[0].1);
+        }
         let transport: Arc<dyn TunnelTransport> = if final_pairs.len() > 1 {
             match UdpTransport::new(final_pairs) {
                 Ok(t) => Arc::new(t),
@@ -2942,14 +3038,15 @@ impl SessionManager {
                 )
                 .await;
                 if established_kind == LinkPathKind::DirectIpv6 {
-                    let until = Instant::now() + IPV6_FAILURE_COOLDOWN;
-                    self.ipv6_failed_until
-                        .write()
-                        .await
-                        .insert(from_device_id.to_string(), until);
+                    let cooldown = record_ipv6_failure(
+                        &self.ipv6_failed_until,
+                        &self.ipv6_failure_counts,
+                        from_device_id,
+                    )
+                    .await;
                     warn!(
                         peer = %from_device_id,
-                        cooldown_secs = IPV6_FAILURE_COOLDOWN.as_secs(),
+                        cooldown_secs = cooldown.as_secs(),
                         error = %e,
                         "Direct IPv6 punch failed; cooling down IPv6 and falling back to IPv4"
                     );
@@ -2966,6 +3063,8 @@ impl SessionManager {
                         ctx.reconcile().await;
                     });
                 } else {
+                    *self.discovered_cache.write().await = None;
+                    self.warm_pool.trigger_refill();
                     warn!(peer = %from_device_id, error = %e, "Direct P2P punch failed");
                 }
             }
@@ -3032,7 +3131,8 @@ impl SessionManager {
                 continue;
             }
             let total_tx = stats.tx_packets.max(1) as f64;
-            let loss_pct = (stats.retransmits as f64 / total_tx * 100.0).clamp(0.0, 100.0);
+            let tcp_loss_pct = (stats.retransmits as f64 / total_tx * 100.0).clamp(0.0, 100.0);
+            let loss_pct = tcp_loss_pct.max(stats.udp_loss_pct).clamp(0.0, 100.0);
             let rtt_ms = stats.rtt_ms.unwrap_or(0.0);
             if entry.path_kind == LinkPathKind::DirectIpv6 {
                 active_v6_peers.insert(entry.peer_device_id.clone());
@@ -3140,10 +3240,12 @@ impl SessionManager {
                 session_gen,
                 "Degraded DirectIpv6 session detected; cooling down IPv6 and switching back to IPv4"
             );
-            self.ipv6_failed_until
-                .write()
-                .await
-                .insert(peer_id.clone(), Instant::now() + IPV6_FAILURE_COOLDOWN);
+            let _ = record_ipv6_failure(
+                &self.ipv6_failed_until,
+                &self.ipv6_failure_counts,
+                &peer_id,
+            )
+            .await;
             entry.abort_tasks();
             entry.session.close().await;
             self.peer_phases.write().await.remove(&peer_id);
@@ -3198,6 +3300,7 @@ impl SessionManager {
         self.pending_offers.write().await.clear();
         self.in_flight_peers.write().await.clear();
         self.ipv6_failed_until.write().await.clear();
+        self.ipv6_failure_counts.write().await.clear();
         self.peer_phases.write().await.clear();
         self.ipv6_degraded_samples.write().await.clear();
         self.pending_client_ports.write().await.clear();
@@ -3243,6 +3346,7 @@ impl SessionManager {
         let guest_udp_clients = Arc::clone(&self.guest_udp_clients);
         let tun_handle = Arc::clone(&self.tun_handle);
         let ipv6_failed_until = Arc::clone(&self.ipv6_failed_until);
+        let ipv6_failure_counts = Arc::clone(&self.ipv6_failure_counts);
         let peer_phases = Arc::clone(&self.peer_phases);
         let link_report_notify = Arc::clone(&self.link_report_notify);
         let reconcile_ctx = self.reconcile_ctx();
@@ -3365,6 +3469,7 @@ impl SessionManager {
                                         };
                                         match UdpSocket::bind(bind).await {
                                             Ok(s) => {
+                                                p2p_tunnel::tune_udp_socket_buffers(&s);
                                                 let s = Arc::new(s);
                                                 let rx_sock = Arc::clone(&s);
                                                 let rx_sessions = Arc::clone(&sessions);
@@ -3469,10 +3574,12 @@ impl SessionManager {
             if let Some(entry) = removed {
                 peer_phases.write().await.remove(&peer_device_id);
                 if entry.path_kind == LinkPathKind::DirectIpv6 {
-                    ipv6_failed_until.write().await.insert(
-                        peer_device_id.clone(),
-                        Instant::now() + IPV6_FAILURE_COOLDOWN,
-                    );
+                    let _ = record_ipv6_failure(
+                        &ipv6_failed_until,
+                        &ipv6_failure_counts,
+                        &peer_device_id,
+                    )
+                    .await;
                     link_report_notify.notify_one();
                     let ctx = reconcile_ctx.clone();
                     tokio::spawn(async move {
@@ -3691,6 +3798,7 @@ struct ReconcileCtx {
     pending_offers: PendingOffers,
     in_flight_peers: InFlightPeers,
     ipv6_failed_until: Ipv6Cooldowns,
+    ipv6_failure_counts: Ipv6FailureCounts,
     peer_phases: PeerPhases,
     link_report_notify: Arc<Notify>,
     controller_stun_addr: Arc<RwLock<Option<String>>>,
@@ -3955,7 +4063,10 @@ impl ReconcileCtx {
     ) -> Option<(PendingOffer, Vec<String>, Vec<String>, String, i32)> {
         if loopback {
             let sock = match UdpSocket::bind("127.0.0.1:0").await {
-                Ok(s) => Arc::new(s),
+                Ok(s) => {
+                    p2p_tunnel::tune_udp_socket_buffers(&s);
+                    Arc::new(s)
+                }
                 Err(e) => {
                     warn!(peer = %peer_id, error = %e, "Failed to bind loopback offer socket");
                     return None;
@@ -3987,6 +4098,7 @@ impl ReconcileCtx {
         if let Some(v6) = global_v6.filter(|_| !peer_known_without_ipv6 && local_v6_available) {
             match UdpSocket::bind("[::]:0").await {
                 Ok(s) => {
+                    p2p_tunnel::tune_udp_socket_buffers(&s);
                     if let Ok(local) = s.local_addr() {
                         ipv6_candidates.push(format!("[{v6}]:{}", local.port()));
                         v6_sock = Some(Arc::new(s));
@@ -4029,7 +4141,10 @@ impl ReconcileCtx {
             let mut fresh_sockets = Vec::with_capacity(deficit);
             for idx in 0..deficit {
                 match UdpSocket::bind("0.0.0.0:0").await {
-                    Ok(s) => fresh_sockets.push(Arc::new(s)),
+                    Ok(s) => {
+                        p2p_tunnel::tune_udp_socket_buffers(&s);
+                        fresh_sockets.push(Arc::new(s));
+                    }
                     Err(e) => {
                         if bound_sockets.is_empty() && idx == 0 {
                             warn!(peer = %peer_id, error = %e, "Failed to bind IPv4 offer socket");
@@ -4055,6 +4170,7 @@ impl ReconcileCtx {
         {
             match UdpSocket::bind("0.0.0.0:0").await {
                 Ok(s) => {
+                    p2p_tunnel::tune_udp_socket_buffers(&s);
                     if let Ok(local) = s.local_addr() {
                         lan_candidates
                             .push(SocketAddr::new(IpAddr::V4(local_lan_ip), local.port()));
@@ -5154,6 +5270,25 @@ async fn is_ipv6_in_cooldown(cooldowns: &Ipv6Cooldowns, peer_id: &str) -> bool {
         .is_some_and(|&until| Instant::now() < until)
 }
 
+async fn record_ipv6_failure(
+    cooldowns: &Ipv6Cooldowns,
+    failure_counts: &Ipv6FailureCounts,
+    peer_id: &str,
+) -> Duration {
+    let failures = {
+        let mut counts = failure_counts.write().await;
+        let count = counts.entry(peer_id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    };
+    let cooldown = ipv6_cooldown_for_failures(failures);
+    cooldowns
+        .write()
+        .await
+        .insert(peer_id.to_string(), Instant::now() + cooldown);
+    cooldown
+}
+
 async fn evict_dead_sessions_inner(ctx: &ReconcileCtx) -> bool {
     let dead: Vec<Arc<PeerSessionEntry>> = {
         let mut guard = ctx.sessions.write().await;
@@ -5177,10 +5312,12 @@ async fn evict_dead_sessions_inner(ctx: &ReconcileCtx) -> bool {
         ctx.peer_phases.write().await.remove(&entry.peer_device_id);
         if entry.path_kind == LinkPathKind::DirectIpv6 {
             any_v6_evicted = true;
-            ctx.ipv6_failed_until.write().await.insert(
-                entry.peer_device_id.clone(),
-                Instant::now() + IPV6_FAILURE_COOLDOWN,
-            );
+            let _ = record_ipv6_failure(
+                &ctx.ipv6_failed_until,
+                &ctx.ipv6_failure_counts,
+                &entry.peer_device_id,
+            )
+            .await;
         }
     }
     ctx.link_report_notify.notify_one();
@@ -5351,7 +5488,9 @@ async fn run_guest_udp_listener(
     listen_addr: &str,
     udp_clients: GuestUdpClientState,
 ) -> std::io::Result<()> {
-    let socket = Arc::new(UdpSocket::bind(listen_addr).await?);
+    let raw_socket = UdpSocket::bind(listen_addr).await?;
+    p2p_tunnel::tune_udp_socket_buffers(&raw_socket);
+    let socket = Arc::new(raw_socket);
     udp_clients
         .write()
         .await
@@ -6159,7 +6298,7 @@ mod tests {
         assert_eq!(PREBOUND_V4_SOCKETS_SYMMETRIC, 3);
         assert_eq!(PUNCH_ENGINE_SYMMETRIC_TIMEOUT, Duration::from_secs(16));
         assert_eq!(IPV4_HANDSHAKE_TIMEOUT, Duration::from_secs(6));
-        assert_eq!(FAILED_PHASE_TTL, Duration::from_secs(6));
+        assert_eq!(FAILED_PHASE_TTL, Duration::from_secs(2));
 
         let cfg = AgentConfig {
             device_id: "node-a".to_string(),
@@ -6168,8 +6307,9 @@ mod tests {
         };
         let mgr = SessionManager::new(cfg).unwrap();
         let tcfg = mgr.tunnel_config().await;
-        assert_eq!(tcfg.heartbeat_interval, Duration::from_millis(2000));
-        assert_eq!(tcfg.idle_timeout, Duration::from_secs(8));
+        assert_eq!(tcfg.heartbeat_interval, Duration::from_millis(1000));
+        assert_eq!(tcfg.idle_timeout, Duration::from_secs(15));
+        assert!(tcfg.adaptive_udp_fec);
 
         let primary_peer: SocketAddr = "203.0.113.10:40000".parse().unwrap();
         let alt_peer: SocketAddr = "203.0.113.10:40001".parse().unwrap();
@@ -7045,8 +7185,9 @@ mod tests {
         assert!(!should_mark_ipv6_degraded(10, 50.0, 900.0, 2));
         assert!(should_mark_ipv6_degraded(10, 25.0, 0.0, 3));
         assert!(should_mark_ipv6_degraded(10, 0.0, 500.0, 3));
-        assert_eq!(TUNNEL_HEARTBEAT_INTERVAL, Duration::from_millis(2000));
-        assert_eq!(TUNNEL_IDLE_TIMEOUT, Duration::from_secs(8));
+        assert_eq!(TUNNEL_HEARTBEAT_INTERVAL, Duration::from_millis(1000));
+        assert_eq!(TUNNEL_IDLE_TIMEOUT, Duration::from_secs(15));
+        assert_eq!(ZOMBIE_SESSION_RX_STALE, Duration::from_millis(5000));
         assert_eq!(HAPPY_EYEBALLS_WAN_HEADSTART, Duration::from_millis(50));
     }
 
@@ -8220,6 +8361,100 @@ mod tests {
         };
         mgr.apply_network_config(port_forward_net).await.unwrap();
         assert!(!mgr.tun_active().await);
+        mgr.shutdown().await;
+    }
+
+    #[test]
+    fn ipv6_cooldown_for_failures_exponential_backoff_and_cap() {
+        assert_eq!(ipv6_cooldown_for_failures(0), Duration::from_secs(30));
+        assert_eq!(ipv6_cooldown_for_failures(1), Duration::from_secs(30));
+        assert_eq!(ipv6_cooldown_for_failures(2), Duration::from_secs(120));
+        assert_eq!(ipv6_cooldown_for_failures(3), Duration::from_secs(600));
+        assert_eq!(ipv6_cooldown_for_failures(10), Duration::from_secs(600));
+    }
+
+    #[tokio::test]
+    async fn probe_active_paths_probes_non_lan_and_reconciles_when_empty() {
+        let cfg = AgentConfig {
+            device_id: "device-a".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            master_token: "probe-secret".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        let (ws_tx, mut ws_rx) = mpsc::channel(8);
+        mgr.set_ws_sender(Some(ws_tx)).await;
+        mgr.apply_network_config(NetworkConfig {
+            mode: NetworkMode::PortForward,
+            members: vec![
+                p2p_proto::MemberConfig {
+                    device_id: "device-a".to_string(),
+                    name: "device-a".to_string(),
+                    virtual_ip: None,
+                    shared_routes: Vec::new(),
+                    role_hint: Some("guest".to_string()),
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "device-b".to_string(),
+                    name: "device-b".to_string(),
+                    virtual_ip: None,
+                    shared_routes: Vec::new(),
+                    role_hint: Some("host".to_string()),
+                },
+            ],
+            ..NetworkConfig::default()
+        })
+        .await
+        .unwrap();
+
+        // Drain any initial offer from apply_network_config and clear in-flight state.
+        while ws_rx.try_recv().is_ok() {}
+        mgr.clear_all_in_flight_peers().await;
+        mgr.pending_offers.write().await.clear();
+
+        // With no alive sessions, probe_active_paths() must trigger reconcile_peers()
+        // and emit a fresh PunchOffer for device-b.
+        mgr.probe_active_paths().await;
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_rx.recv())
+            .await
+            .expect("probe_active_paths should trigger reconcile when no alive sessions")
+            .expect("ws channel open");
+        assert!(
+            matches!(msg, AgentToController::PunchOffer { ref to_device_id, .. } if to_device_id == "device-b"),
+            "expected PunchOffer for device-b, got {msg:?}"
+        );
+
+        // Now register an alive non-LAN session and verify probe_active_paths() probes it
+        // cleanly without triggering a duplicate reconcile while fresh.
+        let (t_a, t_b) = p2p_tunnel::in_memory_pair(
+            p2p_tunnel::FaultConfig::default(),
+            p2p_tunnel::FaultConfig::default(),
+        );
+        let tcfg = mgr.tunnel_config().await;
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(t_a), tcfg.clone()),
+            TunnelSession::accept_responder(Arc::new(t_b), tcfg),
+        );
+        let (sess_a, events_a) = init_res.unwrap();
+        let (sess_b, _events_b) = resp_res.unwrap();
+
+        mgr.register_session(
+            "device-b".to_string(),
+            sess_a,
+            events_a,
+            LinkPathKind::DirectIpv4,
+            "198.51.100.2:40000".to_string(),
+        )
+        .await;
+        while ws_rx.try_recv().is_ok() {}
+
+        mgr.probe_active_paths().await;
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "fresh alive session should not trigger unnecessary reconcile_peers"
+        );
+
+        sess_b.close().await;
         mgr.shutdown().await;
     }
 }

@@ -24,23 +24,26 @@ const REQUEST_MAGIC: [u8; 4] = [0x05, 0x84, 0x95, 0x04];
 const RESPONSE_MAGIC: [u8; 4] = [0xFE, 0x73, 0xA4, 0xC6];
 const STREAM_RECV_CHANNEL_CAP: usize = 256;
 const MAX_REORDER_CHUNKS: usize = 2048;
-const EVENT_CHANNEL_CAP: usize = 512;
+const EVENT_CHANNEL_CAP: usize = 2048;
 const TCP_EVENT_RESERVE: usize = 64;
-const CMD_CHANNEL_CAP: usize = 512;
+const CMD_CHANNEL_CAP: usize = 2048;
 const UDP_FEC_MAX_GROUPS: usize = 32;
 const UDP_FEC_MAX_SEEN: usize = 1024;
-const UDP_FRAG_THRESHOLD: usize = 1200;
-const UDP_FRAG_CHUNK_SIZE: usize = 1150;
-const UDP_FRAG_MAX_INFLIGHT: usize = 128;
+const UDP_FRAG_THRESHOLD: usize = 1280;
+const UDP_FRAG_CHUNK_SIZE: usize = 1240;
+const UDP_FRAG_MAX_INFLIGHT: usize = 1024;
 const UDP_FRAG_TTL: Duration = Duration::from_millis(500);
 const UDP_FRAG_MAX_FRAGS: usize = 8;
-const UDP_FRAG_COMPLETED_CAP: usize = 256;
+const UDP_FRAG_COMPLETED_CAP: usize = 1024;
 /// High bit of `UdpFec.group_id` marks a parity frame protecting a fragmented
 /// UDP datagram (`msg_id` occupies the low 31 bits; `k` is the fragment count).
 /// This reuses the existing `UdpFec` wire format without changing any frame layout.
 const UDP_FRAG_FEC_TAG: u32 = 0x8000_0000;
 const ZERO_WINDOW_PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_CONSECUTIVE_FATAL_SEND_ERRORS: u8 = 2;
+const UDP_LOSS_WINDOW: Duration = Duration::from_secs(3);
+const PATH_PROBE_IDLE_THRESHOLD: Duration = Duration::from_millis(1500);
+const PATH_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(400);
 
 fn is_fatal_unreachable_error(err: &Error) -> bool {
     matches!(
@@ -147,7 +150,105 @@ fn xor_into(acc: &mut Vec<u8>, payload: &[u8]) {
 
 struct UdpFecTxGroup {
     group_id: u32,
+    k: u8,
+    count: u8,
     parity: Vec<u8>,
+}
+
+/// 3-second sliding-window estimator of real wire UDP packet loss on the receive side.
+#[derive(Debug, Default)]
+struct UdpLossEstimator {
+    channel_highest_seq: HashMap<u16, u32>,
+    samples: VecDeque<(Instant, u64, u64)>,
+    window_expected: u64,
+    window_received: u64,
+    fec_recoveries: VecDeque<Instant>,
+}
+
+impl UdpLossEstimator {
+    fn prune(&mut self, now: Instant) {
+        while let Some(&(ts, expected, received)) = self.samples.front() {
+            if now.saturating_duration_since(ts) > UDP_LOSS_WINDOW {
+                self.samples.pop_front();
+                self.window_expected = self.window_expected.saturating_sub(expected);
+                self.window_received = self.window_received.saturating_sub(received);
+            } else {
+                break;
+            }
+        }
+        while let Some(&ts) = self.fec_recoveries.front() {
+            if now.saturating_duration_since(ts) > UDP_LOSS_WINDOW {
+                self.fec_recoveries.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn record(&mut self, now: Instant, expected: u64, received: u64) {
+        self.prune(now);
+        if expected == 0 && received == 0 {
+            return;
+        }
+        self.samples.push_back((now, expected, received));
+        self.window_expected = self.window_expected.saturating_add(expected);
+        self.window_received = self.window_received.saturating_add(received);
+    }
+
+    fn on_udp_data(&mut self, now: Instant, channel_id: u16, seq: u32) {
+        match self.channel_highest_seq.get_mut(&channel_id) {
+            None => {
+                self.channel_highest_seq.insert(channel_id, seq);
+                self.record(now, 1, 1);
+            }
+            Some(highest) => {
+                let delta = seq.wrapping_sub(*highest) as i32;
+                if delta > 0 {
+                    *highest = seq;
+                    let expected = (delta as u64).min(1024);
+                    self.record(now, expected, 1);
+                } else if delta < 0 {
+                    // Out-of-order packet that was previously counted as a gap.
+                    self.record(now, 0, 1);
+                }
+            }
+        }
+    }
+
+    fn on_udp_frag_completed(&mut self, now: Instant, frag_count: u8, recovered: bool) {
+        let count = (frag_count as u64).max(1);
+        if recovered {
+            self.record(now, count, count.saturating_sub(1));
+            self.record_fec_recovery(now);
+        } else {
+            self.record(now, count, count);
+        }
+    }
+
+    fn on_udp_frag_expired(&mut self, now: Instant, expired_count: u64) {
+        if expired_count > 0 {
+            self.record(now, expired_count, 0);
+        }
+    }
+
+    fn record_fec_recovery(&mut self, now: Instant) {
+        self.prune(now);
+        self.fec_recoveries.push_back(now);
+    }
+
+    fn loss_pct(&mut self, now: Instant) -> f64 {
+        self.prune(now);
+        if self.window_expected == 0 {
+            return 0.0;
+        }
+        let lost = self.window_expected.saturating_sub(self.window_received);
+        ((lost as f64) * 100.0 / (self.window_expected as f64)).clamp(0.0, 100.0)
+    }
+
+    fn recent_fec_recoveries(&mut self, now: Instant) -> usize {
+        self.prune(now);
+        self.fec_recoveries.len()
+    }
 }
 
 struct UdpFecRxGroup {
@@ -290,6 +391,10 @@ pub struct TunnelConfig {
     pub send_window_bytes: usize,
     /// Per-channel XOR UDP FEC group size (`0` = disabled; `>= 2` emits 1 parity frame per `k` data frames).
     pub udp_fec_k: u8,
+    /// Dynamically throttle or skip redundant UDP FEC parity based on real receive-side loss.
+    pub adaptive_udp_fec: bool,
+    /// Grace window before consecutive fatal unreachable send errors terminate the session.
+    pub fatal_send_error_grace: Duration,
 }
 
 impl Default for TunnelConfig {
@@ -304,6 +409,8 @@ impl Default for TunnelConfig {
             max_rto_ms: 3000,
             send_window_bytes: 2 * 1024 * 1024,
             udp_fec_k: 0,
+            adaptive_udp_fec: false,
+            fatal_send_error_grace: Duration::from_secs(3),
         }
     }
 }
@@ -379,6 +486,30 @@ pub struct TunnelStats {
     pub peer_migrations: u64,
     pub udp_fec_sent: u64,
     pub udp_fec_recovered: u64,
+    #[serde(default)]
+    pub udp_loss_pct: f64,
+}
+
+#[derive(Default)]
+struct AtomicCounters {
+    tx_packets: AtomicU64,
+    rx_packets: AtomicU64,
+    tx_bytes: AtomicU64,
+    rx_bytes: AtomicU64,
+    retransmits: AtomicU64,
+    replay_drops: AtomicU64,
+    decrypt_drops: AtomicU64,
+    peer_migrations: AtomicU64,
+    udp_fec_sent: AtomicU64,
+    udp_fec_recovered: AtomicU64,
+    udp_loss_pct_bits: AtomicU64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct StatsMeta {
+    established: bool,
+    rtt_ms: Option<f64>,
+    current_rto_ms: Option<f64>,
 }
 
 /// Errors returned by `TunnelSession` operations.
@@ -633,6 +764,7 @@ enum SessionCmd {
         channel_id: u16,
         data: Vec<u8>,
     },
+    ProbePath,
     Close,
 }
 
@@ -829,7 +961,8 @@ impl StreamState {
 /// Active encrypted multiplexed tunnel session.
 pub struct TunnelSession {
     cmd_tx: mpsc::Sender<SessionCmd>,
-    stats: Arc<RwLock<TunnelStats>>,
+    stats_meta: Arc<RwLock<StatsMeta>>,
+    counters: Arc<AtomicCounters>,
     closed: Arc<AtomicBool>,
     start_instant: Instant,
     last_rx_ms: Arc<AtomicU64>,
@@ -969,18 +1102,20 @@ impl TunnelSession {
         let closed = Arc::new(AtomicBool::new(false));
         let start_instant = Instant::now();
         let last_rx_ms = Arc::new(AtomicU64::new(0));
-        let stats = Arc::new(RwLock::new(TunnelStats {
+        let stats_meta = Arc::new(RwLock::new(StatsMeta {
             established: true,
+            rtt_ms: None,
             current_rto_ms: Some(rtt.rto_ms),
-            ..TunnelStats::default()
         }));
+        let counters = Arc::new(AtomicCounters::default());
 
         let worker = SessionWorker {
             transport,
             cipher,
             config,
             rtt,
-            stats: stats.clone(),
+            stats_meta: stats_meta.clone(),
+            counters: counters.clone(),
             closed: closed.clone(),
             cmd_tx: cmd_tx.clone(),
             cmd_rx,
@@ -996,9 +1131,12 @@ impl TunnelSession {
             udp_frag_rx: HashMap::new(),
             udp_frag_completed_set: HashSet::new(),
             udp_frag_completed_order: VecDeque::new(),
+            udp_loss: UdpLossEstimator::default(),
             consecutive_fatal_send_errs: 0,
+            first_fatal_send_err_at: None,
             start_instant,
             last_rx_at: start_instant,
+            last_path_probe_at: start_instant,
             last_rx_ms: last_rx_ms.clone(),
             cached_init_resp,
         };
@@ -1007,7 +1145,8 @@ impl TunnelSession {
         (
             Self {
                 cmd_tx,
-                stats,
+                stats_meta,
+                counters,
                 closed,
                 start_instant,
                 last_rx_ms,
@@ -1055,9 +1194,31 @@ impl TunnelSession {
             .map_err(|_| TunnelError::Closed)
     }
 
+    /// Trigger an immediate authenticated heartbeat probe across all transport pairs
+    /// so multi-pair paths can migrate with zero signaling.
+    pub async fn probe_path(&self) {
+        let _ = self.cmd_tx.send(SessionCmd::ProbePath).await;
+    }
+
     /// Snapshot current session statistics.
     pub async fn stats(&self) -> TunnelStats {
-        self.stats.read().await.clone()
+        let meta = self.stats_meta.read().await;
+        TunnelStats {
+            established: meta.established,
+            rtt_ms: meta.rtt_ms,
+            current_rto_ms: meta.current_rto_ms,
+            tx_packets: self.counters.tx_packets.load(Ordering::Relaxed),
+            rx_packets: self.counters.rx_packets.load(Ordering::Relaxed),
+            tx_bytes: self.counters.tx_bytes.load(Ordering::Relaxed),
+            rx_bytes: self.counters.rx_bytes.load(Ordering::Relaxed),
+            retransmits: self.counters.retransmits.load(Ordering::Relaxed),
+            replay_drops: self.counters.replay_drops.load(Ordering::Relaxed),
+            decrypt_drops: self.counters.decrypt_drops.load(Ordering::Relaxed),
+            peer_migrations: self.counters.peer_migrations.load(Ordering::Relaxed),
+            udp_fec_sent: self.counters.udp_fec_sent.load(Ordering::Relaxed),
+            udp_fec_recovered: self.counters.udp_fec_recovered.load(Ordering::Relaxed),
+            udp_loss_pct: f64::from_bits(self.counters.udp_loss_pct_bits.load(Ordering::Relaxed)),
+        }
     }
 
     /// Gracefully close the tunnel session and send a `Close` frame.
@@ -1086,7 +1247,8 @@ struct SessionWorker {
     cipher: SessionCipher,
     config: TunnelConfig,
     rtt: RttEstimator,
-    stats: Arc<RwLock<TunnelStats>>,
+    stats_meta: Arc<RwLock<StatsMeta>>,
+    counters: Arc<AtomicCounters>,
     closed: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<SessionCmd>,
     cmd_rx: mpsc::Receiver<SessionCmd>,
@@ -1102,9 +1264,12 @@ struct SessionWorker {
     udp_frag_rx: HashMap<(u16, u32), UdpFragReassembly>,
     udp_frag_completed_set: HashSet<(u16, u32)>,
     udp_frag_completed_order: VecDeque<(u16, u32)>,
+    udp_loss: UdpLossEstimator,
     consecutive_fatal_send_errs: u8,
+    first_fatal_send_err_at: Option<Instant>,
     start_instant: Instant,
     last_rx_at: Instant,
+    last_path_probe_at: Instant,
     last_rx_ms: Arc<AtomicU64>,
     cached_init_resp: Option<(Vec<u8>, Vec<u8>)>,
 }
@@ -1135,10 +1300,10 @@ impl SessionWorker {
 
         loop {
             tokio::select! {
-                recv_res = self.transport.recv() => {
+                recv_res = self.transport.recv_with_pair() => {
                     match recv_res {
-                        Ok((pkt, addr)) => {
-                            if !self.handle_packet(pkt, addr).await {
+                        Ok((pkt, addr, pair_idx)) => {
+                            if !self.handle_packet(pkt, addr, pair_idx).await {
                                 break;
                             }
                         }
@@ -1214,9 +1379,18 @@ impl SessionWorker {
                                     self.udp_frag_next_msg_id =
                                         msg_id.wrapping_add(1) & !UDP_FRAG_FEC_TAG;
                                     let frag_count_u8 = frag_count as u8;
-                                    let mut frag_parity = (self.config.udp_fec_k >= 2
-                                        && frag_count >= 2)
-                                        .then(Vec::new);
+                                    let emit_frag_fec = if self.config.udp_fec_k >= 2
+                                        && frag_count >= 2
+                                    {
+                                        if self.config.adaptive_udp_fec && frag_count == 2 {
+                                            self.effective_udp_loss_pct(Instant::now()) >= 2.0
+                                        } else {
+                                            true
+                                        }
+                                    } else {
+                                        false
+                                    };
+                                    let mut frag_parity = emit_frag_fec.then(Vec::new);
                                     for (idx, chunk) in
                                         data.chunks(UDP_FRAG_CHUNK_SIZE).enumerate()
                                     {
@@ -1232,27 +1406,22 @@ impl SessionWorker {
                                                 payload: chunk.to_vec(),
                                             })
                                             .await;
-                                        if self.consecutive_fatal_send_errs
-                                            >= MAX_CONSECUTIVE_FATAL_SEND_ERRORS
-                                        {
+                                        if self.should_terminate_on_fatal_send_err() {
                                             break;
                                         }
                                     }
                                     if let Some(parity) = frag_parity {
-                                        if self.consecutive_fatal_send_errs
-                                            < MAX_CONSECUTIVE_FATAL_SEND_ERRORS
-                                        {
+                                        if !self.should_terminate_on_fatal_send_err() {
                                             let fec = Frame::UdpFec {
                                                 channel_id,
                                                 group_id: UDP_FRAG_FEC_TAG | msg_id,
                                                 k: frag_count_u8,
                                                 parity,
                                             };
-                                            self.stats.write().await.udp_fec_sent += 1;
-                                            if !self.send_frame(&fec).await {
-                                                let mut stats = self.stats.write().await;
-                                                stats.udp_fec_sent =
-                                                    stats.udp_fec_sent.saturating_sub(1);
+                                            if self.send_frame(&fec).await {
+                                                self.counters
+                                                    .udp_fec_sent
+                                                    .fetch_add(1, Ordering::Relaxed);
                                             }
                                         }
                                     }
@@ -1264,8 +1433,21 @@ impl SessionWorker {
                                     *entry = entry.wrapping_add(1);
                                     s
                                 };
-                                let fec_frame = if self.config.udp_fec_k >= 2 {
-                                    let k = self.config.udp_fec_k;
+                                let effective_k = if self.config.udp_fec_k < 2 {
+                                    None
+                                } else if !self.config.adaptive_udp_fec {
+                                    Some(self.config.udp_fec_k)
+                                } else {
+                                    let loss = self.effective_udp_loss_pct(Instant::now());
+                                    if loss < 1.0 {
+                                        None
+                                    } else if loss < 5.0 {
+                                        Some(self.config.udp_fec_k.max(8))
+                                    } else {
+                                        Some(self.config.udp_fec_k)
+                                    }
+                                };
+                                let fec_frame = if let Some(k) = effective_k {
                                     let k_u32 = k as u32;
                                     let group_id = seq / k_u32;
                                     let slot = seq % k_u32;
@@ -1274,16 +1456,24 @@ impl SessionWorker {
                                         .entry(channel_id)
                                         .or_insert_with(|| UdpFecTxGroup {
                                             group_id,
+                                            k,
+                                            count: 0,
                                             parity: Vec::new(),
                                         });
-                                    if grp.group_id != group_id {
+                                    if grp.group_id != group_id || grp.k != k {
                                         grp.group_id = group_id;
+                                        grp.k = k;
+                                        grp.count = 0;
                                         grp.parity.clear();
                                     }
-                                    xor_into(&mut grp.parity, &data);
-                                    if slot == k_u32 - 1 {
+                                    if slot == grp.count as u32 {
+                                        xor_into(&mut grp.parity, &data);
+                                        grp.count = grp.count.saturating_add(1);
+                                    }
+                                    if slot == k_u32 - 1 && grp.count == k {
                                         let parity = std::mem::take(&mut grp.parity);
                                         grp.group_id = group_id.wrapping_add(1);
+                                        grp.count = 0;
                                         Some(Frame::UdpFec {
                                             channel_id,
                                             group_id,
@@ -1304,18 +1494,22 @@ impl SessionWorker {
                                     })
                                     .await;
                                 if let Some(fec) = fec_frame {
-                                    if self.consecutive_fatal_send_errs
-                                        < MAX_CONSECUTIVE_FATAL_SEND_ERRORS
+                                    if !self.should_terminate_on_fatal_send_err()
+                                        && self.send_frame(&fec).await
                                     {
-                                        self.stats.write().await.udp_fec_sent += 1;
-                                        if !self.send_frame(&fec).await {
-                                            let mut stats = self.stats.write().await;
-                                            stats.udp_fec_sent =
-                                                stats.udp_fec_sent.saturating_sub(1);
-                                        }
+                                        self.counters
+                                            .udp_fec_sent
+                                            .fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
                             }
+                        }
+                        Some(SessionCmd::ProbePath) => {
+                            self.last_path_probe_at = Instant::now();
+                            let ts_us = self.start_instant.elapsed().as_micros() as u64;
+                            let _ = self
+                                .send_frame_all_pairs(&Frame::Heartbeat { ts_us })
+                                .await;
                         }
                         Some(SessionCmd::Close) | None => {
                             let _ = self.send_frame(&Frame::Close).await;
@@ -1329,6 +1523,16 @@ impl SessionWorker {
                         break;
                     }
                     self.prune_expired_udp_frags();
+                    self.update_udp_loss_metric(Instant::now());
+                    if self.last_rx_at.elapsed() >= PATH_PROBE_IDLE_THRESHOLD
+                        && self.last_path_probe_at.elapsed() >= PATH_PROBE_MIN_INTERVAL
+                    {
+                        self.last_path_probe_at = Instant::now();
+                        let ts_us = self.start_instant.elapsed().as_micros() as u64;
+                        let _ = self
+                            .send_frame_all_pairs(&Frame::Heartbeat { ts_us })
+                            .await;
+                    }
                     self.flush_pending_tcp_events();
                     self.run_retransmits().await;
                 }
@@ -1338,7 +1542,7 @@ impl SessionWorker {
                 }
             }
 
-            if self.consecutive_fatal_send_errs >= MAX_CONSECUTIVE_FATAL_SEND_ERRORS {
+            if self.should_terminate_on_fatal_send_err() {
                 debug!(
                     count = self.consecutive_fatal_send_errs,
                     "Terminating tunnel session after consecutive fatal send errors"
@@ -1349,7 +1553,7 @@ impl SessionWorker {
 
         // Mark closed and wake any waiting stream opens/writes.
         self.closed.store(true, Ordering::Release);
-        self.stats.write().await.established = false;
+        self.stats_meta.write().await.established = false;
         self.pending_tcp_events.clear();
         for (_, pending) in self.pending_opens.drain() {
             let _ = pending.reply.send(Err(TunnelError::Closed));
@@ -1402,9 +1606,43 @@ impl SessionWorker {
             .try_send(IncomingStreamEvent::UdpData { channel_id, data });
     }
 
+    fn should_terminate_on_fatal_send_err(&self) -> bool {
+        self.consecutive_fatal_send_errs >= MAX_CONSECUTIVE_FATAL_SEND_ERRORS
+            && self
+                .first_fatal_send_err_at
+                .is_some_and(|t| t.elapsed() >= self.config.fatal_send_error_grace)
+    }
+
+    fn update_udp_loss_metric(&mut self, now: Instant) {
+        let loss_pct = self.udp_loss.loss_pct(now);
+        self.counters
+            .udp_loss_pct_bits
+            .store(loss_pct.to_bits(), Ordering::Relaxed);
+    }
+
+    fn effective_udp_loss_pct(&mut self, now: Instant) -> f64 {
+        let loss_pct = self.udp_loss.loss_pct(now);
+        self.counters
+            .udp_loss_pct_bits
+            .store(loss_pct.to_bits(), Ordering::Relaxed);
+        let recent_rec = self.udp_loss.recent_fec_recoveries(now);
+        if loss_pct == 0.0 && recent_rec > 0 {
+            2.0
+        } else {
+            loss_pct
+        }
+    }
+
     fn prune_expired_udp_frags(&mut self) {
+        let before = self.udp_frag_rx.len();
         self.udp_frag_rx
             .retain(|_, entry| entry.created_at.elapsed() < UDP_FRAG_TTL);
+        let expired = before.saturating_sub(self.udp_frag_rx.len()) as u64;
+        if expired > 0 {
+            let now = Instant::now();
+            self.udp_loss.on_udp_frag_expired(now, expired);
+            self.update_udp_loss_metric(now);
+        }
     }
 
     fn udp_frag_entry(
@@ -1433,7 +1671,7 @@ impl SessionWorker {
         Some(entry)
     }
 
-    fn take_completed_udp_frag(&mut self, key: (u16, u32)) -> Option<(Vec<u8>, bool)> {
+    fn take_completed_udp_frag(&mut self, key: (u16, u32)) -> Option<(Vec<u8>, u8, bool)> {
         let complete = self
             .udp_frag_rx
             .get(&key)
@@ -1442,9 +1680,10 @@ impl SessionWorker {
             return None;
         }
         let entry = self.udp_frag_rx.remove(&key)?;
+        let frag_count = entry.frag_count;
         let recovered = entry.recovered;
         self.mark_udp_frag_completed(key);
-        Some((entry.assemble(), recovered))
+        Some((entry.assemble(), frag_count, recovered))
     }
 
     fn mark_udp_frag_completed(&mut self, key: (u16, u32)) {
@@ -1471,13 +1710,16 @@ impl SessionWorker {
         match self.transport.send(&sealed).await {
             Ok(()) => {
                 self.consecutive_fatal_send_errs = 0;
-                let mut stats = self.stats.write().await;
-                stats.tx_packets += 1;
-                stats.tx_bytes += len;
+                self.first_fatal_send_err_at = None;
+                self.counters.tx_packets.fetch_add(1, Ordering::Relaxed);
+                self.counters.tx_bytes.fetch_add(len, Ordering::Relaxed);
                 true
             }
             Err(err) => {
                 if is_fatal_unreachable_error(&err) {
+                    if self.first_fatal_send_err_at.is_none() {
+                        self.first_fatal_send_err_at = Some(Instant::now());
+                    }
                     self.consecutive_fatal_send_errs =
                         self.consecutive_fatal_send_errs.saturating_add(1);
                     debug!(
@@ -1491,14 +1733,55 @@ impl SessionWorker {
         }
     }
 
-    async fn handle_packet(&mut self, pkt: Vec<u8>, src: Option<std::net::SocketAddr>) -> bool {
+    async fn send_frame_all_pairs(&mut self, frame: &Frame) -> bool {
+        let encoded = encode_frame(frame);
+        let sealed = match self.cipher.seal(&encoded) {
+            Ok(s) => s,
+            Err(e) => {
+                debug!(error = %e, "Failed to seal tunnel probe frame");
+                return false;
+            }
+        };
+        let len = sealed.len() as u64;
+        match self.transport.send_all_pairs(&sealed).await {
+            Ok(()) => {
+                self.consecutive_fatal_send_errs = 0;
+                self.first_fatal_send_err_at = None;
+                self.counters.tx_packets.fetch_add(1, Ordering::Relaxed);
+                self.counters.tx_bytes.fetch_add(len, Ordering::Relaxed);
+                true
+            }
+            Err(err) => {
+                if is_fatal_unreachable_error(&err) {
+                    if self.first_fatal_send_err_at.is_none() {
+                        self.first_fatal_send_err_at = Some(Instant::now());
+                    }
+                    self.consecutive_fatal_send_errs =
+                        self.consecutive_fatal_send_errs.saturating_add(1);
+                    debug!(
+                        error = %err,
+                        consecutive = self.consecutive_fatal_send_errs,
+                        "Fatal unreachable tunnel probe send error"
+                    );
+                }
+                false
+            }
+        }
+    }
+
+    async fn handle_packet(
+        &mut self,
+        pkt: Vec<u8>,
+        src: Option<std::net::SocketAddr>,
+        pair_idx: Option<usize>,
+    ) -> bool {
         // If our responder RESP was dropped on the wire, re-send it on exact INIT retry.
         if is_handshake_packet(&pkt) {
             if let Some((ref expected_init, ref cached_resp)) = self.cached_init_resp {
                 if &pkt == expected_init {
                     let resp = cached_resp.clone();
                     if let Some(a) = src {
-                        let _ = self.transport.send_to(&resp, a).await;
+                        let _ = self.transport.send_to_pair(&resp, a, pair_idx).await;
                     } else {
                         let _ = self.transport.send(&resp).await;
                     }
@@ -1508,7 +1791,7 @@ impl SessionWorker {
         }
 
         if !is_data_packet(&pkt) {
-            self.stats.write().await.decrypt_drops += 1;
+            self.counters.decrypt_drops.fetch_add(1, Ordering::Relaxed);
             return true;
         }
 
@@ -1516,11 +1799,11 @@ impl SessionWorker {
         let (_seq, plaintext) = match self.cipher.open(&pkt) {
             Ok(v) => v,
             Err(CryptoError::ReplayDetected) => {
-                self.stats.write().await.replay_drops += 1;
+                self.counters.replay_drops.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
             Err(_) => {
-                self.stats.write().await.decrypt_drops += 1;
+                self.counters.decrypt_drops.fetch_add(1, Ordering::Relaxed);
                 return true;
             }
         };
@@ -1530,18 +1813,17 @@ impl SessionWorker {
             self.start_instant.elapsed().as_millis() as u64,
             Ordering::Release,
         );
-        {
-            let mut stats = self.stats.write().await;
-            stats.rx_packets += 1;
-            stats.rx_bytes += pkt_len;
-        }
+        self.counters.rx_packets.fetch_add(1, Ordering::Relaxed);
+        self.counters.rx_bytes.fetch_add(pkt_len, Ordering::Relaxed);
 
         // Authenticated peer address migration.
         if let Some(addr) = src {
             if self.transport.peer_addr() != Some(addr) {
-                self.transport.set_peer_addr(addr);
-                self.stats.write().await.peer_migrations += 1;
-                info!(peer = %addr, "Authenticated peer address migration");
+                self.transport.lock_pair(pair_idx, addr);
+                self.counters
+                    .peer_migrations
+                    .fetch_add(1, Ordering::Relaxed);
+                info!(peer = %addr, ?pair_idx, "Authenticated peer address migration");
             }
         }
 
@@ -1717,7 +1999,7 @@ impl SessionWorker {
                     }
                 }
                 if let Some(sample_ms) = latest_rtt_ms {
-                    let mut stats = self.stats.write().await;
+                    let mut stats = self.stats_meta.write().await;
                     stats.rtt_ms = Some(sample_ms);
                     stats.current_rto_ms = Some(self.rtt.rto_ms);
                 }
@@ -1752,6 +2034,7 @@ impl SessionWorker {
             } => {
                 // Zero-HoL: deliver immediately regardless of ordering/drops,
                 // deduplicating already-delivered or FEC-recovered sequence numbers.
+                let now = Instant::now();
                 let initial_k = (self.config.udp_fec_k >= 2).then_some(self.config.udp_fec_k);
                 let (is_new, recovered) = {
                     let ch = self
@@ -1763,6 +2046,8 @@ impl SessionWorker {
                     (is_new, recovered)
                 };
                 if is_new {
+                    self.udp_loss.on_udp_data(now, channel_id, seq);
+                    self.update_udp_loss_metric(now);
                     self.emit_udp_event(channel_id, data);
                 }
                 if let Some((rec_seq, rec_data)) = recovered {
@@ -1775,7 +2060,10 @@ impl SessionWorker {
                     };
                     if deliver {
                         self.emit_udp_event(channel_id, rec_data);
-                        self.stats.write().await.udp_fec_recovered += 1;
+                        self.counters
+                            .udp_fec_recovered
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.udp_loss.record_fec_recovery(now);
                     }
                 }
             }
@@ -1785,6 +2073,7 @@ impl SessionWorker {
                 k,
                 parity,
             } => {
+                let now = Instant::now();
                 if group_id & UDP_FRAG_FEC_TAG != 0 {
                     let msg_id = group_id & !UDP_FRAG_FEC_TAG;
                     let frag_count = k;
@@ -1804,9 +2093,15 @@ impl SessionWorker {
                         true
                     });
                     if inserted {
-                        if let Some((assembled, recovered)) = self.take_completed_udp_frag(key) {
+                        if let Some((assembled, fc, recovered)) =
+                            self.take_completed_udp_frag(key)
+                        {
+                            self.udp_loss.on_udp_frag_completed(now, fc, recovered);
+                            self.update_udp_loss_metric(now);
                             if recovered {
-                                self.stats.write().await.udp_fec_recovered += 1;
+                                self.counters
+                                    .udp_fec_recovered
+                                    .fetch_add(1, Ordering::Relaxed);
                             }
                             self.emit_udp_event(channel_id, assembled);
                         }
@@ -1829,7 +2124,10 @@ impl SessionWorker {
                         };
                         if deliver {
                             self.emit_udp_event(channel_id, rec_data);
-                            self.stats.write().await.udp_fec_recovered += 1;
+                            self.counters
+                                .udp_fec_recovered
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.udp_loss.record_fec_recovery(now);
                         }
                     }
                 }
@@ -1860,9 +2158,14 @@ impl SessionWorker {
                     true
                 });
                 if inserted {
-                    if let Some((assembled, recovered)) = self.take_completed_udp_frag(key) {
+                    if let Some((assembled, fc, recovered)) = self.take_completed_udp_frag(key) {
+                        let now = Instant::now();
+                        self.udp_loss.on_udp_frag_completed(now, fc, recovered);
+                        self.update_udp_loss_metric(now);
                         if recovered {
-                            self.stats.write().await.udp_fec_recovered += 1;
+                            self.counters
+                                .udp_fec_recovered
+                                .fetch_add(1, Ordering::Relaxed);
                         }
                         self.emit_udp_event(channel_id, assembled);
                     }
@@ -1875,7 +2178,7 @@ impl SessionWorker {
                 let now_us = self.start_instant.elapsed().as_micros() as u64;
                 let rtt_ms = now_us.saturating_sub(ts_us) as f64 / 1000.0;
                 self.rtt.update(rtt_ms);
-                let mut stats = self.stats.write().await;
+                let mut stats = self.stats_meta.write().await;
                 stats.rtt_ms = Some(rtt_ms);
                 stats.current_rto_ms = Some(self.rtt.rto_ms);
             }
@@ -2012,7 +2315,9 @@ impl SessionWorker {
             for frame in resend_frames {
                 let _ = self.send_frame(&frame).await;
             }
-            self.stats.write().await.retransmits += count;
+            self.counters
+                .retransmits
+                .fetch_add(count, Ordering::Relaxed);
         }
         for frame in probe_frames {
             let _ = self.send_frame(&frame).await;
@@ -2211,6 +2516,7 @@ mod tests {
             handshake_timeout: Duration::from_secs(5),
             heartbeat_interval: Duration::from_millis(200),
             idle_timeout: Duration::from_secs(8),
+            fatal_send_error_grace: Duration::ZERO,
             ..TunnelConfig::default()
         };
         assert_eq!(TunnelConfig::default().idle_timeout, Duration::from_secs(8));
@@ -2535,5 +2841,369 @@ mod tests {
 
         sess_a.close().await;
         sess_b.close().await;
+    }
+
+    #[tokio::test]
+    async fn transient_fatal_send_errors_within_grace_do_not_kill_session() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct TransientFatalTransport {
+            inner: InMemoryTransport,
+            fail_sends: Arc<AtomicBool>,
+            fail_count: Arc<AtomicUsize>,
+        }
+
+        impl TunnelTransport for TransientFatalTransport {
+            fn send<'a>(&'a self, data: &'a [u8]) -> crate::transport::BoxFuture<'a, IoResult<()>> {
+                Box::pin(async move {
+                    if self.fail_sends.load(Ordering::Acquire) {
+                        self.fail_count.fetch_add(1, Ordering::AcqRel);
+                        return Err(Error::new(
+                            ErrorKind::NetworkUnreachable,
+                            "transient 5g handover unreachable",
+                        ));
+                    }
+                    self.inner.send(data).await
+                })
+            }
+
+            fn recv<'a>(
+                &'a self,
+            ) -> crate::transport::BoxFuture<'a, IoResult<(Vec<u8>, Option<std::net::SocketAddr>)>>
+            {
+                self.inner.recv()
+            }
+
+            fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+                self.inner.peer_addr()
+            }
+
+            fn set_peer_addr(&self, addr: std::net::SocketAddr) {
+                self.inner.set_peer_addr(addr);
+            }
+        }
+
+        let psk = [0x9Au8; 32];
+        let (a, b) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+        let fail_sends = Arc::new(AtomicBool::new(false));
+        let fail_count = Arc::new(AtomicUsize::new(0));
+        let ta = Arc::new(TransientFatalTransport {
+            inner: a,
+            fail_sends: Arc::clone(&fail_sends),
+            fail_count: Arc::clone(&fail_count),
+        });
+        let tb = Arc::new(b);
+        let cfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(5),
+            heartbeat_interval: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(10),
+            fatal_send_error_grace: Duration::from_secs(3),
+            ..TunnelConfig::default()
+        };
+        assert_eq!(
+            TunnelConfig::default().fatal_send_error_grace,
+            Duration::from_secs(3)
+        );
+
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(ta, cfg.clone()),
+            TunnelSession::accept_responder(tb, cfg),
+        );
+        let (client, _client_rx) = init_res.unwrap();
+        let (server, mut server_rx) = resp_res.unwrap();
+
+        // Trigger 2 consecutive fatal send errors well within the 3s grace window.
+        fail_sends.store(true, Ordering::Release);
+        client.send_udp(1, b"drop-1").await.unwrap();
+        client.send_udp(1, b"drop-2").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        assert!(
+            fail_count.load(Ordering::Acquire) >= 2,
+            "expected at least 2 failed sends"
+        );
+        assert!(
+            !client.is_closed(),
+            "session must survive 2 transient fatal send errors within grace window"
+        );
+
+        // Network recovers: subsequent packet must succeed and reset error state.
+        fail_sends.store(false, Ordering::Release);
+        client.send_udp(1, b"recovered").await.unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(1), server_rx.recv())
+            .await
+            .expect("should receive UDP packet after recovery")
+            .expect("server event channel open");
+        assert!(matches!(
+            ev,
+            IncomingStreamEvent::UdpData {
+                channel_id: 1,
+                ref data
+            } if data == b"recovered"
+        ));
+        assert!(!client.is_closed());
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[test]
+    fn udp_loss_estimator_tracks_seq_gaps_reorders_and_frag_expiry() {
+        let mut est = UdpLossEstimator::default();
+        let t0 = Instant::now();
+
+        // In-order packets: 0% loss.
+        for seq in 0..10u32 {
+            est.on_udp_data(t0, 1, seq);
+        }
+        assert_eq!(est.loss_pct(t0), 0.0);
+
+        // Skip seq 10 (gap of 1), receive seq 11 -> expected=12, received=11 -> ~8.33% loss.
+        est.on_udp_data(t0, 1, 11);
+        let loss_with_gap = est.loss_pct(t0);
+        assert!(
+            (loss_with_gap - (100.0 / 12.0)).abs() < 0.01,
+            "expected ~8.33% loss, got {loss_with_gap}"
+        );
+
+        // Late out-of-order arrival of seq 10 closes the gap -> back to 0% loss.
+        est.on_udp_data(t0, 1, 10);
+        assert_eq!(est.loss_pct(t0), 0.0);
+
+        // Expired incomplete UdpFrag adds real loss.
+        est.on_udp_frag_expired(t0 + Duration::from_millis(500), 2);
+        let loss_after_frag_exp = est.loss_pct(t0 + Duration::from_millis(500));
+        assert!(
+            loss_after_frag_exp > 10.0,
+            "expected >10% loss after 2 expired frags, got {loss_after_frag_exp}"
+        );
+
+        // After the 3s sliding window expires, loss decays back to 0%.
+        assert_eq!(est.loss_pct(t0 + Duration::from_secs(4)), 0.0);
+    }
+
+    #[tokio::test]
+    async fn adaptive_udp_fec_skips_2frag_parity_on_low_loss_and_enables_on_high_loss() {
+        let psk = [0x55u8; 32];
+        // Clean client->server path, 25% loss on server->client path so client observes real loss.
+        let (a, b) = in_memory_pair(
+            FaultConfig::default(),
+            FaultConfig {
+                loss_rate: 0.25,
+                seed: 42,
+                ..FaultConfig::default()
+            },
+        );
+        let client_cfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(5),
+            udp_fec_k: 4,
+            adaptive_udp_fec: true,
+            ..TunnelConfig::default()
+        };
+        let server_cfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(5),
+            udp_fec_k: 0,
+            ..TunnelConfig::default()
+        };
+
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(a), client_cfg),
+            TunnelSession::accept_responder(Arc::new(b), server_cfg),
+        );
+        let (client, mut client_rx) = init_res.unwrap();
+        let (server, mut server_rx) = resp_res.unwrap();
+
+        // Phase 1: 0% observed loss on client -> adaptive FEC skips 2-frag (1392B) & UdpData parity.
+        let payload_1392 = vec![0xABu8; 1392];
+        for _ in 0..6 {
+            client.send_udp(10, &payload_1392).await.unwrap();
+            client.send_udp(11, b"small-udp").await.unwrap();
+        }
+        // Drain server_rx so we know client processed all sends.
+        let mut received_1392 = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while received_1392 < 6 && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(IncomingStreamEvent::UdpData { channel_id: 10, .. })) =
+                tokio::time::timeout(Duration::from_millis(200), server_rx.recv()).await
+            {
+                received_1392 += 1;
+            }
+        }
+        assert_eq!(received_1392, 6);
+        let low_loss_stats = client.stats().await;
+        assert_eq!(
+            low_loss_stats.udp_fec_sent, 0,
+            "adaptive FEC must skip 2-frag and UdpData parity at 0% loss"
+        );
+
+        // Phase 2: Server sends 40 small UDP packets over the 25%-loss path to client.
+        for i in 0..40u32 {
+            server.send_udp(20, &i.to_be_bytes()).await.unwrap();
+        }
+        // Drain some received packets on client so loss estimator observes real sequence gaps.
+        let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while tokio::time::Instant::now() < drain_deadline {
+            match tokio::time::timeout(Duration::from_millis(50), client_rx.recv()).await {
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
+        let observed_loss = client.stats().await.udp_loss_pct;
+        assert!(
+            observed_loss >= 2.0,
+            "expected client to observe >= 2% UDP loss, got {observed_loss}"
+        );
+
+        // Now send 1392B (2-frag) packets from client -> adaptive FEC must enable 2-frag parity.
+        for _ in 0..4 {
+            client.send_udp(10, &payload_1392).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let high_loss_stats = client.stats().await;
+        assert!(
+            high_loss_stats.udp_fec_sent >= 4,
+            "adaptive FEC must emit 2-frag parity when loss >= 2%, got {}",
+            high_loss_stats.udp_fec_sent
+        );
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn probe_path_sends_heartbeat_on_all_pairs_for_zero_signaling_migration() {
+        use crate::transport::UdpTransport;
+        use tokio::net::UdpSocket;
+
+        // Wrapper that allows blackholing pair 0 after handshake while pair 1 stays alive,
+        // simulating a 5G/Wi-Fi handover where probe_path() triggers zero-signaling migration.
+        struct HandoverTransport {
+            pair0: (Arc<UdpSocket>, std::net::SocketAddr),
+            pair1: (Arc<UdpSocket>, std::net::SocketAddr),
+            inner: UdpTransport,
+            pair0_blackholed: Arc<AtomicBool>,
+        }
+
+        impl TunnelTransport for HandoverTransport {
+            fn send<'a>(&'a self, data: &'a [u8]) -> crate::transport::BoxFuture<'a, IoResult<()>> {
+                Box::pin(async move {
+                    if self.pair0_blackholed.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    self.inner.send(data).await
+                })
+            }
+
+            fn recv<'a>(
+                &'a self,
+            ) -> crate::transport::BoxFuture<'a, IoResult<(Vec<u8>, Option<std::net::SocketAddr>)>>
+            {
+                self.inner.recv()
+            }
+
+            fn recv_with_pair<'a>(
+                &'a self,
+            ) -> crate::transport::BoxFuture<'a, IoResult<crate::transport::RecvPacketWithPair>>
+            {
+                self.inner.recv_with_pair()
+            }
+
+            fn send_all_pairs<'a>(
+                &'a self,
+                data: &'a [u8],
+            ) -> crate::transport::BoxFuture<'a, IoResult<()>> {
+                Box::pin(async move {
+                    if !self.pair0_blackholed.load(Ordering::Acquire) {
+                        let _ = self.pair0.0.send_to(data, self.pair0.1).await;
+                    }
+                    self.pair1.0.send_to(data, self.pair1.1).await?;
+                    Ok(())
+                })
+            }
+
+            fn send_to_pair<'a>(
+                &'a self,
+                data: &'a [u8],
+                addr: std::net::SocketAddr,
+                pair_idx: Option<usize>,
+            ) -> crate::transport::BoxFuture<'a, IoResult<()>> {
+                self.inner.send_to_pair(data, addr, pair_idx)
+            }
+
+            fn lock_pair(&self, pair_idx: Option<usize>, addr: std::net::SocketAddr) {
+                self.inner.lock_pair(pair_idx, addr);
+            }
+
+            fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+                self.inner.peer_addr()
+            }
+
+            fn set_peer_addr(&self, addr: std::net::SocketAddr) {
+                self.inner.set_peer_addr(addr);
+            }
+        }
+
+        let resp_sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let resp_addr = resp_sock.local_addr().unwrap();
+
+        let init_s0 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let init_s1 = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let init_s0_addr = init_s0.local_addr().unwrap();
+        let init_s1_addr = init_s1.local_addr().unwrap();
+
+        let pair0_blackholed = Arc::new(AtomicBool::new(false));
+        let init_tr: Arc<dyn TunnelTransport> = Arc::new(HandoverTransport {
+            pair0: (Arc::clone(&init_s0), resp_addr),
+            pair1: (Arc::clone(&init_s1), resp_addr),
+            inner: UdpTransport::new(vec![
+                (Arc::clone(&init_s0), resp_addr),
+                (Arc::clone(&init_s1), resp_addr),
+            ])
+            .unwrap(),
+            pair0_blackholed: Arc::clone(&pair0_blackholed),
+        });
+        let resp_udp = Arc::new(UdpTransport::single(resp_sock, init_s0_addr));
+        let resp_tr: Arc<dyn TunnelTransport> = resp_udp.clone();
+
+        let cfg = TunnelConfig {
+            psk: [0xC3u8; 32],
+            handshake_timeout: Duration::from_secs(3),
+            heartbeat_interval: Duration::from_secs(30),
+            idle_timeout: Duration::from_secs(30),
+            ..TunnelConfig::default()
+        };
+
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(init_tr, cfg.clone()),
+            TunnelSession::accept_responder(resp_tr, cfg),
+        );
+        let (init_sess, _init_rx) = init_res.unwrap();
+        let (resp_sess, _resp_rx) = resp_res.unwrap();
+
+        // Simulate primary path (pair 0) dying; call probe_path() to send Heartbeat on pair 1.
+        pair0_blackholed.store(true, Ordering::Release);
+        init_sess.probe_path().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut migrated = false;
+        while tokio::time::Instant::now() < deadline {
+            if resp_udp.peer_addr() == Some(init_s1_addr)
+                && resp_sess.stats().await.peer_migrations >= 1
+            {
+                migrated = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            migrated,
+            "probe_path must send authenticated Heartbeat across all pairs and trigger peer migration"
+        );
+
+        init_sess.close().await;
+        resp_sess.close().await;
     }
 }

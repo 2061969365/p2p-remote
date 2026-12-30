@@ -25,7 +25,8 @@ pub use session::{
     TunnelTcpStream, TunnelTcpWriteHalf,
 };
 pub use transport::{
-    in_memory_pair, FaultConfig, InMemoryTransport, TunnelTransport, UdpTransport,
+    in_memory_pair, tune_udp_socket_buffers, FaultConfig, InMemoryTransport, TunnelTransport,
+    UdpTransport,
 };
 
 #[cfg(test)]

@@ -46,6 +46,7 @@ fn base_config(psk: [u8; 32]) -> TunnelConfig {
         max_rto_ms: 3000,
         send_window_bytes: 256 * 1024,
         udp_fec_k: 0,
+        ..TunnelConfig::default()
     }
 }
 
@@ -268,6 +269,7 @@ async fn tcp_zero_window_backpressure_blocks_sender_until_app_consumes() {
         max_rto_ms: 3000,
         send_window_bytes: window,
         udp_fec_k: 0,
+        ..TunnelConfig::default()
     };
     let (init_res, resp_res) = tokio::join!(
         TunnelSession::connect_initiator(t_a, cfg.clone()),

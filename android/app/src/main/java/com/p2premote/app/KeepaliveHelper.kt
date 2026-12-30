@@ -291,6 +291,16 @@ object KeepaliveAdvisor {
         return previousSig != nextSig
     }
 
+    /**
+     * When link addresses churn on the SAME physical network (e.g. 5G carrier IPv6/IPv4
+     * renumbering) while a non-LAN peer tunnel is active, prefer a non-destructive soft
+     * path probe before escalating to a full network-change teardown.
+     */
+    fun shouldSoftProbeOnAddressChange(
+        samePhysicalNetwork: Boolean,
+        hasActiveNonLanPeer: Boolean
+    ): Boolean = samePhysicalNetwork && hasActiveNonLanPeer
+
     private fun normalizeLinkAddress(raw: String): String? {
         val trimmed = raw.trim().trim('[', ']')
         if (trimmed.isEmpty()) return null

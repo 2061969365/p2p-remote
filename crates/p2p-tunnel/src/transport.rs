@@ -83,11 +83,29 @@ fn is_transient_udp_err(err: &Error) -> bool {
     )
 }
 
+/// Best-effort tuning of UDP socket receive and send buffer sizes.
+/// Tries progressively smaller buffer sizes and stops on the first `Ok`,
+/// never returning an error.
+pub fn tune_udp_socket_buffers(sock: &UdpSocket) {
+    let sock_ref = socket2::SockRef::from(sock);
+    for &size in &[4 * 1024 * 1024, 2 * 1024 * 1024, 1024 * 1024] {
+        if sock_ref.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    for &size in &[2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+        if sock_ref.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
+
 /// UDP transport reusing punched `(socket, peer)` pairs with multi-socket receive
 /// and authenticated peer address migration.
 pub struct UdpTransport {
     pairs: Vec<(Arc<UdpSocket>, SocketAddr)>,
     active: RwLock<(usize, SocketAddr)>,
+    recv_buf: Mutex<Vec<u8>>,
 }
 
 impl UdpTransport {
@@ -99,18 +117,24 @@ impl UdpTransport {
                 "UdpTransport requires at least one socket pair",
             ));
         };
+        for (sock, _) in &pairs {
+            tune_udp_socket_buffers(sock);
+        }
         let active = (0, *first_peer);
         Ok(Self {
             pairs,
             active: RwLock::new(active),
+            recv_buf: Mutex::new(vec![0u8; 65536]),
         })
     }
 
     /// Convenience constructor for a single `(socket, peer)` pair.
     pub fn single(sock: Arc<UdpSocket>, peer: SocketAddr) -> Self {
+        tune_udp_socket_buffers(&sock);
         Self {
             pairs: vec![(sock, peer)],
             active: RwLock::new((0, peer)),
+            recv_buf: Mutex::new(vec![0u8; 65536]),
         }
     }
 
@@ -154,12 +178,11 @@ impl TunnelTransport for UdpTransport {
 
     fn recv<'a>(&'a self) -> BoxFuture<'a, IoResult<(Vec<u8>, Option<SocketAddr>)>> {
         Box::pin(async move {
-            let mut buf = vec![0u8; 65536];
+            let mut buf = self.recv_buf.lock().await;
             loop {
                 match std::future::poll_fn(|cx| self.poll_recv_any(cx, &mut buf)).await {
                     Ok((n, addr, _idx)) => {
-                        buf.truncate(n);
-                        return Ok((buf, Some(addr)));
+                        return Ok((buf[..n].to_vec(), Some(addr)));
                     }
                     Err(e) if is_transient_udp_err(&e) => continue,
                     Err(e) => return Err(e),
@@ -170,12 +193,11 @@ impl TunnelTransport for UdpTransport {
 
     fn recv_with_pair<'a>(&'a self) -> BoxFuture<'a, IoResult<RecvPacketWithPair>> {
         Box::pin(async move {
-            let mut buf = vec![0u8; 65536];
+            let mut buf = self.recv_buf.lock().await;
             loop {
                 match std::future::poll_fn(|cx| self.poll_recv_any(cx, &mut buf)).await {
                     Ok((n, addr, idx)) => {
-                        buf.truncate(n);
-                        return Ok((buf, Some(addr), Some(idx)));
+                        return Ok((buf[..n].to_vec(), Some(addr), Some(idx)));
                     }
                     Err(e) if is_transient_udp_err(&e) => continue,
                     Err(e) => return Err(e),

@@ -1114,6 +1114,26 @@ impl P2pHandle {
         P2pErrorCode::Ok
     }
 
+    pub fn probe_paths(&self) -> P2pErrorCode {
+        let manager_opt = {
+            let inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return P2pErrorCode::RuntimeError,
+            };
+            if !inner.started {
+                return P2pErrorCode::NotStarted;
+            }
+            inner.agent_manager.clone()
+        };
+
+        if let Some(manager) = manager_opt {
+            self.runtime.block_on(async move {
+                manager.probe_active_paths().await;
+            });
+        }
+        P2pErrorCode::Ok
+    }
+
     #[cfg(target_os = "android")]
     pub(crate) fn last_error_message(&self) -> Option<String> {
         self.inner.lock().ok().and_then(|g| g.last_error.clone())
@@ -1737,6 +1757,20 @@ pub unsafe extern "C" fn p2p_network_changed(handle: *mut P2pHandle) -> P2pError
         return P2pErrorCode::NullPointer;
     }
     (*handle).network_changed()
+}
+
+/// Soft-probe active peer paths without tearing down healthy sessions
+/// (e.g. on same-interface 5G address churn).
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer returned by [`p2p_create`].
+#[no_mangle]
+pub unsafe extern "C" fn p2p_probe_paths(handle: *mut P2pHandle) -> P2pErrorCode {
+    if handle.is_null() {
+        return P2pErrorCode::NullPointer;
+    }
+    (*handle).probe_paths()
 }
 
 /// List a remote directory on an explicit `peer_device_id` (no silent fallback to other peers).
@@ -2402,6 +2436,32 @@ mod tests {
         assert!(!handle.is_null());
         assert_eq!(
             unsafe { p2p_network_changed(handle) },
+            P2pErrorCode::NotStarted
+        );
+        unsafe { p2p_destroy(handle) };
+    }
+
+    #[test]
+    fn p2p_probe_paths_handles_null_pointer_and_unstarted_handle() {
+        assert_eq!(
+            unsafe { p2p_probe_paths(ptr::null_mut()) },
+            P2pErrorCode::NullPointer
+        );
+
+        let cfg = serde_json::json!({
+            "controller_url": "http://127.0.0.1:9",
+            "master_token": "tok-123",
+            "device_id": "android-1"
+        });
+        let c_cfg = CString::new(cfg.to_string()).unwrap();
+        let mut handle: *mut P2pHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { p2p_create(c_cfg.as_ptr(), &mut handle) },
+            P2pErrorCode::Ok
+        );
+        assert!(!handle.is_null());
+        assert_eq!(
+            unsafe { p2p_probe_paths(handle) },
             P2pErrorCode::NotStarted
         );
         unsafe { p2p_destroy(handle) };

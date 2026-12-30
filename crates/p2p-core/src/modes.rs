@@ -773,6 +773,8 @@ pub const NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS: usize = 5;
 pub const NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT: usize = 500;
 /// Non-fidelity Mode 9 controller ephemeral socket count for double-random-symmetric NAT.
 pub const NON_FIDELITY_MODE9_INITIATOR_SOCKETS: usize = 200;
+/// Non-fidelity Mode 9 responder persistent socket count (12x collision grid multiplication).
+pub const NON_FIDELITY_MODE9_RESPONDER_SOCKETS: usize = 8;
 /// Max focused public targets kept for Mode 9 controller (preserves distinct port blocks).
 pub const NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS: usize = 4;
 /// Maximum port distance within the same clustered CGNAT port block.
@@ -781,17 +783,15 @@ pub const NON_FIDELITY_MODE9_PORT_BLOCK_GAP: u16 = 256;
 pub const NON_FIDELITY_MODE9_MAX_PORT_BLOCKS: usize = 3;
 /// Non-fidelity Mode 9 controller socket rotation interval (ms).
 pub const NON_FIDELITY_MODE9_ROTATE_MS: u64 = 5_000;
-/// Total unique target budget per scan cycle for Mode 9 responder.
-pub const NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT: usize = 600;
-/// Maximum Tier 2 clustered neighbor ports in Mode 9 responder's 600-target budget.
-pub const NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET: usize = 280;
-/// Downward neighbor radius around responder's observed STUN port for Mode 9 initiator fanout.
-pub const NON_FIDELITY_MODE9_INITIATOR_CLUSTER_BACK: u16 = 32;
-/// Upward neighbor radius around responder's observed STUN port for Mode 9 initiator fanout.
-pub const NON_FIDELITY_MODE9_INITIATOR_CLUSTER_FORWARD: u16 = 160;
-/// Downward neighbor radius around observed STUN ports for Mode 7/8/9 responder.
+/// Maximum Tier 1 + Tier 2 centered clustered ports in Mode 9 responder's target budget.
+pub const NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS: usize = 192;
+/// Total unique target budget per scan cycle for Mode 9 responder (192 clustered + 160 random).
+pub const NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT: usize = 352;
+/// Symmetric radius around each remote port-block center for Mode 9 initiator fanout (`center ± 128`).
+pub const NON_FIDELITY_MODE9_INITIATOR_CLUSTER_RADIUS: u16 = 128;
+/// Downward neighbor radius around observed STUN ports for Mode 7/8 responder.
 pub const NON_FIDELITY_MODE789_CLUSTER_BACK: u16 = 64;
-/// Upward neighbor radius around observed STUN ports for Mode 7/8/9 responder.
+/// Upward neighbor radius around observed STUN ports for Mode 7/8 responder.
 pub const NON_FIDELITY_MODE789_CLUSTER_FORWARD: u16 = 192;
 
 /// Returns `true` when `plan` is a direct low-target Cone/none plan safe for fast probing.
@@ -903,16 +903,21 @@ fn is_public_ipv4_str(ip: &str) -> bool {
     }
 }
 
-/// Extracts up to `max_blocks` distinct remote port-block anchors from `candidates`.
+/// Computes the symmetric center port of a port block `[min_port..=max_port]`.
+pub fn port_block_center(min_port: u16, max_port: u16) -> u16 {
+    ((min_port as u32 + max_port as u32) / 2) as u16
+}
+
+/// Extracts up to `max_blocks` distinct remote port-block descriptors `(ip, min_port, max_port)`
+/// from `candidates`.
 ///
 /// Prefers public IPv4 candidates (falling back to any public IP, then any non-zero candidate).
-/// Candidates on the same IP within `NON_FIDELITY_MODE9_PORT_BLOCK_GAP` (`<= 256`) ports of an
-/// existing anchor belong to the same block; the highest observed port in each block is chosen
-/// as that block's anchor.
-pub fn extract_distinct_port_block_anchors(
+/// Candidates on the same IP within `NON_FIDELITY_MODE9_PORT_BLOCK_GAP` (`<= 256`) ports of a
+/// block's highest port belong to the same block; different IPs are always distinct blocks.
+pub fn extract_distinct_port_blocks(
     candidates: &[(String, u16)],
     max_blocks: usize,
-) -> Vec<(String, u16)> {
+) -> Vec<(String, u16, u16)> {
     if max_blocks == 0 {
         return Vec::new();
     }
@@ -943,22 +948,36 @@ pub fn extract_distinct_port_block_anchors(
         }
     }
 
-    // Highest observed STUN port in each block is the most recent allocation.
+    // Highest observed STUN port in each block anchors the block's upper bound.
     filtered.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
-    let mut anchors: Vec<(String, u16)> = Vec::with_capacity(max_blocks);
+    let mut blocks: Vec<(String, u16, u16)> = Vec::with_capacity(max_blocks);
     for (ip, port) in filtered {
-        let same_block = anchors.iter().any(|(a_ip, a_port)| {
-            a_ip == &ip && a_port.abs_diff(port) <= NON_FIDELITY_MODE9_PORT_BLOCK_GAP
-        });
-        if !same_block {
-            anchors.push((ip, port));
-            if anchors.len() >= max_blocks {
-                break;
-            }
+        if let Some(block) = blocks.iter_mut().find(|(b_ip, _, b_max)| {
+            b_ip == &ip && b_max.abs_diff(port) <= NON_FIDELITY_MODE9_PORT_BLOCK_GAP
+        }) {
+            block.1 = block.1.min(port);
+        } else if blocks.len() < max_blocks {
+            blocks.push((ip, port, port));
         }
     }
-    anchors
+    blocks
+}
+
+/// Extracts up to `max_blocks` distinct remote port-block anchors `(ip, max_port)` from `candidates`.
+///
+/// Prefers public IPv4 candidates (falling back to any public IP, then any non-zero candidate).
+/// Candidates on the same IP within `NON_FIDELITY_MODE9_PORT_BLOCK_GAP` (`<= 256`) ports of an
+/// existing anchor belong to the same block; the highest observed port in each block is chosen
+/// as that block's anchor.
+pub fn extract_distinct_port_block_anchors(
+    candidates: &[(String, u16)],
+    max_blocks: usize,
+) -> Vec<(String, u16)> {
+    extract_distinct_port_blocks(candidates, max_blocks)
+        .into_iter()
+        .map(|(ip, _, max_port)| (ip, max_port))
+        .collect()
 }
 
 /// Selects focused public targets for non-fidelity Mode 9 initiator without truncating away
@@ -998,17 +1017,21 @@ pub fn select_mode9_initiator_targets(remote_candidates: &[(String, u16)]) -> Ve
 }
 
 /// Builds a tiered hybrid set of Mode 9 responder targets
-/// (`NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT`, deduplicated, capped at 600):
+/// (`NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT`, deduplicated, capped at 352):
 /// - Tier 1: Direct observed STUN candidate ports from remote (public preferred first).
-/// - Tier 2: Bidirectional clustered neighbor window around distinct remote port-block anchor(s):
-///   - Single block: `[base - 64 ..= base + 192]` (respecting `dense_window` if > 192).
-///   - Multiple blocks (2–3 distinct blocks > 256 ports apart): distributes
-///     `NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET` (280) fairly across all distinct blocks,
-///     spiraling outward from each anchor.
-/// - Tier 3: Remaining slots up to 600 filled with uniform random ports in `[1024..=65535]`.
+/// - Tier 2: Centered symmetric clustered window around distinct remote port blocks
+///   `(ip, min_port, max_port)` with `center = (min_port + max_port) / 2`, spiraling
+///   outward symmetrically (`center, +1, -1, +2, -2, ...`) up to
+///   `NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS` (192) total clustered targets:
+///   - Single block: covers `[min_port.saturating_sub(64)..=max_port.saturating_add(64)]`
+///     (minimum symmetric half-span 96) spiraling outward from `center`.
+///   - Multiple blocks (2–3 distinct blocks): distributes the 192 clustered budget fairly
+///     across all blocks via round-robin centered outward spirals.
+/// - Tier 3: Remaining slots up to 352 (~160 ports) filled with uniform random ports
+///   in `[1024..=65535]`.
 pub fn build_mode9_responder_targets_with_window(
     remote_candidates: &[(String, u16)],
-    dense_window: usize,
+    _dense_window: usize,
     rng: &mut dyn PortRng,
 ) -> (Vec<(String, u16)>, Vec<u16>) {
     let mut targets = Vec::with_capacity(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
@@ -1032,92 +1055,87 @@ pub fn build_mode9_responder_targets_with_window(
         }
     }
 
-    // Tier 2: Bidirectional clustered neighbor window around distinct remote port-block anchors.
-    let anchors =
-        extract_distinct_port_block_anchors(remote_candidates, NON_FIDELITY_MODE9_MAX_PORT_BLOCKS);
+    // Tier 2: Centered symmetric clustered window around distinct remote port blocks.
+    let blocks =
+        extract_distinct_port_blocks(remote_candidates, NON_FIDELITY_MODE9_MAX_PORT_BLOCKS);
+    let cluster_cap = NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS
+        .min(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
 
-    let mut clustered_added = 0usize;
-    if anchors.len() == 1 {
-        let (primary_ip, primary_base) = &anchors[0];
-        let back = NON_FIDELITY_MODE789_CLUSTER_BACK;
-        let default_forward = NON_FIDELITY_MODE789_CLUSTER_FORWARD;
-        let max_primary_forward = if dense_window > default_forward as usize {
-            dense_window
-                .min(NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET.saturating_sub(back as usize))
-                as u16
-        } else {
-            default_forward
-        };
-        let max_radius = back.max(max_primary_forward);
-        for d in 1..=max_radius {
-            if targets.len() >= NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
-                || clustered_added >= NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET
-            {
+    if blocks.len() == 1 {
+        let (ref primary_ip, min_port, max_port) = blocks[0];
+        let center = port_block_center(min_port, max_port);
+        let half_span = (((max_port as u32 - min_port as u32) / 2) + 64).max(96) as u16;
+        // Include center first if not already in Tier 1.
+        if center != 0 && targets.len() < cluster_cap {
+            let key = (primary_ip.clone(), center);
+            if seen.insert(key.clone()) {
+                targets.push(key);
+            }
+        }
+        for d in 1..=half_span {
+            if targets.len() >= cluster_cap {
                 break;
             }
-            if d <= max_primary_forward {
-                if let Some(port) = primary_base.checked_add(d) {
-                    if port != 0 {
-                        let key = (primary_ip.clone(), port);
-                        if seen.insert(key.clone()) {
-                            targets.push(key);
-                            clustered_added += 1;
-                        }
+            if let Some(port) = center.checked_add(d) {
+                if port != 0 {
+                    let key = (primary_ip.clone(), port);
+                    if seen.insert(key.clone()) {
+                        targets.push(key);
                     }
                 }
             }
-            if targets.len() >= NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
-                || clustered_added >= NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET
-            {
+            if targets.len() >= cluster_cap {
                 break;
             }
-            if d <= back {
-                if let Some(port) = primary_base.checked_sub(d) {
-                    if port != 0 {
-                        let key = (primary_ip.clone(), port);
-                        if seen.insert(key.clone()) {
-                            targets.push(key);
-                            clustered_added += 1;
-                        }
+            if let Some(port) = center.checked_sub(d) {
+                if port != 0 {
+                    let key = (primary_ip.clone(), port);
+                    if seen.insert(key.clone()) {
+                        targets.push(key);
                     }
                 }
             }
         }
-    } else if anchors.len() >= 2 {
-        // Fair round-robin outward spiral across all distinct port blocks so block 1 never
-        // starves block 2/3. With 2 blocks and budget 280, each block gets ~140 ports
-        // ([anchor - 32 ..= anchor + 108]); with 3 blocks, ~93 ports ([anchor - 32 ..= anchor + 61]).
-        let multi_back = NON_FIDELITY_MODE9_INITIATOR_CLUSTER_BACK;
-        let max_radius = NON_FIDELITY_MODE789_CLUSTER_FORWARD;
+    } else if blocks.len() >= 2 {
+        // Fair round-robin centered outward spiral across all distinct port blocks
+        // (center, +1, -1, +2, -2, ...) so every block gets an equal symmetric slice.
+        let centers: Vec<(&str, u16)> = blocks
+            .iter()
+            .map(|(ip, min_p, max_p)| (ip.as_str(), port_block_center(*min_p, *max_p)))
+            .collect();
+        for &(block_ip, center) in &centers {
+            if targets.len() >= cluster_cap {
+                break;
+            }
+            if center != 0 {
+                let key = (block_ip.to_string(), center);
+                if seen.insert(key.clone()) {
+                    targets.push(key);
+                }
+            }
+        }
+        let max_radius: u16 = 128;
         'outer: for d in 1..=max_radius {
-            for (anchor_ip, anchor_base) in &anchors {
-                if targets.len() >= NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
-                    || clustered_added >= NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET
-                {
+            for &(block_ip, center) in &centers {
+                if targets.len() >= cluster_cap {
                     break 'outer;
                 }
-                if let Some(port) = anchor_base.checked_add(d) {
+                if let Some(port) = center.checked_add(d) {
                     if port != 0 {
-                        let key = (anchor_ip.clone(), port);
+                        let key = (block_ip.to_string(), port);
                         if seen.insert(key.clone()) {
                             targets.push(key);
-                            clustered_added += 1;
                         }
                     }
                 }
-                if targets.len() >= NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
-                    || clustered_added >= NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET
-                {
+                if targets.len() >= cluster_cap {
                     break 'outer;
                 }
-                if d <= multi_back {
-                    if let Some(port) = anchor_base.checked_sub(d) {
-                        if port != 0 {
-                            let key = (anchor_ip.clone(), port);
-                            if seen.insert(key.clone()) {
-                                targets.push(key);
-                                clustered_added += 1;
-                            }
+                if let Some(port) = center.checked_sub(d) {
+                    if port != 0 {
+                        let key = (block_ip.to_string(), port);
+                        if seen.insert(key.clone()) {
+                            targets.push(key);
                         }
                     }
                 }
@@ -1125,10 +1143,10 @@ pub fn build_mode9_responder_targets_with_window(
         }
     }
 
-    // Tier 3: Uniform random fill in [1024..=65535] up to 600 total targets.
-    let fill_ip = anchors
+    // Tier 3: Uniform random fill in [1024..=65535] up to NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT.
+    let fill_ip = blocks
         .first()
-        .map(|(ip, _)| ip.clone())
+        .map(|(ip, _, _)| ip.clone())
         .or_else(|| {
             remote_candidates
                 .iter()
@@ -1196,7 +1214,7 @@ pub fn apply_non_fidelity_mode789_role_tuning(
                     .truncate(NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS);
             }
         } else {
-            plan.socket_count = 0;
+            plan.socket_count = NON_FIDELITY_MODE9_RESPONDER_SOCKETS;
             plan.rotate_ms = 0;
             plan.predicted_ports.clear();
             let (targets, random_ports) = build_mode9_responder_targets(remote_candidates, rng);
@@ -1522,27 +1540,24 @@ mod non_fidelity_tests {
             assert!(unique.contains(&("203.0.113.10".to_string(), p)));
         }
 
-        // Tier 2 (2 distinct blocks: 15558 and 60608): budget 280 split fairly (~140 each),
-        // covering [anchor - 32 ..= anchor + 100] on BOTH distant blocks.
-        for anchor in [15558u16, 60608u16] {
-            for port in (anchor - 32)..=(anchor + 100) {
+        // Tier 2 (2 distinct blocks: 15363..15558 center 15460, 60400..60608 center 60504):
+        // budget 192 split fairly (~94 each), covering centered symmetric [center - 44 ..= center + 44]
+        // on BOTH distant blocks.
+        for center in [15460u16, 60504u16] {
+            for port in (center - 44)..=(center + 44) {
                 assert!(
                     unique.contains(&("203.0.113.10".to_string(), port)),
-                    "missing multi-block clustered port {port} around anchor {anchor}"
+                    "missing multi-block centered clustered port {port} around center {center}"
                 );
             }
         }
 
-        // Tier 3: clustered budget <= 280 leaves >= 316 pure random ports in [1024..=65535].
+        // Tier 3: clustered prefix capped at 192 leaves 160 pure random ports in [1024..=65535].
         let non_random = targets.len() - random_ports.len();
-        assert!(
-            non_random <= remote.len() + NON_FIDELITY_MODE9_RESPONDER_CLUSTER_BUDGET,
-            "non_random={non_random} exceeded Tier1 + cluster budget"
-        );
-        assert!(
-            random_ports.len() >= 316,
-            "expected >= 316 random headroom ports, got {}",
-            random_ports.len()
+        assert_eq!(non_random, NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS);
+        assert_eq!(
+            random_ports.len(),
+            NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT - NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS
         );
         assert!(random_ports.iter().all(|&p| p >= 1024));
     }
@@ -1557,6 +1572,15 @@ mod non_fidelity_tests {
             ("203.0.113.10".to_string(), 60400u16),
             ("203.0.113.10".to_string(), 60608u16),
         ];
+        let blocks =
+            extract_distinct_port_blocks(&remote, NON_FIDELITY_MODE9_MAX_PORT_BLOCKS);
+        assert_eq!(
+            blocks,
+            vec![
+                ("203.0.113.10".to_string(), 60400u16, 60608u16),
+                ("203.0.113.10".to_string(), 15363u16, 15558u16),
+            ]
+        );
         let anchors =
             extract_distinct_port_block_anchors(&remote, NON_FIDELITY_MODE9_MAX_PORT_BLOCKS);
         assert_eq!(

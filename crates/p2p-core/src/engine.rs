@@ -18,19 +18,19 @@ use tracing::{debug, trace};
 use crate::constants::{
     role_to_ice_role, FIREWALL_DELAY_MS, FIREWALL_TARGETS, FIREWALL_TIMEOUT_MS,
     MODE2_FALLBACK_RETRY_MS, MODE3_FALLBACK_RETRY_MS, NAT_LINEAR_SYMMETRIC, NAT_RANDOM_SYMMETRIC,
-    REQUEST_MAGIC, RESEND_MS, RESPONSE_MAGIC, RETRY_LONG_MS, RETRY_SHORT_MS, ROLE_CONTROLLED,
-    ROLE_CONTROLLER, ROUND_PERIOD_MS, START_DELAY_MS,
+    REQUEST_MAGIC, RESEND_MS, RESPONSE_MAGIC, RETRY_LONG_MS, RETRY_SHORT_MS, ROLE_CONTROLLER,
+    ROUND_PERIOD_MS, START_DELAY_MS,
 };
 use crate::firewall::{run_firewall_probe, FirewallResult};
 use crate::magic::{is_request, is_response};
 use crate::modes::{
     apply_non_fidelity_mode789_role_tuning, apply_non_fidelity_tuning,
-    build_mode9_responder_targets_with_window, build_mode_plan,
-    extract_distinct_port_block_anchors, is_fast_direct_plan, select_mode,
-    select_mode9_initiator_targets, ModePlan, PlanOptions, PortRng, StdPortRng,
-    FAST_PROBE_EARLY_MS, FAST_PROBE_STEADY_MS, NON_FIDELITY_MODE9_INITIATOR_CLUSTER_BACK,
-    NON_FIDELITY_MODE9_INITIATOR_CLUSTER_FORWARD, NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS,
-    NON_FIDELITY_MODE9_MAX_PORT_BLOCKS,
+    build_mode9_responder_targets_with_window, build_mode_plan, extract_distinct_port_blocks,
+    is_fast_direct_plan, port_block_center, select_mode, select_mode9_initiator_targets, ModePlan,
+    PlanOptions, PortRng, StdPortRng, FAST_PROBE_EARLY_MS, FAST_PROBE_STEADY_MS,
+    NON_FIDELITY_MODE9_INITIATOR_CLUSTER_RADIUS, NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS,
+    NON_FIDELITY_MODE9_MAX_PORT_BLOCKS, NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS,
+    NON_FIDELITY_MODE9_RESPONDER_SOCKETS,
 };
 use crate::nat::classify_candidates;
 
@@ -1062,12 +1062,12 @@ impl PunchEngine {
         }
         // Non-fidelity Mode 9 responder: preserve the initial tiered target list at t=0,
         // then regenerate fresh Tier 3 random target ports on each subsequent resend cycle
-        // while keeping Tier 1 (observed STUN) and Tier 2 (clustered window) intact.
+        // while keeping Tier 1 (observed STUN) and Tier 2 (centered clustered window) intact.
         if !self.config.fidelity && self.ice_role != ROLE_CONTROLLER {
             let is_mode9_responder = self
                 .plan
                 .as_ref()
-                .is_some_and(|p| p.mode == 9 && p.socket_count == 0);
+                .is_some_and(|p| p.mode == 9 && p.rotate_ms == 0);
             if is_mode9_responder {
                 if !self.mode9_responder_initial_sent {
                     self.mode9_responder_initial_sent = true;
@@ -1132,14 +1132,10 @@ impl PunchEngine {
             return self.drain_pace_queue(now).await;
         }
 
-        // Non-fidelity Mode 9 responder: send clustered prefix (Tier 1 + Tier 2) ONLY on
-        // primary socket s0, and disjoint Tier 3 random tail on secondary socket s1 (or s0
-        // if only 1 socket), eliminating 2x duplication (600 pkts/round instead of 1,200).
-        if !self.config.fidelity
-            && plan_mode == 9
-            && self.ice_role == ROLE_CONTROLLED
-            && plan_socket_count == 0
-        {
+        // Non-fidelity Mode 9 responder: send centered clustered prefix (Tier 1 + Tier 2,
+        // <= 192 targets) across up to 8 persistent sockets interleaved target-first, plus
+        // disjoint Tier 3 random tail (~160 ports) on 1 socket (~1,696 pkts/round <= 2.12s).
+        if !self.config.fidelity && plan_mode == 9 && self.ice_role != ROLE_CONTROLLER {
             let now = Instant::now();
             let random_tail_len = self
                 .plan
@@ -1237,27 +1233,21 @@ impl PunchEngine {
         }
     }
 
-    fn build_spiral_cluster_ports(anchor_port: u16) -> Vec<u16> {
-        let back = NON_FIDELITY_MODE9_INITIATOR_CLUSTER_BACK;
-        let forward = NON_FIDELITY_MODE9_INITIATOR_CLUSTER_FORWARD;
-        let max_d = back.max(forward);
-        let mut ports = Vec::with_capacity((back as usize) + (forward as usize) + 1);
-        if anchor_port != 0 {
-            ports.push(anchor_port);
+    fn build_spiral_cluster_ports(center_port: u16) -> Vec<u16> {
+        let radius = NON_FIDELITY_MODE9_INITIATOR_CLUSTER_RADIUS;
+        let mut ports = Vec::with_capacity((radius as usize) * 2 + 1);
+        if center_port != 0 {
+            ports.push(center_port);
         }
-        for d in 1..=max_d {
-            if d <= forward {
-                if let Some(p) = anchor_port.checked_add(d) {
-                    if p != 0 {
-                        ports.push(p);
-                    }
+        for d in 1..=radius {
+            if let Some(p) = center_port.checked_add(d) {
+                if p != 0 {
+                    ports.push(p);
                 }
             }
-            if d <= back {
-                if let Some(p) = anchor_port.checked_sub(d) {
-                    if p != 0 {
-                        ports.push(p);
-                    }
+            if let Some(p) = center_port.checked_sub(d) {
+                if p != 0 {
+                    ports.push(p);
                 }
             }
         }
@@ -1310,7 +1300,8 @@ impl PunchEngine {
             }
         }
 
-        // Step 2: Extract up to 3 distinct public port-block anchors (>256 apart on same IP).
+        // Step 2: Extract up to 3 distinct public port blocks (ip, min_port, max_port)
+        // and compute each block's symmetric center = (min_port + max_port) / 2.
         let cand_tuples: Vec<(String, u16)> = if !self.config.remote_candidates.is_empty() {
             self.config
                 .remote_candidates
@@ -1323,16 +1314,21 @@ impl PunchEngine {
                 .map(|a| (a.ip().to_string(), a.port()))
                 .collect()
         };
-        let mut anchors: Vec<SocketAddr> =
-            extract_distinct_port_block_anchors(&cand_tuples, NON_FIDELITY_MODE9_MAX_PORT_BLOCKS)
+        let mut centers: Vec<SocketAddr> =
+            extract_distinct_port_blocks(&cand_tuples, NON_FIDELITY_MODE9_MAX_PORT_BLOCKS)
                 .into_iter()
-                .filter_map(|(ip, port)| ip.parse::<IpAddr>().ok().map(|a| SocketAddr::new(a, port)))
+                .filter_map(|(ip, min_p, max_p)| {
+                    let center = port_block_center(min_p, max_p);
+                    ip.parse::<IpAddr>()
+                        .ok()
+                        .map(|a| SocketAddr::new(a, center))
+                })
                 .collect();
-        if anchors.is_empty() {
-            anchors.push(targets[0]);
+        if centers.is_empty() {
+            centers.push(targets[0]);
         }
 
-        let block_windows: Vec<(IpAddr, Vec<u16>)> = anchors
+        let block_windows: Vec<(IpAddr, Vec<u16>)> = centers
             .iter()
             .map(|a| (a.ip(), Self::build_spiral_cluster_ports(a.port())))
             .filter(|(_, ports)| !ports.is_empty())
@@ -1351,12 +1347,12 @@ impl PunchEngine {
             groups[idx % num_blocks].push(Arc::clone(sock));
         }
 
-        // Interleave blocks in outward spiral order (0, +1, -1, +2, -2, ...) so the earliest
-        // packets (lowest EDM port drift on initiator) probe closest to every observed anchor.
-        // 1 block: 2 passes (~400 pkts) covering [anchor - 32 ..= anchor + 160] from 2 sockets each.
-        // 2 blocks: 2 passes (~400 pkts) covering 100% of BOTH blocks' [anchor - 32 ..= anchor + 160].
-        // 3 blocks: 3 passes (~600 pkts) covering 100% of ALL 3 blocks' [anchor - 32 ..= anchor + 160].
-        let num_passes = if num_blocks <= 2 { 2 } else { 3 };
+        // Interleave blocks in symmetric outward spiral order (0, +1, -1, +2, -2, ...) around
+        // each block's center so earliest packets probe closest to every observed block center:
+        // 1 block: 2 passes (~406 pkts) covering 100% of [center - 128 ..= center + 128].
+        // 2 blocks: 3 passes (~606 pkts) covering 100% of BOTH blocks' [center - 128 ..= center + 128].
+        // 3 blocks: 3 passes (~606 pkts) covering ~200 centered ports on ALL 3 blocks.
+        let num_passes = if num_blocks == 1 { 2 } else { 3 };
         let max_group_len = groups.iter().map(Vec::len).max().unwrap_or(0);
         for pass in 0..num_passes {
             for slot in 0..max_group_len {
@@ -1392,32 +1388,51 @@ impl PunchEngine {
         if senders.is_empty() || targets.is_empty() {
             return;
         }
-        let s0 = if !self.candidate_sockets.is_empty() {
-            Arc::clone(&self.candidate_sockets[0])
-        } else {
-            Arc::clone(&senders[0])
-        };
-        let s1 = if self.candidate_sockets.len() >= 2 {
-            Some(Arc::clone(&self.candidate_sockets[1]))
-        } else if self.candidate_sockets.is_empty() && senders.len() >= 2 {
-            Some(Arc::clone(&senders[1]))
-        } else {
-            None
-        };
+        // Take up to 8 persistent sockets (prebound candidate_sockets first, then extras, deduplicated).
+        let mut persistent_sockets: Vec<Arc<UdpSocket>> =
+            Vec::with_capacity(NON_FIDELITY_MODE9_RESPONDER_SOCKETS);
+        let mut seen_ptrs: HashSet<*const UdpSocket> =
+            HashSet::with_capacity(NON_FIDELITY_MODE9_RESPONDER_SOCKETS);
+        for sock in self
+            .candidate_sockets
+            .iter()
+            .chain(self.extras.iter())
+            .chain(self.sockets.iter())
+            .chain(senders.iter())
+        {
+            if seen_ptrs.insert(Arc::as_ptr(sock)) {
+                persistent_sockets.push(Arc::clone(sock));
+                if persistent_sockets.len() >= NON_FIDELITY_MODE9_RESPONDER_SOCKETS {
+                    break;
+                }
+            }
+        }
+        if persistent_sockets.is_empty() {
+            return;
+        }
 
         let clustered_len = targets.len().saturating_sub(random_tail_len);
         let (clustered_prefix, random_tail) = targets.split_at(clustered_len);
 
-        // Clustered prefix (Tier 1 + Tier 2) ONLY on primary socket s0 so s0's EDM port drift
-        // stays bounded (~280 ports) with zero 2x duplication.
-        for &target in clustered_prefix {
-            self.pace_queue.push_back((Arc::clone(&s0), target));
+        // Interleave target-first across all persistent sockets so even the first 0.5s
+        // covers the tight centered core across all 8 sockets (8 * <=192 = <=1,536 pkts).
+        for &target in clustered_prefix
+            .iter()
+            .take(NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS)
+        {
+            for sock in &persistent_sockets {
+                self.pace_queue.push_back((Arc::clone(sock), target));
+            }
         }
 
-        // Disjoint Tier 3 random tail on secondary socket s1 (or s0 if single socket).
-        let random_sock = s1.unwrap_or(s0);
-        for &target in random_tail {
-            self.pace_queue.push_back((Arc::clone(&random_sock), target));
+        // Send disjoint Tier 3 random tail (capped at 160 ports) on 1 persistent socket
+        // so total volume stays <= ~1,696 pkts/round (~2.12s at 800 pps < 3.0s repost_ms).
+        const MAX_RANDOM_TAIL_SENDS: usize = 160;
+        let tail_sock = persistent_sockets
+            .last()
+            .expect("persistent_sockets is non-empty");
+        for &target in random_tail.iter().take(MAX_RANDOM_TAIL_SENDS) {
+            self.pace_queue.push_back((Arc::clone(tail_sock), target));
         }
 
         if !self.pace_queue.is_empty() && self.next_pace_at.is_none() {
@@ -1610,7 +1625,12 @@ impl PunchEngine {
             return;
         }
         let (socket_count, rotate_ms) = match self.plan.as_ref() {
-            Some(plan) if matches!(plan.mode, 5 | 7 | 8 | 9) && plan.socket_count > 0 => {
+            Some(plan)
+                if matches!(plan.mode, 5 | 7 | 8 | 9)
+                    && plan.socket_count > 0
+                    && (plan.mode != 9
+                        || (plan.rotate_ms > 0 && self.ice_role == ROLE_CONTROLLER)) =>
+            {
                 let rot = if plan.mode == 9 && plan.rotate_ms > 0 {
                     plan.rotate_ms
                 } else {
@@ -1623,6 +1643,12 @@ impl PunchEngine {
                 return;
             }
         };
+        // Never destroy extra sockets when a candidate pair has already been recorded
+        // (e.g. received REQUEST_MAGIC, awaiting peer's confirming RESPONSE_MAGIC).
+        if !self.established_pairs.is_empty() {
+            self.next_rotate_at = Some(now + self.scaled_ms(rotate_ms));
+            return;
+        }
         let old_extra_ptrs: HashSet<usize> = self
             .extras
             .iter()
@@ -2829,7 +2855,6 @@ mod tests {
         });
         engine.candidate_sockets = vec![Arc::clone(&cand)];
         engine.primary = Some(Arc::clone(&cand));
-        engine.established_pairs.push((Arc::clone(&cand), remote));
         engine.rebuild_socket_list();
 
         let mut plan = empty_mode_plan();
@@ -2862,10 +2887,9 @@ mod tests {
             .pace_queue
             .iter()
             .all(|(s, _)| !old_extra_ptrs.contains(&Arc::as_ptr(s))));
-        // Candidate socket and established_pairs must remain intact.
+        // Candidate socket must remain intact.
         assert_eq!(engine.candidate_sockets.len(), 1);
         assert!(Arc::ptr_eq(&engine.candidate_sockets[0], &cand));
-        assert_eq!(engine.established_pairs.len(), 1);
         assert!(engine.next_rotate_at.is_some());
     }
 
@@ -3027,11 +3051,12 @@ mod tests {
         // Both observed STUN ports are covered.
         assert!(sent_ports.contains(&(base_port - 10)));
         assert!(sent_ports.contains(&base_port));
-        // Entire responder clustered window [base - 32 ..= base + 160] is covered across the 200 sockets.
-        for port in (base_port - 32)..=(base_port + 160) {
+        // Entire centered symmetric window [center - 128 ..= center + 128] is covered across 200 sockets.
+        let center = port_block_center(base_port - 10, base_port);
+        for port in (center - 128)..=(center + 128) {
             assert!(
                 sent_ports.contains(&port),
-                "Mode 9 initiator missed responder clustered port {port}"
+                "Mode 9 initiator missed centered clustered port {port} (center={center})"
             );
         }
     }
@@ -3083,7 +3108,7 @@ mod tests {
         let now = Instant::now();
         engine.enqueue_mode9_initiator_sends(&targets, &senders, now);
 
-        // Bounded per-cycle volume (<= 650 packets; ~406 expected for 2 blocks).
+        // Bounded per-cycle volume (<= 650 packets; ~606 expected for 2 blocks).
         assert!(
             engine.pace_queue.len() <= 650,
             "Mode 9 multi-block initiator packet volume too high: {}",
@@ -3102,50 +3127,56 @@ mod tests {
             "Mode 9 initiator burned too many packets on single STUN target 60608: {hits_to_60608}"
         );
 
-        // Earliest packets after the <= 6 direct STUN probes must hit both blocks near their anchors.
+        // Earliest packets after the <= 6 direct STUN probes must hit both blocks near their centers.
+        let center_lo = port_block_center(15363, 15558); // 15460
+        let center_hi = port_block_center(60400, 60608); // 60504
         let early_ports: HashSet<u16> = engine
             .pace_queue
             .iter()
             .take(16)
             .map(|(_, addr)| addr.port())
             .collect();
-        assert!(early_ports.contains(&60608));
-        assert!(early_ports.contains(&15558));
-        assert!(early_ports.contains(&60609) || early_ports.contains(&60607));
-        assert!(early_ports.contains(&15559) || early_ports.contains(&15557));
+        assert!(early_ports.contains(&center_hi));
+        assert!(early_ports.contains(&center_lo));
+        assert!(early_ports.contains(&(center_hi + 1)) || early_ports.contains(&(center_hi - 1)));
+        assert!(early_ports.contains(&(center_lo + 1)) || early_ports.contains(&(center_lo - 1)));
 
-        // Full [anchor - 32 ..= anchor + 160] window covered for BOTH distant blocks.
+        // Full [center - 128 ..= center + 128] window covered for BOTH distant blocks.
         let sent_ports: HashSet<u16> = engine
             .pace_queue
             .iter()
             .map(|(_, addr)| addr.port())
             .collect();
-        for anchor in [15558u16, 60608u16] {
-            for port in (anchor - 32)..=(anchor + 160) {
+        for center in [center_lo, center_hi] {
+            for port in (center - 128)..=(center + 128) {
                 assert!(
                     sent_ports.contains(&port),
-                    "Mode 9 multi-block initiator missed port {port} around anchor {anchor}"
+                    "Mode 9 multi-block initiator missed port {port} around center {center}"
                 );
             }
         }
     }
 
     #[tokio::test]
-    async fn mode9_non_fidelity_responder_splits_clustered_and_random_across_s0_s1_with_zero_duplicates() {
-        let s0 = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
-        let s1 = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
-            .await
-            .unwrap();
+    async fn mode9_responder_uses_8_persistent_sockets_within_repost_budget() {
+        let mut prebound = Vec::new();
+        let mut local_candidates = Vec::new();
+        for _ in 0..2 {
+            let s = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+                .await
+                .unwrap();
+            local_candidates.push(s.local_addr().unwrap());
+            prebound.push(s);
+        }
         let remotes: Vec<SocketAddr> = vec![
-            "203.0.113.10:15558".parse().unwrap(),
-            "203.0.113.10:60608".parse().unwrap(),
+            "203.0.113.10:47007".parse().unwrap(),
+            "203.0.113.10:47059".parse().unwrap(),
+            "203.0.113.10:47111".parse().unwrap(),
         ];
 
         let mut engine = PunchEngine::new(PunchConfig {
             role: "controlled".to_string(),
-            local_candidates: vec![s0.local_addr().unwrap(), s1.local_addr().unwrap()],
+            local_candidates,
             remote_candidates: remotes,
             local_nat: Some(NAT_RANDOM_SYMMETRIC),
             remote_nat: Some(NAT_RANDOM_SYMMETRIC),
@@ -3155,11 +3186,19 @@ mod tests {
         });
         engine.local_nat = Some(NAT_RANDOM_SYMMETRIC);
         engine.remote_nat = Some(NAT_RANDOM_SYMMETRIC);
-        engine.candidate_sockets = vec![Arc::clone(&s0), Arc::clone(&s1)];
-        engine.primary = Some(Arc::clone(&s0));
-        engine.rebuild_socket_list();
+        engine.candidate_sockets = prebound.clone();
+        engine.primary = Some(Arc::clone(&prebound[0]));
+        engine.ensure_extra_sockets(NON_FIDELITY_MODE9_RESPONDER_SOCKETS, true)
+            .await;
 
         let plan = engine.build_plan(9, 0, false);
+        assert_eq!(plan.socket_count, NON_FIDELITY_MODE9_RESPONDER_SOCKETS);
+        assert_eq!(plan.rotate_ms, 0);
+        assert_eq!(
+            plan.targets.len(),
+            crate::modes::NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+        );
+
         let random_len = plan.random_ports.len();
         let targets = PunchEngine::parse_plan_targets(&plan);
         let senders = engine.ordered_senders();
@@ -3167,43 +3206,166 @@ mod tests {
         let now = Instant::now();
         engine.enqueue_mode9_responder_sends(&targets, random_len, &senders, now);
 
-        // Exactly 600 sends per round (NOT 1,200).
-        assert_eq!(engine.pace_queue.len(), 600);
-
-        let s0_ptr = Arc::as_ptr(&s0);
-        let s1_ptr = Arc::as_ptr(&s1);
-        let mut s0_targets = HashSet::new();
-        let mut s1_targets = HashSet::new();
-        for (sock, addr) in &engine.pace_queue {
-            let ptr = Arc::as_ptr(sock);
-            if ptr == s0_ptr {
-                assert!(s0_targets.insert(*addr), "duplicate target on s0: {addr}");
-            } else if ptr == s1_ptr {
-                assert!(s1_targets.insert(*addr), "duplicate target on s1: {addr}");
-            } else {
-                panic!("unexpected socket in Mode 9 responder queue");
-            }
-        }
-
-        // s0 sends ONLY the clustered prefix (Tier 1 + Tier 2, ~282 targets).
-        assert_eq!(s0_targets.len(), 600 - random_len);
-        assert!(s0_targets.len() <= 284);
-        assert!(s0_targets.contains(&"203.0.113.10:15558".parse().unwrap()));
-        assert!(s0_targets.contains(&"203.0.113.10:60608".parse().unwrap()));
-
-        // s1 sends ONLY the disjoint Tier 3 random tail (~318 targets).
-        assert_eq!(s1_targets.len(), random_len);
-        assert!(s1_targets.len() >= 316);
-
-        // ZERO overlap / ZERO duplicate targets across s0 and s1.
+        // Total packets per round: 8 * 192 clustered + 160 random = 1,696 <= 1,900 (~2.12s at 800 pps).
         assert!(
-            s0_targets.is_disjoint(&s1_targets),
-            "Mode 9 responder duplicated targets across s0 and s1"
+            engine.pace_queue.len() <= 1_900,
+            "Mode 9 responder volume exceeded 1,900 pkts/round: {}",
+            engine.pace_queue.len()
         );
+        assert_eq!(
+            engine.pace_queue.len(),
+            8 * NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS + random_len
+        );
+
+        // Exactly 8 distinct persistent sockets used, starting with prebound candidate_sockets.
+        let mut distinct_socks = HashSet::new();
+        for (sock, _) in &engine.pace_queue {
+            distinct_socks.insert(Arc::as_ptr(sock));
+        }
+        assert_eq!(distinct_socks.len(), 8);
+        assert!(distinct_socks.contains(&Arc::as_ptr(&prebound[0])));
+        assert!(distinct_socks.contains(&Arc::as_ptr(&prebound[1])));
+
+        // Target-first interleaving: the first 8 packets all probe targets[0] across 8 distinct sockets.
+        let first_target = targets[0];
+        let first8_socks: HashSet<*const UdpSocket> = engine
+            .pace_queue
+            .iter()
+            .take(8)
+            .map(|(s, t)| {
+                assert_eq!(*t, first_target, "expected target-first interleaving");
+                Arc::as_ptr(s)
+            })
+            .collect();
+        assert_eq!(first8_socks.len(), 8);
+
+        // Tier 3 random tail is sent on 1 socket only (last persistent socket).
+        let tail_socks: HashSet<*const UdpSocket> = engine
+            .pace_queue
+            .iter()
+            .skip(8 * NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS)
+            .map(|(s, _)| Arc::as_ptr(s))
+            .collect();
+        assert_eq!(tail_socks.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mode9_centered_windows_cover_tight_block_without_upper_overshoot() {
+        // 1) Responder Tier 2: Android 5G tight block 47007..47111 -> center 47059 -> 100% coverage.
+        let mut rng = StdPortRng::from_seed(2028);
+        let android_block = vec![
+            ("203.0.113.20".to_string(), 47007u16),
+            ("203.0.113.20".to_string(), 47052u16),
+            ("203.0.113.20".to_string(), 47111u16),
+        ];
+        let (resp_targets, resp_random) =
+            build_mode9_responder_targets_with_window(&android_block, 0, &mut rng);
+        let clustered_len = resp_targets.len() - resp_random.len();
+        let clustered_ports: HashSet<u16> = resp_targets[..clustered_len]
+            .iter()
+            .map(|(_, p)| *p)
+            .collect();
+        assert_eq!(clustered_len, NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS);
+        for port in 47007u16..=47111u16 {
+            assert!(
+                clustered_ports.contains(&port),
+                "responder Tier 2 missed port {port} in tight block 47007..=47111"
+            );
+        }
+        // Symmetric around center 47059: should NOT overshoot wildly upward (> 47160).
+        let max_clustered = *clustered_ports.iter().max().unwrap();
+        let min_clustered = *clustered_ports.iter().min().unwrap();
+        assert!(
+            max_clustered <= 47160 && min_clustered <= 46970,
+            "responder Tier 2 window not centered: min={min_clustered} max={max_clustered}"
+        );
+
+        // 2) Initiator: port 60500 near upper edge gets balanced downward coverage [60372..=60628].
+        let remotes: Vec<SocketAddr> = vec!["203.0.113.30:60500".parse().unwrap()];
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec!["127.0.0.1:0".parse().unwrap()],
+            remote_candidates: remotes,
+            local_nat: Some(NAT_RANDOM_SYMMETRIC),
+            remote_nat: Some(NAT_RANDOM_SYMMETRIC),
+            fidelity: false,
+            seed: Some(909),
+            ..PunchConfig::default()
+        });
+        engine.local_nat = Some(NAT_RANDOM_SYMMETRIC);
+        engine.remote_nat = Some(NAT_RANDOM_SYMMETRIC);
+        let plan = engine.build_plan(9, 0, false);
+        let dummy_sock = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let senders: Vec<Arc<UdpSocket>> = (0..201).map(|_| Arc::clone(&dummy_sock)).collect();
+        let targets = PunchEngine::parse_plan_targets(&plan);
+
+        engine.enqueue_mode9_initiator_sends(&targets, &senders, Instant::now());
+        assert!(engine.pace_queue.len() <= 650);
+
+        let init_ports: HashSet<u16> = engine.pace_queue.iter().map(|(_, a)| a.port()).collect();
+        let below = init_ports.iter().filter(|&&p| p < 60500).count();
+        let above = init_ports.iter().filter(|&&p| p > 60500).count();
+        assert_eq!(below, 128, "initiator must probe 128 ports below 60500");
+        assert_eq!(above, 128, "initiator must probe 128 ports above 60500");
+        assert!(init_ports.contains(&(60500 - 128)));
+        assert!(init_ports.contains(&(60500 + 128)));
+    }
+
+    #[tokio::test]
+    async fn mode9_rotation_skips_clearing_extras_when_established_pairs_non_empty() {
+        let cand = PunchEngine::bind_direct_socket("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let remote: SocketAddr = "127.0.0.1:46100".parse().unwrap();
+
+        let mut engine = PunchEngine::new(PunchConfig {
+            role: "controller".to_string(),
+            local_candidates: vec![cand.local_addr().unwrap()],
+            remote_candidates: vec![remote],
+            local_nat: Some(NAT_RANDOM_SYMMETRIC),
+            remote_nat: Some(NAT_RANDOM_SYMMETRIC),
+            time_scale: 0.005,
+            fidelity: false,
+            ..PunchConfig::default()
+        });
+        engine.local_nat = Some(NAT_RANDOM_SYMMETRIC);
+        engine.remote_nat = Some(NAT_RANDOM_SYMMETRIC);
+        engine.candidate_sockets = vec![Arc::clone(&cand)];
+        engine.primary = Some(Arc::clone(&cand));
+        engine.rebuild_socket_list();
+
+        let mut plan = engine.build_plan(9, 0, false);
+        plan.socket_count = 4;
+        plan.repost_ms = 60_000;
+
+        let t0 = Instant::now();
+        engine.activate_plan(plan, t0, 0).await;
+        assert_eq!(engine.extras.len(), 4);
+        assert!(engine.next_rotate_at.is_some());
+
+        // Simulate receiving REQUEST_MAGIC on extras[1] (recorded candidate pair, not yet confirmed).
+        let hit_sock = Arc::clone(&engine.extras[1]);
+        let old_extra_ptrs: Vec<*const UdpSocket> = engine.extras.iter().map(Arc::as_ptr).collect();
+        engine.record_established_pair(&hit_sock, remote);
+        assert!(!engine.established_pairs.is_empty());
+        assert!(!engine.established);
+
+        // Fire rotation timer: extras MUST NOT be destroyed/replaced while awaiting RESPONSE_MAGIC!
+        let t_rotate = engine.next_rotate_at.unwrap();
+        engine.run_due_timers(t_rotate).await;
+
+        let new_extra_ptrs: Vec<*const UdpSocket> = engine.extras.iter().map(Arc::as_ptr).collect();
+        assert_eq!(
+            new_extra_ptrs, old_extra_ptrs,
+            "rotation must skip clearing extras when established_pairs is non-empty"
+        );
+        assert!(engine.next_rotate_at.is_some());
     }
 
     #[test]
-    fn mode9_non_fidelity_responder_uses_0_sockets_and_600_tiered_targets() {
+    fn mode9_non_fidelity_responder_uses_8_sockets_and_centered_tiered_targets() {
         let base_port: u16 = 58890;
         let remote: SocketAddr = format!("203.0.113.10:{base_port}").parse().unwrap();
 
@@ -3222,23 +3384,29 @@ mod tests {
         engine.remote_nat = Some(NAT_RANDOM_SYMMETRIC);
 
         let plan = engine.build_plan(9, 0, false);
-        assert_eq!(plan.socket_count, 0);
+        assert_eq!(plan.socket_count, NON_FIDELITY_MODE9_RESPONDER_SOCKETS);
         assert_eq!(plan.rotate_ms, 0);
-        assert_eq!(plan.targets.len(), 600);
+        assert_eq!(
+            plan.targets.len(),
+            crate::modes::NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+        );
 
         let unique: HashSet<(String, u16)> = plan.targets.iter().cloned().collect();
-        assert_eq!(unique.len(), 600);
+        assert_eq!(
+            unique.len(),
+            crate::modes::NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+        );
         // Tier 1: Observed STUN port is always preserved first.
         assert_eq!(plan.targets[0], ("203.0.113.10".to_string(), base_port));
-        // Tier 2: Bidirectional clustered window [base - 64 ..= base + 192] is covered.
-        for port in (base_port - 64)..=(base_port + 192) {
+        // Tier 2: Centered symmetric clustered window [base - 95 ..= base + 95] is covered.
+        for port in (base_port - 95)..=(base_port + 95) {
             assert!(
                 unique.contains(&("203.0.113.10".to_string(), port)),
-                "missing clustered port {port}"
+                "missing centered clustered port {port}"
             );
         }
-        // Tier 3: Remaining slots (>= 319) are random ports in [1024..=65535].
-        assert!(plan.random_ports.len() >= 319);
+        // Tier 3: Remaining 160 slots are random ports in [1024..=65535].
+        assert_eq!(plan.random_ports.len(), 160);
         assert!(plan.random_ports.iter().all(|&p| p >= 1024));
     }
 
@@ -3282,7 +3450,7 @@ mod tests {
             .iter()
             .copied()
             .collect();
-        assert!(round1_ports.len() >= 319);
+        assert_eq!(round1_ports.len(), 160);
         engine.pace_queue.clear();
 
         // Second do_send (repost_ms): keeps Tier 1 + Tier 2 intact, refreshes Tier 3 random ports.
@@ -3297,13 +3465,19 @@ mod tests {
             .iter()
             .copied()
             .collect();
-        assert_eq!(round2_targets.len(), 600);
-        assert_eq!(round2_unique.len(), 600);
+        assert_eq!(
+            round2_targets.len(),
+            crate::modes::NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+        );
+        assert_eq!(
+            round2_unique.len(),
+            crate::modes::NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+        );
         assert!(round2_unique.contains(&("203.0.113.10".to_string(), base_port)));
-        for port in (base_port - 64)..=(base_port + 192) {
+        for port in (base_port - 95)..=(base_port + 95) {
             assert!(
                 round2_unique.contains(&("203.0.113.10".to_string(), port)),
-                "round 2 missing clustered port {port}"
+                "round 2 missing centered clustered port {port}"
             );
         }
         assert_eq!(round2_ports.len(), round1_ports.len());
@@ -3382,13 +3556,13 @@ mod tests {
             .expect("engine run");
         assert!(!res.established);
         assert!(
-            res.stats.sent_requests >= 1_200,
-            "Mode 9 responder must resend multiple full scans (600 pkts/scan), sent={}",
+            res.stats.sent_requests >= 2_500,
+            "Mode 9 8-socket responder must resend multiple full scans (~1,696 pkts/scan), sent={}",
             res.stats.sent_requests
         );
         assert!(
-            res.stats.sent_requests < 2_400,
-            "Mode 9 responder cadence must stay throttled without 2x duplication, sent={}",
+            res.stats.sent_requests < 5_500,
+            "Mode 9 8-socket responder cadence must stay bounded within 3s repost budget, sent={}",
             res.stats.sent_requests
         );
     }

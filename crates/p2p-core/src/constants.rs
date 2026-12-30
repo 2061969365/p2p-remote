@@ -62,7 +62,6 @@ pub const MULTI_STUN_SERVERS: &[&str] = &[
 /// `DEFAULT_STUN_SERVERS` and `MULTI_STUN_SERVERS` above remain unchanged for golden-vector parity.
 pub const DOMESTIC_STUN_SERVERS: &[&str] = &[
     "stun.miwifi.com:3478",
-    "stun.qq.com:3478",
     "stun.chat.bilibili.com:3478",
     "stun.cloudflare.com:3478",
     "stun.hot-chilli.net:3478",

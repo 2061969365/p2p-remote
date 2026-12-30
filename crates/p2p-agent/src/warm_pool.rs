@@ -349,91 +349,147 @@ async fn refresh_and_refill(inner: &Arc<WarmPoolInner>) {
         return;
     }
 
-    let (existing, stun_servers, controller_stun, capacity, epoch) = {
-        let Ok(mut state) = inner.state.lock() else {
+    let cycle_start = Instant::now();
+    let epoch = {
+        let Ok(state) = inner.state.lock() else {
             return;
         };
-        let epoch = state.network_epoch;
-        let existing: Vec<WarmUdpEntry> = state.entries.drain(..).collect();
-        (
-            existing,
-            state.stun_servers.clone(),
-            state.controller_stun_addr.clone(),
-            inner.capacity,
-            epoch,
-        )
+        state.network_epoch
     };
 
-    let mut refreshed = Vec::with_capacity(capacity);
-    for entry in existing {
+    // Phase 1: Refresh stale entries in concurrent bounded batches of at most
+    // `WARM_POOL_REFILL_BATCH_SIZE`, keeping fresh entries and remaining unpopped
+    // entries in `state.entries` so `checkout()` never sees an emptied pool.
+    loop {
         if inner.stopped.load(Ordering::Acquire) {
             return;
         }
-        if entry.network_epoch != epoch {
-            continue;
-        }
-        if entry.last_stun_at.elapsed() < inner.keepalive_interval {
-            refreshed.push(entry);
-            continue;
-        }
-        match tokio::time::timeout(
-            WARM_STUN_TIMEOUT,
-            discovery::resolve_socket_public_addr_with_controller_stun(
-                &entry.socket,
-                &stun_servers,
-                controller_stun.as_deref(),
-            ),
-        )
-        .await
-        {
-            Ok(Some(mapped)) if mapped.is_ipv4() => {
-                refreshed.push(WarmUdpEntry {
-                    socket: entry.socket,
-                    mapped_addr: mapped,
-                    last_stun_at: Instant::now(),
-                    network_epoch: epoch,
-                });
-            }
-            _ => {
-                debug!("WarmUdpPool dropped stale socket after STUN refresh failure");
-            }
-        }
-    }
 
-    let deficit = capacity.saturating_sub(refreshed.len());
-
-    if inner.stopped.load(Ordering::Acquire) {
-        return;
-    }
-    if !refreshed.is_empty() {
-        if let Ok(mut state) = inner.state.lock() {
+        let (stale_batch, stun_servers, controller_stun) = {
+            let Ok(mut state) = inner.state.lock() else {
+                return;
+            };
             if state.network_epoch != epoch {
-                debug!("WarmUdpPool discarded sockets warmed for a previous network");
+                debug!("WarmUdpPool aborted refresh for a previous network");
                 return;
             }
-            for entry in refreshed {
-                if state.entries.len() >= inner.capacity {
-                    break;
+            let mut batch = Vec::with_capacity(WARM_POOL_REFILL_BATCH_SIZE);
+            let mut idx = 0;
+            while idx < state.entries.len() && batch.len() < WARM_POOL_REFILL_BATCH_SIZE {
+                if state.entries[idx].network_epoch != epoch {
+                    state.entries.remove(idx);
+                    continue;
                 }
-                state.entries.push_back(entry);
+                let is_stale = state.entries[idx].last_stun_at < cycle_start
+                    && state.entries[idx].last_stun_at.elapsed() >= inner.keepalive_interval;
+                if is_stale {
+                    if let Some(entry) = state.entries.remove(idx) {
+                        batch.push(entry);
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            (
+                batch,
+                state.stun_servers.clone(),
+                state.controller_stun_addr.clone(),
+            )
+        };
+
+        if stale_batch.is_empty() {
+            break;
+        }
+
+        let futs = stale_batch.into_iter().map(|entry| {
+            let stun_servers = stun_servers.clone();
+            let controller_stun = controller_stun.clone();
+            async move {
+                match tokio::time::timeout(
+                    WARM_STUN_TIMEOUT,
+                    discovery::resolve_socket_public_addr_with_controller_stun(
+                        &entry.socket,
+                        &stun_servers,
+                        controller_stun.as_deref(),
+                    ),
+                )
+                .await
+                {
+                    Ok(Some(mapped)) if mapped.is_ipv4() => Some(WarmUdpEntry {
+                        socket: entry.socket,
+                        mapped_addr: mapped,
+                        last_stun_at: Instant::now(),
+                        network_epoch: epoch,
+                    }),
+                    _ => {
+                        debug!("WarmUdpPool dropped stale socket after STUN refresh failure");
+                        None
+                    }
+                }
+            }
+        });
+        let refreshed_batch: Vec<WarmUdpEntry> = futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
+
+        if inner.stopped.load(Ordering::Acquire) {
+            return;
+        }
+
+        if !refreshed_batch.is_empty() {
+            if let Ok(mut state) = inner.state.lock() {
+                if state.network_epoch != epoch {
+                    debug!("WarmUdpPool discarded sockets refreshed for a previous network");
+                    return;
+                }
+                for entry in refreshed_batch {
+                    if state.entries.len() >= inner.capacity {
+                        break;
+                    }
+                    state.entries.push_back(entry);
+                }
             }
         }
     }
 
-    let mut remaining = deficit;
+    // Phase 2: Refill any remaining deficit up to `inner.capacity` in bounded batches.
+    let mut remaining = {
+        let Ok(state) = inner.state.lock() else {
+            return;
+        };
+        if state.network_epoch != epoch {
+            debug!("WarmUdpPool aborted refill for a previous network");
+            return;
+        }
+        inner.capacity.saturating_sub(state.entries.len())
+    };
+
     while remaining > 0 && !inner.stopped.load(Ordering::Acquire) {
-        let current_epoch = inner
-            .state
-            .lock()
-            .ok()
-            .map(|s| s.network_epoch)
-            .unwrap_or(epoch);
+        let (current_epoch, current_len, stun_servers, controller_stun) = {
+            let Ok(state) = inner.state.lock() else {
+                return;
+            };
+            (
+                state.network_epoch,
+                state.entries.len(),
+                state.stun_servers.clone(),
+                state.controller_stun_addr.clone(),
+            )
+        };
         if current_epoch != epoch {
             debug!("WarmUdpPool aborted refill for a previous network");
             return;
         }
+        let current_deficit = inner.capacity.saturating_sub(current_len);
+        if current_deficit == 0 {
+            break;
+        }
 
-        let batch_size = remaining.min(WARM_POOL_REFILL_BATCH_SIZE);
+        let batch_size = remaining
+            .min(current_deficit)
+            .min(WARM_POOL_REFILL_BATCH_SIZE);
         remaining -= batch_size;
 
         let futs = (0..batch_size).map(|_| {
@@ -650,5 +706,289 @@ mod tests {
         assert_eq!(seen.len(), 12);
         assert!(pool.is_empty());
         assert!(pool.checkout(3).is_empty());
+    }
+
+    fn build_stun_binding_response(
+        req: &[u8],
+        mapped_ip: std::net::Ipv4Addr,
+        mapped_port: u16,
+    ) -> Option<[u8; 32]> {
+        if req.len() < 20 {
+            return None;
+        }
+        let mut resp = [0u8; 32];
+        // Binding Success Response (0x0101), length 12 bytes, RFC 5389 magic cookie
+        resp[0] = 0x01;
+        resp[1] = 0x01;
+        resp[2] = 0x00;
+        resp[3] = 0x0c;
+        resp[4..8].copy_from_slice(&0x2112_A442u32.to_be_bytes());
+        resp[8..20].copy_from_slice(&req[8..20]);
+        // XOR-MAPPED-ADDRESS (0x0020), length 8 bytes, IPv4 family (0x01)
+        resp[20] = 0x00;
+        resp[21] = 0x20;
+        resp[22] = 0x00;
+        resp[23] = 0x08;
+        resp[24] = 0x00;
+        resp[25] = 0x01;
+        resp[26..28].copy_from_slice(&(mapped_port ^ 0x2112).to_be_bytes());
+        resp[28..32].copy_from_slice(&(u32::from(mapped_ip) ^ 0x2112_A442).to_be_bytes());
+        Some(resp)
+    }
+
+    async fn spawn_gated_mock_stun_server() -> (
+        SocketAddr,
+        tokio::sync::watch::Sender<bool>,
+        tokio::sync::watch::Receiver<usize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let (gate_tx, mut gate_rx) = tokio::sync::watch::channel(false);
+        let (seen_tx, seen_rx) = tokio::sync::watch::channel(0usize);
+        let mapped_ip = std::net::Ipv4Addr::new(203, 0, 113, 10);
+
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            let mut seen_peers = std::collections::HashSet::new();
+            let mut pending: Vec<(Vec<u8>, SocketAddr)> = Vec::new();
+            loop {
+                tokio::select! {
+                    recv = server.recv_from(&mut buf) => {
+                        let Ok((n, peer)) = recv else {
+                            break;
+                        };
+                        if seen_peers.insert(peer) {
+                            let _ = seen_tx.send(seen_peers.len());
+                        }
+                        if *gate_rx.borrow() {
+                            if let Some(resp) =
+                                build_stun_binding_response(&buf[..n], mapped_ip, peer.port())
+                            {
+                                let _ = server.send_to(&resp, peer).await;
+                            }
+                        } else {
+                            pending.push((buf[..n].to_vec(), peer));
+                        }
+                    }
+                    changed = gate_rx.changed(), if !*gate_rx.borrow() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        if *gate_rx.borrow() {
+                            for (req, peer) in pending.drain(..) {
+                                if let Some(resp) =
+                                    build_stun_binding_response(&req, mapped_ip, peer.port())
+                                {
+                                    let _ = server.send_to(&resp, peer).await;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        (addr, gate_tx, seen_rx, handle)
+    }
+
+    #[tokio::test]
+    async fn warm_pool_refresh_keeps_fresh_and_unpopped_entries_available_for_checkout() {
+        let (stun_addr, gate_tx, mut seen_rx, server_task) = spawn_gated_mock_stun_server().await;
+
+        let inner = Arc::new(WarmPoolInner {
+            loopback: false,
+            capacity: WARM_POOL_CAPACITY,
+            keepalive_interval: WARM_POOL_KEEPALIVE_INTERVAL,
+            state: StdMutex::new(PoolState {
+                entries: VecDeque::with_capacity(WARM_POOL_CAPACITY),
+                controller_stun_addr: None,
+                stun_servers: vec![stun_addr.to_string()],
+                network_epoch: 0,
+            }),
+            refill_notify: Notify::new(),
+            stopped: AtomicBool::new(false),
+            bg_abort: StdMutex::new(None),
+        });
+        let pool = WarmUdpPool {
+            inner: Arc::clone(&inner),
+        };
+
+        let stale_ts = Instant::now() - (WARM_POOL_KEEPALIVE_INTERVAL + Duration::from_secs(10));
+        let fresh_ts = Instant::now();
+        let mut fresh_addrs = Vec::new();
+
+        let mut initial_entries = Vec::with_capacity(WARM_POOL_CAPACITY);
+        for i in 0..WARM_POOL_CAPACITY {
+            let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+            let mapped = SocketAddr::from(([198, 51, 100, 1], 40000 + i as u16));
+            let is_fresh = i >= 8;
+            if is_fresh {
+                fresh_addrs.push(mapped);
+            }
+            initial_entries.push(WarmUdpEntry {
+                socket: sock,
+                mapped_addr: mapped,
+                last_stun_at: if is_fresh { fresh_ts } else { stale_ts },
+                network_epoch: 0,
+            });
+        }
+        {
+            let mut state = inner.state.lock().unwrap();
+            state.entries.extend(initial_entries);
+        }
+        assert_eq!(pool.len(), WARM_POOL_CAPACITY);
+
+        let inner_for_refresh = Arc::clone(&inner);
+        let refresh_task = tokio::spawn(async move {
+            refresh_and_refill(&inner_for_refresh).await;
+        });
+
+        // Wait until the first bounded stale batch (4 sockets) is actively refreshing.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while *seen_rx.borrow() < WARM_POOL_REFILL_BATCH_SIZE {
+                seen_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("first stale batch should issue STUN probes");
+        tokio::task::yield_now().await;
+
+        // While batch 1 (4 stale entries) is in-flight, the remaining 8 entries (4 fresh +
+        // 4 unpopped stale) MUST remain in state.entries for immediate 0ms checkout.
+        assert_eq!(
+            *seen_rx.borrow(),
+            WARM_POOL_REFILL_BATCH_SIZE,
+            "refresh must be bounded to WARM_POOL_REFILL_BATCH_SIZE concurrent probes"
+        );
+        assert_eq!(
+            pool.len(),
+            WARM_POOL_CAPACITY - WARM_POOL_REFILL_BATCH_SIZE,
+            "pool must never drain to 0 during refresh"
+        );
+        let available = pool.peek_mapped_addrs();
+        for fresh_addr in &fresh_addrs {
+            assert!(
+                available.contains(fresh_addr),
+                "fresh entry {fresh_addr} must remain untouched in pool during refresh"
+            );
+        }
+
+        let start = Instant::now();
+        let checked_out = pool.checkout(3);
+        assert!(start.elapsed() < Duration::from_millis(50));
+        assert_eq!(checked_out.len(), 3);
+        assert_eq!(
+            pool.len(),
+            WARM_POOL_CAPACITY - WARM_POOL_REFILL_BATCH_SIZE - 3
+        );
+        pool.return_entries(checked_out);
+
+        // Release STUN replies so batch 1 and batch 2 complete cleanly.
+        let _ = gate_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), refresh_task)
+            .await
+            .expect("refresh_and_refill should complete")
+            .expect("refresh_and_refill task panicked");
+
+        assert_eq!(pool.len(), WARM_POOL_CAPACITY);
+        assert_eq!(
+            *seen_rx.borrow(),
+            8,
+            "only the 8 stale entries should have been STUN-refreshed; 4 fresh entries stay untouched"
+        );
+        let all_fresh = inner
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|e| e.last_stun_at.elapsed() < WARM_POOL_KEEPALIVE_INTERVAL);
+        assert!(all_fresh, "all pooled entries should be fresh after refresh");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn warm_pool_refresh_all_stale_entries_never_drains_pool_to_zero() {
+        let (stun_addr, gate_tx, mut seen_rx, server_task) = spawn_gated_mock_stun_server().await;
+
+        let inner = Arc::new(WarmPoolInner {
+            loopback: false,
+            capacity: WARM_POOL_CAPACITY,
+            keepalive_interval: WARM_POOL_KEEPALIVE_INTERVAL,
+            state: StdMutex::new(PoolState {
+                entries: VecDeque::with_capacity(WARM_POOL_CAPACITY),
+                controller_stun_addr: None,
+                stun_servers: vec![stun_addr.to_string()],
+                network_epoch: 0,
+            }),
+            refill_notify: Notify::new(),
+            stopped: AtomicBool::new(false),
+            bg_abort: StdMutex::new(None),
+        });
+        let pool = WarmUdpPool {
+            inner: Arc::clone(&inner),
+        };
+
+        let stale_ts = Instant::now() - (WARM_POOL_KEEPALIVE_INTERVAL + Duration::from_secs(10));
+        let mut initial_entries = Vec::with_capacity(WARM_POOL_CAPACITY);
+        for i in 0..WARM_POOL_CAPACITY {
+            let sock = Arc::new(UdpSocket::bind("0.0.0.0:0").await.unwrap());
+            let mapped = SocketAddr::from(([198, 51, 100, 2], 41000 + i as u16));
+            initial_entries.push(WarmUdpEntry {
+                socket: sock,
+                mapped_addr: mapped,
+                last_stun_at: stale_ts,
+                network_epoch: 0,
+            });
+        }
+        {
+            let mut state = inner.state.lock().unwrap();
+            state.entries.extend(initial_entries);
+        }
+
+        let inner_for_refresh = Arc::clone(&inner);
+        let refresh_task = tokio::spawn(async move {
+            refresh_and_refill(&inner_for_refresh).await;
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while *seen_rx.borrow() < WARM_POOL_REFILL_BATCH_SIZE {
+                seen_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("first stale batch should issue STUN probes");
+        tokio::task::yield_now().await;
+
+        // Even when all 12 entries are stale, 8 stay in the pool while 4 refresh concurrently.
+        assert_eq!(*seen_rx.borrow(), WARM_POOL_REFILL_BATCH_SIZE);
+        assert_eq!(
+            pool.len(),
+            WARM_POOL_CAPACITY - WARM_POOL_REFILL_BATCH_SIZE
+        );
+        let checked_out = pool.checkout(3);
+        assert_eq!(checked_out.len(), 3);
+        pool.return_entries(checked_out);
+
+        let _ = gate_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(5), refresh_task)
+            .await
+            .expect("refresh_and_refill should complete")
+            .expect("refresh_and_refill task panicked");
+
+        assert_eq!(pool.len(), WARM_POOL_CAPACITY);
+        assert_eq!(*seen_rx.borrow(), WARM_POOL_CAPACITY);
+        let all_fresh = inner
+            .state
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .all(|e| e.last_stun_at.elapsed() < Duration::from_secs(5));
+        assert!(all_fresh, "all 12 stale entries should now be freshly stamped");
+
+        server_task.abort();
     }
 }

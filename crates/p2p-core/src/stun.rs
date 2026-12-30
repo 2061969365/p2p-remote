@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rand::RngCore;
@@ -38,6 +38,78 @@ const HEADER_LEN: usize = 20;
 const TXID_LEN: usize = 12;
 const MAX_LINEAR_STEP: i32 = 1024;
 const DEFAULT_STUN_PORT: u16 = 3478;
+const STUN_DNS_CACHE_TTL: Duration = Duration::from_secs(600);
+const DISCOVER_MAPPED_CONCURRENT_RETRIES: usize = 3;
+const MAX_CONCURRENT_RETRY_INTERVAL: Duration = Duration::from_millis(400);
+
+type StunDnsCache = Mutex<HashMap<String, (Vec<SocketAddr>, Instant)>>;
+
+fn stun_dns_cache() -> &'static StunDnsCache {
+    static CACHE: OnceLock<StunDnsCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lookup_cached_or_literal_in(
+    cache: &StunDnsCache,
+    target: &str,
+    now: Instant,
+    ttl: Duration,
+) -> Option<Vec<SocketAddr>> {
+    if let Ok(addr) = target.parse::<SocketAddr>() {
+        return Some(vec![addr]);
+    }
+    let key = target.to_ascii_lowercase();
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((addrs, inserted_at)) = guard.get(&key) {
+        if !addrs.is_empty() && now.saturating_duration_since(*inserted_at) < ttl {
+            return Some(addrs.clone());
+        }
+    }
+    None
+}
+
+fn store_dns_cache_in(cache: &StunDnsCache, target: &str, addrs: &[SocketAddr], now: Instant) {
+    if addrs.is_empty() {
+        return;
+    }
+    let key = target.to_ascii_lowercase();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert(key, (addrs.to_vec(), now));
+}
+
+fn select_family_addr(
+    addrs: &[SocketAddr],
+    want_v6: bool,
+    lookup_target: &str,
+) -> Result<SocketAddr, String> {
+    addrs
+        .iter()
+        .copied()
+        .find(|addr| addr.is_ipv6() == want_v6)
+        .ok_or_else(|| {
+            let fam = if want_v6 { "IPv6" } else { "IPv4" };
+            format!("resolve: no {fam} addresses for {lookup_target}")
+        })
+}
+
+async fn resolve_stun_addrs(lookup_target: &str) -> Result<Vec<SocketAddr>, String> {
+    if let Some(addrs) = lookup_cached_or_literal_in(
+        stun_dns_cache(),
+        lookup_target,
+        Instant::now(),
+        STUN_DNS_CACHE_TTL,
+    ) {
+        return Ok(addrs);
+    }
+    let addrs: Vec<SocketAddr> = lookup_host(lookup_target)
+        .await
+        .map_err(|e| format!("resolve: {e}"))?
+        .collect();
+    if !addrs.is_empty() {
+        store_dns_cache_in(stun_dns_cache(), lookup_target, &addrs, Instant::now());
+    }
+    Ok(addrs)
+}
 
 /// Errors produced by STUN server normalization, packet parsing, or probe configuration.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -408,9 +480,7 @@ fn effective_servers(servers: &[String], defaults: &[&str]) -> Vec<String> {
 async fn resolve_for_socket(sock: &UdpSocket, host: &str, port: u16) -> Result<SocketAddr, String> {
     let want_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
     let lookup_target = format_server(host, port);
-    let addrs = lookup_host(&lookup_target)
-        .await
-        .map_err(|e| format!("resolve: {e}"))?;
+    let addrs = resolve_stun_addrs(&lookup_target).await?;
     let mut fallback: Option<SocketAddr> = None;
     for addr in addrs {
         if addr.is_ipv6() == want_v6 {
@@ -1082,6 +1152,15 @@ pub async fn probe_socket_multi_stun_concurrent_with_target(
     let mut resolve_set = JoinSet::new();
     let mut resolve_done = vec![false; server_list.len()];
     let mut server_ports = vec![DEFAULT_STUN_PORT; server_list.len()];
+    let mut targets: Vec<Option<SocketAddr>> = vec![None; server_list.len()];
+    let mut attempts_sent: Vec<usize> = vec![0; server_list.len()];
+    let mut last_sent_at: Vec<Option<tokio::time::Instant>> = vec![None; server_list.len()];
+    let mut send_failed: Vec<bool> = vec![false; server_list.len()];
+    let mut answered: Vec<bool> = vec![false; server_list.len()];
+    let mut pending_txids: HashMap<[u8; TXID_LEN], (usize, usize, Instant)> = HashMap::new();
+    let mut unique_responsive_endpoints: HashSet<(IpAddr, u16)> = HashSet::new();
+    let mut grace_deadline: Option<tokio::time::Instant> = None;
+
     for (idx, raw) in server_list.iter().enumerate() {
         let (host, port) = match normalize_server(raw, DEFAULT_STUN_PORT) {
             Ok(pair) => pair,
@@ -1092,38 +1171,52 @@ pub async fn probe_socket_multi_stun_concurrent_with_target(
             }
         };
         let label = format_server(&host, port);
-        mappings[idx].server = label;
+        mappings[idx].server = label.clone();
         server_ports[idx] = port;
+
+        // Fast paths: IP literal or fresh DNS cache hit send immediately with zero DNS threads.
+        if let Some(addrs) = lookup_cached_or_literal_in(
+            stun_dns_cache(),
+            &label,
+            Instant::now(),
+            STUN_DNS_CACHE_TTL,
+        ) {
+            resolve_done[idx] = true;
+            match select_family_addr(&addrs, want_v6, &label) {
+                Ok(addr) => {
+                    mappings[idx].resolved_ip = Some(addr.ip());
+                    targets[idx] = Some(addr);
+                    send_concurrent_attempt(
+                        sock,
+                        idx,
+                        addr,
+                        1,
+                        &mut mappings,
+                        &mut pending_txids,
+                        &mut attempts_sent,
+                        &mut last_sent_at,
+                        &mut send_failed,
+                    )
+                    .await;
+                }
+                Err(msg) => {
+                    mappings[idx].error = Some(msg);
+                }
+            }
+            continue;
+        }
+
         resolve_set.spawn(async move {
-            let lookup_target = format_server(&host, port);
-            let res = lookup_host(&lookup_target)
+            let res = resolve_stun_addrs(&label)
                 .await
-                .map_err(|e| format!("resolve: {e}"))
-                .and_then(|addrs| {
-                    // Strictly match socket IP family (no cross-family AAAA/A fallback).
-                    addrs
-                        .into_iter()
-                        .find(|addr| addr.is_ipv6() == want_v6)
-                        .ok_or_else(|| {
-                            let fam = if want_v6 { "IPv6" } else { "IPv4" };
-                            format!("resolve: no {fam} addresses for {lookup_target}")
-                        })
-                });
+                .and_then(|addrs| select_family_addr(&addrs, want_v6, &label));
             (idx, res)
         });
     }
 
-    let mut targets: Vec<Option<SocketAddr>> = vec![None; server_list.len()];
-    let mut attempts_sent: Vec<usize> = vec![0; server_list.len()];
-    let mut last_sent_at: Vec<Option<tokio::time::Instant>> = vec![None; server_list.len()];
-    let mut send_failed: Vec<bool> = vec![false; server_list.len()];
-    let mut answered: Vec<bool> = vec![false; server_list.len()];
-    let mut pending_txids: HashMap<[u8; TXID_LEN], (usize, usize, Instant)> = HashMap::new();
-    let mut unique_responsive_endpoints: HashSet<(IpAddr, u16)> = HashSet::new();
-    let mut grace_deadline: Option<tokio::time::Instant> = None;
-
     let retry_interval = if retries > 1 {
-        (total_timeout / retries as u32).max(Duration::from_millis(50))
+        (total_timeout / retries as u32)
+            .clamp(Duration::from_millis(50), MAX_CONCURRENT_RETRY_INTERVAL)
     } else {
         total_timeout
     };
@@ -1310,16 +1403,22 @@ pub async fn probe_socket_multi_stun_concurrent_with_target(
 }
 
 /// Concurrent variant of `discover_mapped`: queries all servers in parallel on `sock`
-/// and returns immediately on the first valid Binding Success Response.
+/// (with up to 3 UDP attempts per server within `total_timeout`) and returns immediately
+/// on the first valid Binding Success Response.
 pub async fn discover_mapped_concurrent(
     sock: &UdpSocket,
     servers: &[String],
     total_timeout: Duration,
 ) -> StunResult {
     let started = Instant::now();
-    let probe =
-        probe_socket_multi_stun_concurrent_with_target(sock, servers, total_timeout, 1, Some(1))
-            .await;
+    let probe = probe_socket_multi_stun_concurrent_with_target(
+        sock,
+        servers,
+        total_timeout,
+        DISCOVER_MAPPED_CONCURRENT_RETRIES,
+        Some(1),
+    )
+    .await;
     let errors = probe
         .mappings
         .iter()
@@ -1721,5 +1820,124 @@ mod concurrent_tests {
             assert_eq!(probe.same_socket_deltas, vec![4, 4], "ports={ports:?}");
             assert_eq!(probe.distinct_ports, vec![45000, 45004, 45008]);
         }
+    }
+
+    #[test]
+    fn domestic_stun_servers_excludes_dead_qq_server() {
+        assert!(
+            !DOMESTIC_STUN_SERVERS
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("stun.qq.com:3478")),
+            "dead stun.qq.com:3478 must not be in DOMESTIC_STUN_SERVERS"
+        );
+        assert_eq!(
+            DOMESTIC_STUN_SERVERS,
+            &[
+                "stun.miwifi.com:3478",
+                "stun.chat.bilibili.com:3478",
+                "stun.cloudflare.com:3478",
+                "stun.hot-chilli.net:3478",
+            ]
+        );
+    }
+
+    #[test]
+    fn stun_dns_cache_ip_literal_fast_path_and_ttl_expiry() {
+        let cache: StunDnsCache = Mutex::new(HashMap::new());
+        let base = Instant::now();
+
+        // Fast path 1: IPv4 & IPv6 literals resolve directly without touching the cache.
+        let v4 = lookup_cached_or_literal_in(&cache, "198.51.100.36:18080", base, STUN_DNS_CACHE_TTL);
+        assert_eq!(v4, Some(vec!["198.51.100.36:18080".parse().unwrap()]));
+        let v6 = lookup_cached_or_literal_in(&cache, "[::1]:3478", base, STUN_DNS_CACHE_TTL);
+        assert_eq!(v6, Some(vec!["[::1]:3478".parse().unwrap()]));
+        assert!(cache.lock().unwrap().is_empty());
+
+        // Cache miss on uncached hostname.
+        assert_eq!(
+            lookup_cached_or_literal_in(&cache, "stun.example.test:3478", base, STUN_DNS_CACHE_TTL),
+            None
+        );
+
+        // Empty results must not be cached.
+        store_dns_cache_in(&cache, "stun.empty.test:3478", &[], base);
+        assert!(cache.lock().unwrap().is_empty());
+
+        // Cache hit before TTL expiry (case-insensitive hostname key).
+        let resolved = vec![
+            "203.0.113.10:3478".parse().unwrap(),
+            "[2001:db8::1]:3478".parse().unwrap(),
+        ];
+        store_dns_cache_in(&cache, "stun.example.test:3478", &resolved, base);
+        let hit = lookup_cached_or_literal_in(
+            &cache,
+            "STUN.EXAMPLE.TEST:3478",
+            base + Duration::from_secs(599),
+            STUN_DNS_CACHE_TTL,
+        );
+        assert_eq!(hit, Some(resolved));
+
+        // Cache miss at/after 10-minute TTL expiry.
+        let expired = lookup_cached_or_literal_in(
+            &cache,
+            "stun.example.test:3478",
+            base + STUN_DNS_CACHE_TTL,
+            STUN_DNS_CACHE_TTL,
+        );
+        assert_eq!(expired, None);
+    }
+
+    async fn mock_stun_drop_first(
+        ip: Ipv4Addr,
+        port: u16,
+        drop_count: usize,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let received = Arc::new(AtomicUsize::new(0));
+        let received_bg = Arc::clone(&received);
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                if n >= HEADER_LEN {
+                    let count = received_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    if count <= drop_count {
+                        continue;
+                    }
+                    let txid: [u8; 12] = buf[8..20].try_into().unwrap();
+                    let resp = build_xor_v4_resp(&txid, ip, port);
+                    let _ = sock.send_to(&resp, peer).await;
+                }
+            }
+        });
+        (format_server(&addr.ip().to_string(), addr.port()), received)
+    }
+
+    #[tokio::test]
+    async fn discover_mapped_concurrent_retries_and_recovers_after_drops() {
+        use std::sync::atomic::Ordering;
+
+        // Drop first 1 packet -> succeeds on attempt 2 and early-stops before attempt 3.
+        let (s_drop1, seen1) =
+            mock_stun_drop_first(Ipv4Addr::new(198, 51, 100, 71), 41001, 1).await;
+        let sock1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let res1 = discover_mapped_concurrent(&sock1, &[s_drop1], Duration::from_millis(900)).await;
+        assert!(res1.ok(), "expected recovery after 1 drop: {res1:?}");
+        assert_eq!(res1.mapped, Some("198.51.100.71:41001".parse().unwrap()));
+        assert_eq!(seen1.load(Ordering::SeqCst), 2);
+        assert!(res1.attempts.iter().any(|a| a.ok && a.attempt == 2));
+
+        // Drop first 2 packets -> succeeds on attempt 3 within total_timeout.
+        let (s_drop2, seen2) =
+            mock_stun_drop_first(Ipv4Addr::new(198, 51, 100, 72), 41002, 2).await;
+        let sock2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let res2 =
+            discover_mapped_concurrent(&sock2, &[s_drop2], Duration::from_millis(1200)).await;
+        assert!(res2.ok(), "expected recovery after 2 drops: {res2:?}");
+        assert_eq!(res2.mapped, Some("198.51.100.72:41002".parse().unwrap()));
+        assert_eq!(seen2.load(Ordering::SeqCst), 3);
+        assert!(res2.attempts.iter().any(|a| a.ok && a.attempt == 3));
     }
 }

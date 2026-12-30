@@ -12,6 +12,7 @@ import {
   buildRdpPreset,
   buildSshPreset,
   buildSunshinePreset,
+  chooseVideoPlaybackStrategy,
   classifyPreviewKind,
   computeBufferedAhead,
   evaluateSunshineTarget,
@@ -35,6 +36,7 @@ import {
   isLocalAgentUnreachable,
   isSafeHttpUrl,
   joinRemotePath,
+  normalizePortAddrInput,
   normalizeUdpFecK,
   parentRemotePath,
   parseDocxXml,
@@ -44,6 +46,7 @@ import {
   removeHostCustomShortcut,
   setHostHomeDir,
   shouldAutoFallbackToProxy,
+  shouldAutoSwitchToCompat,
   sortFileEntries,
   splitBreadcrumbs,
   summarizePresetRules,
@@ -63,7 +66,7 @@ const POLL_SAFE_MS = 10000;
 const LIVE_REFRESH_MIN_INTERVAL_MS = 1000;
 const AUTO_BUFFER_RESUME_SECS = 2.5;
 const TEXT_PREVIEW_MAX_BYTES = 512 * 1024;
-const VIDEO_PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2];
+const VIDEO_PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const VIDEO_CODEC_FALLBACK_EXTS = new Set(["mkv", "ts", "m2ts", "mts", "flv"]);
 const MPEGTS_EXTS = new Set(["ts", "m2ts", "mts"]);
 
@@ -76,6 +79,9 @@ const state = {
   localAgentReachable: null,
   localAgentCheckedAt: 0,
   localAgentCheckedOrigin: "",
+  localFfmpegAvailable: false,
+  localTunStatus: { tun_active: false, tun_ip: null, tun_error: null },
+  editingRuleIndex: -1,
   selectedDeviceId: "",
   showHostDetails: false,
   network: buildNetworkPayload({
@@ -403,16 +409,28 @@ function isLoopbackHost(hostname) {
   return h === "127.0.0.1" || h === "localhost" || h === "::1" || h === "[::1]";
 }
 
-function recordLocalAgentProbe(reachable, deviceId = "") {
+function recordLocalAgentProbe(reachable, deviceId = "", status = null) {
   state.localAgentReachable = reachable;
   state.localAgentCheckedAt = Date.now();
   state.localAgentCheckedOrigin = api.localAgentOrigin;
   state.localDeviceId = reachable ? String(deviceId || "").trim() : "";
+  if (reachable && status && typeof status === "object") {
+    state.localFfmpegAvailable = Boolean(status.ffmpeg_available);
+    state.localTunStatus = {
+      tun_active: Boolean(status.tun_active),
+      tun_ip: status.tun_ip || null,
+      tun_error: status.tun_error || null,
+    };
+  } else if (!reachable) {
+    state.localFfmpegAvailable = false;
+    state.localTunStatus = { tun_active: false, tun_ip: null, tun_error: null };
+  }
   if (state.devices.length) {
     state.devices = annotateSelfDevices(state.devices);
   } else {
     state.selfDeviceId = state.localDeviceId;
   }
+  renderNetworkTunStatus();
 }
 
 function invalidateLocalAgentProbe() {
@@ -436,15 +454,15 @@ async function probeLocalAgentStatus() {
   try {
     const status = await api.getLocalStatus({ signal: controller.signal });
     clearTimeout(timer);
-    recordLocalAgentProbe(true, status?.device_id || "");
+    recordLocalAgentProbe(true, status?.device_id || "", status);
     return status;
   } catch (err) {
     clearTimeout(timer);
     if (isLocalAgentUnreachable(err)) {
-      recordLocalAgentProbe(false, "");
+      recordLocalAgentProbe(false, "", null);
     } else {
       // Agent responded (e.g. 401 before token configured), so it IS reachable.
-      recordLocalAgentProbe(true, "");
+      recordLocalAgentProbe(true, "", null);
     }
     return null;
   }
@@ -2031,12 +2049,39 @@ function syncNetworkFormToState() {
   markNetworkDirty(true);
 }
 
+function renderNetworkTunStatus() {
+  const pill = $("networkTunStatusPill");
+  const text = $("networkTunStatusText");
+  if (!pill || !text) return;
+  const tun = state.localTunStatus || { tun_active: false, tun_ip: null, tun_error: null };
+  if (tun.tun_active) {
+    pill.className = "pill pill-online";
+    pill.textContent = "虚拟网卡已激活";
+    text.textContent = `本机 TUN 接口运行中 · 虚拟 IP: ${tun.tun_ip || state.network.virtual_cidr}`;
+  } else if (tun.tun_error) {
+    pill.className = "pill pill-warn";
+    pill.textContent = "虚拟网卡未就绪";
+    text.textContent = tun.tun_error;
+  } else if (state.network.mode === "port_forward") {
+    pill.className = "pill pill-info";
+    pill.textContent = "免网卡模式";
+    text.textContent = "当前为端口转发模式，未创建虚拟网卡";
+  } else {
+    pill.className = "pill pill-info";
+    pill.textContent = "等待虚拟网卡";
+    text.textContent = state.localAgentReachable
+      ? "保存并下发后将自动启用本机虚拟网卡"
+      : "未检测到本机 Agent（端口映射与节点组网仍正常生效）";
+  }
+}
+
 function renderNetwork() {
   $("netMode").value = state.network.mode;
   $("netCidr").value = state.network.virtual_cidr;
   $("netTransport").value = state.network.transport_pref;
   $("netFileProxy").value = state.network.allow_file_proxy ? "true" : "false";
   updateNetworkAccordionSummaries();
+  renderNetworkTunStatus();
 
   const fecSelect = $("netFec");
   const fecNum = normalizeUdpFecK(state.network.udp_fec_k, DEFAULT_UDP_FEC_K);
@@ -2100,7 +2145,12 @@ function renderNetwork() {
           <td>${escapeHtml(deviceLabel(r.source_device_id))} → ${escapeHtml(deviceLabel(r.target_device_id))}</td>
           <td class="mono tabular">${escapeHtml(r.listen_addr)}</td>
           <td class="mono tabular">${escapeHtml(r.target_addr)}</td>
-          <td><button type="button" class="btn btn-sm btn-danger" data-rule-remove="${idx}">删除</button></td>
+          <td>
+            <div class="btn-group">
+              <button type="button" class="btn btn-sm" data-rule-edit="${idx}">编辑</button>
+              <button type="button" class="btn btn-sm btn-danger" data-rule-remove="${idx}">删除</button>
+            </div>
+          </td>
         </tr>`,
       )
       .join("");
@@ -3039,17 +3089,30 @@ function excelColLabel(index) {
 
 function renderVideoPreview(body, entry, inlineUrl, ctx) {
   const ext = filenameExt(entry.name);
-  const isMpegTs = MPEGTS_EXTS.has(ext);
   const isFallbackCandidate = VIDEO_CODEC_FALLBACK_EXTS.has(ext);
-  const canUseMpegts = Boolean(
-    isMpegTs &&
+  const mpegtsSupported = Boolean(
     typeof window !== "undefined" &&
     window.mpegts &&
     typeof window.mpegts.isSupported === "function" &&
     window.mpegts.isSupported(),
   );
+  const strategy = chooseVideoPlaybackStrategy({
+    ext,
+    channel: ctx.channel,
+    localFfmpegAvailable: state.localFfmpegAvailable,
+    mpegtsSupported,
+  });
+  const canUseMpegts = strategy === "mpegts";
   const rawUrl = ctx.rawUrl || buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false });
+  const remuxUrl = inlineUrl.includes("?") ? `${inlineUrl}&compat=remux` : `${inlineUrl}?compat=remux`;
   const compatUrl = inlineUrl.includes("?") ? `${inlineUrl}&compat=1` : `${inlineUrl}?compat=1`;
+  const initialVideoSrc = strategy === "compat_remux" ? remuxUrl : inlineUrl;
+  const initialHintText =
+    strategy === "compat_remux"
+      ? "本机无损封装直出（compat=remux · 硬件解码零掉帧）"
+      : canUseMpegts
+        ? "MPEG-TS MSE 软解封装 · 自动平滑缓冲保护"
+        : `自动平滑缓冲保护（目标 ≥ ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s）`;
   const ratesHtml = VIDEO_PLAYBACK_RATES.map(
     (r) => `<button type="button" class="preview-rate-chip${r === 1 ? " active" : ""}" data-playback-rate="${r}">${r}x</button>`,
   ).join("");
@@ -3057,7 +3120,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   body.innerHTML = `
     <div class="preview-video-wrap">
       <div class="preview-video-stage">
-        <video id="previewVideo" class="preview-video-el" controls playsinline preload="auto"${canUseMpegts ? "" : ` src="${escapeHtml(inlineUrl)}"`}></video>
+        <video id="previewVideo" class="preview-video-el" controls playsinline preload="auto"${canUseMpegts ? "" : ` src="${escapeHtml(initialVideoSrc)}"`}></video>
         <div class="preview-buffer-overlay" id="previewBufferOverlay" hidden>
           <div class="preview-buffer-pill">
             <span class="btn-spinner" aria-hidden="true"></span>
@@ -3069,7 +3132,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
         <div class="preview-hud-row">
           <div class="preview-hud-status">
             <span class="preview-buffer-badge tabular" id="previewBufferBadge">已缓冲 0.0s (0%)</span>
-            <span class="muted tabular" id="previewVideoHint">${canUseMpegts ? "MPEG-TS MSE 软解封装 · 自动平滑缓冲保护" : `自动平滑缓冲保护（目标 ≥ ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s）`}</span>
+            <span class="muted tabular" id="previewVideoHint">${initialHintText}</span>
           </div>
           <div class="preview-rate-chips" role="group" aria-label="倍速">
             ${ratesHtml}
@@ -3161,6 +3224,16 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       video.videoTracks && typeof video.videoTracks.length === "number" && video.videoTracks.length === 0,
     );
     if (video.videoWidth === 0 && (explicitEmptyTracks || video.readyState >= 1)) {
+      if (
+        shouldAutoSwitchToCompat({
+          channel: ctx.channel,
+          localFfmpegAvailable: state.localFfmpegAvailable,
+          compatMode,
+        })
+      ) {
+        switchToCompatPlayback({ auto: true });
+        return;
+      }
       showCodecHint(
         compatMode
           ? "兼容转码模式仍未检测到视频画面"
@@ -3183,7 +3256,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     }, delayMs);
   };
 
-  const switchToCompatPlayback = () => {
+  const switchToCompatPlayback = ({ auto = false } = {}) => {
     if (compatMode) return;
     compatMode = true;
     if (trackCheckTimer) {
@@ -3194,11 +3267,15 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     hideCodecHint();
     if (compatPlayBtn) {
       compatPlayBtn.disabled = true;
-      compatPlayBtn.textContent = "已开启兼容转码";
+      compatPlayBtn.textContent = auto ? "已自动启用兼容解码" : "已开启兼容转码";
     }
-    if (hint) hint.textContent = "已切换兼容转码流（compat=1），正在加载画面…";
+    if (hint) {
+      hint.textContent = auto
+        ? "已自动启用本机兼容解码（4K/HEVC → H.264）"
+        : "已切换兼容转码流（compat=1），正在加载画面…";
+    }
     if (badge) {
-      badge.textContent = "兼容转码中…";
+      badge.textContent = auto ? "已自动启用本机兼容解码（4K/HEVC → H.264）" : "兼容转码中…";
       badge.className = "preview-buffer-badge is-buffering tabular";
     }
     try {
@@ -3220,12 +3297,31 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     try {
       tsPlayer = window.mpegts.createPlayer(
         { type: "mpegts", isLive: false, url: inlineUrl },
-        { enableWorker: false, enableStashBuffer: true, stashInitialSize: 512 * 1024, lazyLoad: false },
+        {
+          enableWorker: false,
+          enableStashBuffer: true,
+          stashInitialSize: 1024 * 1024,
+          autoCleanupSourceBuffer: true,
+          autoCleanupMaxBackwardDuration: 30,
+          autoCleanupMinBackwardDuration: 15,
+          fixAudioTimestampGap: true,
+          lazyLoad: false,
+        },
       );
       tsPlayer.attachMediaElement(video);
       if (window.mpegts.Events?.ERROR && typeof tsPlayer.on === "function") {
         tsPlayer.on(window.mpegts.Events.ERROR, () => {
           if (state.previewCtx !== ctx || compatMode) return;
+          if (
+            shouldAutoSwitchToCompat({
+              channel: ctx.channel,
+              localFfmpegAvailable: state.localFfmpegAvailable,
+              compatMode,
+            })
+          ) {
+            switchToCompatPlayback({ auto: true });
+            return;
+          }
           showCodecHint(
             `MPEG-TS 播放异常 (.${ext})`,
             "该 .ts / .m2ts 流可能包含 HEVC 或 AC-3 音视频轨。可尝试开启兼容转码播放，或复制直链用 VLC / PotPlayer 播放。",
@@ -3364,6 +3460,16 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   };
 
   const onError = () => {
+    if (
+      shouldAutoSwitchToCompat({
+        channel: ctx.channel,
+        localFfmpegAvailable: state.localFfmpegAvailable,
+        compatMode,
+      })
+    ) {
+      switchToCompatPlayback({ auto: true });
+      return;
+    }
     isAutoBuffering = false;
     if (trackCheckTimer) {
       clearTimeout(trackCheckTimer);
@@ -4919,30 +5025,49 @@ function bindEvents() {
     renderNetwork();
   });
 
-  // Custom Mapping Rule
-  $("btnAddCustomRule").addEventListener("click", () => {
+  // Custom Mapping Rule (Add + Edit + Immediate Save & Push)
+  const openRuleModal = (editIndex = -1) => {
     const opts = state.devices.length
       ? state.devices.map((d) => `<option value="${escapeHtml(d.device_id)}">${escapeHtml(d.name || d.device_id)}</option>`).join("")
       : `<option value="">未绑定设备</option>`;
     $("ruleSource").innerHTML = opts;
     $("ruleTarget").innerHTML = opts;
-    const [src, dst] = suggestPresetPair();
-    if (src) $("ruleSource").value = src;
-    if (dst) $("ruleTarget").value = dst;
-    $("ruleName").value = "";
-    $("ruleProto").value = "tcp";
-    $("ruleListen").value = "127.0.0.1:";
-    $("ruleTargetAddr").value = "127.0.0.1:";
+    state.editingRuleIndex = editIndex;
+    const existing = editIndex >= 0 ? state.network.port_mappings[editIndex] : null;
+    if (existing) {
+      $("ruleModalTitle").textContent = "编辑端口映射规则";
+      if ($("btnRuleSubmit")) $("btnRuleSubmit").textContent = "保存并下发";
+      $("ruleName").value = existing.name || "";
+      $("ruleProto").value = existing.proto === "udp" ? "udp" : "tcp";
+      if (existing.source_device_id) $("ruleSource").value = existing.source_device_id;
+      if (existing.target_device_id) $("ruleTarget").value = existing.target_device_id;
+      $("ruleListen").value = existing.listen_addr || "";
+      $("ruleTargetAddr").value = existing.target_addr || "";
+    } else {
+      $("ruleModalTitle").textContent = "自定义端口映射规则";
+      if ($("btnRuleSubmit")) $("btnRuleSubmit").textContent = "添加并下发";
+      const [src, dst] = suggestPresetPair();
+      if (src) $("ruleSource").value = src;
+      if (dst) $("ruleTarget").value = dst;
+      $("ruleName").value = "";
+      $("ruleProto").value = "tcp";
+      $("ruleListen").value = "";
+      $("ruleTargetAddr").value = "";
+    }
     $("ruleErrorText").hidden = true;
     $("ruleErrorText").textContent = "";
     openModal("ruleModal");
+  };
+
+  $("btnAddCustomRule").addEventListener("click", () => {
+    openRuleModal(-1);
   });
-  $("ruleForm").addEventListener("submit", (e) => {
+  $("ruleForm").addEventListener("submit", async (e) => {
     e.preventDefault();
     const srcId = $("ruleSource").value;
     const dstId = $("ruleTarget").value;
-    const listenAddr = $("ruleListen").value.trim();
-    const targetAddr = $("ruleTargetAddr").value.trim();
+    const listenAddr = normalizePortAddrInput($("ruleListen").value);
+    const targetAddr = normalizePortAddrInput($("ruleTargetAddr").value);
     const errEl = $("ruleErrorText");
     if (srcId && dstId && srcId === dstId) {
       errEl.textContent = "源设备与目标设备不能相同";
@@ -4950,16 +5075,45 @@ function bindEvents() {
       return;
     }
     if (!validateMappingAddr(listenAddr)) {
-      errEl.textContent = "本地监听地址格式无效：请使用 IPv4 或 [IPv6] 加端口（例如 127.0.0.1:8080），不支持 localhost 等主机名";
+      errEl.textContent = "本地监听地址格式无效：请输入端口号（如 8080）或 IPv4/[IPv6]:端口（如 127.0.0.1:8080）";
       errEl.hidden = false;
       return;
     }
     if (!validateMappingAddr(targetAddr)) {
-      errEl.textContent = "目标地址格式无效：请使用 IPv4 或 [IPv6] 加端口（例如 127.0.0.1:8080），不支持 localhost 等主机名";
+      errEl.textContent = "目标地址格式无效：请输入端口号（如 8080）或 IPv4/[IPv6]:端口（如 127.0.0.1:8080）";
       errEl.hidden = false;
       return;
     }
     errEl.hidden = true;
+    const editIdx = state.editingRuleIndex;
+    if (editIdx >= 0 && state.network.port_mappings[editIdx]) {
+      const prev = state.network.port_mappings[editIdx];
+      const updated = {
+        ...prev,
+        name: $("ruleName").value.trim() || prev.name,
+        source_device_id: srcId,
+        target_device_id: dstId,
+        proto: $("ruleProto").value,
+        listen_addr: listenAddr,
+        target_addr: targetAddr,
+      };
+      const others = state.network.port_mappings.filter((_, i) => i !== editIdx);
+      const { conflicts } = findMappingRuleConflicts(others, [updated]);
+      if (conflicts.length) {
+        errEl.textContent = describeRuleConflict(conflicts[0]);
+        errEl.hidden = false;
+        return;
+      }
+      state.network.port_mappings[editIdx] = updated;
+      state.editingRuleIndex = -1;
+      markNetworkDirty(true);
+      renderHome();
+      renderNetwork();
+      closeModal("ruleModal");
+      await saveNetworkConfig();
+      return;
+    }
+
     const result = addMappingRules([
       {
         id: `custom-${Date.now()}`,
@@ -4979,7 +5133,7 @@ function bindEvents() {
       return;
     }
     closeModal("ruleModal");
-    if (result.added > 0) toast("已添加端口映射规则");
+    await saveNetworkConfig();
   });
   $("mappingsTableBody").addEventListener("change", (e) => {
     const toggle = e.target.closest("[data-rule-toggle]");
@@ -4992,6 +5146,11 @@ function bindEvents() {
     }
   });
   $("mappingsTableBody").addEventListener("click", (e) => {
+    const editBtn = e.target.closest("[data-rule-edit]");
+    if (editBtn) {
+      openRuleModal(Number(editBtn.dataset.ruleEdit));
+      return;
+    }
     const btn = e.target.closest("[data-rule-remove]");
     if (!btn) return;
     state.network.port_mappings.splice(Number(btn.dataset.ruleRemove), 1);

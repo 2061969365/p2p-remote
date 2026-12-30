@@ -120,6 +120,139 @@ struct ActiveForwarder {
     task: JoinHandle<()>,
 }
 
+struct ActiveTun {
+    device: Arc<p2p_tun::TunDevice>,
+    virtual_ip: Ipv4Addr,
+    prefix_len: u8,
+    #[allow(dead_code)]
+    mtu: u16,
+    external: bool,
+    rx_task: JoinHandle<()>,
+}
+
+impl ActiveTun {
+    fn shutdown(self) {
+        self.rx_task.abort();
+        drop(self.device);
+    }
+}
+
+fn prefix_len_to_netmask(prefix_len: u8) -> Ipv4Addr {
+    if prefix_len == 0 {
+        Ipv4Addr::new(0, 0, 0, 0)
+    } else {
+        Ipv4Addr::from(u32::MAX << (32 - prefix_len.min(32)))
+    }
+}
+
+/// Resolve the local device's `(Ipv4Addr, prefix_len)` from `NetworkConfig::virtual_cidr`
+/// and `NetworkConfig::members`. If this device has no explicit `virtual_ip`, deterministically
+/// assigns an unused host IP inside `config.virtual_cidr`.
+pub fn resolve_local_virtual_ip(device_id: &str, config: &NetworkConfig) -> Option<(Ipv4Addr, u8)> {
+    let (addr_str, prefix_str) = config.virtual_cidr.trim().split_once('/')?;
+    let base_ip: Ipv4Addr = addr_str.trim().parse().ok()?;
+    let prefix_len: u8 = prefix_str.trim().parse().ok()?;
+    if prefix_len > 32 {
+        return None;
+    }
+
+    let mut used_ips = std::collections::HashSet::new();
+    for member in &config.members {
+        if let Some(ref vip_str) = member.virtual_ip {
+            if let Ok(ip) = vip_str.trim().parse::<Ipv4Addr>() {
+                if member.device_id == device_id {
+                    return Some((ip, prefix_len));
+                }
+                used_ips.insert(ip);
+            }
+        }
+    }
+
+    if prefix_len >= 31 {
+        return Some((base_ip, prefix_len));
+    }
+
+    let mask = u32::MAX << (32 - prefix_len);
+    let network = u32::from(base_ip) & mask;
+    let broadcast = network | !mask;
+    let host_count = broadcast.saturating_sub(network).saturating_sub(1);
+    if host_count == 0 {
+        return None;
+    }
+
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in device_id.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let start_offset = (hash % u64::from(host_count)) as u32;
+
+    for step in 0..host_count {
+        let offset = (start_offset + step) % host_count;
+        let candidate = Ipv4Addr::from(network + 1 + offset);
+        if !used_ips.contains(&candidate) {
+            return Some((candidate, prefix_len));
+        }
+    }
+
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn install_linux_shared_routes(iface: &str, local_device_id: &str, config: &NetworkConfig) {
+    for member in &config.members {
+        if member.device_id == local_device_id {
+            continue;
+        }
+        for cidr in &member.shared_routes {
+            let trimmed = cidr.trim();
+            if p2p_tun::Ipv4Cidr::parse(trimmed).is_none() {
+                continue;
+            }
+            match std::process::Command::new("ip")
+                .args(["route", "replace", trimmed, "dev", iface])
+                .status()
+            {
+                Ok(status) if status.success() => {
+                    info!(iface, route = %trimmed, peer = %member.device_id, "Installed Linux TUN shared route");
+                }
+                Ok(status) => {
+                    warn!(iface, route = %trimmed, status = %status, "Failed to install Linux TUN shared route");
+                }
+                Err(e) => {
+                    warn!(iface, route = %trimmed, error = %e, "Failed to invoke `ip route replace`");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows_shared_routes(iface: &str, local_device_id: &str, config: &NetworkConfig) {
+    for member in &config.members {
+        if member.device_id == local_device_id {
+            continue;
+        }
+        for cidr in &member.shared_routes {
+            let trimmed = cidr.trim();
+            if p2p_tun::Ipv4Cidr::parse(trimmed).is_none() {
+                continue;
+            }
+            let _ = std::process::Command::new("netsh")
+                .args([
+                    "interface",
+                    "ipv4",
+                    "add",
+                    "route",
+                    trimmed,
+                    iface,
+                    "store=active",
+                ])
+                .status();
+        }
+    }
+}
+
 struct PendingOffer {
     created_at: Instant,
     v6: Option<Arc<UdpSocket>>,
@@ -205,6 +338,9 @@ pub struct SessionManager {
     failed_forwarder_binds: Arc<RwLock<HashMap<FailedForwarderKey, String>>>,
     /// Active guest-side UDP sockets & last local client address keyed by `channel_id`.
     guest_udp_clients: GuestUdpClientState,
+    mesh_router: Arc<p2p_tun::MeshRouter>,
+    tun_handle: Arc<RwLock<Option<ActiveTun>>>,
+    tun_last_error: Arc<RwLock<Option<String>>>,
     tun_active: Arc<RwLock<bool>>,
     /// Optional outbound WS sender for signaling responses (`PunchAnswer` / `LinkReport`).
     ws_out_tx: Arc<RwLock<Option<mpsc::Sender<AgentToController>>>>,
@@ -265,6 +401,9 @@ impl SessionManager {
             guest_forwarders: Arc::new(RwLock::new(HashMap::new())),
             failed_forwarder_binds: Arc::new(RwLock::new(HashMap::new())),
             guest_udp_clients: Arc::new(RwLock::new(HashMap::new())),
+            mesh_router: Arc::new(p2p_tun::MeshRouter::new()),
+            tun_handle: Arc::new(RwLock::new(None)),
+            tun_last_error: Arc::new(RwLock::new(None)),
             tun_active: Arc::new(RwLock::new(false)),
             ws_out_tx: Arc::new(RwLock::new(None)),
             pending_offers: Arc::new(RwLock::new(HashMap::new())),
@@ -817,6 +956,103 @@ impl SessionManager {
         *self.tun_active.read().await
     }
 
+    /// Snapshot of `(tun_active, virtual_ip_cidr, last_error)` for status endpoints.
+    pub async fn tun_status(&self) -> (bool, Option<String>, Option<String>) {
+        let active = *self.tun_active.read().await;
+        let vip = self
+            .tun_handle
+            .read()
+            .await
+            .as_ref()
+            .map(|h| format!("{}/{}", h.virtual_ip, h.prefix_len));
+        let err = self.tun_last_error.read().await.clone();
+        (active, vip, err)
+    }
+
+    /// Attach an externally created TUN device (such as Android `VpnService` detached fd
+    /// or `p2p_tun::MemoryTun` in tests) and spawn its Layer-3 packet RX forwarding loop.
+    pub async fn attach_external_tun(
+        &self,
+        dev: Arc<p2p_tun::TunDevice>,
+        virtual_ip: Ipv4Addr,
+        prefix_len: u8,
+    ) {
+        let mtu = dev.mtu();
+        let rx_task = self.spawn_tun_rx_task(Arc::clone(&dev));
+        let prev = self.tun_handle.write().await.replace(ActiveTun {
+            device: dev,
+            virtual_ip,
+            prefix_len,
+            mtu,
+            external: true,
+            rx_task,
+        });
+        if let Some(old) = prev {
+            old.shutdown();
+        }
+        *self.tun_last_error.write().await = None;
+        *self.tun_active.write().await = true;
+    }
+
+    /// Detach and cleanly stop any externally attached TUN device.
+    pub async fn detach_external_tun(&self) {
+        let removed = {
+            let mut guard = self.tun_handle.write().await;
+            if guard.as_ref().is_some_and(|h| h.external) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(old) = removed {
+            old.shutdown();
+            *self.tun_active.write().await = false;
+        }
+    }
+
+    fn spawn_tun_rx_task(&self, dev: Arc<p2p_tun::TunDevice>) -> JoinHandle<()> {
+        let mesh_router = Arc::clone(&self.mesh_router);
+        let sessions = Arc::clone(&self.sessions);
+        let local_device_id = self.config.device_id.clone();
+        tokio::spawn(async move {
+            let buf_len = (dev.mtu() as usize).max(1500) + 128;
+            let mut buf = vec![0u8; buf_len];
+            loop {
+                match dev.read_packet(&mut buf).await {
+                    Ok(0) => continue,
+                    Ok(n) => {
+                        let pkt = &buf[..n];
+                        let Some(peer_id) = mesh_router.resolve_peer(pkt) else {
+                            continue;
+                        };
+                        if peer_id == local_device_id {
+                            continue;
+                        }
+                        let entry_opt = sessions.read().await.get(&peer_id).cloned();
+                        if let Some(entry) = entry_opt {
+                            if entry.is_alive() {
+                                if let Err(e) = entry.session.send_udp(TUN_CHANNEL_ID, pkt).await {
+                                    debug!(peer = %peer_id, len = n, error = %e, "TUN UDP forward send failed");
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+                        ) {
+                            debug!(error = %e, "TUN RX loop exiting on closed device");
+                            break;
+                        }
+                        debug!(error = %e, "TUN read_packet transient error");
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        })
+    }
+
     /// List currently connected (and alive) peer device IDs, evicting any closed sessions.
     pub async fn connected_peers(&self) -> Vec<String> {
         self.evict_dead_sessions().await;
@@ -1077,13 +1313,213 @@ impl SessionManager {
             .validate()
             .map_err(|e| AgentError::Proto(e.to_string()))?;
 
+        self.mesh_router.update_routes(&config.members);
+
         let tun_should_be_active =
             self.config.tun_enabled && config.mode != NetworkMode::PortForward;
-        *self.tun_active.write().await = tun_should_be_active;
         if !tun_should_be_active {
+            if let Some(old) = self.tun_handle.write().await.take() {
+                old.shutdown();
+            }
+            *self.tun_last_error.write().await = None;
+            *self.tun_active.write().await = false;
             debug!("TUN overlay remains inactive (PortForward mode or tun_enabled=false)");
         } else {
             info!(mode = ?config.mode, cidr = %config.virtual_cidr, "TUN overlay enabled by policy");
+            match resolve_local_virtual_ip(&self.config.device_id, &config) {
+                None => {
+                    let msg = format!("无法解析虚拟网段 CIDR '{}'", config.virtual_cidr);
+                    warn!("{msg}");
+                    *self.tun_last_error.write().await = Some(msg);
+                    *self.tun_active.write().await = false;
+                }
+                Some((local_ip, prefix_len)) => {
+                    let _netmask = prefix_len_to_netmask(prefix_len);
+                    let _mtu = p2p_tun::DEFAULT_TUN_MTU;
+
+                    #[cfg(target_os = "linux")]
+                    {
+                        let existing_iface = {
+                            let guard = self.tun_handle.read().await;
+                            guard.as_ref().and_then(|h| {
+                                if h.virtual_ip == local_ip && h.prefix_len == prefix_len {
+                                    match h.device.as_ref() {
+                                        p2p_tun::TunDevice::Linux(dev) => {
+                                            Some(dev.name().to_string())
+                                        }
+                                        _ => Some(p2p_tun::DEFAULT_TUN_NAME.to_string()),
+                                    }
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some(iface) = existing_iface {
+                            install_linux_shared_routes(&iface, &self.config.device_id, &config);
+                            *self.tun_last_error.write().await = None;
+                            *self.tun_active.write().await = true;
+                        } else {
+                            if let Some(old) = self.tun_handle.write().await.take() {
+                                old.shutdown();
+                            }
+                            let tun_cfg = p2p_tun::TunConfig {
+                                name: p2p_tun::DEFAULT_TUN_NAME.to_string(),
+                                address: local_ip,
+                                netmask: _netmask,
+                                mtu: _mtu,
+                            };
+                            match p2p_tun::LinuxTun::create(&tun_cfg).and_then(|dev| {
+                                let iface_name = dev.name().to_string();
+                                p2p_tun::configure_linux_interface(
+                                    &iface_name,
+                                    local_ip,
+                                    prefix_len,
+                                    _mtu,
+                                )
+                                .map_err(p2p_tun::TunError::Io)?;
+                                Ok((dev, iface_name))
+                            }) {
+                                Ok((dev, iface_name)) => {
+                                    install_linux_shared_routes(
+                                        &iface_name,
+                                        &self.config.device_id,
+                                        &config,
+                                    );
+                                    let wrapped = Arc::new(p2p_tun::TunDevice::Linux(dev));
+                                    let rx_task = self.spawn_tun_rx_task(Arc::clone(&wrapped));
+                                    *self.tun_handle.write().await = Some(ActiveTun {
+                                        device: wrapped,
+                                        virtual_ip: local_ip,
+                                        prefix_len,
+                                        mtu: _mtu,
+                                        external: false,
+                                        rx_task,
+                                    });
+                                    *self.tun_last_error.write().await = None;
+                                    *self.tun_active.write().await = true;
+                                }
+                                Err(e) => {
+                                    let msg = format!(
+                                        "Linux 虚拟网卡启动失败（需要 root / CAP_NET_ADMIN 权限，端口映射仍可用）: {e}"
+                                    );
+                                    warn!("{msg}");
+                                    *self.tun_last_error.write().await = Some(msg);
+                                    *self.tun_active.write().await = false;
+                                }
+                            }
+                        }
+                    }
+
+                    #[cfg(target_os = "windows")]
+                    {
+                        let existing_iface = {
+                            let guard = self.tun_handle.read().await;
+                            guard.as_ref().and_then(|h| {
+                                if h.virtual_ip == local_ip && h.prefix_len == prefix_len {
+                                    match h.device.as_ref() {
+                                        p2p_tun::TunDevice::Windows(dev) => {
+                                            Some(dev.name().to_string())
+                                        }
+                                        _ => Some(p2p_tun::DEFAULT_TUN_NAME.to_string()),
+                                    }
+                                } else {
+                                    None
+                                }
+                            })
+                        };
+                        if let Some(iface) = existing_iface {
+                            install_windows_shared_routes(&iface, &self.config.device_id, &config);
+                            *self.tun_last_error.write().await = None;
+                            *self.tun_active.write().await = true;
+                        } else {
+                            if let Some(old) = self.tun_handle.write().await.take() {
+                                old.shutdown();
+                            }
+                            let tun_cfg = p2p_tun::TunConfig {
+                                name: p2p_tun::DEFAULT_TUN_NAME.to_string(),
+                                address: local_ip,
+                                netmask: _netmask,
+                                mtu: _mtu,
+                            };
+                            match p2p_tun::WindowsTun::create(&tun_cfg).and_then(|dev| {
+                                let iface_name = dev.name().to_string();
+                                p2p_tun::configure_windows_interface(
+                                    &iface_name,
+                                    local_ip,
+                                    _netmask,
+                                    _mtu,
+                                )
+                                .map_err(p2p_tun::TunError::Io)?;
+                                Ok((dev, iface_name))
+                            }) {
+                                Ok((dev, iface_name)) => {
+                                    install_windows_shared_routes(
+                                        &iface_name,
+                                        &self.config.device_id,
+                                        &config,
+                                    );
+                                    let wrapped = Arc::new(p2p_tun::TunDevice::Windows(dev));
+                                    let rx_task = self.spawn_tun_rx_task(Arc::clone(&wrapped));
+                                    *self.tun_handle.write().await = Some(ActiveTun {
+                                        device: wrapped,
+                                        virtual_ip: local_ip,
+                                        prefix_len,
+                                        mtu: _mtu,
+                                        external: false,
+                                        rx_task,
+                                    });
+                                    *self.tun_last_error.write().await = None;
+                                    *self.tun_active.write().await = true;
+                                }
+                                Err(e) => {
+                                    let msg = format!(
+                                        "Windows 虚拟网卡启动失败（请以管理员权限运行并确保 wintun.dll 可用，端口映射仍可用）: {e}"
+                                    );
+                                    warn!("{msg}");
+                                    *self.tun_last_error.write().await = Some(msg);
+                                    *self.tun_active.write().await = false;
+                                }
+                            }
+                        }
+                    }
+
+                    #[cfg(target_os = "android")]
+                    {
+                        let has_ext = self
+                            .tun_handle
+                            .read()
+                            .await
+                            .as_ref()
+                            .is_some_and(|h| h.external);
+                        if has_ext {
+                            *self.tun_last_error.write().await = None;
+                            *self.tun_active.write().await = true;
+                        } else {
+                            *self.tun_last_error.write().await =
+                                Some("等待 Android VPN 授权启动虚拟网卡".to_string());
+                            *self.tun_active.write().await = false;
+                        }
+                    }
+
+                    #[cfg(not(any(
+                        target_os = "linux",
+                        target_os = "windows",
+                        target_os = "android"
+                    )))]
+                    {
+                        let has_ext = self.tun_handle.read().await.is_some();
+                        if has_ext {
+                            *self.tun_last_error.write().await = None;
+                            *self.tun_active.write().await = true;
+                        } else {
+                            *self.tun_last_error.write().await = Some(
+                                "当前平台暂不支持原生虚拟网卡，端口映射仍可正常使用".to_string(),
+                            );
+                            *self.tun_active.write().await = false;
+                        }
+                    }
+                }
+            }
         }
 
         // Rebuild host-side rule lookup map (indices 0..0xFFFD) for rules targeting this device.
@@ -2715,6 +3151,10 @@ impl SessionManager {
     /// Close all active peer sessions and abort background tasks.
     pub async fn shutdown(&self) {
         self.warm_pool.stop();
+        if let Some(active_tun) = self.tun_handle.write().await.take() {
+            active_tun.shutdown();
+        }
+        *self.tun_active.write().await = false;
         self.pending_offers.write().await.clear();
         self.in_flight_peers.write().await.clear();
         self.ipv6_failed_until.write().await.clear();
@@ -2761,7 +3201,7 @@ impl SessionManager {
         let host_udp_sockets = Arc::clone(&self.host_udp_sockets);
         let pending_client_ports = Arc::clone(&self.pending_client_ports);
         let guest_udp_clients = Arc::clone(&self.guest_udp_clients);
-        let tun_active = Arc::clone(&self.tun_active);
+        let tun_handle = Arc::clone(&self.tun_handle);
         let ipv6_failed_until = Arc::clone(&self.ipv6_failed_until);
         let peer_phases = Arc::clone(&self.peer_phases);
         let link_report_notify = Arc::clone(&self.link_report_notify);
@@ -2801,8 +3241,15 @@ impl SessionManager {
                     }
                     IncomingStreamEvent::UdpData { channel_id, data } => {
                         if channel_id == TUN_CHANNEL_ID {
-                            if *tun_active.read().await {
-                                debug!(peer = %peer_device_id, len = data.len(), "Received TUN overlay packet");
+                            let dev_opt = tun_handle
+                                .read()
+                                .await
+                                .as_ref()
+                                .map(|h| Arc::clone(&h.device));
+                            if let Some(dev) = dev_opt {
+                                if let Err(e) = dev.write_packet(&data).await {
+                                    debug!(peer = %peer_device_id, len = data.len(), error = %e, "Failed to write incoming TUN overlay packet");
+                                }
                             }
                         } else if channel_id == UDP_CLIENT_PORT_NOTIFY_CHANNEL {
                             if data.len() >= 4 {
@@ -7466,5 +7913,192 @@ mod tests {
             updated_at: now - Duration::from_secs(12),
         };
         assert!(!is_cache_stale(&fresh_sym));
+    }
+
+    #[test]
+    fn wave27_resolve_local_virtual_ip_explicit_and_deterministic() {
+        let net = NetworkConfig {
+            mode: NetworkMode::TunMesh,
+            virtual_cidr: "10.88.0.0/24".to_string(),
+            members: vec![
+                p2p_proto::MemberConfig {
+                    device_id: "host-a".to_string(),
+                    name: "host-a".to_string(),
+                    virtual_ip: Some("10.88.0.10".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "guest-b".to_string(),
+                    name: "guest-b".to_string(),
+                    virtual_ip: None,
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+            ],
+            ..NetworkConfig::default()
+        };
+
+        assert_eq!(
+            resolve_local_virtual_ip("host-a", &net),
+            Some((Ipv4Addr::new(10, 88, 0, 10), 24))
+        );
+
+        let first = resolve_local_virtual_ip("guest-b", &net).expect("deterministic ip");
+        let second = resolve_local_virtual_ip("guest-b", &net).expect("deterministic ip repeat");
+        assert_eq!(first, second);
+        assert_eq!(first.1, 24);
+        assert_ne!(first.0, Ipv4Addr::new(10, 88, 0, 0));
+        assert_ne!(first.0, Ipv4Addr::new(10, 88, 0, 255));
+        assert_ne!(first.0, Ipv4Addr::new(10, 88, 0, 10));
+
+        let bad = NetworkConfig {
+            virtual_cidr: "not-a-cidr".to_string(),
+            ..NetworkConfig::default()
+        };
+        assert_eq!(resolve_local_virtual_ip("host-a", &bad), None);
+    }
+
+    #[tokio::test]
+    async fn wave27_memory_tun_packet_forwarding_over_tun_channel() {
+        let host_cfg = AgentConfig {
+            device_id: "tun-host".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            master_token: "wave27-tun-secret".to_string(),
+            tun_enabled: false,
+            ..AgentConfig::default()
+        };
+        let guest_cfg = AgentConfig {
+            device_id: "tun-guest".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            master_token: "wave27-tun-secret".to_string(),
+            tun_enabled: false,
+            ..AgentConfig::default()
+        };
+        let host = Arc::new(SessionManager::new(host_cfg).unwrap());
+        let guest = Arc::new(SessionManager::new(guest_cfg).unwrap());
+        host.warm_pool().stop();
+        guest.warm_pool().stop();
+
+        let host_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host_addr = host_sock.local_addr().unwrap();
+        let host_clone = Arc::clone(&host);
+        let accept_task = tokio::spawn(async move {
+            host_clone
+                .accept_direct_host_on_socket("tun-guest".to_string(), host_sock, None)
+                .await
+                .unwrap()
+        });
+        let _guest_entry = guest
+            .add_direct_peer_session(
+                "tun-host".to_string(),
+                "127.0.0.1:0".parse().unwrap(),
+                host_addr,
+            )
+            .await
+            .unwrap();
+        let _host_entry = accept_task.await.unwrap();
+
+        let net = NetworkConfig {
+            mode: NetworkMode::PortForward,
+            virtual_cidr: "10.88.0.0/24".to_string(),
+            members: vec![
+                p2p_proto::MemberConfig {
+                    device_id: "tun-host".to_string(),
+                    name: "tun-host".to_string(),
+                    virtual_ip: Some("10.88.0.1".to_string()),
+                    shared_routes: vec!["192.168.77.0/24".to_string()],
+                    role_hint: None,
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "tun-guest".to_string(),
+                    name: "tun-guest".to_string(),
+                    virtual_ip: Some("10.88.0.2".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+            ],
+            ..NetworkConfig::default()
+        };
+        host.apply_network_config(net.clone()).await.unwrap();
+        guest.apply_network_config(net).await.unwrap();
+
+        assert_eq!(host.mesh_router.route_count(), 2);
+        assert_eq!(guest.mesh_router.subnet_route_count(), 1);
+        assert_eq!(
+            guest.mesh_router.resolve_ip(Ipv4Addr::new(192, 168, 77, 5)),
+            Some("tun-host".to_string())
+        );
+
+        let (host_mem, mut host_tun_handle) = p2p_tun::MemoryTun::pair(&p2p_tun::TunConfig {
+            name: "mem0".to_string(),
+            address: Ipv4Addr::new(10, 88, 0, 1),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            mtu: p2p_tun::DEFAULT_TUN_MTU,
+        });
+        let (guest_mem, mut guest_tun_handle) = p2p_tun::MemoryTun::pair(&p2p_tun::TunConfig {
+            name: "mem1".to_string(),
+            address: Ipv4Addr::new(10, 88, 0, 2),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            mtu: p2p_tun::DEFAULT_TUN_MTU,
+        });
+
+        host.attach_external_tun(
+            Arc::new(p2p_tun::TunDevice::Memory(host_mem)),
+            Ipv4Addr::new(10, 88, 0, 1),
+            24,
+        )
+        .await;
+        guest
+            .attach_external_tun(
+                Arc::new(p2p_tun::TunDevice::Memory(guest_mem)),
+                Ipv4Addr::new(10, 88, 0, 2),
+                24,
+            )
+            .await;
+
+        assert_eq!(
+            guest.tun_status().await,
+            (true, Some("10.88.0.2/24".to_string()), None)
+        );
+
+        // Guest injects IPv4 packet addressed to host's virtual IP -> arrives at host TUN.
+        let pkt_to_host = p2p_tun::build_ipv4_test_packet(
+            Ipv4Addr::new(10, 88, 0, 2),
+            Ipv4Addr::new(10, 88, 0, 1),
+            b"wave27-ping-host",
+        );
+        guest_tun_handle
+            .inject_inbound(pkt_to_host.clone())
+            .await
+            .unwrap();
+        let recv_on_host =
+            tokio::time::timeout(Duration::from_secs(3), host_tun_handle.recv_outbound())
+                .await
+                .expect("host should receive TUN packet")
+                .expect("host tun channel open");
+        assert_eq!(recv_on_host, pkt_to_host);
+
+        // Host replies to guest's virtual IP -> arrives at guest TUN.
+        let pkt_to_guest = p2p_tun::build_ipv4_test_packet(
+            Ipv4Addr::new(10, 88, 0, 1),
+            Ipv4Addr::new(10, 88, 0, 2),
+            b"wave27-pong-guest",
+        );
+        host_tun_handle
+            .inject_inbound(pkt_to_guest.clone())
+            .await
+            .unwrap();
+        let recv_on_guest =
+            tokio::time::timeout(Duration::from_secs(3), guest_tun_handle.recv_outbound())
+                .await
+                .expect("guest should receive TUN reply")
+                .expect("guest tun channel open");
+        assert_eq!(recv_on_guest, pkt_to_guest);
+
+        guest.detach_external_tun().await;
+        assert!(!guest.tun_active().await);
+        host.shutdown().await;
+        guest.shutdown().await;
     }
 }

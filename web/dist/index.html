@@ -366,6 +366,11 @@
             </details>
           </div>
 
+          <div class="tun-status-strip" id="networkTunStatusBar">
+            <span class="pill pill-info" id="networkTunStatusPill">免网卡模式</span>
+            <span class="muted tabular" id="networkTunStatusText">当前为端口转发模式，未创建虚拟网卡</span>
+          </div>
+
           <div class="save-bar">
             <span class="muted" id="networkDirtyHint">配置已同步 · allow_relay = false</span>
             <span class="muted tabular" id="networkUpdatedAt"></span>
@@ -818,18 +823,18 @@
             <select class="select" id="ruleTarget"></select>
           </div>
           <div class="field">
-            <label for="ruleListen">本地监听地址</label>
-            <input class="input mono" id="ruleListen" type="text" required placeholder="127.0.0.1:8080" />
+            <label for="ruleListen">本地监听地址（可直接填端口号，如 8080）</label>
+            <input class="input mono" id="ruleListen" type="text" required placeholder="8080 或 127.0.0.1:8080" />
           </div>
           <div class="field">
-            <label for="ruleTargetAddr">目标地址</label>
-            <input class="input mono" id="ruleTargetAddr" type="text" required placeholder="127.0.0.1:8080" />
+            <label for="ruleTargetAddr">目标地址（可直接填端口号，如 8080）</label>
+            <input class="input mono" id="ruleTargetAddr" type="text" required placeholder="8080 或 127.0.0.1:8080" />
           </div>
           <p class="error-text" id="ruleErrorText" hidden></p>
         </div>
         <div class="modal-footer">
           <button type="button" class="btn" data-close-modal="ruleModal">取消</button>
-          <button type="submit" class="btn btn-primary">添加规则</button>
+          <button type="submit" class="btn btn-primary" id="btnRuleSubmit">添加并下发</button>
         </div>
       </form>
     </div>

@@ -14,12 +14,19 @@ import android.util.Xml
 import android.view.LayoutInflater
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -44,17 +51,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
+import androidx.compose.material.icons.rounded.Forward10
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenLockPortrait
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.TableChart
@@ -85,9 +95,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -387,10 +403,10 @@ private fun setSystemBarsHidden(
 }
 
 /**
- * Media3 ExoPlayer-based preview player for video and audio streams.
- * Supports portrait & landscape fullscreen modes, custom 64 MB buffer config,
- * live buffer percentage / buffered seconds HUD, playback speed selector,
- * and external player fallback.
+ * Media3 ExoPlayer-based preview player for video streams.
+ * Uses a single unified translucent Compose overlay controller (`useController = false` on PlayerView),
+ * tuned 96 MB buffer for 4K playback, single unified seek + buffer progress bar,
+ * 0.5x–3.0x speed popover, portrait/landscape fullscreen, and 3.5s auto-hide.
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -402,7 +418,8 @@ internal fun ExoVideoPreviewPlayer(
     fullscreenMode: String, // "none" | "portrait" | "landscape"
     onFullscreenModeChange: (String) -> Unit,
     onDownload: () -> Unit,
-    onNotify: (String, Boolean) -> Unit
+    onNotify: (String, Boolean) -> Unit,
+    onClose: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -445,16 +462,24 @@ internal fun ExoVideoPreviewPlayer(
     var bufferedPct by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
     var bufferedAheadSec by remember(streamUrl, retryTick) { mutableFloatStateOf(0f) }
     var currentPosMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
+    var bufferedPosMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
     var durationMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
+    var isPlaying by remember(streamUrl, retryTick) { mutableStateOf(true) }
     var isBuffering by remember(streamUrl, retryTick) { mutableStateOf(true) }
     var playerError by remember(streamUrl, retryTick) { mutableStateOf<String?>(null) }
     var videoWidth by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
     var noVideoPlayingMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
 
+    var controlsVisible by remember(streamUrl, retryTick) { mutableStateOf(true) }
+    var isScrubbing by remember(streamUrl, retryTick) { mutableStateOf(false) }
+    var scrubPositionMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
+    var showSpeedPicker by remember(streamUrl, retryTick) { mutableStateOf(false) }
+    var interactionTick by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
+
     val exoPlayer = remember(streamUrl, retryTick) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 2_500, 5_000)
-            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setBufferDurationsMs(20_000, 90_000, 1_500, 3_000)
+            .setTargetBufferBytes(96 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -488,6 +513,14 @@ internal fun ExoVideoPreviewPlayer(
         exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
     }
 
+    LaunchedEffect(controlsVisible, isPlaying, isScrubbing, interactionTick) {
+        if (controlsVisible && isPlaying && !isScrubbing) {
+            delay(3_500L)
+            controlsVisible = false
+            showSpeedPicker = false
+        }
+    }
+
     LaunchedEffect(fullscreenMode, activity, dialogWindow) {
         when (fullscreenMode) {
             "portrait" -> {
@@ -517,6 +550,17 @@ internal fun ExoVideoPreviewPlayer(
                     playerError = null
                     durationMs = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
                 }
+                if (playbackState == Player.STATE_ENDED) {
+                    isPlaying = false
+                    controlsVisible = true
+                }
+            }
+
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+                if (!playing) {
+                    controlsVisible = true
+                }
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -528,6 +572,8 @@ internal fun ExoVideoPreviewPlayer(
 
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
+                isPlaying = false
+                controlsVisible = true
                 playerError = "播放失败：${error.errorCodeName}（${error.message ?: "格式或网络异常"}）"
             }
         }
@@ -547,9 +593,11 @@ internal fun ExoVideoPreviewPlayer(
             val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
             val bufPos = exoPlayer.bufferedPosition.coerceAtLeast(pos)
             currentPosMs = pos
+            bufferedPosMs = bufPos
             durationMs = dur
             bufferedPct = exoPlayer.bufferedPercentage.coerceIn(0, 100)
             bufferedAheadSec = ((bufPos - pos).coerceAtLeast(0L)) / 1000f
+            isPlaying = exoPlayer.isPlaying
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
             if (!isAudioOnly &&
                 videoWidth == 0 &&
@@ -565,312 +613,587 @@ internal fun ExoVideoPreviewPlayer(
     }
 
     val isFullscreen = fullscreenMode != "none"
-    val speedOptions = remember { listOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f) }
+    val speedOptions = remember { listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f, 3.0f) }
+    val displayPosMs = if (isScrubbing) scrubPositionMs else currentPosMs
+    val playedFraction = if (durationMs > 0L) (displayPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+    val bufferedFraction = if (durationMs > 0L) {
+        (bufferedPosMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        (bufferedPct / 100f).coerceIn(0f, 1f)
+    }
+    val bumpControls: () -> Unit = {
+        controlsVisible = true
+        interactionTick += 1
+    }
 
-    Column(
-        modifier = if (isFullscreen) {
-            Modifier
-                .fillMaxSize()
-                .background(Color.Black)
+    Box(
+        modifier = (if (isFullscreen) {
+            Modifier.fillMaxSize()
         } else {
             Modifier
                 .fillMaxWidth()
-                .background(Color(0xFF0F172A))
-        }
-    ) {
-        // Player Viewport
-        Box(
-            modifier = if (isFullscreen) {
-                Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .background(Color.Black)
-            } else {
-                Modifier
-                    .fillMaxWidth()
-                    .height(if (isAudioOnly) 180.dp else 300.dp)
-                    .background(Color.Black)
+                .height(if (isAudioOnly) 220.dp else 320.dp)
+        })
+            .background(Color.Black)
+            .clickable(
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() }
+            ) {
+                if (controlsVisible) {
+                    controlsVisible = false
+                    showSpeedPicker = false
+                } else {
+                    controlsVisible = true
+                    interactionTick += 1
+                }
             },
-            contentAlignment = Alignment.Center
-        ) {
-            if (playerError == null) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        (LayoutInflater.from(ctx).inflate(R.layout.exo_texture_player_view, null) as PlayerView).apply {
-                            player = exoPlayer
-                            useController = true
-                            controllerAutoShow = true
-                            controllerShowTimeoutMs = 3_000
-                            setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
-                            keepScreenOn = true
-                        }
-                    },
-                    update = { playerView ->
-                        if (playerView.player !== exoPlayer) {
-                            playerView.player = exoPlayer
+        contentAlignment = Alignment.Center
+    ) {
+        if (playerError == null) {
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    (LayoutInflater.from(ctx).inflate(R.layout.exo_texture_player_view, null) as PlayerView).apply {
+                        player = exoPlayer
+                        useController = false
+                        setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                        keepScreenOn = true
+                    }
+                },
+                update = { playerView ->
+                    if (playerView.player !== exoPlayer) {
+                        playerView.player = exoPlayer
+                    }
+                    if (playerView.useController) {
+                        playerView.useController = false
+                    }
+                }
+            )
+
+            if (!isAudioOnly && videoWidth == 0 && noVideoPlayingMs >= 2_500L && !isBuffering) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xD90F172A),
+                    border = BorderStroke(0.75.dp, Color(0x44FFFFFF)),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 20.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "当前视频编码暂不支持画面解码（如 4K 10-bit HEVC）",
+                            fontSize = 12.sp,
+                            color = Color.White,
+                            textAlign = TextAlign.Center
+                        )
+                        Button(
+                            onClick = {
+                                openStreamWithExternalPlayer(context, streamUrl, false, onNotify)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text("外部播放器打开", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
-                )
+                }
+            }
 
-                if (!isAudioOnly && videoWidth == 0 && noVideoPlayingMs >= 2_500L && !isBuffering) {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color(0xD90F172A),
-                        border = BorderStroke(0.75.dp, Color(0x44FFFFFF)),
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .padding(horizontal = 20.dp)
+            if (isBuffering) {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = Color(0xCC0F172A),
+                    border = BorderStroke(0.75.dp, Color(0x44FFFFFF))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(22.dp),
+                            strokeWidth = 2.5.dp,
+                            color = Color(0xFF0071E3)
+                        )
+                        Text(
+                            text = "缓冲中 ${bufferedPct}% · +${bufferedAheadSec.roundToInt()}s",
+                            fontSize = 11.sp,
+                            color = Color.White,
+                            style = PreviewTnumStyle
+                        )
+                    }
+                }
+            }
+
+            // Unified Translucent Overlay Controller
+            AnimatedVisibility(
+                visible = controlsVisible,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    // Top scrim + bar
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0xCC000000), Color(0x00000000))
+                                )
+                            )
+                            .padding(
+                                horizontal = if (isFullscreen) 18.dp else 10.dp,
+                                vertical = if (isFullscreen) 12.dp else 8.dp
+                            ),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = fileName,
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = Color(0x66000000),
+                            border = BorderStroke(0.5.dp, Color(0x33FFFFFF))
                         ) {
                             Text(
-                                text = "当前视频编码暂不支持画面解码（如 4K 10-bit HEVC）",
-                                fontSize = 12.sp,
-                                color = Color.White,
-                                textAlign = TextAlign.Center
+                                text = "缓冲 ${bufferedPct}% · +${bufferedAheadSec.roundToInt()}s",
+                                color = Color(0xFFE2E8F0),
+                                fontSize = 10.sp,
+                                style = PreviewTnumStyle,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                             )
-                            Button(
+                        }
+                        IconButton(
+                            onClick = {
+                                bumpControls()
+                                openStreamWithExternalPlayer(context, streamUrl, isAudioOnly, onNotify)
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OpenInNew,
+                                contentDescription = "外部播放器打开",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        if (isFullscreen || onClose != null) {
+                            IconButton(
                                 onClick = {
-                                    openStreamWithExternalPlayer(context, streamUrl, false, onNotify)
+                                    if (isFullscreen) {
+                                        onFullscreenModeChange("none")
+                                    } else {
+                                        onClose?.invoke()
+                                    }
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
-                                shape = RoundedCornerShape(10.dp),
-                                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                modifier = Modifier.size(32.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.OpenInNew,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(15.dp)
+                                    imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Close,
+                                    contentDescription = if (isFullscreen) "退出全屏" else "关闭",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(19.dp)
                                 )
-                                Spacer(Modifier.width(6.dp))
-                                Text("外部播放器打开", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+
+                    // Center transport controls: -10s / Play-Pause / +10s
+                    if (!isBuffering) {
+                        Row(
+                            modifier = Modifier.align(Alignment.Center),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(26.dp)
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0x66000000),
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clickable {
+                                        val nextPos = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
+                                        exoPlayer.seekTo(nextPos)
+                                        currentPosMs = nextPos
+                                        bumpControls()
+                                    }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Replay10,
+                                        contentDescription = "后退 10 秒",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0x88000000),
+                                border = BorderStroke(1.dp, Color(0x44FFFFFF)),
+                                modifier = Modifier
+                                    .size(56.dp)
+                                    .clickable {
+                                        if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                            exoPlayer.seekTo(0L)
+                                            exoPlayer.playWhenReady = true
+                                        } else if (exoPlayer.isPlaying) {
+                                            exoPlayer.pause()
+                                        } else {
+                                            exoPlayer.play()
+                                        }
+                                        bumpControls()
+                                    }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                        contentDescription = if (isPlaying) "暂停" else "播放",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(32.dp)
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                shape = CircleShape,
+                                color = Color(0x66000000),
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clickable {
+                                        val maxDur = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+                                        val nextPos = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
+                                        exoPlayer.seekTo(nextPos)
+                                        currentPosMs = nextPos
+                                        bumpControls()
+                                    }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Forward10,
+                                        contentDescription = "快进 10 秒",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Bottom scrim + inline speed popover + single unified seek/buffer bar + controls
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color(0x00000000), Color(0xD9000000))
+                                )
+                            )
+                            .padding(
+                                horizontal = if (isFullscreen) 18.dp else 12.dp,
+                                vertical = if (isFullscreen) 12.dp else 8.dp
+                            ),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (showSpeedPicker) {
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                items(speedOptions.size) { idx ->
+                                    val speed = speedOptions[idx]
+                                    val selected = playbackSpeed == speed
+                                    Surface(
+                                        shape = RoundedCornerShape(999.dp),
+                                        color = if (selected) Color(0xFF0071E3) else Color(0x66000000),
+                                        border = BorderStroke(
+                                            0.75.dp,
+                                            if (selected) Color(0xFF60A5FA) else Color(0x33FFFFFF)
+                                        ),
+                                        modifier = Modifier.clickable {
+                                            playbackSpeed = speed
+                                            exoPlayer.playbackParameters = PlaybackParameters(speed)
+                                            showSpeedPicker = false
+                                            bumpControls()
+                                        }
+                                    ) {
+                                        Text(
+                                            text = formatPlaybackSpeedLabel(speed),
+                                            fontSize = 11.sp,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = Color.White,
+                                            style = PreviewTnumStyle,
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // ONE single unified seek + buffer progress bar
+                        UnifiedVideoSeekBar(
+                            playedFraction = playedFraction,
+                            bufferedFraction = bufferedFraction,
+                            enabled = durationMs > 0L,
+                            onScrubStart = { fraction ->
+                                isScrubbing = true
+                                scrubPositionMs = (fraction * durationMs).toLong().coerceIn(0L, durationMs)
+                                bumpControls()
+                            },
+                            onScrubMove = { fraction ->
+                                scrubPositionMs = (fraction * durationMs).toLong().coerceIn(0L, durationMs)
+                            },
+                            onScrubEnd = { fraction ->
+                                val targetMs = (fraction * durationMs).toLong().coerceIn(0L, durationMs)
+                                exoPlayer.seekTo(targetMs)
+                                currentPosMs = targetMs
+                                isScrubbing = false
+                                bumpControls()
+                            }
+                        )
+
+                        // Compact bottom dock: time + speed toggle + fullscreen buttons
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "${formatPlaybackDurationMs(displayPosMs)} / ${if (durationMs > 0L) formatPlaybackDurationMs(durationMs) else "--:--"}",
+                                fontSize = 11.sp,
+                                color = Color(0xFFE2E8F0),
+                                style = PreviewTnumStyle
+                            )
+                            Spacer(Modifier.weight(1f))
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (showSpeedPicker || playbackSpeed != 1.0f) Color(0xFF0071E3) else Color(0x33FFFFFF),
+                                modifier = Modifier.clickable {
+                                    showSpeedPicker = !showSpeedPicker
+                                    bumpControls()
+                                }
+                            ) {
+                                Text(
+                                    text = formatPlaybackSpeedLabel(playbackSpeed),
+                                    color = Color.White,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = PreviewTnumStyle,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                            if (!isAudioOnly) {
+                                if (fullscreenMode != "portrait") {
+                                    PlayerControlChip(
+                                        icon = Icons.Rounded.ScreenLockPortrait,
+                                        label = "竖屏全屏",
+                                        active = false,
+                                        onClick = {
+                                            showSpeedPicker = false
+                                            onFullscreenModeChange("portrait")
+                                            bumpControls()
+                                        }
+                                    )
+                                }
+                                if (fullscreenMode != "landscape") {
+                                    PlayerControlChip(
+                                        icon = Icons.Rounded.ScreenRotation,
+                                        label = "横屏全屏",
+                                        active = false,
+                                        onClick = {
+                                            showSpeedPicker = false
+                                            onFullscreenModeChange("landscape")
+                                            bumpControls()
+                                        }
+                                    )
+                                }
+                                if (isFullscreen) {
+                                    PlayerControlChip(
+                                        icon = Icons.Rounded.FullscreenExit,
+                                        label = "退出全屏",
+                                        active = false,
+                                        onClick = {
+                                            showSpeedPicker = false
+                                            onFullscreenModeChange("none")
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
                 }
-
-                if (isAudioOnly) {
-                    Text(
-                        text = fileName,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = Color(0xFFE2E8F0),
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(horizontal = 16.dp, vertical = 14.dp)
-                    )
-                }
-
-                if (isBuffering) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xCC0F172A),
-                        border = BorderStroke(0.75.dp, Color(0x44FFFFFF))
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(22.dp),
-                                strokeWidth = 2.5.dp,
-                                color = PreviewCobalt
-                            )
-                            Text(
-                                text = "缓冲中 ${bufferedPct}% · +${String.format(Locale.US, "%.1f", bufferedAheadSec)}s",
-                                fontSize = 11.sp,
-                                color = Color.White,
-                                style = PreviewTnumStyle
-                            )
-                        }
-                    }
-                }
-            } else {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(
-                        Icons.Rounded.WarningAmber,
-                        contentDescription = null,
-                        tint = PreviewAmber,
-                        modifier = Modifier.size(30.dp)
-                    )
-                    Text(
-                        text = playerError.orEmpty(),
-                        fontSize = 12.sp,
-                        color = Color.White,
-                        textAlign = TextAlign.Center
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = { retryTick += 1 },
-                            border = BorderStroke(1.dp, Color(0x66FFFFFF)),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("重试", color = Color.White, fontSize = 12.sp)
-                        }
-                        Button(
-                            onClick = { openStreamWithExternalPlayer(context, streamUrl, isAudioOnly, onNotify) },
-                            colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
-                            shape = RoundedCornerShape(10.dp)
-                        ) {
-                            Text("外部播放器打开", fontSize = 12.sp)
-                        }
-                    }
-                }
             }
-
-            if (isFullscreen) {
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0xB30F172A),
-                    border = BorderStroke(0.75.dp, Color(0x44FFFFFF)),
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(14.dp)
-                        .clickable { onFullscreenModeChange("none") }
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+        } else {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    Icons.Rounded.WarningAmber,
+                    contentDescription = null,
+                    tint = PreviewAmber,
+                    modifier = Modifier.size(30.dp)
+                )
+                Text(
+                    text = playerError.orEmpty(),
+                    fontSize = 12.sp,
+                    color = Color.White,
+                    textAlign = TextAlign.Center
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        onClick = { retryTick += 1 },
+                        border = BorderStroke(1.dp, Color(0x66FFFFFF)),
+                        shape = RoundedCornerShape(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.FullscreenExit,
-                            contentDescription = "退出全屏",
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Text("退出全屏", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        Text("重试", color = Color.White, fontSize = 12.sp)
+                    }
+                    Button(
+                        onClick = { openStreamWithExternalPlayer(context, streamUrl, isAudioOnly, onNotify) },
+                        colors = ButtonDefaults.buttonColors(containerColor = PreviewCobalt),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("外部播放器打开", fontSize = 12.sp)
                     }
                 }
             }
         }
+    }
+}
 
-        // Live Buffer HUD + Speed + Fullscreen Controls
-        Column(
+private fun formatPlaybackSpeedLabel(speed: Float): String {
+    return if (speed == speed.toInt().toFloat()) {
+        String.format(Locale.US, "%.1fx", speed)
+    } else {
+        "${speed}x"
+    }
+}
+
+@Composable
+private fun UnifiedVideoSeekBar(
+    playedFraction: Float,
+    bufferedFraction: Float,
+    enabled: Boolean,
+    onScrubStart: (Float) -> Unit,
+    onScrubMove: (Float) -> Unit,
+    onScrubEnd: (Float) -> Unit
+) {
+    var trackWidthPx by remember { mutableFloatStateOf(1f) }
+    var dragFraction by remember { mutableFloatStateOf(playedFraction) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(26.dp)
+            .onSizeChanged { size ->
+                if (size.width > 0) trackWidthPx = size.width.toFloat()
+            }
+            .pointerInput(enabled, trackWidthPx) {
+                if (!enabled) return@pointerInput
+                detectTapGestures { offset ->
+                    val frac = (offset.x / trackWidthPx).coerceIn(0f, 1f)
+                    onScrubStart(frac)
+                    onScrubEnd(frac)
+                }
+            }
+            .pointerInput(enabled, trackWidthPx) {
+                if (!enabled) return@pointerInput
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        dragFraction = (offset.x / trackWidthPx).coerceIn(0f, 1f)
+                        onScrubStart(dragFraction)
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        dragFraction = (change.position.x / trackWidthPx).coerceIn(0f, 1f)
+                        onScrubMove(dragFraction)
+                    },
+                    onDragEnd = {
+                        onScrubEnd(dragFraction)
+                    },
+                    onDragCancel = {
+                        onScrubEnd(dragFraction)
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(if (isFullscreen) Color(0xE60F172A) else Color(0xFF0F172A))
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .height(14.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = "${formatPlaybackDurationMs(currentPosMs)} / ${if (durationMs > 0L) formatPlaybackDurationMs(durationMs) else "--:--"}",
-                    fontSize = 11.sp,
-                    color = Color(0xFFE2E8F0),
-                    style = PreviewTnumStyle
-                )
-                LinearProgressIndicator(
-                    progress = { (bufferedPct / 100f).coerceIn(0f, 1f) },
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(4.dp)
-                        .clip(RoundedCornerShape(999.dp)),
-                    color = PreviewCobalt,
-                    trackColor = Color(0x33FFFFFF)
-                )
-                Text(
-                    text = "缓冲 ${bufferedPct}% (+${String.format(Locale.US, "%.1f", bufferedAheadSec)}s)",
-                    fontSize = 11.sp,
-                    color = Color(0xFF93C5FD),
-                    style = PreviewTnumStyle
+            val barHeight = 4.dp.toPx()
+            val yCenter = size.height / 2f
+            val yTop = yCenter - barHeight / 2f
+            val radius = CornerRadius(barHeight / 2f, barHeight / 2f)
+
+            // 1. Gray track
+            drawRoundRect(
+                color = Color(0x4DFFFFFF),
+                topLeft = Offset(0f, yTop),
+                size = Size(size.width, barHeight),
+                cornerRadius = radius
+            )
+
+            // 2. Soft white buffered range
+            val bufWidth = (size.width * bufferedFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
+            if (bufWidth > 0f) {
+                drawRoundRect(
+                    color = Color(0x88FFFFFF),
+                    topLeft = Offset(0f, yTop),
+                    size = Size(bufWidth, barHeight),
+                    cornerRadius = radius
                 )
             }
 
-            // Speed pills row
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                item {
-                    Text(
-                        text = "倍速",
-                        fontSize = 11.sp,
-                        color = Color(0xFF94A3B8),
-                        modifier = Modifier.padding(end = 2.dp)
-                    )
-                }
-                items(speedOptions.size) { idx ->
-                    val speed = speedOptions[idx]
-                    val selected = playbackSpeed == speed
-                    Surface(
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (selected) PreviewCobalt else Color(0x22FFFFFF),
-                        modifier = Modifier.clickable {
-                            playbackSpeed = speed
-                            exoPlayer.playbackParameters = PlaybackParameters(speed)
-                        }
-                    ) {
-                        Text(
-                            text = "${speed}x",
-                            fontSize = 11.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = Color.White,
-                            style = PreviewTnumStyle,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
-                    }
-                }
+            // 3. #0071E3 played progress
+            val playWidth = (size.width * playedFraction.coerceIn(0f, 1f)).coerceAtLeast(0f)
+            if (playWidth > 0f) {
+                drawRoundRect(
+                    color = Color(0xFF0071E3),
+                    topLeft = Offset(0f, yTop),
+                    size = Size(playWidth, barHeight),
+                    cornerRadius = radius
+                )
             }
 
-            // Fullscreen & external player row
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (!isAudioOnly) {
-                    item {
-                        PlayerControlChip(
-                            icon = Icons.Rounded.ScreenLockPortrait,
-                            label = "竖屏全屏",
-                            active = fullscreenMode == "portrait",
-                            onClick = { onFullscreenModeChange("portrait") }
-                        )
-                    }
-                    item {
-                        PlayerControlChip(
-                            icon = Icons.Rounded.ScreenRotation,
-                            label = "横屏全屏",
-                            active = fullscreenMode == "landscape",
-                            onClick = { onFullscreenModeChange("landscape") }
-                        )
-                    }
-                    if (isFullscreen) {
-                        item {
-                            PlayerControlChip(
-                                icon = Icons.Rounded.FullscreenExit,
-                                label = "退出全屏",
-                                active = false,
-                                onClick = { onFullscreenModeChange("none") }
-                            )
-                        }
-                    }
-                }
-                item {
-                    PlayerControlChip(
-                        icon = Icons.Rounded.OpenInNew,
-                        label = "外部播放器打开",
-                        active = false,
-                        onClick = { openStreamWithExternalPlayer(context, streamUrl, isAudioOnly, onNotify) }
-                    )
-                }
-            }
+            // 4. Thumb
+            val thumbRadius = 6.dp.toPx()
+            val thumbX = playWidth.coerceIn(thumbRadius, (size.width - thumbRadius).coerceAtLeast(thumbRadius))
+            drawCircle(
+                color = Color(0xFF0071E3),
+                radius = thumbRadius + 1.5.dp.toPx(),
+                center = Offset(thumbX, yCenter)
+            )
+            drawCircle(
+                color = Color.White,
+                radius = thumbRadius,
+                center = Offset(thumbX, yCenter)
+            )
         }
     }
 }

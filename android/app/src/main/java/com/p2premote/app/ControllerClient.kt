@@ -617,6 +617,7 @@ object ControllerClient {
         peerDeviceId: String,
         remotePath: String,
         destFile: File,
+        token: String = "",
         resumeFromPart: Boolean = false,
         shouldContinue: () -> Boolean = { true },
         onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> }
@@ -631,6 +632,9 @@ object ControllerClient {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = PROXY_READ_TIMEOUT_MS
                 useCaches = false
+                if (token.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                }
                 if (existingOffset > 0L) {
                     setRequestProperty("Range", "bytes=$existingOffset-")
                 }
@@ -710,6 +714,7 @@ object ControllerClient {
         remotePath: String,
         inputStream: InputStream,
         totalBytes: Long,
+        token: String = "",
         shouldContinue: () -> Boolean = { true },
         onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> }
     ): Result<String> = withContext(Dispatchers.IO) {
@@ -725,6 +730,9 @@ object ControllerClient {
                 doOutput = true
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "application/octet-stream")
+                if (token.isNotBlank()) {
+                    setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                }
                 if (totalBytes >= 0L) {
                     setFixedLengthStreamingMode(totalBytes)
                 } else {

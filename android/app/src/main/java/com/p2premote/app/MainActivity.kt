@@ -57,6 +57,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Person
 import androidx.compose.material.icons.outlined.SwapVert
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -392,6 +393,9 @@ private fun P2pRemoteApp(
     var pskB64 by remember { mutableStateOf(bindStore.pskB64) }
     var enableFec by remember { mutableStateOf(bindStore.enableFec) }
     var enableVpnMode by remember { mutableStateOf(bindStore.enableVpnMode) }
+    val isVpnRunning by P2pVpnService.isVpnRunning.collectAsState()
+    val activeVpnIp by P2pVpnService.activeVirtualIp.collectAsState()
+    var vpnPermissionNeeded by remember { mutableStateOf(false) }
 
     var devices by remember { mutableStateOf<List<DeviceItem>>(emptyList()) }
     var links by remember { mutableStateOf<List<LinkItem>>(emptyList()) }
@@ -510,23 +514,111 @@ private fun P2pRemoteApp(
         }
     }
 
+    val isTunModeRequested = remember(networkConfig.mode) {
+        networkConfig.mode.equals("tun_overlay", ignoreCase = true) ||
+            networkConfig.mode.equals("both", ignoreCase = true)
+    }
+    val selfVirtualIp = remember(networkConfig, selfDeviceId, status.tunIp) {
+        networkConfig.members
+            .firstOrNull { it.deviceId == selfDeviceId }
+            ?.virtualIp
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: status.tunIp?.trim()?.takeIf { it.isNotEmpty() }
+            ?: P2pVpnService.DEFAULT_ADDRESS
+    }
+    val selfVirtualPrefix = remember(networkConfig.virtualCidr) {
+        networkConfig.virtualCidr.substringAfter('/', "").trim().toIntOrNull()?.coerceIn(8, 30)
+            ?: P2pVpnService.DEFAULT_PREFIX
+    }
+    val peerSharedRoutes = remember(networkConfig.members, selfDeviceId) {
+        networkConfig.members
+            .filter { it.deviceId != selfDeviceId }
+            .flatMap { it.sharedRoutes }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+    }
+    val startVpnWithNetworkConfig: (Boolean) -> Unit = { useFec ->
+        val vpnIntent = Intent(context, P2pVpnService::class.java).apply {
+            action = P2pVpnService.ACTION_START_VPN
+            putExtra(P2pVpnService.EXTRA_VIRTUAL_IP, selfVirtualIp)
+            putExtra(P2pVpnService.EXTRA_VIRTUAL_PREFIX, selfVirtualPrefix)
+            putExtra(P2pVpnService.EXTRA_VIRTUAL_SUBNET, networkConfig.virtualCidr)
+            putStringArrayListExtra(P2pVpnService.EXTRA_SHARED_ROUTES, ArrayList(peerSharedRoutes))
+            putExtra(P2pVpnService.EXTRA_ENABLE_FEC, useFec)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            context.startForegroundService(vpnIntent)
+        } else {
+            context.startService(vpnIntent)
+        }
+    }
+
     val vpnPrepareLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
+            vpnPermissionNeeded = false
             enableVpnMode = true
             bindStore.enableVpnMode = true
-            context.startService(
-                Intent(context, P2pVpnService::class.java).apply {
-                    action = P2pVpnService.ACTION_START_VPN
-                    putExtra(P2pVpnService.EXTRA_ENABLE_FEC, enableFec)
-                }
-            )
-            bannerMessage = "已开启可选虚拟网卡 VPN 模式" to false
+            startVpnWithNetworkConfig(enableFec)
+            bannerMessage = "已开启虚拟网卡组网 ($selfVirtualIp/$selfVirtualPrefix)" to false
         } else {
             enableVpnMode = false
             bindStore.enableVpnMode = false
+            vpnPermissionNeeded = isTunModeRequested
             bannerMessage = "未授予 VPN 权限，保持默认免 VPN 模式" to true
+        }
+    }
+
+    val requestStartTunVpn: () -> Unit = {
+        val prepare = VpnService.prepare(context)
+        if (prepare == null) {
+            vpnPermissionNeeded = false
+            enableVpnMode = true
+            bindStore.enableVpnMode = true
+            startVpnWithNetworkConfig(enableFec)
+            bannerMessage = "已启动虚拟网卡组网 ($selfVirtualIp/$selfVirtualPrefix)" to false
+        } else {
+            vpnPrepareLauncher.launch(prepare)
+        }
+    }
+
+    LaunchedEffect(
+        networkConfig.mode,
+        selfVirtualIp,
+        selfVirtualPrefix,
+        networkConfig.virtualCidr,
+        peerSharedRoutes,
+        isVpnRunning,
+        activeVpnIp,
+        isBoundVerified
+    ) {
+        if (!isBoundVerified) return@LaunchedEffect
+        if (isTunModeRequested) {
+            val prepare = VpnService.prepare(context)
+            if (prepare == null) {
+                vpnPermissionNeeded = false
+                if (!isVpnRunning || activeVpnIp != selfVirtualIp) {
+                    enableVpnMode = true
+                    startVpnWithNetworkConfig(enableFec)
+                }
+            } else {
+                vpnPermissionNeeded = true
+            }
+        } else if (networkConfig.mode.equals("port_forward", ignoreCase = true)) {
+            vpnPermissionNeeded = false
+            if (isVpnRunning && !bindStore.enableVpnMode) {
+                enableVpnMode = false
+                runCatching {
+                    context.startService(
+                        Intent(context, P2pVpnService::class.java).apply {
+                            action = P2pVpnService.ACTION_STOP_VPN
+                        }
+                    )
+                }
+            }
         }
     }
 
@@ -612,17 +704,15 @@ private fun P2pRemoteApp(
             hasPromptedNotifications = true
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
-        if (enableVpnMode) {
+        if (enableVpnMode || isTunModeRequested) {
             val prepare = VpnService.prepare(context)
             if (prepare == null) {
-                context.startService(
-                    Intent(context, P2pVpnService::class.java).apply {
-                        action = P2pVpnService.ACTION_START_VPN
-                        putExtra(P2pVpnService.EXTRA_ENABLE_FEC, useFec)
-                    }
-                )
-            } else {
+                vpnPermissionNeeded = false
+                startVpnWithNetworkConfig(useFec)
+            } else if (enableVpnMode) {
                 vpnPrepareLauncher.launch(prepare)
+            } else {
+                vpnPermissionNeeded = true
             }
         }
     }
@@ -1240,6 +1330,50 @@ private fun P2pRemoteApp(
                         },
                         isRemovingHost = deletingHostId == detailHost.deviceId,
                         onRemoveHost = { removeOfflineHost(detailHost) },
+                        onSaveCustomMapping = { rule, onResult ->
+                            scope.launch {
+                                var validationError: String? = null
+                                val res = mutateAndSaveNetwork(controllerUrl, masterToken) { fresh ->
+                                    val updated = BindUriParser.upsertCustomPortMapping(fresh, rule)
+                                    updated.getOrElse { err ->
+                                        validationError = err.message ?: "保存映射规则失败"
+                                        throw err
+                                    }
+                                }
+                                res.onSuccess { (_, pushed) ->
+                                    bannerMessage = "已保存映射「${rule.name.ifBlank { rule.listenAddr }}」并生效 (已推送 $pushed 台设备)" to false
+                                    onResult(null)
+                                }.onFailure { err ->
+                                    val msg = validationError ?: UserFacingMessages.failureToChinese(err.message)
+                                    onResult(msg)
+                                }
+                            }
+                        },
+                        onToggleCustomMapping = { ruleId, enabled ->
+                            scope.launch {
+                                val res = mutateAndSaveNetwork(controllerUrl, masterToken) { fresh ->
+                                    BindUriParser.togglePortMappingEnabled(fresh, ruleId, enabled).getOrThrow()
+                                }
+                                res.onSuccess { (_, pushed) ->
+                                    val label = if (enabled) "已启用端口映射" else "已停用端口映射"
+                                    bannerMessage = "$label (已推送 $pushed 台设备)" to false
+                                }.onFailure { err ->
+                                    bannerMessage = (err.message ?: "切换映射状态失败") to true
+                                }
+                            }
+                        },
+                        onDeleteCustomMapping = { ruleId ->
+                            scope.launch {
+                                val res = mutateAndSaveNetwork(controllerUrl, masterToken) { fresh ->
+                                    BindUriParser.deletePortMapping(fresh, ruleId)
+                                }
+                                res.onSuccess { (_, pushed) ->
+                                    bannerMessage = "已删除端口映射规则 (已推送 $pushed 台设备)" to false
+                                }.onFailure { err ->
+                                    bannerMessage = "删除映射失败：${UserFacingMessages.failureToChinese(err.message)}" to true
+                                }
+                            }
+                        },
                         onPowerFeedback = { msg, err ->
                             bannerMessage = msg to err
                         }
@@ -1257,6 +1391,11 @@ private fun P2pRemoteApp(
                             isThirdPartyVpnActive = isThirdPartyVpnActive,
                             keepaliveState = keepaliveState,
                             onSetupKeepalive = handleQuickKeepaliveSetup,
+                            isTunModeRequested = isTunModeRequested,
+                            vpnPermissionNeeded = vpnPermissionNeeded,
+                            isVpnRunning = isVpnRunning || status.tunActive,
+                            tunDisplayIp = status.tunIp?.takeIf { it.isNotBlank() } ?: activeVpnIp ?: selfVirtualIp,
+                            onRequestTunPermission = requestStartTunVpn,
                             activeSunshineHostId = activeSunshineTargetId,
                             onScanBind = {
                                 qrBindError = null
@@ -1296,6 +1435,11 @@ private fun P2pRemoteApp(
                             isBoundVerified = isBoundVerified,
                             deviceId = selfDeviceId,
                             status = status,
+                            isTunModeRequested = isTunModeRequested,
+                            vpnPermissionNeeded = vpnPermissionNeeded,
+                            isVpnRunning = isVpnRunning || status.tunActive,
+                            tunDisplayIp = status.tunIp?.takeIf { it.isNotBlank() } ?: activeVpnIp ?: selfVirtualIp,
+                            onRequestTunPermission = requestStartTunVpn,
                             enableVpnMode = enableVpnMode,
                             onToggleVpnMode = { checked ->
                                 if (checked) {
@@ -1303,16 +1447,10 @@ private fun P2pRemoteApp(
                                     if (prepare != null) {
                                         vpnPrepareLauncher.launch(prepare)
                                     } else {
+                                        vpnPermissionNeeded = false
                                         enableVpnMode = true
                                         bindStore.enableVpnMode = true
-                                        if (status.isPeerConnected(activeHostId)) {
-                                            context.startService(
-                                                Intent(context, P2pVpnService::class.java).apply {
-                                                    action = P2pVpnService.ACTION_START_VPN
-                                                    putExtra(P2pVpnService.EXTRA_ENABLE_FEC, enableFec)
-                                                }
-                                            )
-                                        }
+                                        startVpnWithNetworkConfig(enableFec)
                                     }
                                 } else {
                                     enableVpnMode = false
@@ -1330,13 +1468,8 @@ private fun P2pRemoteApp(
                                 bindStore.enableFec = checked
                                 if (P2pForegroundService.isEngineActive()) {
                                     startTunnel(null, activeHostId, checked)
-                                } else if (enableVpnMode) {
-                                    context.startService(
-                                        Intent(context, P2pVpnService::class.java).apply {
-                                            action = P2pVpnService.ACTION_START_VPN
-                                            putExtra(P2pVpnService.EXTRA_ENABLE_FEC, checked)
-                                        }
-                                    )
+                                } else if (enableVpnMode || isVpnRunning) {
+                                    startVpnWithNetworkConfig(checked)
                                 }
                             },
                             allowFileProxy = networkConfig.allowFileProxy,
@@ -1654,6 +1787,11 @@ private fun DevicesTab(
     isThirdPartyVpnActive: Boolean,
     keepaliveState: KeepaliveState,
     onSetupKeepalive: () -> Unit,
+    isTunModeRequested: Boolean,
+    vpnPermissionNeeded: Boolean,
+    isVpnRunning: Boolean,
+    tunDisplayIp: String,
+    onRequestTunPermission: () -> Unit,
     activeSunshineHostId: String,
     onScanBind: () -> Unit,
     onManualBind: () -> Unit,
@@ -1761,6 +1899,17 @@ private fun DevicesTab(
             KeepaliveWarningBanner(
                 state = keepaliveState,
                 onSetup = onSetupKeepalive
+            )
+        }
+
+        if (isBound && (isTunModeRequested || isVpnRunning)) {
+            TunVirtualNicBanner(
+                isTunModeRequested = isTunModeRequested,
+                vpnPermissionNeeded = vpnPermissionNeeded,
+                isVpnRunning = isVpnRunning,
+                tunDisplayIp = tunDisplayIp,
+                tunError = status.tunError,
+                onRequestTunPermission = onRequestTunPermission
             )
         }
 
@@ -2247,12 +2396,18 @@ private fun HostDetailScreen(
     onOpenFiles: () -> Unit,
     isRemovingHost: Boolean,
     onRemoveHost: () -> Unit,
+    onSaveCustomMapping: (PortMappingRule, (String?) -> Unit) -> Unit,
+    onToggleCustomMapping: (String, Boolean) -> Unit,
+    onDeleteCustomMapping: (String) -> Unit,
     onPowerFeedback: (String, Boolean) -> Unit
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     var showPortsDialog by remember { mutableStateOf(false) }
+    var editingMappingRule by remember { mutableStateOf<PortMappingRule?>(null) }
+    var showMappingEditorDialog by remember { mutableStateOf(false) }
     var pendingPowerAction by remember { mutableStateOf<String?>(null) }
     var detectedMoonlights by remember { mutableStateOf<List<MoonlightClientInfo>>(emptyList()) }
     var pendingSunshineSwitch by remember(host.deviceId) { mutableStateOf(false) }
@@ -2281,6 +2436,12 @@ private fun HostDetailScreen(
         networkConfig.portMappings.filter {
             it.targetDeviceId == host.deviceId &&
                 it.enabled &&
+                (it.sourceDeviceId == selfDeviceId || it.sourceDeviceId.isBlank())
+        }
+    }
+    val allHostMappings = remember(networkConfig, host.deviceId, selfDeviceId) {
+        networkConfig.portMappings.filter {
+            it.targetDeviceId == host.deviceId &&
                 (it.sourceDeviceId == selfDeviceId || it.sourceDeviceId.isBlank())
         }
     }
@@ -2789,6 +2950,180 @@ private fun HostDetailScreen(
                 }
             }
 
+            // Custom Port Mapping Card
+            item {
+                D1SurfaceCard {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "自定义端口映射",
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = D1InkPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = D1CobaltSoft
+                            ) {
+                                Text(
+                                    text = "${allHostMappings.count { it.enabled }}/${allHostMappings.size}",
+                                    color = D1Cobalt,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = TnumStyle,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = D1Cobalt,
+                                modifier = Modifier.clickable {
+                                    editingMappingRule = null
+                                    showMappingEditorDialog = true
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Add,
+                                        contentDescription = "添加映射",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = "添加映射",
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+
+                        if (allHostMappings.isEmpty()) {
+                            Text(
+                                text = "暂无端口映射规则，点击「+ 添加映射」可将远端服务端口映射到本机 127.0.0.1。",
+                                fontSize = 12.sp,
+                                color = D1InkSecondary,
+                                lineHeight = 17.sp
+                            )
+                        } else {
+                            allHostMappings.forEachIndexed { idx, rule ->
+                                if (idx > 0) {
+                                    HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.weight(1f),
+                                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            val isUdp = rule.proto.equals("udp", ignoreCase = true)
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = if (isUdp) Color(0xFFF3E8FF) else D1CobaltSoft
+                                            ) {
+                                                Text(
+                                                    text = rule.proto.uppercase(Locale.US),
+                                                    color = if (isUdp) Color(0xFF7C3AED) else D1Cobalt,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = rule.name.ifBlank { "${rule.proto.uppercase(Locale.US)} ${rule.listenAddr.substringAfterLast(':')}" },
+                                                fontSize = 13.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (rule.enabled) D1InkPrimary else D1InkMuted,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Text(
+                                            text = "${rule.listenAddr} → ${rule.targetAddr}",
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                            color = if (rule.enabled) D1InkSecondary else D1InkMuted,
+                                            style = TnumStyle,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            clipboard.setText(AnnotatedString(rule.listenAddr))
+                                            onPowerFeedback("已复制本机地址 ${rule.listenAddr}", false)
+                                        },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = "复制本机地址",
+                                            tint = D1InkSecondary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
+                                            editingMappingRule = rule
+                                            showMappingEditorDialog = true
+                                        },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = "编辑映射",
+                                            tint = D1Cobalt,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onDeleteCustomMapping(rule.id) },
+                                        modifier = Modifier.size(30.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.DeleteOutline,
+                                            contentDescription = "删除映射",
+                                            tint = D1Danger,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    Switch(
+                                        checked = rule.enabled,
+                                        onCheckedChange = { checked -> onToggleCustomMapping(rule.id, checked) },
+                                        colors = SwitchDefaults.colors(
+                                            checkedThumbColor = Color.White,
+                                            checkedTrackColor = D1Cobalt,
+                                            uncheckedThumbColor = Color.White,
+                                            uncheckedTrackColor = Color(0xFFCBD5E1)
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Host Details Card
             item {
                 D1SurfaceCard {
@@ -2851,6 +3186,23 @@ private fun HostDetailScreen(
                 }
             }
         }
+    }
+
+    if (showMappingEditorDialog) {
+        CustomPortMappingDialog(
+            initialRule = editingMappingRule,
+            sourceDeviceId = selfDeviceId,
+            targetDeviceId = host.deviceId,
+            onDismiss = { showMappingEditorDialog = false },
+            onSave = { rule, onResult ->
+                onSaveCustomMapping(rule) { err ->
+                    if (err == null) {
+                        showMappingEditorDialog = false
+                    }
+                    onResult(err)
+                }
+            }
+        )
     }
 
     if (showPortsDialog) {
@@ -3687,7 +4039,7 @@ private fun TransferTab(
                     scope.launch {
                         isSilentRefreshing = true
                         val res = ControllerClient.proxyFsList(controllerUrl, masterToken, hostId, path)
-                        if (browsingPath == path) {
+                        if (browsingPath != null && normalizePathForComparison(browsingPath) == normalizePathForComparison(path)) {
                             res.onSuccess { list ->
                                 val sorted = list
                                     .distinctBy { it.path }
@@ -3716,7 +4068,7 @@ private fun TransferTab(
                                     P2pNative.nativeFsListPeer(h, hostId, path)
                                 }
                             }
-                            if (browsingPath == path) {
+                            if (browsingPath != null && normalizePathForComparison(browsingPath) == normalizePathForComparison(path)) {
                                 if (raw != null && parseNativeError(raw) == null) {
                                     runCatching {
                                         val sorted = P2pJsonParser.parseFileList(raw)
@@ -4060,7 +4412,9 @@ private fun TransferTab(
                         if (accepted) {
                             withContext(Dispatchers.Main) {
                                 onNotify("已通过应急代理上传 $fileName", false)
-                                if (browsingPath == targetFolder) reloadCurrentFolderSilent(targetFolder)
+                                if (browsingPath != null && normalizePathForComparison(browsingPath) == normalizePathForComparison(targetFolder)) {
+                                    reloadCurrentFolderSilent(targetFolder)
+                                }
                             }
                         }
                     } else if (!TransferManager.isStopped(recId)) {
@@ -4079,6 +4433,7 @@ private fun TransferTab(
                 val recId = "up-${UUID.randomUUID()}"
                 val totalSize = queryFileSize(appContext, uri) ?: -1L
                 val capturedLocalApi = status.localApiUrl?.trim().orEmpty()
+                val capturedToken = masterToken
                 TransferManager.add(
                     TransferRecord(
                         id = recId,
@@ -4122,6 +4477,7 @@ private fun TransferTab(
                                             remotePath = remotePath,
                                             inputStream = input,
                                             totalBytes = totalSize,
+                                            token = capturedToken,
                                             shouldContinue = { !TransferManager.isStopped(recId) },
                                             onProgress = { done, total, _ ->
                                                 TransferManager.reportProgress(recId, done, total)
@@ -4149,7 +4505,9 @@ private fun TransferTab(
                             if (accepted) {
                                 withContext(Dispatchers.Main) {
                                     onNotify("已上传 $fileName 至 $hostDisplayName", false)
-                                    if (browsingPath == targetFolder) reloadCurrentFolderSilent(targetFolder)
+                                    if (browsingPath != null && normalizePathForComparison(browsingPath) == normalizePathForComparison(targetFolder)) {
+                                        reloadCurrentFolderSilent(targetFolder)
+                                    }
                                 }
                             }
                         } else if (!TransferManager.isStopped(recId)) {
@@ -4224,7 +4582,9 @@ private fun TransferTab(
                             if (accepted) {
                                 withContext(Dispatchers.Main) {
                                     onNotify("已上传 $fileName 至 $hostDisplayName", false)
-                                    if (browsingPath == targetFolder) reloadCurrentFolderSilent(targetFolder)
+                                    if (browsingPath != null && normalizePathForComparison(browsingPath) == normalizePathForComparison(targetFolder)) {
+                                        reloadCurrentFolderSilent(targetFolder)
+                                    }
                                 }
                             }
                         } else {
@@ -4345,6 +4705,7 @@ private fun TransferTab(
                 val safeFileName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_")
                 val partFile = File(appContext.cacheDir, "p2p_direct_dl_${recId}_${safeFileName}.part")
                 val capturedLocalApi = status.localApiUrl?.trim().orEmpty()
+                val capturedToken = masterToken
                 TransferManager.add(
                     TransferRecord(
                         id = recId,
@@ -4366,6 +4727,7 @@ private fun TransferTab(
                                     peerDeviceId = hostId,
                                     remotePath = remotePath,
                                     destFile = partFile,
+                                    token = capturedToken,
                                     resumeFromPart = true,
                                     shouldContinue = { !TransferManager.isStopped(recId) },
                                     onProgress = { done, total, _ ->
@@ -6523,6 +6885,11 @@ private fun ProfileTab(
     isBoundVerified: Boolean,
     deviceId: String,
     status: P2pStatus,
+    isTunModeRequested: Boolean,
+    vpnPermissionNeeded: Boolean,
+    isVpnRunning: Boolean,
+    tunDisplayIp: String,
+    onRequestTunPermission: () -> Unit,
     enableVpnMode: Boolean,
     onToggleVpnMode: (Boolean) -> Unit,
     enableFec: Boolean,
@@ -6617,6 +6984,20 @@ private fun ProfileTab(
                     fontSize = 12.sp,
                     color = D1InkSecondary,
                     style = TnumStyle
+                )
+            }
+        }
+
+        if (isBound && (isTunModeRequested || isVpnRunning)) {
+            item {
+                TunVirtualNicBanner(
+                    isTunModeRequested = isTunModeRequested,
+                    vpnPermissionNeeded = vpnPermissionNeeded,
+                    isVpnRunning = isVpnRunning,
+                    tunDisplayIp = tunDisplayIp,
+                    tunError = status.tunError,
+                    onRequestTunPermission = onRequestTunPermission,
+                    horizontalPadding = 0.dp
                 )
             }
         }
@@ -8538,7 +8919,8 @@ private fun FilePreviewDialog(
                         fullscreenMode = videoFullscreenMode,
                         onFullscreenModeChange = { videoFullscreenMode = it },
                         onDownload = onDownload,
-                        onNotify = onNotify
+                        onNotify = onNotify,
+                        onClose = onDismiss
                     )
                     "audio" -> ExoAudioPreviewPlayer(
                         fileName = entry.name,
@@ -8759,3 +9141,267 @@ private fun ImagePreviewBody(
     }
 }
 
+
+@Composable
+private fun TunVirtualNicBanner(
+    isTunModeRequested: Boolean,
+    vpnPermissionNeeded: Boolean,
+    isVpnRunning: Boolean,
+    tunDisplayIp: String,
+    tunError: String?,
+    onRequestTunPermission: () -> Unit,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 16.dp
+) {
+    when {
+        isVpnRunning -> {
+            Surface(
+                color = D1GreenSoft,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(0.75.dp, Color(0xFFBBF7D0)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = horizontalPadding, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VpnKey,
+                        contentDescription = null,
+                        tint = D1Green,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "虚拟网卡已启用 · $tunDisplayIp",
+                            color = D1Green,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = TnumStyle
+                        )
+                        if (!tunError.isNullOrBlank()) {
+                            Text(
+                                text = tunError,
+                                color = D1Amber,
+                                fontSize = 11.sp,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        isTunModeRequested && vpnPermissionNeeded -> {
+            Surface(
+                color = D1CobaltSoft,
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(0.75.dp, Color(0xFFBFDBFE)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = horizontalPadding, vertical = 4.dp)
+                    .clickable(onClick = onRequestTunPermission)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.VpnKey,
+                        contentDescription = null,
+                        tint = D1Cobalt,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "开启虚拟网卡组网 (需授予 VPN 权限)",
+                            color = D1Cobalt,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "点击一键授权并自动分配虚拟 IP：$tunDisplayIp",
+                            color = D1InkSecondary,
+                            fontSize = 11.sp,
+                            style = TnumStyle
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = D1Cobalt
+                    ) {
+                        Text(
+                            text = "一键开启",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CustomPortMappingDialog(
+    initialRule: PortMappingRule?,
+    sourceDeviceId: String,
+    targetDeviceId: String,
+    onDismiss: () -> Unit,
+    onSave: (PortMappingRule, (String?) -> Unit) -> Unit
+) {
+    var nameInput by remember(initialRule) { mutableStateOf(initialRule?.name.orEmpty()) }
+    var proto by remember(initialRule) {
+        mutableStateOf(
+            if (initialRule?.proto.equals("udp", ignoreCase = true)) "udp" else "tcp"
+        )
+    }
+    var listenInput by remember(initialRule) { mutableStateOf(initialRule?.listenAddr.orEmpty()) }
+    var targetInput by remember(initialRule) { mutableStateOf(initialRule?.targetAddr.orEmpty()) }
+    var errorText by remember(initialRule) { mutableStateOf<String?>(null) }
+    var isSaving by remember(initialRule) { mutableStateOf(false) }
+
+    AlertDialog(
+        onDismissRequest = { if (!isSaving) onDismiss() },
+        containerColor = D1Card,
+        title = {
+            Text(
+                text = if (initialRule == null) "添加自定义端口映射" else "编辑端口映射",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.Bold,
+                color = D1InkPrimary
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = nameInput,
+                    onValueChange = { nameInput = it; errorText = null },
+                    label = { Text("规则名称（可选）", fontSize = 12.sp) },
+                    placeholder = { Text("默认如 TCP 8080", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "协议",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = D1InkSecondary
+                    )
+                    listOf("tcp", "udp").forEach { option ->
+                        val selected = proto == option
+                        Surface(
+                            shape = RoundedCornerShape(999.dp),
+                            color = if (selected) D1Cobalt else D1SlateSoft,
+                            border = BorderStroke(0.75.dp, if (selected) D1Cobalt else D1Border),
+                            modifier = Modifier.clickable {
+                                proto = option
+                                errorText = null
+                            }
+                        ) {
+                            Text(
+                                text = option.uppercase(Locale.US),
+                                color = if (selected) Color.White else D1InkSecondary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                }
+
+                OutlinedTextField(
+                    value = listenInput,
+                    onValueChange = { listenInput = it; errorText = null },
+                    label = { Text("本机监听端口 / 地址", fontSize = 12.sp) },
+                    placeholder = { Text("如 8080 或 127.0.0.1:8080", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                OutlinedTextField(
+                    value = targetInput,
+                    onValueChange = { targetInput = it; errorText = null },
+                    label = { Text("远端目标端口 / 地址", fontSize = 12.sp) },
+                    placeholder = { Text("如 8080 或 127.0.0.1:8080", fontSize = 12.sp) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                if (!errorText.isNullOrBlank()) {
+                    Text(
+                        text = errorText.orEmpty(),
+                        color = D1Danger,
+                        fontSize = 12.sp
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                enabled = !isSaving,
+                colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                shape = RoundedCornerShape(10.dp),
+                onClick = {
+                    val normalizedListen = BindUriParser.normalizePortEndpointInput(listenInput)
+                    if (normalizedListen == null) {
+                        errorText = "本机监听端口/地址无效（示例：8080 或 127.0.0.1:8080）"
+                        return@Button
+                    }
+                    val normalizedTarget = BindUriParser.normalizePortEndpointInput(targetInput)
+                    if (normalizedTarget == null) {
+                        errorText = "远端目标端口/地址无效（示例：8080 或 127.0.0.1:8080）"
+                        return@Button
+                    }
+                    val portNum = normalizedListen.substringAfterLast(':')
+                    val resolvedName = nameInput.trim().ifBlank { "${proto.uppercase(Locale.US)} $portNum" }
+                    val rule = PortMappingRule(
+                        id = initialRule?.id ?: "custom-${sourceDeviceId}-${proto}-${portNum}-${System.currentTimeMillis()}",
+                        name = resolvedName,
+                        preset = initialRule?.preset,
+                        sourceDeviceId = initialRule?.sourceDeviceId?.ifBlank { sourceDeviceId } ?: sourceDeviceId,
+                        targetDeviceId = targetDeviceId,
+                        proto = proto,
+                        listenAddr = normalizedListen,
+                        targetAddr = normalizedTarget,
+                        enabled = initialRule?.enabled ?: true
+                    )
+                    isSaving = true
+                    errorText = null
+                    onSave(rule) { err ->
+                        isSaving = false
+                        if (err != null) {
+                            errorText = err
+                        }
+                    }
+                }
+            ) {
+                if (isSaving) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = Color.White
+                    )
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text("保存并生效", fontWeight = FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isSaving) {
+                Text("取消", color = D1InkSecondary)
+            }
+        }
+    )
+}

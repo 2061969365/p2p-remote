@@ -243,6 +243,161 @@ object BindUriParser {
         return config.copy(allowRelay = false, members = updatedMembers)
     }
 
+    /**
+     * Normalizes a port or `host:port` endpoint input string.
+     * - Bare port (`"8080"`) -> `"127.0.0.1:8080"` (validating `1..65535`).
+     * - `host:port` (`"127.0.0.1:8080"`, `"192.168.1.5:80"`, `"[::1]:8080"`) -> normalized `"host:port"`.
+     * Returns `null` if invalid.
+     */
+    fun normalizePortEndpointInput(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || trimmed.any { it.isWhitespace() }) return null
+
+        if (trimmed.all { it.isDigit() }) {
+            val port = trimmed.toIntOrNull() ?: return null
+            if (port !in 1..65535) return null
+            return "127.0.0.1:$port"
+        }
+
+        val lastColon = trimmed.lastIndexOf(':')
+        if (lastColon <= 0 || lastColon == trimmed.lastIndex) return null
+        val host = trimmed.substring(0, lastColon).trim()
+        val portStr = trimmed.substring(lastColon + 1).trim()
+        if (host.isEmpty() || portStr.isEmpty() || !portStr.all { it.isDigit() }) return null
+        val port = portStr.toIntOrNull() ?: return null
+        if (port !in 1..65535) return null
+
+        if (host.startsWith("[")) {
+            if (!host.endsWith("]") || host.length <= 2) return null
+        } else if (host.contains(':')) {
+            // Unbracketed IPv6 literal is ambiguous
+            return null
+        }
+
+        return "$host:$port"
+    }
+
+    /**
+     * Adds or updates a custom [PortMappingRule] in [config], checking for listen-address
+     * conflicts among enabled rules for the same source device and protocol.
+     * Strictly enforces `allowRelay = false`.
+     */
+    fun upsertCustomPortMapping(
+        config: NetworkConfig,
+        rule: PortMappingRule
+    ): Result<NetworkConfig> {
+        val cleanProto = rule.proto.trim().lowercase()
+        if (cleanProto != "tcp" && cleanProto != "udp") {
+            return Result.failure(IllegalArgumentException("协议仅支持 TCP 或 UDP"))
+        }
+        val normalizedListen = normalizePortEndpointInput(rule.listenAddr)
+            ?: return Result.failure(IllegalArgumentException("本机监听端口/地址格式无效"))
+        val normalizedTarget = normalizePortEndpointInput(rule.targetAddr)
+            ?: return Result.failure(IllegalArgumentException("远端目标端口/地址格式无效"))
+
+        val cleanRule = rule.copy(
+            id = rule.id.trim().ifBlank { "custom-${cleanProto}-${normalizedListen.substringAfterLast(':')}-${System.currentTimeMillis()}" },
+            name = rule.name.trim().ifBlank { "${cleanProto.uppercase()} ${normalizedListen.substringAfterLast(':')}" },
+            proto = cleanProto,
+            listenAddr = normalizedListen,
+            targetAddr = normalizedTarget
+        )
+
+        if (cleanRule.enabled) {
+            val conflict = config.portMappings.firstOrNull { existing ->
+                existing.id != cleanRule.id &&
+                    existing.enabled &&
+                    existing.sourceDeviceId == cleanRule.sourceDeviceId &&
+                    existing.proto.equals(cleanRule.proto, ignoreCase = true) &&
+                    existing.listenAddr.equals(cleanRule.listenAddr, ignoreCase = true)
+            }
+            if (conflict != null) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "监听冲突：${cleanRule.proto.uppercase()} ${cleanRule.listenAddr} 已被「${conflict.name}」占用"
+                    )
+                )
+            }
+        }
+
+        val updatedRules = config.portMappings.toMutableList()
+        val existingIdx = updatedRules.indexOfFirst { it.id == cleanRule.id }
+        if (existingIdx >= 0) {
+            updatedRules[existingIdx] = cleanRule
+        } else {
+            updatedRules.add(cleanRule)
+        }
+
+        val updatedMembers = config.members.toMutableList()
+        if (cleanRule.sourceDeviceId.isNotBlank() && updatedMembers.none { it.deviceId == cleanRule.sourceDeviceId }) {
+            updatedMembers.add(
+                MemberConfigItem(
+                    deviceId = cleanRule.sourceDeviceId,
+                    name = cleanRule.sourceDeviceId,
+                    roleHint = "client"
+                )
+            )
+        }
+        if (cleanRule.targetDeviceId.isNotBlank() && updatedMembers.none { it.deviceId == cleanRule.targetDeviceId }) {
+            updatedMembers.add(
+                MemberConfigItem(
+                    deviceId = cleanRule.targetDeviceId,
+                    name = cleanRule.targetDeviceId,
+                    roleHint = "host"
+                )
+            )
+        }
+
+        return Result.success(
+            config.copy(
+                allowRelay = false,
+                members = updatedMembers,
+                portMappings = updatedRules
+            )
+        )
+    }
+
+    /**
+     * Enables or disables a port mapping rule by [ruleId], validating listen conflicts when enabling.
+     * Strictly enforces `allowRelay = false`.
+     */
+    fun togglePortMappingEnabled(
+        config: NetworkConfig,
+        ruleId: String,
+        enabled: Boolean
+    ): Result<NetworkConfig> {
+        val target = config.portMappings.firstOrNull { it.id == ruleId }
+            ?: return Result.failure(IllegalArgumentException("未找到该端口映射规则"))
+        if (enabled) {
+            val conflict = config.portMappings.firstOrNull { existing ->
+                existing.id != ruleId &&
+                    existing.enabled &&
+                    existing.sourceDeviceId == target.sourceDeviceId &&
+                    existing.proto.equals(target.proto, ignoreCase = true) &&
+                    existing.listenAddr.equals(target.listenAddr, ignoreCase = true)
+            }
+            if (conflict != null) {
+                return Result.failure(
+                    IllegalArgumentException(
+                        "无法启用：${target.proto.uppercase()} ${target.listenAddr} 与「${conflict.name}」冲突"
+                    )
+                )
+            }
+        }
+        val updated = config.portMappings.map { if (it.id == ruleId) it.copy(enabled = enabled) else it }
+        return Result.success(config.copy(allowRelay = false, portMappings = updated))
+    }
+
+    /**
+     * Removes a port mapping rule by [ruleId]. Strictly enforces `allowRelay = false`.
+     */
+    fun deletePortMapping(config: NetworkConfig, ruleId: String): NetworkConfig {
+        return config.copy(
+            allowRelay = false,
+            portMappings = config.portMappings.filterNot { it.id == ruleId }
+        )
+    }
+
     private fun isSunshineRule(rule: PortMappingRule): Boolean {
         return rule.preset.equals("sunshine", ignoreCase = true) ||
             rule.id.startsWith("sunshine-", ignoreCase = true)

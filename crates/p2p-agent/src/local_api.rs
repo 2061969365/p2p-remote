@@ -49,9 +49,12 @@ const RPC_OP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Range requests and files larger than this stream chunks directly without buffering.
 const SHA256_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
 
-/// Chunk size and bounded read-ahead depth for streaming downloads (`8 MiB` buffer).
+/// Chunk size and bounded read-ahead depth for streaming downloads (`12 MiB` buffer).
 const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
-const STREAM_READ_AHEAD_CHUNKS: usize = 8;
+const STREAM_READ_AHEAD_CHUNKS: usize = 12;
+
+/// Chunk size for raw binary streaming uploads (`512 KiB`, within `p2p_rpc::MAX_WRITE_CHUNK_LEN`).
+const UPLOAD_STREAM_CHUNK_SIZE: usize = 512 * 1024;
 
 const X_CONTENT_SHA256: HeaderName = HeaderName::from_static("x-content-sha256");
 const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
@@ -281,7 +284,7 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
             X_CONTENT_SHA256,
         ]);
 
-    let upload_route = post(fs_upload).layer(DefaultBodyLimit::max(MAX_UPLOAD_BYTES));
+    let upload_route = post(fs_upload).layer(DefaultBodyLimit::disable());
 
     Router::new()
         .route("/local-api/health", get(get_health))
@@ -606,6 +609,32 @@ fn is_inline_flag(raw: Option<&str>) -> bool {
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompatMode {
+    Remux,
+    Transcode,
+}
+
+fn parse_compat_mode(raw: Option<&str>) -> Option<CompatMode> {
+    let val = raw?.trim();
+    if val.eq_ignore_ascii_case("remux") {
+        Some(CompatMode::Remux)
+    } else if val == "1" || val.eq_ignore_ascii_case("true") {
+        Some(CompatMode::Transcode)
+    } else {
+        None
+    }
+}
+
+fn parse_start_seconds(raw: Option<&str>) -> Option<f64> {
+    let secs = raw?.trim().parse::<f64>().ok()?;
+    if secs.is_finite() && secs > 0.0 {
+        Some(secs)
+    } else {
+        None
+    }
+}
+
 fn find_ffmpeg_in_path() -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
     #[cfg(windows)]
@@ -770,6 +799,8 @@ struct StatusSnapshot {
     controller_connected: bool,
     active_mode: NetworkMode,
     tun_active: bool,
+    tun_ip: Option<String>,
+    tun_error: Option<String>,
     ffmpeg_available: bool,
     links: Vec<LinkStatus>,
 }
@@ -787,6 +818,8 @@ struct PeerPathQuery {
     inline: Option<String>,
     #[serde(default)]
     compat: Option<String>,
+    #[serde(default)]
+    start: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -941,7 +974,7 @@ async fn open_rpc_target(state: &LocalApiState, peer: &str) -> Result<RpcTarget,
 
 async fn get_status(State(state): State<LocalApiState>) -> Json<StatusSnapshot> {
     let cfg = state.manager.network_config().await;
-    let tun_active = state.manager.tun_active().await;
+    let (tun_active, tun_ip, tun_error) = state.manager.tun_status().await;
     let links = state.manager.link_statuses().await;
     let controller_connected = state
         .controller
@@ -954,6 +987,8 @@ async fn get_status(State(state): State<LocalApiState>) -> Json<StatusSnapshot> 
         controller_connected,
         active_mode: cfg.mode,
         tun_active,
+        tun_ip,
+        tun_error,
         ffmpeg_available: is_ffmpeg_available(),
         links,
     })
@@ -1669,7 +1704,7 @@ async fn fs_download_head(
     Query(q): Query<PeerPathQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if is_inline_flag(q.compat.as_deref()) {
+    if parse_compat_mode(q.compat.as_deref()).is_some() {
         if find_ffmpeg_in_path().is_none() {
             return head_error_response(api_err(
                 StatusCode::NOT_IMPLEMENTED,
@@ -1696,6 +1731,7 @@ async fn fs_download_compat(
     state: &LocalApiState,
     q: &PeerPathQuery,
     headers: &HeaderMap,
+    mode: CompatMode,
 ) -> Response {
     let Some(ffmpeg_path) = find_ffmpeg_in_path() else {
         return api_err(
@@ -1712,35 +1748,71 @@ async fn fs_download_compat(
     );
 
     let mut cmd = tokio::process::Command::new(&ffmpeg_path);
-    cmd.arg("-hide_banner").arg("-loglevel").arg("error");
+    cmd.arg("-hide_banner").arg("-loglevel").arg("error").args([
+        "-analyzeduration",
+        "5M",
+        "-probesize",
+        "10M",
+    ]);
     if !state.master_token.is_empty() {
         cmd.arg("-headers")
             .arg(format!("Authorization: Bearer {}\r\n", state.master_token));
     }
-    cmd.arg("-i")
-        .arg(&self_url)
-        .args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "22",
-            "-pix_fmt",
-            "yuv420p",
-            "-vf",
-            "scale='min(1920,iw)':-2",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "192k",
-            "-movflags",
-            "frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-            "pipe:1",
-        ])
-        .stdin(std::process::Stdio::null())
+    if let Some(start_secs) = parse_start_seconds(q.start.as_deref()) {
+        cmd.arg("-ss").arg(format!("{start_secs:.3}"));
+    }
+    cmd.arg("-i").arg(&self_url);
+    match mode {
+        CompatMode::Remux => {
+            cmd.args([
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ]);
+        }
+        CompatMode::Transcode => {
+            cmd.args([
+                "-threads",
+                "0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-tune",
+                "zerolatency",
+                "-crf",
+                "23",
+                "-maxrate",
+                "12M",
+                "-bufsize",
+                "24M",
+                "-g",
+                "60",
+                "-pix_fmt",
+                "yuv420p",
+                "-vf",
+                "scale='min(1920,iw)':-2",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-movflags",
+                "frag_keyframe+empty_moov+default_base_moof",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ]);
+        }
+    }
+    cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -1806,8 +1878,8 @@ async fn fs_download(
     Query(q): Query<PeerPathQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if is_inline_flag(q.compat.as_deref()) {
-        return fs_download_compat(&state, &q, &headers).await;
+    if let Some(mode) = parse_compat_mode(q.compat.as_deref()) {
+        return fs_download_compat(&state, &q, &headers, mode).await;
     }
 
     let (mut rpc, mut plan) = match prepare_download(&state, &q, &headers, false).await {
@@ -2161,19 +2233,16 @@ async fn fs_upload(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/json"));
 
-    if let Some(cl) = parse_content_length_header(&headers) {
-        let limit = if is_json {
-            MAX_JSON_UPLOAD_BYTES as u64
-        } else {
-            MAX_UPLOAD_BYTES as u64
-        };
-        if cl > limit {
-            return api_err(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!(
-                    "upload Content-Length ({cl}) exceeds maximum allowed size ({limit} bytes)"
-                ),
-            );
+    if is_json {
+        if let Some(cl) = parse_content_length_header(&headers) {
+            if cl > MAX_JSON_UPLOAD_BYTES as u64 {
+                return api_err(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!(
+                        "upload Content-Length ({cl}) exceeds maximum allowed JSON size ({MAX_JSON_UPLOAD_BYTES} bytes)"
+                    ),
+                );
+            }
         }
     }
 
@@ -2283,12 +2352,12 @@ async fn fs_upload(
         };
     }
 
-    // Raw binary streaming upload: keep only ~64 KiB buffered in RAM at a time.
+    // Raw binary streaming upload: forward 512 KiB chunks incrementally with zero full-file RAM buffering.
     let mut stream = body.into_data_stream();
     let mut hasher = Sha256::new();
-    let mut pending = Vec::with_capacity(DEFAULT_CHUNK_SIZE);
+    let mut pending = Vec::with_capacity(UPLOAD_STREAM_CHUNK_SIZE);
     let mut offset = 0u64;
-    let mut total_bytes = 0usize;
+    let mut total_bytes = 0u64;
     let mut write_err: Option<(StatusCode, String)> = None;
     let mut wrote_any = false;
 
@@ -2300,19 +2369,12 @@ async fn fs_upload(
                 break;
             }
         };
-        if total_bytes.saturating_add(frame.len()) > MAX_UPLOAD_BYTES {
-            write_err = Some((
-                StatusCode::PAYLOAD_TOO_LARGE,
-                format!("upload exceeds maximum allowed size ({MAX_UPLOAD_BYTES} bytes)"),
-            ));
-            break;
-        }
-        total_bytes += frame.len();
+        total_bytes = total_bytes.saturating_add(frame.len() as u64);
         hasher.update(&frame);
 
         let mut slice = &frame[..];
         while !slice.is_empty() {
-            let space = DEFAULT_CHUNK_SIZE.saturating_sub(pending.len());
+            let space = UPLOAD_STREAM_CHUNK_SIZE.saturating_sub(pending.len());
             if space == 0 {
                 // Buffer full AND more bytes remain, so this chunk is definitely not the last.
                 wrote_any = true;
@@ -2809,6 +2871,21 @@ mod tests {
         assert_eq!(infer_mime_type("lossless.ape"), "audio/x-ape");
     }
 
+    #[test]
+    fn parse_compat_mode_and_start_seconds() {
+        assert_eq!(parse_compat_mode(Some("remux")), Some(CompatMode::Remux));
+        assert_eq!(parse_compat_mode(Some(" REMUX ")), Some(CompatMode::Remux));
+        assert_eq!(parse_compat_mode(Some("1")), Some(CompatMode::Transcode));
+        assert_eq!(parse_compat_mode(Some("true")), Some(CompatMode::Transcode));
+        assert_eq!(parse_compat_mode(Some("0")), None);
+        assert_eq!(parse_compat_mode(None), None);
+
+        assert_eq!(parse_start_seconds(Some("12.5")), Some(12.5));
+        assert_eq!(parse_start_seconds(Some("0")), None);
+        assert_eq!(parse_start_seconds(Some("-3")), None);
+        assert_eq!(parse_start_seconds(Some("NaN")), None);
+    }
+
     #[tokio::test]
     async fn status_exposes_ffmpeg_available_and_octet_stream_upload_works() {
         let tmp_dir =
@@ -2833,7 +2910,7 @@ mod tests {
         let (addr, handle) = spawn_ephemeral_local_api(state).await.unwrap();
         let client = reqwest::Client::new();
 
-        // 1. /local-api/status exposes boolean ffmpeg_available.
+        // 1. /local-api/status exposes boolean ffmpeg_available and TUN status fields.
         let status_resp = client
             .get(format!("http://{addr}/local-api/status"))
             .header(header::AUTHORIZATION, "Bearer upload-secret")
@@ -2843,6 +2920,9 @@ mod tests {
         assert_eq!(status_resp.status(), StatusCode::OK);
         let status_json: serde_json::Value = status_resp.json().await.unwrap();
         assert!(status_json["ffmpeg_available"].is_boolean());
+        assert_eq!(status_json["tun_active"], false);
+        assert!(status_json["tun_ip"].is_null());
+        assert!(status_json["tun_error"].is_null());
 
         // 2. /local-api/fs/upload accepts streaming application/octet-stream with Bearer auth.
         let upload_resp = client

@@ -73,3 +73,15 @@ internal fun filterAndSortFileEntries(
 
     return filtered.sortedWith(valueComparator)
 }
+
+/**
+ * Normalizes a remote folder path for equality comparison by trimming whitespace
+ * and trailing `/` or `\` separators (while preserving root `"/"` as `"/"`).
+ */
+internal fun normalizePathForComparison(path: String?): String {
+    if (path == null) return ""
+    val trimmed = path.trim()
+    if (trimmed.isEmpty()) return ""
+    val stripped = trimmed.trimEnd('/', '\\')
+    return if (stripped.isEmpty()) "/" else stripped
+}

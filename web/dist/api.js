@@ -232,6 +232,62 @@ export function normalizeMappingAddr(addr) {
 }
 
 /**
+ * Normalizes user-entered port mapping address:
+ * - Bare port (e.g. "8080") -> "127.0.0.1:8080"
+ * - Full IPv4:port or [IPv6]:port -> normalized address
+ */
+export function normalizePortAddrInput(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) return "";
+  if (/^\d{1,5}$/.test(trimmed)) {
+    const port = Number(trimmed);
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      return `127.0.0.1:${port}`;
+    }
+  }
+  const parsed = parseMappingAddr(trimmed);
+  return parsed ? parsed.normalized : trimmed;
+}
+
+/**
+ * Selects optimal video playback strategy:
+ * - .ts/.m2ts/.mts on direct channel with local ffmpeg -> "compat_remux" (zero-reencode fMP4)
+ * - .ts/.m2ts/.mts without local ffmpeg -> "mpegts" (when supported) or "native"
+ * - All other formats -> "native"
+ */
+export function chooseVideoPlaybackStrategy({
+  ext = "",
+  channel = "direct",
+  localFfmpegAvailable = false,
+  mpegtsSupported = false,
+} = {}) {
+  const cleanExt = String(ext || "").trim().toLowerCase();
+  const isMpegTs = cleanExt === "ts" || cleanExt === "m2ts" || cleanExt === "mts";
+  if (isMpegTs) {
+    if (channel === "direct" && Boolean(localFfmpegAvailable)) {
+      return "compat_remux";
+    }
+    if (mpegtsSupported) {
+      return "mpegts";
+    }
+    return "native";
+  }
+  return "native";
+}
+
+/**
+ * Returns true when browser native playback failure or videoWidth===0 should
+ * seamlessly auto-switch to local ffmpeg ?compat=1 transcoding.
+ */
+export function shouldAutoSwitchToCompat({
+  channel = "direct",
+  localFfmpegAvailable = false,
+  compatMode = false,
+} = {}) {
+  return !compatMode && channel === "direct" && Boolean(localFfmpegAvailable);
+}
+
+/**
  * Matches the backend unique key: (source_device_id, proto, listen_addr).
  */
 export function mappingRuleDedupeKey(rule) {

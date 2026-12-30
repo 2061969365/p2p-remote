@@ -21,6 +21,7 @@ import {
   buildSshPreset,
   buildRdpPreset,
   buildNetworkPayload,
+  chooseVideoPlaybackStrategy,
   classifyFileFilterKind,
   classifyPreviewKind,
   columnRefToIndex,
@@ -50,6 +51,7 @@ import {
   loadHostHomeDirs,
   mappingRuleDedupeKey,
   normalizeMappingAddr,
+  normalizePortAddrInput,
   normalizeUdpFecK,
   parseDocxXml,
   parseMappingAddr,
@@ -60,6 +62,7 @@ import {
   removeHostCustomShortcut,
   setHostHomeDir,
   shouldAutoFallbackToProxy,
+  shouldAutoSwitchToCompat,
   sortFileEntries,
   splitBreadcrumbs,
   summarizePresetRules,
@@ -1391,7 +1394,7 @@ test("Wave 24a preserveView, batch select, sticky batch bar, and smooth video pr
   assert.ok(app.includes("AUTO_BUFFER_RESUME_SECS = 2.5"));
   assert.ok(app.includes("正在自动缓冲…"));
   assert.ok(app.includes("已缓冲 ${ahead.toFixed(1)}s"));
-  assert.ok(app.includes("[0.75, 1, 1.25, 1.5, 2]"));
+  assert.ok(app.includes("[0.5, 0.75, 1, 1.25, 1.5, 2, 3]"));
   assert.ok(app.includes("canplaythrough"));
   assert.ok(app.includes('media.removeAttribute("src")'));
   assert.ok(app.includes("media.pause()"));
@@ -1833,7 +1836,7 @@ test("Wave 25 mpegts.js vendor bundle, .ts MSE wiring, and 4K HEVC compat=1 fall
   assert.ok(app.includes("window.mpegts.isSupported()"));
   assert.ok(app.includes("window.mpegts.createPlayer"));
   assert.ok(app.includes('type: "mpegts"'));
-  assert.ok(app.includes("stashInitialSize: 512 * 1024"));
+  assert.ok(app.includes("stashInitialSize: 1024 * 1024"));
   assert.ok(app.includes("tsPlayer.unload()"));
   assert.ok(app.includes("tsPlayer.detachMediaElement()"));
   assert.ok(app.includes("tsPlayer.destroy()"));
@@ -1881,4 +1884,60 @@ test("Wave 25 Apple/Google HIG visual system, Finder toolbar, per-host home UI, 
   assert.ok(css.includes(".settings-accordion"));
   assert.ok(css.includes(".file-toolbar"));
   assert.ok(css.includes(".shortcut-chip-wrap"));
+});
+
+test("Wave 27 normalizePortAddrInput, 0.5x/3x playback rates, compat=remux .ts preference, and auto-compat fallback", async () => {
+  // Bare port normalization and full IPv4/IPv6 passthrough
+  assert.equal(normalizePortAddrInput("8080"), "127.0.0.1:8080");
+  assert.equal(normalizePortAddrInput(" 443 "), "127.0.0.1:443");
+  assert.equal(normalizePortAddrInput("192.168.1.5:3389"), "192.168.1.5:3389");
+  assert.equal(normalizePortAddrInput("[::1]:8080"), "[::1]:8080");
+  assert.equal(normalizePortAddrInput("0"), "0");
+  assert.equal(normalizePortAddrInput("70000"), "70000");
+  assert.equal(normalizePortAddrInput("localhost:8080"), "localhost:8080");
+  assert.equal(validateMappingAddr(normalizePortAddrInput("8080")), true);
+  assert.equal(validateMappingAddr(normalizePortAddrInput("0")), false);
+
+  // .ts/.m2ts/.mts prefers compat=remux when direct + local ffmpeg available
+  assert.equal(
+    chooseVideoPlaybackStrategy({ ext: "ts", channel: "direct", localFfmpegAvailable: true, mpegtsSupported: true }),
+    "compat_remux",
+  );
+  assert.equal(
+    chooseVideoPlaybackStrategy({ ext: "m2ts", channel: "direct", localFfmpegAvailable: true, mpegtsSupported: false }),
+    "compat_remux",
+  );
+  assert.equal(
+    chooseVideoPlaybackStrategy({ ext: "ts", channel: "direct", localFfmpegAvailable: false, mpegtsSupported: true }),
+    "mpegts",
+  );
+  assert.equal(
+    chooseVideoPlaybackStrategy({ ext: "ts", channel: "proxy", localFfmpegAvailable: true, mpegtsSupported: true }),
+    "mpegts",
+  );
+  assert.equal(
+    chooseVideoPlaybackStrategy({ ext: "mp4", channel: "direct", localFfmpegAvailable: true, mpegtsSupported: true }),
+    "native",
+  );
+
+  // Auto-compat fallback only fires on direct channel with local ffmpeg when not already in compatMode
+  assert.equal(shouldAutoSwitchToCompat({ channel: "direct", localFfmpegAvailable: true, compatMode: false }), true);
+  assert.equal(shouldAutoSwitchToCompat({ channel: "direct", localFfmpegAvailable: false, compatMode: false }), false);
+  assert.equal(shouldAutoSwitchToCompat({ channel: "proxy", localFfmpegAvailable: true, compatMode: false }), false);
+  assert.equal(shouldAutoSwitchToCompat({ channel: "direct", localFfmpegAvailable: true, compatMode: true }), false);
+
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+
+  // 0.5x and 3x playback rates
+  assert.ok(app.includes("const VIDEO_PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];"));
+  // compat=remux & auto-compat pill copy & tuned mpegts.js options
+  assert.ok(app.includes("&compat=remux"));
+  assert.ok(app.includes("已自动启用本机兼容解码（4K/HEVC → H.264）"));
+  assert.ok(app.includes("autoCleanupSourceBuffer: true"));
+  assert.ok(app.includes("fixAudioTimestampGap: true"));
+  // Live TUN status bar & edit rule button + immediate save
+  assert.ok(html.includes('id="networkTunStatusBar"'));
+  assert.ok(app.includes("data-rule-edit="));
+  assert.ok(app.includes("await saveNetworkConfig();"));
 });

@@ -156,6 +156,12 @@ pub struct P2pStatusSnapshot {
     pub enable_tun: bool,
     pub tun_attached: bool,
     pub tun_mtu: Option<u16>,
+    #[serde(default)]
+    pub tun_active: bool,
+    #[serde(default)]
+    pub tun_ip: Option<String>,
+    #[serde(default)]
+    pub tun_error: Option<String>,
     pub controller_connected: bool,
     pub connected_peers: Vec<String>,
     #[serde(default)]
@@ -770,21 +776,31 @@ impl P2pHandle {
             ),
         };
 
-        let (state, controller_connected, connected_peers, links, rpc_connected, tunnel_stats) =
-            if let Some((manager, controller_opt)) = agent_opt {
-                let controller_connected =
-                    controller_opt.as_ref().is_some_and(|c| c.is_connected());
-                let preferred_peer = self
-                    .config
-                    .peer_device_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let local_addr_clone = local_addr.clone();
-                let (connected_peers, links, stats) = self.runtime.block_on(async move {
+        let (
+            state,
+            controller_connected,
+            connected_peers,
+            links,
+            rpc_connected,
+            tunnel_stats,
+            tun_active,
+            tun_ip,
+            tun_error,
+        ) = if let Some((manager, controller_opt)) = agent_opt {
+            let controller_connected = controller_opt.as_ref().is_some_and(|c| c.is_connected());
+            let preferred_peer = self
+                .config
+                .peer_device_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let local_addr_clone = local_addr.clone();
+            let (connected_peers, links, stats, tun_active, tun_ip, tun_error) =
+                self.runtime.block_on(async move {
                     let connected_peers = manager.connected_peers().await;
                     let raw_links = manager.link_statuses().await;
+                    let (tun_active, tun_ip, tun_error) = manager.tun_status().await;
                     let links: Vec<P2pLinkSnapshot> = raw_links
                         .into_iter()
                         .map(|l| P2pLinkSnapshot {
@@ -817,65 +833,71 @@ impl P2pHandle {
                         },
                         None => None,
                     };
-                    (connected_peers, links, stats)
+                    (connected_peers, links, stats, tun_active, tun_ip, tun_error)
                 });
-                let state = if !connected_peers.is_empty() {
-                    "connected".to_string()
-                } else if controller_connected {
-                    "awaiting_peer".to_string()
-                } else {
-                    "connecting".to_string()
-                };
-                let rpc_connected = !connected_peers.is_empty();
-                (
-                    state,
-                    controller_connected,
-                    connected_peers,
-                    links,
-                    rpc_connected,
-                    stats,
-                )
+            let state = if !connected_peers.is_empty() {
+                "connected".to_string()
+            } else if controller_connected {
+                "awaiting_peer".to_string()
             } else {
-                let tunnel_stats = session_opt.map(|sess| self.runtime.block_on(sess.stats()));
-                let mut links = Vec::new();
-                let mut connected_peers = Vec::new();
-                if let Some(ref stats) = tunnel_stats {
-                    let peer_id = self.config.peer_device_id.clone().unwrap_or_default();
-                    let link_state = if stats.established {
-                        if !peer_id.is_empty() {
-                            connected_peers.push(peer_id.clone());
-                        }
-                        "connected".to_string()
-                    } else {
-                        state.clone()
-                    };
-                    let path_kind = self
-                        .config
-                        .peer_addr
-                        .as_deref()
-                        .map(infer_path_kind)
-                        .unwrap_or("direct_ipv4")
-                        .to_string();
-                    links.push(P2pLinkSnapshot {
-                        peer_device_id: peer_id,
-                        state: link_state,
-                        path_kind,
-                        phase_detail: String::new(),
-                        attempt_count: 0,
-                        rtt_ms: stats.rtt_ms,
-                        peer_addr: self.config.peer_addr.clone(),
-                        local_addr: local_addr.clone(),
-                    });
-                }
-                (
-                    state,
-                    false,
-                    connected_peers,
-                    links,
-                    rpc_connected,
-                    tunnel_stats,
-                )
+                "connecting".to_string()
             };
+            let rpc_connected = !connected_peers.is_empty();
+            (
+                state,
+                controller_connected,
+                connected_peers,
+                links,
+                rpc_connected,
+                stats,
+                tun_active,
+                tun_ip,
+                tun_error,
+            )
+        } else {
+            let tunnel_stats = session_opt.map(|sess| self.runtime.block_on(sess.stats()));
+            let mut links = Vec::new();
+            let mut connected_peers = Vec::new();
+            if let Some(ref stats) = tunnel_stats {
+                let peer_id = self.config.peer_device_id.clone().unwrap_or_default();
+                let link_state = if stats.established {
+                    if !peer_id.is_empty() {
+                        connected_peers.push(peer_id.clone());
+                    }
+                    "connected".to_string()
+                } else {
+                    state.clone()
+                };
+                let path_kind = self
+                    .config
+                    .peer_addr
+                    .as_deref()
+                    .map(infer_path_kind)
+                    .unwrap_or("direct_ipv4")
+                    .to_string();
+                links.push(P2pLinkSnapshot {
+                    peer_device_id: peer_id,
+                    state: link_state,
+                    path_kind,
+                    phase_detail: String::new(),
+                    attempt_count: 0,
+                    rtt_ms: stats.rtt_ms,
+                    peer_addr: self.config.peer_addr.clone(),
+                    local_addr: local_addr.clone(),
+                });
+            }
+            (
+                state,
+                false,
+                connected_peers,
+                links,
+                rpc_connected,
+                tunnel_stats,
+                tun_attached,
+                None,
+                None,
+            )
+        };
 
         P2pStatusSnapshot {
             version: env!("CARGO_PKG_VERSION").to_string(),
@@ -896,6 +918,9 @@ impl P2pHandle {
             enable_tun: self.config.enable_tun,
             tun_attached,
             tun_mtu,
+            tun_active,
+            tun_ip,
+            tun_error,
             controller_connected,
             connected_peers,
             local_api_url,
@@ -912,16 +937,51 @@ impl P2pHandle {
         if fd < 0 || mtu < 576 {
             return P2pErrorCode::InvalidArgument;
         }
-        let mut inner = match self.inner.lock() {
-            Ok(g) => g,
-            Err(_) => return P2pErrorCode::RuntimeError,
+        let (_manager_opt, _vip, _prefix) = {
+            let mut inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return P2pErrorCode::RuntimeError,
+            };
+            inner.attached_tun = Some((fd, mtu));
+            if let Some(cfg) = inner.tun_config.as_mut() {
+                cfg.mtu = mtu;
+            } else if let Ok(cfg) = parse_tun_cidr_config("10.88.0.2/24", mtu) {
+                inner.tun_config = Some(cfg);
+            }
+            let (vip, prefix) = inner
+                .tun_config
+                .as_ref()
+                .map(|c| (c.address, c.prefix_len()))
+                .unwrap_or((Ipv4Addr::new(10, 88, 0, 2), 24));
+            (inner.agent_manager.clone(), vip, prefix)
         };
-        inner.attached_tun = Some((fd, mtu));
-        if let Some(cfg) = inner.tun_config.as_mut() {
-            cfg.mtu = mtu;
-        } else if let Ok(cfg) = parse_tun_cidr_config("10.88.0.2/24", mtu) {
-            inner.tun_config = Some(cfg);
+
+        #[cfg(target_os = "android")]
+        {
+            if let Some(manager) = _manager_opt {
+                let tun_res = unsafe { p2p_tun::AndroidTun::from_raw_fd(fd, mtu) };
+                match tun_res {
+                    Ok(android_tun) => {
+                        let dev = Arc::new(p2p_tun::TunDevice::Android(android_tun));
+                        self.runtime.block_on(async move {
+                            let net = manager.network_config().await;
+                            let (vip, prefix) =
+                                p2p_agent::session_manager::resolve_local_virtual_ip(
+                                    manager.device_id(),
+                                    &net,
+                                )
+                                .unwrap_or((_vip, _prefix));
+                            manager.attach_external_tun(dev, vip, prefix).await;
+                        });
+                    }
+                    Err(e) => {
+                        self.set_rpc_error(format!("attach_tun_fd failed: {e}"));
+                        return P2pErrorCode::RuntimeError;
+                    }
+                }
+            }
         }
+
         P2pErrorCode::Ok
     }
 

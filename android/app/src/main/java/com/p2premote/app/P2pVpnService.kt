@@ -13,13 +13,38 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+/**
+ * Pure IPv4 CIDR route parser returning `(networkAddress, prefixLength)` suitable for
+ * `VpnService.Builder.addRoute(address, prefixLength)`. Returns `null` for invalid inputs.
+ */
+internal fun parseIpv4CidrRoute(rawCidr: String): Pair<String, Int>? {
+    val parts = rawCidr.trim().split('/')
+    if (parts.size != 2) return null
+    val octets = parts[0].trim().split('.').mapNotNull { it.toIntOrNull() }
+    if (octets.size != 4 || octets.any { it !in 0..255 }) return null
+    val prefix = parts[1].trim().toIntOrNull() ?: return null
+    if (prefix !in 1..32) return null
+    val ipInt = ((octets[0].toLong() and 0xFFL) shl 24) or
+        ((octets[1].toLong() and 0xFFL) shl 16) or
+        ((octets[2].toLong() and 0xFFL) shl 8) or
+        (octets[3].toLong() and 0xFFL)
+    val mask = if (prefix == 32) 0xFFFFFFFFL else (0xFFFFFFFFL shl (32 - prefix)) and 0xFFFFFFFFL
+    val net = ipInt and mask
+    val formatted = "${(net shr 24) and 0xFFL}.${(net shr 16) and 0xFFL}.${(net shr 8) and 0xFFL}.${net and 0xFFL}"
+    return formatted to prefix
+}
 
 /**
  * Optional virtual-NIC VPN service.
  *
- * Started ONLY when the user explicitly toggles virtual NIC mode on.
- * In default No-VPN mode this service is never started, allowing existing
+ * Started when the user toggles virtual NIC mode on OR when the controller network config
+ * is set to `tun_overlay` / `both` and VPN permission has been granted.
+ * In default No-VPN `port_forward` mode this service is never started, allowing existing
  * proxy/VPN apps to keep operating normally.
  */
 class P2pVpnService : VpnService() {
@@ -55,13 +80,27 @@ class P2pVpnService : VpnService() {
             }
             ACTION_START_VPN -> {
                 val mtu = intent.getIntExtra(EXTRA_MTU, DEFAULT_MTU).coerceIn(576, 1500)
-                val address = intent.getStringExtra(EXTRA_ADDRESS) ?: DEFAULT_ADDRESS
-                val prefix = intent.getIntExtra(EXTRA_PREFIX, DEFAULT_PREFIX)
+                val virtualIp = intent.getStringExtra(EXTRA_VIRTUAL_IP)?.takeIf { it.isNotBlank() }
+                    ?: intent.getStringExtra(EXTRA_ADDRESS)?.takeIf { it.isNotBlank() }
+                    ?: DEFAULT_ADDRESS
+                val virtualPrefix = intent.getIntExtra(
+                    EXTRA_VIRTUAL_PREFIX,
+                    intent.getIntExtra(EXTRA_PREFIX, DEFAULT_PREFIX)
+                ).coerceIn(1, 32)
+                val virtualSubnet = intent.getStringExtra(EXTRA_VIRTUAL_SUBNET)?.takeIf { it.isNotBlank() }
+                    ?: "$virtualIp/$virtualPrefix"
+                val sharedRoutes = intent.getStringArrayListExtra(EXTRA_SHARED_ROUTES) ?: arrayListOf()
                 val enableFec = intent.getBooleanExtra(EXTRA_ENABLE_FEC, true)
                 lastFecEnabled = enableFec
-                startForegroundCompat("虚拟网卡 VPN 模式运行中 ($address)")
+                startForegroundCompat("虚拟网卡 VPN 模式运行中 ($virtualIp/$virtualPrefix)")
                 scope.launch {
-                    establishAndAttach(address, prefix, mtu)
+                    establishAndAttach(
+                        virtualIp = virtualIp,
+                        virtualPrefix = virtualPrefix,
+                        virtualSubnet = virtualSubnet,
+                        sharedRoutes = sharedRoutes,
+                        mtu = mtu
+                    )
                 }
             }
             else -> {
@@ -133,15 +172,51 @@ class P2pVpnService : VpnService() {
             .build()
     }
 
-    private fun establishAndAttach(address: String, prefix: Int, mtu: Int) {
+    private fun establishAndAttach(
+        virtualIp: String,
+        virtualPrefix: Int,
+        virtualSubnet: String,
+        sharedRoutes: List<String>,
+        mtu: Int
+    ) {
         closeTun()
         val builder = Builder()
-            .setSession("P2P Remote TUN (FEC=${if (lastFecEnabled) "on" else "off"})")
+            .setSession("P2P Remote TUN ($virtualIp/$virtualPrefix)")
             .setMtu(mtu)
-            .addAddress(address, prefix)
-            .addRoute("10.88.0.0", 24)
 
-        val pfd = builder.establish() ?: return
+        val addressAdded = runCatching {
+            builder.addAddress(virtualIp, virtualPrefix)
+            true
+        }.getOrDefault(false)
+        val effectiveIp = if (addressAdded) {
+            virtualIp
+        } else {
+            builder.addAddress(DEFAULT_ADDRESS, DEFAULT_PREFIX)
+            DEFAULT_ADDRESS
+        }
+        val effectivePrefix = if (addressAdded) virtualPrefix else DEFAULT_PREFIX
+
+        val addedRoutes = LinkedHashSet<Pair<String, Int>>()
+        val primaryRoute = parseIpv4CidrRoute(virtualSubnet)
+            ?: parseIpv4CidrRoute("$effectiveIp/$effectivePrefix")
+            ?: ("10.88.0.0" to 24)
+        addedRoutes.add(primaryRoute)
+        for (rawRoute in sharedRoutes) {
+            parseIpv4CidrRoute(rawRoute)?.let { addedRoutes.add(it) }
+        }
+        for ((routeNet, routePrefix) in addedRoutes) {
+            runCatching { builder.addRoute(routeNet, routePrefix) }
+        }
+
+        // Prevent P2P UDP sockets of our own process from looping back into the TUN interface.
+        runCatching { builder.addDisallowedApplication(packageName) }
+
+        val pfd = runCatching { builder.establish() }.getOrNull() ?: run {
+            _isVpnRunning.value = false
+            _activeVirtualIp.value = null
+            return
+        }
+
         // Keep ownership of `pfd` in `tunInterface` instead of calling detachFd(),
         // because native P2pHandle::attach_tun_fd only records the descriptor number
         // without taking ownership. That guarantees closeTun() never leaks the fd.
@@ -150,14 +225,20 @@ class P2pVpnService : VpnService() {
         }
         if (attachResult == null || attachResult == P2pNative.ERR_OK) {
             tunInterface = pfd
+            _isVpnRunning.value = true
+            _activeVirtualIp.value = effectiveIp
         } else {
             runCatching { pfd.close() }
+            _isVpnRunning.value = false
+            _activeVirtualIp.value = null
         }
     }
 
     private fun closeTun() {
         val current = tunInterface
         tunInterface = null
+        _isVpnRunning.value = false
+        _activeVirtualIp.value = null
         runCatching { current?.close() }
     }
 
@@ -167,10 +248,20 @@ class P2pVpnService : VpnService() {
         const val EXTRA_MTU = "tun_mtu"
         const val EXTRA_ADDRESS = "tun_address"
         const val EXTRA_PREFIX = "tun_prefix"
+        const val EXTRA_VIRTUAL_IP = "virtual_ip"
+        const val EXTRA_VIRTUAL_PREFIX = "virtual_prefix"
+        const val EXTRA_VIRTUAL_SUBNET = "virtual_subnet"
+        const val EXTRA_SHARED_ROUTES = "shared_routes"
         const val EXTRA_ENABLE_FEC = "enable_fec"
         const val DEFAULT_MTU = 1360
         const val DEFAULT_ADDRESS = "10.88.0.2"
         const val DEFAULT_PREFIX = 24
         private const val VPN_NOTIFICATION_ID = 1002
+
+        private val _isVpnRunning = MutableStateFlow(false)
+        val isVpnRunning: StateFlow<Boolean> = _isVpnRunning.asStateFlow()
+
+        private val _activeVirtualIp = MutableStateFlow<String?>(null)
+        val activeVirtualIp: StateFlow<String?> = _activeVirtualIp.asStateFlow()
     }
 }

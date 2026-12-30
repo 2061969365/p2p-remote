@@ -59,7 +59,7 @@ impl Default for AgentConfig {
             fs_read_only: false,
             fs_allowed_roots: Vec::new(),
             power_enabled: true,
-            tun_enabled: false,
+            tun_enabled: true,
             psk_base64: None,
             disable_ipv6_discovery: false,
             os_override: None,

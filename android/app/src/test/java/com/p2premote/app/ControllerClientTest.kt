@@ -93,6 +93,54 @@ class ControllerClientTest {
         }
     }
 
+    @Test
+    fun localApiUploadAndDownloadSendBearerAuthorizationHeader() = runBlocking {
+        val server = TinyHttpServer { method, rawPath ->
+            if (method == "POST" && rawPath == "/local-api/fs/upload") {
+                200 to """{"ok":true,"sha256":"deadbeef12345678"}"""
+            } else if (method == "GET" && rawPath == "/local-api/fs/download") {
+                200 to "hello-direct-download"
+            } else {
+                404 to """{"error":"not found"}"""
+            }
+        }
+        val tmpFile = java.io.File.createTempFile("local-api-dl-test-", ".bin")
+        try {
+            val payload = "hello-direct-upload".toByteArray(Charsets.UTF_8)
+            val upRes = ControllerClient.localApiUploadFile(
+                localApiUrl = server.baseUrl,
+                peerDeviceId = "win-host-1",
+                remotePath = "C:\\Users\\demo\\photo.jpg",
+                inputStream = java.io.ByteArrayInputStream(payload),
+                totalBytes = payload.size.toLong(),
+                token = "local-master-token"
+            )
+            assertTrue("Expected upload success, got: ${upRes.exceptionOrNull()}", upRes.isSuccess)
+            assertEquals("deadbeef12345678", upRes.getOrThrow())
+
+            val dlRes = ControllerClient.localApiDownloadToFile(
+                localApiUrl = server.baseUrl,
+                peerDeviceId = "win-host-1",
+                remotePath = "C:\\Users\\demo\\photo.jpg",
+                destFile = tmpFile,
+                token = "local-master-token"
+            )
+            assertTrue("Expected download success, got: ${dlRes.exceptionOrNull()}", dlRes.isSuccess)
+            assertEquals("hello-direct-download", tmpFile.readText(Charsets.UTF_8))
+
+            assertEquals(2, server.requests.size)
+            assertEquals("POST", server.requests[0].method)
+            assertEquals("/local-api/fs/upload", server.requests[0].path)
+            assertEquals("Bearer local-master-token", server.requests[0].authorization)
+            assertEquals("GET", server.requests[1].method)
+            assertEquals("/local-api/fs/download", server.requests[1].path)
+            assertEquals("Bearer local-master-token", server.requests[1].authorization)
+        } finally {
+            tmpFile.delete()
+            server.close()
+        }
+    }
+
     private class TinyHttpServer(
         private val respond: (method: String, rawPath: String) -> Pair<Int, String>
     ) : AutoCloseable {

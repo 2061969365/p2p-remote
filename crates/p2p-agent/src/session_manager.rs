@@ -2027,12 +2027,19 @@ impl SessionManager {
             split_lan_wan_targets(offered_v4_all.clone(), &local_wan_ips, local_lan_ip);
         let offered_v4: Option<SocketAddr> = offered_v4_all.first().copied();
 
-        if !nat_type.trim().is_empty() && !nat_type.trim().eq_ignore_ascii_case("unknown") {
+        if !is_inconclusive_nat(&nat_type) {
             self.known_peer_nats
                 .write()
                 .await
                 .insert(from_device_id.to_string(), nat_type.trim().to_string());
         }
+        let remote_nat_label = resolve_remote_nat_label(
+            &nat_type,
+            from_device_id,
+            &self.known_peer_nats,
+            &self.known_peers,
+        )
+        .await;
 
         if !is_answer {
             self.set_peer_phase(
@@ -2220,7 +2227,7 @@ impl SessionManager {
                     .as_ref()
                     .map(|c| c.nat_type.clone())
                     .unwrap_or_else(|| "unknown".to_string());
-                preferred_prebound_socket_count(&local_nat_label, Some(&nat_type))
+                preferred_prebound_socket_count(&local_nat_label, Some(&remote_nat_label))
             } else {
                 1
             };
@@ -2441,7 +2448,7 @@ impl SessionManager {
                     .as_ref()
                     .map(|c| c.nat_type.clone())
                     .unwrap_or_else(|| "unknown".to_string());
-                preferred_prebound_socket_count(&local_nat_label, Some(&nat_type))
+                preferred_prebound_socket_count(&local_nat_label, Some(&remote_nat_label))
             } else {
                 1
             };
@@ -2780,7 +2787,7 @@ impl SessionManager {
                 .await;
                 (
                     effective_nat_for_punch(&local_cached.nat_type),
-                    effective_nat_for_punch(&nat_type),
+                    effective_nat_for_punch(&remote_nat_label),
                 )
             };
             let v4_targets: Vec<SocketAddr> = if !wan_targets.is_empty() {
@@ -2883,7 +2890,7 @@ impl SessionManager {
                     )
                     .await;
                     warn!(peer = %from_device_id, error = %e, "three-way race failed");
-                    *self.discovered_cache.write().await = None;
+                    mark_discovered_cache_stale(&self.discovered_cache).await;
                     self.warm_pool.trigger_refill();
                     if race_v6_enabled {
                         let _ = record_ipv6_failure(
@@ -2977,7 +2984,7 @@ impl SessionManager {
                 .await;
                 (
                     effective_nat_for_punch(&local_cached.nat_type),
-                    effective_nat_for_punch(&nat_type),
+                    effective_nat_for_punch(&remote_nat_label),
                 )
             };
             let punch_targets = if offered_v4_all.is_empty() {
@@ -2998,7 +3005,7 @@ impl SessionManager {
             .await;
             let primary_peer = res.0[0].1;
             if !res.1 && !target_is_lan && !same_lan_24 {
-                *self.discovered_cache.write().await = None;
+                mark_discovered_cache_stale(&self.discovered_cache).await;
                 self.warm_pool.trigger_refill();
                 self.set_peer_phase(
                     from_device_id,
@@ -3119,7 +3126,7 @@ impl SessionManager {
                         ctx.reconcile().await;
                     });
                 } else {
-                    *self.discovered_cache.write().await = None;
+                    mark_discovered_cache_stale(&self.discovered_cache).await;
                     self.warm_pool.trigger_refill();
                     warn!(peer = %from_device_id, error = %e, "Direct P2P punch failed");
                 }
@@ -4313,6 +4320,43 @@ fn is_cache_stale(c: &DiscoveredCandidates) -> bool {
         CANDIDATE_CACHE_TTL
     };
     c.is_stale(ttl)
+}
+
+async fn mark_discovered_cache_stale(cache: &Arc<RwLock<Option<DiscoveredCandidates>>>) {
+    let mut guard = cache.write().await;
+    if let Some(ref mut entry) = *guard {
+        if let Some(stale_at) = Instant::now()
+            .checked_sub(CANDIDATE_CACHE_TTL)
+            .or_else(|| entry.updated_at.checked_sub(CANDIDATE_CACHE_TTL))
+        {
+            entry.updated_at = stale_at;
+        }
+    }
+}
+
+async fn resolve_remote_nat_label(
+    incoming_nat: &str,
+    peer_id: &str,
+    known_peer_nats: &Arc<RwLock<HashMap<String, String>>>,
+    known_peers: &Arc<RwLock<HashMap<String, PeerEndpointInfo>>>,
+) -> String {
+    let trimmed = incoming_nat.trim();
+    if !is_inconclusive_nat(trimmed) {
+        return trimmed.to_string();
+    }
+    if let Some(known) = known_peer_nats.read().await.get(peer_id) {
+        let known_trimmed = known.trim();
+        if !is_inconclusive_nat(known_trimmed) {
+            return known_trimmed.to_string();
+        }
+    }
+    if let Some(info) = known_peers.read().await.get(peer_id) {
+        let peer_trimmed = info.nat_type.trim();
+        if !is_inconclusive_nat(peer_trimmed) {
+            return peer_trimmed.to_string();
+        }
+    }
+    trimmed.to_string()
 }
 
 fn is_lan_ipv4(ip: IpAddr) -> bool {
@@ -8859,5 +8903,114 @@ mod tests {
             cap_start.elapsed()
         );
         mgr2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave28d_mark_discovered_cache_stale_preserves_nat_type_and_port_step() {
+        let cache: Arc<RwLock<Option<DiscoveredCandidates>>> =
+            Arc::new(RwLock::new(Some(DiscoveredCandidates {
+                nat_type: "Cone".to_string(),
+                port_step: 4,
+                ipv4_candidates: vec!["198.51.100.10:41000".to_string()],
+                ipv6_candidates: Vec::new(),
+                updated_at: Instant::now(),
+            })));
+
+        assert!(
+            !cache
+                .read()
+                .await
+                .as_ref()
+                .unwrap()
+                .is_stale(CANDIDATE_CACHE_TTL)
+        );
+
+        mark_discovered_cache_stale(&cache).await;
+
+        let guard = cache.read().await;
+        let entry = guard
+            .as_ref()
+            .expect("cache entry must remain Some instead of wiping to None");
+        assert!(
+            entry.is_stale(CANDIDATE_CACHE_TTL),
+            "marked cache entry must be stale against CANDIDATE_CACHE_TTL"
+        );
+        assert!(is_cache_stale(entry));
+        assert_eq!(entry.nat_type, "Cone");
+        assert_eq!(entry.port_step, 4);
+        assert_eq!(entry.ipv4_candidates, vec!["198.51.100.10:41000".to_string()]);
+        drop(guard);
+
+        let empty_cache: Arc<RwLock<Option<DiscoveredCandidates>>> = Arc::new(RwLock::new(None));
+        mark_discovered_cache_stale(&empty_cache).await;
+        assert!(empty_cache.read().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn wave28d_resolve_remote_nat_label_falls_back_to_known_peer_nats_and_peers() {
+        let known_peer_nats: Arc<RwLock<HashMap<String, String>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+        let known_peers: Arc<RwLock<HashMap<String, PeerEndpointInfo>>> =
+            Arc::new(RwLock::new(HashMap::new()));
+
+        known_peer_nats
+            .write()
+            .await
+            .insert("android-wifi".to_string(), "Cone".to_string());
+
+        for incoming in ["unknown", "UNKNOWN", "unclassified", "  ", ""] {
+            let resolved = resolve_remote_nat_label(
+                incoming,
+                "android-wifi",
+                &known_peer_nats,
+                &known_peers,
+            )
+            .await;
+            assert_eq!(resolved, "Cone");
+            assert_eq!(effective_nat_for_punch(&resolved), NAT_CONE);
+        }
+
+        // Fresh conclusive incoming NAT takes precedence over cached known_peer_nats.
+        let fresh = resolve_remote_nat_label(
+            "LinearSymmetric",
+            "android-wifi",
+            &known_peer_nats,
+            &known_peers,
+        )
+        .await;
+        assert_eq!(fresh, "LinearSymmetric");
+        assert_eq!(effective_nat_for_punch(&fresh), NAT_LINEAR_SYMMETRIC);
+
+        // Falls back to known_peers when known_peer_nats has no entry.
+        known_peers.write().await.insert(
+            "peer-from-config".to_string(),
+            PeerEndpointInfo {
+                device_id: "peer-from-config".to_string(),
+                online: true,
+                nat_type: "Cone".to_string(),
+                ipv4_candidates: vec!["203.0.113.5:50000".to_string()],
+                ipv6_candidates: Vec::new(),
+                port_step: 0,
+            },
+        );
+        let from_peers = resolve_remote_nat_label(
+            "unknown",
+            "peer-from-config",
+            &known_peer_nats,
+            &known_peers,
+        )
+        .await;
+        assert_eq!(from_peers, "Cone");
+        assert_eq!(effective_nat_for_punch(&from_peers), NAT_CONE);
+
+        // Unknown peer with unknown incoming NAT stays unknown.
+        let unknown = resolve_remote_nat_label(
+            "unknown",
+            "brand-new-peer",
+            &known_peer_nats,
+            &known_peers,
+        )
+        .await;
+        assert_eq!(unknown, "unknown");
     }
 }

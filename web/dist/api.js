@@ -192,6 +192,103 @@ function isValidIpv4Host(host) {
   return parts.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) <= 255);
 }
 
+function parseIpv4ToU32(raw) {
+  const text = String(raw ?? "").trim();
+  const parts = text.split(".");
+  if (parts.length !== 4) return null;
+  let acc = 0;
+  for (const part of parts) {
+    if (!/^(0|[1-9]\d{0,2})$/.test(part)) return null;
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) return null;
+    acc = ((acc << 8) | octet) >>> 0;
+  }
+  return acc >>> 0;
+}
+
+function u32ToIpv4(ip) {
+  const v = ip >>> 0;
+  return `${(v >>> 24) & 255}.${(v >>> 16) & 255}.${(v >>> 8) & 255}.${v & 255}`;
+}
+
+function parseIpv4Cidr(cidr) {
+  const raw = String(cidr ?? "").trim();
+  const slash = raw.indexOf("/");
+  if (slash <= 0 || slash !== raw.lastIndexOf("/")) return null;
+  const ipPart = raw.slice(0, slash);
+  const prefixPart = raw.slice(slash + 1);
+  if (!/^\d{1,2}$/.test(prefixPart)) return null;
+  const prefix = Number(prefixPart);
+  if (!Number.isInteger(prefix) || prefix < 1 || prefix > 30) return null;
+  const baseIp = parseIpv4ToU32(ipPart);
+  if (baseIp === null) return null;
+  const mask = (0xffffffff << (32 - prefix)) >>> 0;
+  const hostMask = (~mask) >>> 0;
+  const network = (baseIp & mask) >>> 0;
+  const broadcast = (network | hostMask) >>> 0;
+  return { prefix, mask, hostMask, network, broadcast };
+}
+
+/**
+ * Reconciles member virtual IPs to fit within `virtualCidr` (IPv4 /1../30):
+ * - Keeps valid, in-subnet, non-duplicate member IPs unchanged.
+ * - Remaps out-of-subnet/invalid/duplicate/empty IPs by preserving their host suffix when available,
+ *   or allocating the lowest unused host IP in [network + 1, broadcast - 1].
+ * - Returns shallow-copied members untouched when `virtualCidr` is invalid or incomplete.
+ */
+export function reconcileMemberVirtualIps(virtualCidr, members) {
+  if (!Array.isArray(members)) return [];
+  const parsed = parseIpv4Cidr(virtualCidr);
+  if (!parsed) {
+    return members.map((m) => ({ ...m }));
+  }
+
+  const { mask, hostMask, network, broadcast } = parsed;
+  const isValidHost = (ip) =>
+    ((ip & mask) >>> 0) === network && ip !== network && ip !== broadcast;
+
+  const result = members.map((m) => ({ ...m }));
+  const assigned = new Array(result.length).fill(false);
+  const used = new Set();
+
+  // Pass 1: keep valid, in-subnet, unique IPs as-is.
+  for (let i = 0; i < result.length; i += 1) {
+    const existingIp = parseIpv4ToU32(result[i]?.virtual_ip);
+    if (existingIp !== null && isValidHost(existingIp) && !used.has(existingIp)) {
+      used.add(existingIp);
+      result[i].virtual_ip = u32ToIpv4(existingIp);
+      assigned[i] = true;
+    }
+  }
+
+  // Pass 2: remap remaining members (preserving host suffix if available, else lowest unused host).
+  let nextHost = (network + 1) >>> 0;
+  for (let i = 0; i < result.length; i += 1) {
+    if (assigned[i]) continue;
+    const oldIp = parseIpv4ToU32(result[i]?.virtual_ip);
+    if (oldIp !== null) {
+      const candidate = (network | (oldIp & hostMask)) >>> 0;
+      if (isValidHost(candidate) && !used.has(candidate)) {
+        used.add(candidate);
+        result[i].virtual_ip = u32ToIpv4(candidate);
+        assigned[i] = true;
+        continue;
+      }
+    }
+    while (nextHost < broadcast && used.has(nextHost)) {
+      nextHost = (nextHost + 1) >>> 0;
+    }
+    if (nextHost < broadcast) {
+      used.add(nextHost);
+      result[i].virtual_ip = u32ToIpv4(nextHost);
+      assigned[i] = true;
+      nextHost = (nextHost + 1) >>> 0;
+    }
+  }
+
+  return result;
+}
+
 /**
  * Parses an IPv4 or [IPv6] host:port mapping address. Hostnames are rejected to
  * stay aligned with the backend SocketAddr parser.

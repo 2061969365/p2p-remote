@@ -43,6 +43,7 @@ import {
   parseXlsxPackage,
   parseZipEntries,
   peerDeviceIdForLink,
+  reconcileMemberVirtualIps,
   removeHostCustomShortcut,
   setHostHomeDir,
   shouldAutoFallbackToProxy,
@@ -2039,12 +2040,54 @@ function updateNetworkAccordionSummaries() {
   }
 }
 
+let localTunRefreshTimers = [];
+
+function scheduleLocalTunStatusRefresh() {
+  for (const timer of localTunRefreshTimers) {
+    clearTimeout(timer);
+  }
+  localTunRefreshTimers = [800, 2000].map((delayMs) =>
+    setTimeout(() => {
+      probeLocalAgentStatus();
+    }, delayMs),
+  );
+}
+
+function renderNetworkMembersTable() {
+  const membersBody = $("membersTableBody");
+  if (!membersBody) return;
+  if (!state.network.members.length) {
+    membersBody.innerHTML = `<tr><td colspan="5" class="empty-state">暂无网络成员，点击「+ 添加设备」加入</td></tr>`;
+  } else {
+    membersBody.innerHTML = state.network.members
+      .map(
+        (m, idx) => `
+        <tr>
+          <td><strong>${escapeHtml(m.name || m.device_id)}</strong></td>
+          <td class="mono">${escapeHtml(m.device_id)}</td>
+          <td class="mono tabular">${escapeHtml(m.virtual_ip || "自动分配")}</td>
+          <td class="mono">${escapeHtml((m.shared_routes || []).join(", ") || "—")}</td>
+          <td><button type="button" class="btn btn-sm btn-danger" data-member-remove="${idx}">移除</button></td>
+        </tr>`,
+      )
+      .join("");
+  }
+}
+
 function syncNetworkFormToState() {
   state.network.mode = $("netMode").value;
   state.network.virtual_cidr = $("netCidr").value;
   state.network.transport_pref = $("netTransport").value;
   state.network.udp_fec_k = normalizeUdpFecK($("netFec").value, DEFAULT_UDP_FEC_K);
   state.network.allow_file_proxy = $("netFileProxy").value === "true";
+  if (state.network.members.length) {
+    const reconciled = reconcileMemberVirtualIps(state.network.virtual_cidr, state.network.members);
+    const changed = reconciled.some((m, i) => m.virtual_ip !== state.network.members[i]?.virtual_ip);
+    if (changed) {
+      state.network.members = reconciled;
+      renderNetworkMembersTable();
+    }
+  }
   updateNetworkAccordionSummaries();
   markNetworkDirty(true);
 }
@@ -2105,23 +2148,7 @@ function renderNetwork() {
     : "";
   $("networkDirtyHint").textContent = networkStatusHint(state.networkDirty);
 
-  const membersBody = $("membersTableBody");
-  if (!state.network.members.length) {
-    membersBody.innerHTML = `<tr><td colspan="5" class="empty-state">暂无网络成员，点击「+ 添加设备」加入</td></tr>`;
-  } else {
-    membersBody.innerHTML = state.network.members
-      .map(
-        (m, idx) => `
-        <tr>
-          <td><strong>${escapeHtml(m.name || m.device_id)}</strong></td>
-          <td class="mono">${escapeHtml(m.device_id)}</td>
-          <td class="mono tabular">${escapeHtml(m.virtual_ip || "自动分配")}</td>
-          <td class="mono">${escapeHtml((m.shared_routes || []).join(", ") || "—")}</td>
-          <td><button type="button" class="btn btn-sm btn-danger" data-member-remove="${idx}">移除</button></td>
-        </tr>`,
-      )
-      .join("");
-  }
+  renderNetworkMembersTable();
 
   const mapBody = $("mappingsTableBody");
   if (!state.network.port_mappings.length) {
@@ -2192,6 +2219,7 @@ async function saveNetworkConfig() {
   state.network.transport_pref = $("netTransport").value;
   state.network.udp_fec_k = normalizeUdpFecK($("netFec").value, DEFAULT_UDP_FEC_K);
   state.network.allow_file_proxy = $("netFileProxy").value === "true";
+  state.network.members = reconcileMemberVirtualIps(state.network.virtual_cidr, state.network.members);
 
   await withButtonLoading($("btnSaveNetwork"), "保存中…", async () => {
     try {
@@ -2203,6 +2231,7 @@ async function saveNetworkConfig() {
       renderHome();
       renderNetwork();
       updateFileChannelUi();
+      scheduleLocalTunStatusRefresh();
       if (typeof saved?.pushed_to === "number") {
         toast(`已保存并下发至 ${saved.pushed_to} 台在线设备`);
       } else {

@@ -492,9 +492,18 @@ private fun P2pRemoteApp(
     val handleQuickKeepaliveSetup: () -> Unit = {
         when {
             !keepaliveState.notificationsEnabled -> requestNotificationPermissionOrSettings()
-            !keepaliveState.batteryOptimizationIgnored -> KeepaliveHelper.requestIgnoreBatteryOptimizations(context)
+            !keepaliveState.effectiveBatteryReady -> KeepaliveHelper.requestIgnoreBatteryOptimizations(context)
             else -> KeepaliveHelper.openOemBackgroundSettings(context)
         }
+    }
+
+    val confirmKeepaliveCompleted: () -> Unit = {
+        KeepaliveHelper.setOemBackgroundConfirmed(context, true)
+        if (!keepaliveState.batteryOptimizationIgnored) {
+            KeepaliveHelper.setBatteryWhitelistConfirmed(context, true)
+        }
+        keepaliveState = KeepaliveHelper.readState(context)
+        bannerMessage = "已手动确认完成电池白名单与厂商后台设置；系统仍可能在极端省电时回收后台" to false
     }
 
     val hostDevices = remember(devices, selfDeviceId) {
@@ -1310,6 +1319,8 @@ private fun P2pRemoteApp(
                         controllerLink = findSelfControllerLink(links, selfDeviceId, detailHost.deviceId),
                         networkConfig = networkConfig,
                         status = status,
+                        isTunModeRequested = isTunModeRequested,
+                        isVpnRunning = isVpnRunning || status.tunActive,
                         sunshineReachable = sunshineReachable,
                         isProbingSunshine = isProbingSunshine,
                         isSwitchingHost = isSwitchingHost,
@@ -1317,6 +1328,7 @@ private fun P2pRemoteApp(
                         isThirdPartyVpnActive = isThirdPartyVpnActive,
                         keepaliveState = keepaliveState,
                         onSetupKeepalive = handleQuickKeepaliveSetup,
+                        onConfirmKeepalive = confirmKeepaliveCompleted,
                         isActiveSunshine = detailHost.deviceId == activeSunshineTargetId,
                         activeSunshineTargetName = activeSunshineHostName,
                         onBack = { showHostDetailId = null },
@@ -1390,6 +1402,7 @@ private fun P2pRemoteApp(
                         0 -> DevicesTab(
                             hosts = hostDevices,
                             links = links,
+                            networkConfig = networkConfig,
                             status = status,
                             selfDeviceId = selfDeviceId,
                             isBound = bindStore.isBound(),
@@ -1398,6 +1411,7 @@ private fun P2pRemoteApp(
                             isThirdPartyVpnActive = isThirdPartyVpnActive,
                             keepaliveState = keepaliveState,
                             onSetupKeepalive = handleQuickKeepaliveSetup,
+                            onConfirmKeepalive = confirmKeepaliveCompleted,
                             isTunModeRequested = isTunModeRequested,
                             vpnPermissionNeeded = vpnPermissionNeeded,
                             isVpnRunning = isVpnRunning || status.tunActive,
@@ -1495,11 +1509,7 @@ private fun P2pRemoteApp(
                             onRequestBatteryExemption = { KeepaliveHelper.requestIgnoreBatteryOptimizations(context) },
                             onRequestNotificationPermission = requestNotificationPermissionOrSettings,
                             onOpenOemBackgroundSettings = { KeepaliveHelper.openOemBackgroundSettings(context) },
-                            onConfirmOemBackground = {
-                                KeepaliveHelper.setOemBackgroundConfirmed(context, true)
-                                keepaliveState = KeepaliveHelper.readState(context)
-                                bannerMessage = "已记录你对厂商后台限制的手动确认；系统仍可能在极端省电时回收后台" to false
-                            },
+                            onConfirmOemBackground = confirmKeepaliveCompleted,
                             isRefreshingMetrics = isRefreshingMetrics,
                             isReconnecting = isReconnecting,
                             onScanBind = {
@@ -1723,10 +1733,11 @@ private fun ThirdPartyVpnNoticeBanner() {
 private fun KeepaliveWarningBanner(
     state: KeepaliveState,
     onSetup: () -> Unit,
+    onConfirm: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val missingItems = buildList {
-        if (!state.batteryOptimizationIgnored) add("电池优化白名单")
+        if (!state.effectiveBatteryReady) add("电池优化白名单")
         if (!state.notificationsEnabled) add("前台保活通知")
         if (!state.oemBackgroundConfirmed) add("厂商自启动/后台限制（需手动确认）")
     }
@@ -1766,18 +1777,39 @@ private fun KeepaliveWarningBanner(
                     lineHeight = 14.sp
                 )
             }
-            Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = D1Amber,
-                modifier = Modifier.clickable(onClick = onSetup)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = "一键设置",
-                    color = Color.White,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                )
+                if (state.notificationsEnabled) {
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = D1Card,
+                        border = BorderStroke(1.dp, D1Amber),
+                        modifier = Modifier.clickable(onClick = onConfirm)
+                    ) {
+                        Text(
+                            text = "我已开启",
+                            color = D1Amber,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = D1Amber,
+                    modifier = Modifier.clickable(onClick = onSetup)
+                ) {
+                    Text(
+                        text = "一键设置",
+                        color = Color.White,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
             }
         }
     }
@@ -1790,6 +1822,7 @@ private fun KeepaliveWarningBanner(
 private fun DevicesTab(
     hosts: List<DeviceItem>,
     links: List<LinkItem>,
+    networkConfig: NetworkConfig,
     status: P2pStatus,
     selfDeviceId: String,
     isBound: Boolean,
@@ -1798,6 +1831,7 @@ private fun DevicesTab(
     isThirdPartyVpnActive: Boolean,
     keepaliveState: KeepaliveState,
     onSetupKeepalive: () -> Unit,
+    onConfirmKeepalive: () -> Unit,
     isTunModeRequested: Boolean,
     vpnPermissionNeeded: Boolean,
     isVpnRunning: Boolean,
@@ -1909,7 +1943,8 @@ private fun DevicesTab(
         if (isBound && !keepaliveState.isFullyConfigured) {
             KeepaliveWarningBanner(
                 state = keepaliveState,
-                onSetup = onSetupKeepalive
+                onSetup = onSetupKeepalive,
+                onConfirm = onConfirmKeepalive
             )
         }
 
@@ -1996,6 +2031,9 @@ private fun DevicesTab(
                             host = host,
                             statusLink = findSelfStatusLink(status, host.deviceId),
                             controllerLink = findSelfControllerLink(links, selfDeviceId, host.deviceId),
+                            resolvedVirtualIp = resolveHostVirtualIp(host, networkConfig),
+                            isVpnRunning = isVpnRunning,
+                            isTunModeRequested = isTunModeRequested,
                             isActiveSunshine = host.deviceId == activeSunshineHostId,
                             onClick = { onSelectHost(host) }
                         )
@@ -2079,6 +2117,9 @@ private fun DevicesTab(
                                 host = host,
                                 statusLink = findSelfStatusLink(status, host.deviceId),
                                 controllerLink = findSelfControllerLink(links, selfDeviceId, host.deviceId),
+                                resolvedVirtualIp = resolveHostVirtualIp(host, networkConfig),
+                                isVpnRunning = isVpnRunning,
+                                isTunModeRequested = isTunModeRequested,
                                 isActiveSunshine = host.deviceId == activeSunshineHostId,
                                 onClick = { onSelectHost(host) }
                             )
@@ -2228,6 +2269,9 @@ private fun HostCard(
     host: DeviceItem,
     statusLink: StatusLink?,
     controllerLink: LinkItem?,
+    resolvedVirtualIp: String?,
+    isVpnRunning: Boolean,
+    isTunModeRequested: Boolean,
     isActiveSunshine: Boolean,
     onClick: () -> Unit
 ) {
@@ -2360,7 +2404,7 @@ private fun HostCard(
                 }
                 Text(
                     text = host.os.replaceFirstChar { it.uppercase() } +
-                        (host.virtualIp?.let { " · $it" } ?: "") +
+                        (if (resolvedVirtualIp != null && (isVpnRunning || isTunModeRequested || !host.virtualIp.isNullOrBlank())) " · $resolvedVirtualIp" else "") +
                         (if (host.natType.isNotBlank()) " · ${UserFacingMessages.natTypeLabel(host.natType)}" else ""),
                     fontSize = 11.sp,
                     color = D1InkMuted,
@@ -2389,6 +2433,8 @@ private fun HostDetailScreen(
     controllerLink: LinkItem?,
     networkConfig: NetworkConfig,
     status: P2pStatus,
+    isTunModeRequested: Boolean,
+    isVpnRunning: Boolean,
     sunshineReachable: Boolean?,
     isProbingSunshine: Boolean,
     isSwitchingHost: Boolean,
@@ -2396,6 +2442,7 @@ private fun HostDetailScreen(
     isThirdPartyVpnActive: Boolean,
     keepaliveState: KeepaliveState,
     onSetupKeepalive: () -> Unit,
+    onConfirmKeepalive: () -> Unit,
     isActiveSunshine: Boolean,
     activeSunshineTargetName: String,
     onBack: () -> Unit,
@@ -2443,6 +2490,9 @@ private fun HostDetailScreen(
     val statusLink = findSelfStatusLink(status, host.deviceId)
     val badge = resolveHostLinkDisplay(host.online, statusLink, controllerLink)
     val isDirectConnected = badge.isConnected
+    val resolvedVirtualIp = remember(host.deviceId, host.virtualIp, networkConfig.members) {
+        resolveHostVirtualIp(host, networkConfig)
+    }
     val hostRules = remember(networkConfig, host.deviceId, selfDeviceId) {
         networkConfig.portMappings.filter {
             it.targetDeviceId == host.deviceId &&
@@ -2504,7 +2554,8 @@ private fun HostDetailScreen(
         if (!keepaliveState.isFullyConfigured) {
             KeepaliveWarningBanner(
                 state = keepaliveState,
-                onSetup = onSetupKeepalive
+                onSetup = onSetupKeepalive,
+                onConfirm = onConfirmKeepalive
             )
         }
 
@@ -3153,7 +3204,14 @@ private fun HostDetailScreen(
                         MetricRow("NAT 类型", UserFacingMessages.natTypeLabel(host.natType))
                         MetricRow("IPv6 候选", host.bestIpv6 ?: "未探测")
                         MetricRow("IPv4 候选", host.bestIpv4 ?: "未探测")
-                        MetricRow("虚拟 IP", host.virtualIp ?: "免 VPN 模式")
+                        MetricRow(
+                            "虚拟 IP",
+                            if (isVpnRunning || isTunModeRequested || !host.virtualIp.isNullOrBlank()) {
+                                resolvedVirtualIp ?: "等待分配"
+                            } else {
+                                "免 VPN 模式"
+                            }
+                        )
                         MetricRow("生效映射规则", "${hostRules.size} 条")
                     }
                 }
@@ -7588,9 +7646,17 @@ private fun KeepaliveSettingsCard(
             )
             KeepaliveStatusPillRow(
                 label = "电池优化白名单",
-                statusText = if (state.batteryOptimizationIgnored) "已豁免" else "未豁免",
-                isOk = state.batteryOptimizationIgnored,
-                actionText = if (state.batteryOptimizationIgnored) null else "去开启",
+                statusText = when {
+                    state.batteryOptimizationIgnored -> "已豁免"
+                    state.batteryWhitelistConfirmed -> "已手动确认"
+                    else -> "未豁免"
+                },
+                isOk = state.effectiveBatteryReady,
+                actionText = when {
+                    state.batteryOptimizationIgnored -> null
+                    state.batteryWhitelistConfirmed -> "去检查"
+                    else -> "去开启"
+                },
                 onAction = onRequestBatteryExemption
             )
             KeepaliveStatusPillRow(
@@ -7642,17 +7708,18 @@ private fun KeepaliveSettingsCard(
                 }
             }
 
+            val allConfirmed = state.oemBackgroundConfirmed && state.effectiveBatteryReady
             OutlinedButton(
                 onClick = onConfirmOemBackground,
-                enabled = !state.oemBackgroundConfirmed,
+                enabled = !allConfirmed,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, if (state.oemBackgroundConfirmed) D1Border else D1Cobalt)
+                border = BorderStroke(1.dp, if (allConfirmed) D1Border else D1Cobalt)
             ) {
                 Text(
-                    text = if (state.oemBackgroundConfirmed) "已确认完成厂商后台设置" else "我已按步骤完成设置，确认",
+                    text = if (allConfirmed) "已确认完成电池白名单与后台设置" else "我已按步骤完成设置，手动确认",
                     fontSize = 12.sp,
-                    color = if (state.oemBackgroundConfirmed) D1InkSecondary else D1Cobalt,
+                    color = if (allConfirmed) D1InkSecondary else D1Cobalt,
                     fontWeight = FontWeight.SemiBold
                 )
             }
@@ -7680,12 +7747,12 @@ private fun KeepaliveSettingsCard(
                     onClick = onRequestBatteryExemption,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, if (state.batteryOptimizationIgnored) D1Border else D1Cobalt)
+                    border = BorderStroke(1.dp, if (state.effectiveBatteryReady) D1Border else D1Cobalt)
                 ) {
                     Text(
-                        text = if (state.batteryOptimizationIgnored) "电池策略" else "豁免电池优化",
+                        text = if (state.effectiveBatteryReady) "电池策略" else "豁免电池优化",
                         fontSize = 12.sp,
-                        color = if (state.batteryOptimizationIgnored) D1InkPrimary else D1Cobalt,
+                        color = if (state.effectiveBatteryReady) D1InkPrimary else D1Cobalt,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -8176,6 +8243,20 @@ private fun osIcon(os: String): ImageVector {
         "macos" -> Icons.Rounded.LaptopMac
         else -> Icons.Rounded.Computer
     }
+}
+
+internal fun resolveHostVirtualIp(
+    host: DeviceItem,
+    networkConfig: NetworkConfig
+): String? {
+    val fromHost = host.virtualIp?.substringBefore('/')?.trim()?.takeIf { it.isNotEmpty() }
+    if (fromHost != null) return fromHost
+    return networkConfig.members
+        .firstOrNull { it.deviceId == host.deviceId }
+        ?.virtualIp
+        ?.substringBefore('/')
+        ?.trim()
+        ?.takeIf { it.isNotEmpty() }
 }
 
 private fun findSelfStatusLink(status: P2pStatus, hostId: String): StatusLink? {

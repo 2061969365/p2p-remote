@@ -32,11 +32,16 @@ data class KeepaliveState(
     val notificationPermissionRequired: Boolean,
     val lowLatencyWifiLockSupported: Boolean,
     val oemInfo: OemBackgroundInfo,
-    val oemBackgroundConfirmed: Boolean = false
+    val oemBackgroundConfirmed: Boolean = false,
+    val batteryWhitelistConfirmed: Boolean = false
 ) {
+    /** True when the OS reports battery exemption or the user manually confirmed it. */
+    val effectiveBatteryReady: Boolean
+        get() = batteryOptimizationIgnored || batteryWhitelistConfirmed
+
     /** Items the OS can actually verify for us (battery whitelist + notifications). */
     val systemVerified: Boolean
-        get() = batteryOptimizationIgnored && notificationsEnabled
+        get() = effectiveBatteryReady && notificationsEnabled
 
     /** Fully configured only after the user also confirms OEM self-start/background limits. */
     val isFullyConfigured: Boolean
@@ -415,7 +420,8 @@ object KeepaliveHelper {
             notificationPermissionRequired = isNotificationPermissionRequired(),
             lowLatencyWifiLockSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q,
             oemInfo = KeepaliveAdvisor.detectOem(Build.MANUFACTURER.orEmpty(), Build.BRAND.orEmpty()),
-            oemBackgroundConfirmed = isOemBackgroundConfirmed(context)
+            oemBackgroundConfirmed = isOemBackgroundConfirmed(context),
+            batteryWhitelistConfirmed = isBatteryWhitelistConfirmed(context)
         )
     }
 
@@ -436,8 +442,21 @@ object KeepaliveHelper {
         prefs.edit().putBoolean(KEY_OEM_BACKGROUND_CONFIRMED, confirmed).apply()
     }
 
+    fun isBatteryWhitelistConfirmed(context: Context): Boolean {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_BATTERY_WHITELIST_CONFIRMED, false)
+    }
+
+    fun setBatteryWhitelistConfirmed(context: Context, confirmed: Boolean) {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putBoolean(KEY_BATTERY_WHITELIST_CONFIRMED, confirmed).apply()
+    }
+
     private const val PREFS_NAME = "p2p_remote_keepalive"
     private const val KEY_OEM_BACKGROUND_CONFIRMED = "oem_background_confirmed"
+    private const val KEY_BATTERY_WHITELIST_CONFIRMED = "battery_whitelist_confirmed"
 
     @SuppressLint("BatteryLife")
     fun requestIgnoreBatteryOptimizations(context: Context) {

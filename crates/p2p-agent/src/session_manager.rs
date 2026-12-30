@@ -146,35 +146,61 @@ fn prefix_len_to_netmask(prefix_len: u8) -> Ipv4Addr {
 }
 
 /// Resolve the local device's `(Ipv4Addr, prefix_len)` from `NetworkConfig::virtual_cidr`
-/// and `NetworkConfig::members`. If this device has no explicit `virtual_ip`, deterministically
+/// and `NetworkConfig::members`. If this device has no valid in-subnet `virtual_ip`,
+/// tries remapping a stale out-of-subnet host suffix first, then deterministically
 /// assigns an unused host IP inside `config.virtual_cidr`.
 pub fn resolve_local_virtual_ip(device_id: &str, config: &NetworkConfig) -> Option<(Ipv4Addr, u8)> {
     let (addr_str, prefix_str) = config.virtual_cidr.trim().split_once('/')?;
     let base_ip: Ipv4Addr = addr_str.trim().parse().ok()?;
     let prefix_len: u8 = prefix_str.trim().parse().ok()?;
-    if prefix_len > 32 {
+    if prefix_len == 0 || prefix_len > 32 {
         return None;
     }
 
-    let mut used_ips = std::collections::HashSet::new();
-    for member in &config.members {
-        if let Some(ref vip_str) = member.virtual_ip {
-            if let Ok(ip) = vip_str.trim().parse::<Ipv4Addr>() {
-                if member.device_id == device_id {
-                    return Some((ip, prefix_len));
+    if prefix_len >= 31 {
+        for member in &config.members {
+            if member.device_id == device_id {
+                if let Some(ref vip_str) = member.virtual_ip {
+                    if let Ok(ip) = vip_str.trim().parse::<Ipv4Addr>() {
+                        return Some((ip, prefix_len));
+                    }
                 }
-                used_ips.insert(ip);
             }
         }
-    }
-
-    if prefix_len >= 31 {
         return Some((base_ip, prefix_len));
     }
 
     let mask = u32::MAX << (32 - prefix_len);
     let network = u32::from(base_ip) & mask;
     let broadcast = network | !mask;
+    let host_mask = !mask;
+    let is_valid_host = |ip: u32| (ip & mask) == network && ip != network && ip != broadcast;
+
+    let mut used_ips: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut stale_target_ip: Option<Ipv4Addr> = None;
+    for member in &config.members {
+        if let Some(ref vip_str) = member.virtual_ip {
+            if let Ok(ip) = vip_str.trim().parse::<Ipv4Addr>() {
+                let ip_u32 = u32::from(ip);
+                if is_valid_host(ip_u32) {
+                    if member.device_id == device_id {
+                        return Some((ip, prefix_len));
+                    }
+                    used_ips.insert(ip_u32);
+                } else if member.device_id == device_id && stale_target_ip.is_none() {
+                    stale_target_ip = Some(ip);
+                }
+            }
+        }
+    }
+
+    if let Some(stale_ip) = stale_target_ip {
+        let candidate = network | (u32::from(stale_ip) & host_mask);
+        if is_valid_host(candidate) && !used_ips.contains(&candidate) {
+            return Some((Ipv4Addr::from(candidate), prefix_len));
+        }
+    }
+
     let host_count = broadcast.saturating_sub(network).saturating_sub(1);
     if host_count == 0 {
         return None;
@@ -189,9 +215,9 @@ pub fn resolve_local_virtual_ip(device_id: &str, config: &NetworkConfig) -> Opti
 
     for step in 0..host_count {
         let offset = (start_offset + step) % host_count;
-        let candidate = Ipv4Addr::from(network + 1 + offset);
+        let candidate = network + 1 + offset;
         if !used_ips.contains(&candidate) {
-            return Some((candidate, prefix_len));
+            return Some((Ipv4Addr::from(candidate), prefix_len));
         }
     }
 
@@ -7971,6 +7997,40 @@ mod tests {
             ..NetworkConfig::default()
         };
         assert_eq!(resolve_local_virtual_ip("host-a", &bad), None);
+    }
+
+    #[test]
+    fn resolve_local_virtual_ip_remaps_stale_out_of_subnet_member_ip() {
+        let net = NetworkConfig {
+            mode: NetworkMode::TunMesh,
+            virtual_cidr: "10.3.1.0/24".to_string(),
+            members: vec![
+                p2p_proto::MemberConfig {
+                    device_id: "host-a".to_string(),
+                    name: "host-a".to_string(),
+                    virtual_ip: Some("10.3.2.1".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "guest-b".to_string(),
+                    name: "guest-b".to_string(),
+                    virtual_ip: Some("10.3.2.2".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+            ],
+            ..NetworkConfig::default()
+        };
+
+        assert_eq!(
+            resolve_local_virtual_ip("host-a", &net),
+            Some((Ipv4Addr::new(10, 3, 1, 1), 24))
+        );
+        assert_eq!(
+            resolve_local_virtual_ip("guest-b", &net),
+            Some((Ipv4Addr::new(10, 3, 1, 2), 24))
+        );
     }
 
     #[tokio::test]

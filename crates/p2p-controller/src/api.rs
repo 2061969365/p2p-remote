@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
@@ -11,7 +11,9 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use futures_util::stream;
-use p2p_proto::{ControllerToAgent, DeviceInfo, LinkPathKind, NetworkConfig, PROTOCOL_VERSION};
+use p2p_proto::{
+    ControllerToAgent, DeviceInfo, LinkPathKind, NetworkConfig, NetworkMode, PROTOCOL_VERSION,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
@@ -218,10 +220,33 @@ async fn build_devices_snapshot(state: &AppState) -> Result<Vec<DeviceInfo>, Str
     Ok(devices)
 }
 
+pub(crate) fn enrich_devices_virtual_ips(devices: &mut [DeviceInfo], config: &NetworkConfig) {
+    if config.mode == NetworkMode::PortForward {
+        for device in devices {
+            device.virtual_ip = None;
+        }
+        return;
+    }
+
+    for device in devices {
+        if let Some(vip) = config
+            .members
+            .iter()
+            .find(|m| m.device_id == device.device_id)
+            .and_then(|m| m.virtual_ip.as_deref())
+            .map(str::trim)
+            .filter(|vip| !vip.is_empty())
+        {
+            device.virtual_ip = Some(vip.to_string());
+        }
+    }
+}
+
 async fn build_sse_snapshot_json(state: &AppState) -> Result<String, String> {
-    let devices = build_devices_snapshot(state).await?;
+    let mut devices = build_devices_snapshot(state).await?;
     let links = state.list_links().await;
     let network = state.cached_network_config().await;
+    enrich_devices_virtual_ips(&mut devices, &network);
     Ok(json!({
         "devices": devices,
         "links": links,
@@ -241,7 +266,11 @@ pub async fn list_devices(
     }
 
     match build_devices_snapshot(&state).await {
-        Ok(devices) => Json(devices).into_response(),
+        Ok(mut devices) => {
+            let network = state.cached_network_config().await;
+            enrich_devices_virtual_ips(&mut devices, &network);
+            Json(devices).into_response()
+        }
         Err(err) => internal_error(err),
     }
 }
@@ -436,6 +465,78 @@ pub async fn get_network(
     Json(state.cached_network_config().await).into_response()
 }
 
+/// Reconciles member `virtual_ip` assignments so every member has a unique,
+/// valid host IP inside `config.virtual_cidr`.
+///
+/// - Members whose existing `virtual_ip` is already a valid, unused host inside
+///   `config.virtual_cidr` keep their exact IP.
+/// - Remaining members (empty, invalid, duplicate, or outside `config.virtual_cidr`)
+///   first try preserving their previous host suffix in the new subnet, and
+///   otherwise receive the lowest unused host IP.
+pub(crate) fn reconcile_member_virtual_ips(config: &mut NetworkConfig) {
+    let Some((addr_str, prefix_str)) = config.virtual_cidr.trim().split_once('/') else {
+        return;
+    };
+    let Ok(base_ip) = addr_str.trim().parse::<Ipv4Addr>() else {
+        return;
+    };
+    let Ok(prefix_len) = prefix_str.trim().parse::<u8>() else {
+        return;
+    };
+    if prefix_len == 0 || prefix_len >= 31 {
+        return;
+    }
+
+    let mask = u32::MAX << (32 - prefix_len);
+    let network = u32::from(base_ip) & mask;
+    let broadcast = network | !mask;
+    let host_mask = !mask;
+    let is_valid_host = |ip: u32| (ip & mask) == network && ip != network && ip != broadcast;
+
+    let mut used: HashSet<u32> = HashSet::with_capacity(config.members.len());
+    let mut kept = vec![false; config.members.len()];
+
+    for (idx, member) in config.members.iter().enumerate() {
+        if let Some(ref vip_str) = member.virtual_ip {
+            if let Ok(ip) = vip_str.trim().parse::<Ipv4Addr>() {
+                let ip_u32 = u32::from(ip);
+                if is_valid_host(ip_u32) && used.insert(ip_u32) {
+                    kept[idx] = true;
+                }
+            }
+        }
+    }
+
+    let mut next_host = network + 1;
+    for (idx, member) in config.members.iter_mut().enumerate() {
+        if kept[idx] {
+            continue;
+        }
+
+        let mut assigned = false;
+        if let Some(ref vip_str) = member.virtual_ip {
+            if let Ok(old_ip) = vip_str.trim().parse::<Ipv4Addr>() {
+                let candidate = network | (u32::from(old_ip) & host_mask);
+                if is_valid_host(candidate) && used.insert(candidate) {
+                    member.virtual_ip = Some(Ipv4Addr::from(candidate).to_string());
+                    assigned = true;
+                }
+            }
+        }
+
+        if !assigned {
+            while next_host < broadcast {
+                let candidate = next_host;
+                next_host += 1;
+                if used.insert(candidate) {
+                    member.virtual_ip = Some(Ipv4Addr::from(candidate).to_string());
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// `PUT /api/v1/network`
 pub async fn put_network(
     State(state): State<AppState>,
@@ -465,6 +566,7 @@ pub async fn put_network(
             .into_response();
     }
 
+    reconcile_member_virtual_ips(&mut config);
     config.updated_at_unix = unix_now();
     if let Err(err) = state.store.set_network_config(&config) {
         return internal_error(err.to_string());
@@ -1641,5 +1743,214 @@ mod tests {
         assert_eq!(traversal_body.as_ref(), fallback_bytes.as_slice());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn reconcile_member_virtual_ips_remaps_cidr_preserving_host_suffix() {
+        let mut config = NetworkConfig {
+            virtual_cidr: "10.3.1.0/24".to_string(),
+            members: vec![
+                p2p_proto::MemberConfig {
+                    device_id: "dev-a".to_string(),
+                    name: "dev-a".to_string(),
+                    virtual_ip: Some("10.3.2.1".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "dev-b".to_string(),
+                    name: "dev-b".to_string(),
+                    virtual_ip: Some("10.3.2.2".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "dev-c".to_string(),
+                    name: "dev-c".to_string(),
+                    virtual_ip: Some("10.3.2.4".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+            ],
+            ..NetworkConfig::default()
+        };
+
+        reconcile_member_virtual_ips(&mut config);
+
+        assert_eq!(config.members[0].virtual_ip.as_deref(), Some("10.3.1.1"));
+        assert_eq!(config.members[1].virtual_ip.as_deref(), Some("10.3.1.2"));
+        assert_eq!(config.members[2].virtual_ip.as_deref(), Some("10.3.1.4"));
+    }
+
+    #[test]
+    fn reconcile_member_virtual_ips_keeps_valid_in_subnet_ips() {
+        let mut config = NetworkConfig {
+            virtual_cidr: "10.3.1.0/24".to_string(),
+            members: vec![
+                p2p_proto::MemberConfig {
+                    device_id: "dev-a".to_string(),
+                    name: "dev-a".to_string(),
+                    virtual_ip: Some("10.3.1.42".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "dev-b".to_string(),
+                    name: "dev-b".to_string(),
+                    virtual_ip: Some("10.3.1.7".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+            ],
+            ..NetworkConfig::default()
+        };
+
+        reconcile_member_virtual_ips(&mut config);
+
+        assert_eq!(config.members[0].virtual_ip.as_deref(), Some("10.3.1.42"));
+        assert_eq!(config.members[1].virtual_ip.as_deref(), Some("10.3.1.7"));
+    }
+
+    #[test]
+    fn reconcile_member_virtual_ips_handles_duplicates_and_out_of_range_suffixes() {
+        let mut config = NetworkConfig {
+            virtual_cidr: "10.3.1.0/26".to_string(), // valid hosts: 10.3.1.1..=10.3.1.62
+            members: vec![
+                p2p_proto::MemberConfig {
+                    device_id: "dev-kept".to_string(),
+                    name: "dev-kept".to_string(),
+                    virtual_ip: Some("10.3.1.1".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "dev-dup-in-subnet".to_string(),
+                    name: "dev-dup-in-subnet".to_string(),
+                    virtual_ip: Some("10.3.1.1".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "dev-dup-suffix".to_string(),
+                    name: "dev-dup-suffix".to_string(),
+                    virtual_ip: Some("10.3.2.1".to_string()),
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "dev-broadcast-suffix".to_string(),
+                    name: "dev-broadcast-suffix".to_string(),
+                    virtual_ip: Some("10.3.2.63".to_string()), // host bits all 1s -> broadcast in /26
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+                p2p_proto::MemberConfig {
+                    device_id: "dev-network-suffix".to_string(),
+                    name: "dev-network-suffix".to_string(),
+                    virtual_ip: Some("10.3.2.64".to_string()), // host bits all 0s -> network in /26
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                },
+            ],
+            ..NetworkConfig::default()
+        };
+
+        reconcile_member_virtual_ips(&mut config);
+
+        assert_eq!(config.members[0].virtual_ip.as_deref(), Some("10.3.1.1"));
+        assert_eq!(config.members[1].virtual_ip.as_deref(), Some("10.3.1.2"));
+        assert_eq!(config.members[2].virtual_ip.as_deref(), Some("10.3.1.3"));
+        assert_eq!(config.members[3].virtual_ip.as_deref(), Some("10.3.1.4"));
+        assert_eq!(config.members[4].virtual_ip.as_deref(), Some("10.3.1.5"));
+    }
+
+    #[test]
+    fn enrich_devices_virtual_ips_populates_in_tun_modes_and_clears_in_port_forward() {
+        let make_devices = || {
+            vec![
+                DeviceInfo {
+                    device_id: "dev-a".to_string(),
+                    name: "dev-a".to_string(),
+                    os: p2p_proto::DeviceOs::Windows,
+                    arch: "x86_64".to_string(),
+                    version: "0.1.0".to_string(),
+                    capabilities: p2p_proto::DeviceCapabilities::default(),
+                    nat_type: "cone".to_string(),
+                    port_step: 0,
+                    ipv4_candidates: Vec::new(),
+                    ipv6_candidates: Vec::new(),
+                    virtual_ip: None,
+                    online: true,
+                    last_seen_unix: 0,
+                },
+                DeviceInfo {
+                    device_id: "dev-b".to_string(),
+                    name: "dev-b".to_string(),
+                    os: p2p_proto::DeviceOs::Android,
+                    arch: "aarch64".to_string(),
+                    version: "0.1.0".to_string(),
+                    capabilities: p2p_proto::DeviceCapabilities::default(),
+                    nat_type: "cone".to_string(),
+                    port_step: 0,
+                    ipv4_candidates: Vec::new(),
+                    ipv6_candidates: Vec::new(),
+                    virtual_ip: None,
+                    online: true,
+                    last_seen_unix: 0,
+                },
+            ]
+        };
+
+        let members = vec![
+            p2p_proto::MemberConfig {
+                device_id: "dev-a".to_string(),
+                name: "dev-a".to_string(),
+                virtual_ip: Some(" 10.3.1.1 ".to_string()),
+                shared_routes: Vec::new(),
+                role_hint: None,
+            },
+            p2p_proto::MemberConfig {
+                device_id: "dev-b".to_string(),
+                name: "dev-b".to_string(),
+                virtual_ip: Some("10.3.1.2".to_string()),
+                shared_routes: Vec::new(),
+                role_hint: None,
+            },
+        ];
+
+        // tun_mesh mode populates virtual_ip from config.members.
+        let mut tun_devices = make_devices();
+        let tun_cfg = NetworkConfig {
+            mode: NetworkMode::TunMesh,
+            virtual_cidr: "10.3.1.0/24".to_string(),
+            members: members.clone(),
+            ..NetworkConfig::default()
+        };
+        enrich_devices_virtual_ips(&mut tun_devices, &tun_cfg);
+        assert_eq!(tun_devices[0].virtual_ip.as_deref(), Some("10.3.1.1"));
+        assert_eq!(tun_devices[1].virtual_ip.as_deref(), Some("10.3.1.2"));
+
+        // hybrid mode also populates virtual_ip from config.members.
+        let mut hybrid_devices = make_devices();
+        let hybrid_cfg = NetworkConfig {
+            mode: NetworkMode::Hybrid,
+            virtual_cidr: "10.3.1.0/24".to_string(),
+            members: members.clone(),
+            ..NetworkConfig::default()
+        };
+        enrich_devices_virtual_ips(&mut hybrid_devices, &hybrid_cfg);
+        assert_eq!(hybrid_devices[0].virtual_ip.as_deref(), Some("10.3.1.1"));
+        assert_eq!(hybrid_devices[1].virtual_ip.as_deref(), Some("10.3.1.2"));
+
+        // port_forward mode clears virtual_ip to None even if previously set.
+        let pf_cfg = NetworkConfig {
+            mode: NetworkMode::PortForward,
+            virtual_cidr: "10.3.1.0/24".to_string(),
+            members,
+            ..NetworkConfig::default()
+        };
+        enrich_devices_virtual_ips(&mut tun_devices, &pf_cfg);
+        assert_eq!(tun_devices[0].virtual_ip, None);
+        assert_eq!(tun_devices[1].virtual_ip, None);
     }
 }

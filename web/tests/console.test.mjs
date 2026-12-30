@@ -59,6 +59,7 @@ import {
   parseZipEntries,
   parentRemotePath,
   peerDeviceIdForLink,
+  reconcileMemberVirtualIps,
   removeHostCustomShortcut,
   setHostHomeDir,
   shouldAutoFallbackToProxy,
@@ -1940,4 +1941,71 @@ test("Wave 27 normalizePortAddrInput, 0.5x/3x playback rates, compat=remux .ts p
   assert.ok(html.includes('id="networkTunStatusBar"'));
   assert.ok(app.includes("data-rule-edit="));
   assert.ok(app.includes("await saveNetworkConfig();"));
+});
+
+test("reconcileMemberVirtualIps remaps out-of-subnet IPs preserving host suffixes and member fields", () => {
+  const members = [
+    { device_id: "dev-1", name: "Host A", virtual_ip: "10.3.2.1", shared_routes: ["192.168.1.0/24"], role_hint: "host" },
+    { device_id: "dev-2", name: "Host B", virtual_ip: "10.3.2.2", shared_routes: [], role_hint: "guest" },
+    { device_id: "dev-4", name: "Host D", virtual_ip: "10.3.2.4", shared_routes: ["10.9.0.0/24"], role_hint: null },
+  ];
+
+  const remapped = reconcileMemberVirtualIps("10.3.1.0/24", members);
+  assert.deepEqual(
+    remapped.map((m) => m.virtual_ip),
+    ["10.3.1.1", "10.3.1.2", "10.3.1.4"],
+  );
+  assert.equal(remapped[0].device_id, "dev-1");
+  assert.equal(remapped[0].name, "Host A");
+  assert.deepEqual(remapped[0].shared_routes, ["192.168.1.0/24"]);
+  assert.equal(remapped[0].role_hint, "host");
+  // Original array objects are not mutated
+  assert.equal(members[0].virtual_ip, "10.3.2.1");
+});
+
+test("reconcileMemberVirtualIps keeps already-in-subnet IPs unchanged", () => {
+  const members = [
+    { device_id: "a", name: "A", virtual_ip: "10.3.1.5" },
+    { device_id: "b", name: "B", virtual_ip: "10.3.1.12" },
+    { device_id: "c", name: "C", virtual_ip: "10.3.2.20" },
+  ];
+
+  const result = reconcileMemberVirtualIps("10.3.1.0/24", members);
+  assert.deepEqual(
+    result.map((m) => m.virtual_ip),
+    ["10.3.1.5", "10.3.1.12", "10.3.1.20"],
+  );
+});
+
+test("reconcileMemberVirtualIps resolves duplicate and colliding host suffixes to next unused host IP", () => {
+  const members = [
+    { device_id: "a", name: "A", virtual_ip: "10.3.2.1" },
+    { device_id: "b", name: "B", virtual_ip: "10.3.9.1" },
+    { device_id: "c", name: "C", virtual_ip: "10.3.1.2" },
+    { device_id: "d", name: "D", virtual_ip: "10.3.1.2" },
+    { device_id: "e", name: "E", virtual_ip: "" },
+  ];
+
+  // Pass 1 keeps c (10.3.1.2).
+  // Pass 2: a -> 10.3.1.1 (suffix .1); b -> suffix .1 taken -> lowest unused 10.3.1.3;
+  // d -> suffix .2 taken -> lowest unused 10.3.1.4; e -> lowest unused 10.3.1.5.
+  const result = reconcileMemberVirtualIps("10.3.1.0/24", members);
+  assert.deepEqual(
+    result.map((m) => m.virtual_ip),
+    ["10.3.1.1", "10.3.1.3", "10.3.1.2", "10.3.1.4", "10.3.1.5"],
+  );
+});
+
+test("reconcileMemberVirtualIps leaves members untouched when virtualCidr is incomplete or invalid", () => {
+  const members = [
+    { device_id: "a", name: "A", virtual_ip: "10.3.2.1" },
+    { device_id: "b", name: "B", virtual_ip: "10.3.2.2" },
+  ];
+
+  for (const badCidr of ["10.3.", "", "10.3.1.0", "10.3.1.0/0", "10.3.1.0/31", "10.3.1.0/32", "not-a-cidr"]) {
+    const out = reconcileMemberVirtualIps(badCidr, members);
+    assert.deepEqual(out, members, `Expected untouched members for invalid CIDR "${badCidr}"`);
+    assert.notEqual(out[0], members[0]);
+  }
+  assert.deepEqual(reconcileMemberVirtualIps("10.3.1.0/24", null), []);
 });

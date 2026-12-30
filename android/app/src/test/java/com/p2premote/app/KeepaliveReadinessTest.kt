@@ -44,4 +44,21 @@ class KeepaliveReadinessTest {
         assertTrue(ready.isFullyConfigured)
         assertEquals(KeepaliveReadiness.READY, KeepaliveAdvisor.evaluateReadiness(ready))
     }
+
+    @Test
+    fun manuallyConfirmedBatteryWhitelistAndOemIsReady() {
+        val ready = KeepaliveState(
+            batteryOptimizationIgnored = false,
+            notificationsEnabled = true,
+            notificationPermissionRequired = true,
+            lowLatencyWifiLockSupported = true,
+            oemInfo = KeepaliveAdvisor.detectOem("Google", "Pixel"),
+            oemBackgroundConfirmed = true,
+            batteryWhitelistConfirmed = true
+        )
+        assertTrue(ready.effectiveBatteryReady)
+        assertTrue(ready.systemVerified)
+        assertTrue(ready.isFullyConfigured)
+        assertEquals(KeepaliveReadiness.READY, KeepaliveAdvisor.evaluateReadiness(ready))
+    }
 }

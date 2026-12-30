@@ -42,3 +42,9 @@ p2p-tunnel = { path = "crates/p2p-tunnel" }
 p2p-proto = { path = "crates/p2p-proto" }
 p2p-rpc = { path = "crates/p2p-rpc" }
 p2p-tun = { path = "crates/p2p-tun" }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

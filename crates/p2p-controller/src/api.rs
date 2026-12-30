@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path, PathBuf};
@@ -22,6 +23,11 @@ use crate::state::{unix_now, AppState};
 #[derive(Debug, Default, Deserialize)]
 pub struct TokenQuery {
     pub token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct AndroidApkQuery {
+    pub abi: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -714,6 +720,21 @@ struct AndroidLatestManifest {
     published_at: String,
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    abi_downloads: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    abi_sha256: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    abi_sizes: Option<BTreeMap<String, u64>>,
+}
+
+fn normalize_allowed_android_abi(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        Some("arm64-v8a") => Some("arm64-v8a"),
+        Some("armeabi-v7a") => Some("armeabi-v7a"),
+        Some("x86_64") => Some("x86_64"),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -822,26 +843,60 @@ pub async fn get_app_version(State(state): State<AppState>) -> Response {
         manifest.github_release_url
     };
 
-    (
-        StatusCode::OK,
-        Json(json!({
-            "available": manifest.available,
-            "version_code": manifest.version_code,
-            "version_name": manifest.version_name,
-            "changelog": manifest.changelog,
-            "download_url": download_url,
-            "github_release_url": github_release_url,
-            "sha256": manifest.sha256,
-            "file_size": manifest.file_size,
-            "published_at": manifest.published_at,
-            "force": manifest.force,
-        })),
-    )
-        .into_response()
+    let mut payload = json!({
+        "available": manifest.available,
+        "version_code": manifest.version_code,
+        "version_name": manifest.version_name,
+        "changelog": manifest.changelog,
+        "download_url": download_url,
+        "github_release_url": github_release_url,
+        "sha256": manifest.sha256,
+        "file_size": manifest.file_size,
+        "published_at": manifest.published_at,
+        "force": manifest.force,
+    });
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(abi_downloads) = manifest.abi_downloads {
+            obj.insert("abi_downloads".to_string(), json!(abi_downloads));
+        }
+        if let Some(abi_sha256) = manifest.abi_sha256 {
+            obj.insert("abi_sha256".to_string(), json!(abi_sha256));
+        }
+        if let Some(abi_sizes) = manifest.abi_sizes {
+            obj.insert("abi_sizes".to_string(), json!(abi_sizes));
+        }
+    }
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
-async fn serve_android_latest_apk(state: AppState, headers: HeaderMap, is_head: bool) -> Response {
-    let apk_path = state.releases_dir.join(ANDROID_LATEST_APK_FILE);
+async fn serve_android_latest_apk(
+    state: AppState,
+    headers: HeaderMap,
+    abi: Option<&str>,
+    is_head: bool,
+) -> Response {
+    let (apk_path, filename) = match normalize_allowed_android_abi(abi) {
+        Some(valid_abi) => {
+            let abi_filename = format!("p2p-remote-android-{valid_abi}.apk");
+            let abi_path = state.releases_dir.join(&abi_filename);
+            if tokio::fs::metadata(&abi_path)
+                .await
+                .is_ok_and(|m| m.is_file())
+            {
+                (abi_path, abi_filename)
+            } else {
+                (
+                    state.releases_dir.join(ANDROID_LATEST_APK_FILE),
+                    ANDROID_LATEST_APK_FILE.to_string(),
+                )
+            }
+        }
+        None => (
+            state.releases_dir.join(ANDROID_LATEST_APK_FILE),
+            ANDROID_LATEST_APK_FILE.to_string(),
+        ),
+    };
     let mut file = match tokio::fs::File::open(&apk_path).await {
         Ok(f) => f,
         Err(_) => {
@@ -901,16 +956,14 @@ async fn serve_android_latest_apk(state: AppState, headers: HeaderMap, is_head: 
         ByteRangeParse::Ignore => (StatusCode::OK, 0, total_size, None),
     };
 
+    let content_disposition = format!("attachment; filename=\"{filename}\"");
     let mut builder = Response::builder()
         .status(status)
         .header(
             header::CONTENT_TYPE,
             "application/vnd.android.package-archive",
         )
-        .header(
-            header::CONTENT_DISPOSITION,
-            "attachment; filename=\"p2p-remote-android.apk\"",
-        )
+        .header(header::CONTENT_DISPOSITION, content_disposition)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, len.to_string());
 
@@ -954,20 +1007,22 @@ async fn serve_android_latest_apk(state: AppState, headers: HeaderMap, is_head: 
         .unwrap_or_else(|e| internal_error(e.to_string()))
 }
 
-/// `GET /api/v1/releases/android/latest.apk` (public, fixed filename, Range-capable)
+/// `GET /api/v1/releases/android/latest.apk` (public, optional `?abi=...`, Range-capable)
 pub async fn download_android_latest_apk(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<AndroidApkQuery>,
 ) -> Response {
-    serve_android_latest_apk(state, headers, false).await
+    serve_android_latest_apk(state, headers, query.abi.as_deref(), false).await
 }
 
-/// `HEAD /api/v1/releases/android/latest.apk` (public, fixed filename)
+/// `HEAD /api/v1/releases/android/latest.apk` (public, optional `?abi=...`)
 pub async fn head_android_latest_apk(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(query): Query<AndroidApkQuery>,
 ) -> Response {
-    serve_android_latest_apk(state, headers, true).await
+    serve_android_latest_apk(state, headers, query.abi.as_deref(), true).await
 }
 
 /// `GET /api/v1/releases`
@@ -1308,7 +1363,12 @@ mod tests {
         );
 
         // 2. Missing APK -> 404 Not Found.
-        let resp = download_android_latest_apk(State(state.clone()), HeaderMap::new()).await;
+        let resp = download_android_latest_apk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(AndroidApkQuery::default()),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         // 3. Present manifest with empty download_url -> defaults to /api/v1/releases/android/latest.apk.
@@ -1352,7 +1412,12 @@ mod tests {
         let apk_bytes = b"abcdefghijklmnopqrstuvwxyz".to_vec();
         std::fs::write(tmp_dir.join(ANDROID_LATEST_APK_FILE), &apk_bytes).unwrap();
 
-        let full_resp = download_android_latest_apk(State(state.clone()), HeaderMap::new()).await;
+        let full_resp = download_android_latest_apk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(AndroidApkQuery::default()),
+        )
+        .await;
         assert_eq!(full_resp.status(), StatusCode::OK);
         assert_eq!(
             full_resp
@@ -1389,7 +1454,12 @@ mod tests {
 
         let mut range_headers = HeaderMap::new();
         range_headers.insert(header::RANGE, "bytes=4-9".parse().unwrap());
-        let range_resp = download_android_latest_apk(State(state.clone()), range_headers).await;
+        let range_resp = download_android_latest_apk(
+            State(state.clone()),
+            range_headers,
+            Query(AndroidApkQuery::default()),
+        )
+        .await;
         assert_eq!(range_resp.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(
             range_resp
@@ -1412,8 +1482,163 @@ mod tests {
 
         let mut bad_range = HeaderMap::new();
         bad_range.insert(header::RANGE, "bytes=100-200".parse().unwrap());
-        let bad_resp = download_android_latest_apk(State(state), bad_range).await;
+        let bad_resp =
+            download_android_latest_apk(State(state), bad_range, Query(AndroidApkQuery::default()))
+                .await;
         assert_eq!(bad_resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn android_abi_apk_and_version_manifest_passthrough() {
+        use crate::auth::MasterToken;
+        use crate::store::Store;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "p2p-controller-abi-releases-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let state = AppState::new(
+            Store::open_in_memory().unwrap(),
+            MasterToken::new("tok"),
+            "http://127.0.0.1:18080".to_string(),
+            PathBuf::from("web/dist"),
+        )
+        .with_releases_dir(tmp_dir.clone());
+
+        let manifest_json = json!({
+            "available": true,
+            "version_code": 27,
+            "version_name": "0.2.7",
+            "changelog": "Wave 26 split APKs",
+            "download_url": "/api/v1/releases/android/latest.apk",
+            "sha256": "fallbackhash",
+            "file_size": 12,
+            "published_at": "2026-12-30T00:00:00Z",
+            "force": false,
+            "abi_downloads": {
+                "arm64-v8a": "/api/v1/releases/android/latest.apk?abi=arm64-v8a",
+                "armeabi-v7a": "/api/v1/releases/android/latest.apk?abi=armeabi-v7a"
+            },
+            "abi_sha256": {
+                "arm64-v8a": "hash64",
+                "armeabi-v7a": "hash32"
+            },
+            "abi_sizes": {
+                "arm64-v8a": 100,
+                "armeabi-v7a": 90
+            }
+        });
+        std::fs::write(
+            tmp_dir.join(ANDROID_LATEST_MANIFEST_FILE),
+            serde_json::to_vec(&manifest_json).unwrap(),
+        )
+        .unwrap();
+
+        // 1. /api/v1/app/version passes through optional ABI maps.
+        let version_resp = get_app_version(State(state.clone())).await;
+        assert_eq!(version_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(version_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            v["abi_downloads"]["armeabi-v7a"],
+            "/api/v1/releases/android/latest.apk?abi=armeabi-v7a"
+        );
+        assert_eq!(v["abi_sha256"]["arm64-v8a"], "hash64");
+        assert_eq!(v["abi_sizes"]["armeabi-v7a"], 90);
+
+        // 2. Write fallback APK and armeabi-v7a APK.
+        let fallback_bytes = b"FALLBACK-APK".to_vec();
+        let armv7_bytes = b"ARMV7-SPLIT-APK-DATA".to_vec();
+        std::fs::write(tmp_dir.join(ANDROID_LATEST_APK_FILE), &fallback_bytes).unwrap();
+        std::fs::write(
+            tmp_dir.join("p2p-remote-android-armeabi-v7a.apk"),
+            &armv7_bytes,
+        )
+        .unwrap();
+
+        // 3. ?abi=armeabi-v7a serves the ABI-specific file.
+        let abi_resp = download_android_latest_apk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(AndroidApkQuery {
+                abi: Some("armeabi-v7a".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(abi_resp.status(), StatusCode::OK);
+        assert_eq!(
+            abi_resp
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|h| h.to_str().ok()),
+            Some("attachment; filename=\"p2p-remote-android-armeabi-v7a.apk\"")
+        );
+        let abi_body = axum::body::to_bytes(abi_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        assert_eq!(abi_body.as_ref(), armv7_bytes.as_slice());
+
+        // 4. HEAD ?abi=armeabi-v7a reports exact ABI file length.
+        let head_resp = head_android_latest_apk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(AndroidApkQuery {
+                abi: Some("armeabi-v7a".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(head_resp.status(), StatusCode::OK);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|h| h.to_str().ok()),
+            Some("20")
+        );
+
+        // 5. Missing ABI file (?abi=arm64-v8a) falls back cleanly to universal APK.
+        let missing_abi_resp = download_android_latest_apk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(AndroidApkQuery {
+                abi: Some("arm64-v8a".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(missing_abi_resp.status(), StatusCode::OK);
+        let missing_body = axum::body::to_bytes(missing_abi_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        assert_eq!(missing_body.as_ref(), fallback_bytes.as_slice());
+
+        // 6. Path traversal attempt (?abi=../etc) is rejected by allowlist and falls back safely.
+        let traversal_resp = download_android_latest_apk(
+            State(state),
+            HeaderMap::new(),
+            Query(AndroidApkQuery {
+                abi: Some("../etc".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(traversal_resp.status(), StatusCode::OK);
+        assert_eq!(
+            traversal_resp
+                .headers()
+                .get(header::CONTENT_DISPOSITION)
+                .and_then(|h| h.to_str().ok()),
+            Some("attachment; filename=\"p2p-remote-android.apk\"")
+        );
+        let traversal_body = axum::body::to_bytes(traversal_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        assert_eq!(traversal_body.as_ref(), fallback_bytes.as_slice());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

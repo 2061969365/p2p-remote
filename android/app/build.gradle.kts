@@ -8,17 +8,38 @@ android {
     namespace = "com.p2premote.app"
     compileSdk = 34
 
+    val splitApks = (project.findProperty("splitApks") as String?)?.equals("true", ignoreCase = true) == true
+
     defaultConfig {
         applicationId = "com.p2premote.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 26
-        versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.2.6"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 27
+        versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.2.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        ndk {
-            abiFilters += listOf("arm64-v8a", "x86_64")
+        if (!splitApks) {
+            ndk {
+                abiFilters += listOf("arm64-v8a", "x86_64")
+            }
+        }
+    }
+
+    if (splitApks) {
+        splits {
+            abi {
+                isEnable = true
+                reset()
+                include("arm64-v8a", "armeabi-v7a", "x86_64")
+                isUniversalApk = false
+            }
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 
@@ -54,10 +75,13 @@ android {
             }
         }
         release {
-            if (hasCiKeystore) {
-                signingConfig = signingConfigs.getByName("persistent")
+            signingConfig = if (hasCiKeystore) {
+                signingConfigs.getByName("persistent")
+            } else {
+                signingConfigs.getByName("debug")
             }
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

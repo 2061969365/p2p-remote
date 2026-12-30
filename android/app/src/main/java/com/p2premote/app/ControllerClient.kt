@@ -2,6 +2,7 @@ package com.p2premote.app
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.os.Build
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -29,6 +30,61 @@ data class AppUpdateInfo(
     val changelog: String = "",
     val source: String = ""
 )
+
+internal data class AbiUpdateTarget(
+    val downloadUrl: String,
+    val sha256: String
+)
+
+internal fun normalizeSupportedAbi(rawAbi: String?): String? {
+    return when (rawAbi?.trim()?.lowercase(Locale.ROOT)) {
+        "arm64-v8a" -> "arm64-v8a"
+        "armeabi-v7a" -> "armeabi-v7a"
+        "x86_64" -> "x86_64"
+        else -> null
+    }
+}
+
+internal fun selectAbiUpdateTarget(
+    preferredAbi: String?,
+    defaultDownloadUrl: String,
+    defaultSha256: String,
+    abiDownloads: Map<String, String> = emptyMap(),
+    abiSha256: Map<String, String> = emptyMap()
+): AbiUpdateTarget {
+    val abi = normalizeSupportedAbi(preferredAbi)
+    if (abi != null) {
+        val abiUrl = abiDownloads[abi]?.trim().orEmpty()
+        if (abiUrl.isNotEmpty()) {
+            val hash = abiSha256[abi]?.trim().orEmpty()
+            return AbiUpdateTarget(downloadUrl = abiUrl, sha256 = hash)
+        }
+    }
+    return AbiUpdateTarget(
+        downloadUrl = defaultDownloadUrl.trim(),
+        sha256 = defaultSha256.trim()
+    )
+}
+
+internal fun selectGithubApkAssetUrl(
+    preferredAbi: String?,
+    assets: List<Pair<String, String>>
+): String {
+    val abi = normalizeSupportedAbi(preferredAbi)
+    val apkAssets = assets.filter { (name, url) ->
+        name.endsWith(".apk", ignoreCase = true) && url.isNotBlank()
+    }
+    if (abi != null) {
+        val abiSuffix = "-$abi.apk"
+        val matched = apkAssets.firstOrNull { (name, _) ->
+            name.endsWith(abiSuffix, ignoreCase = true)
+        }
+        if (matched != null) {
+            return matched.second.trim()
+        }
+    }
+    return apkAssets.firstOrNull()?.second?.trim().orEmpty()
+}
 
 internal fun isNewerAppVersion(
     localCode: Int,
@@ -723,6 +779,7 @@ object ControllerClient {
         githubFallbackUrl: String = "https://api.github.com/repos/2061969365/p2p-remote/releases/latest"
     ): Result<AppUpdateInfo> = withContext(Dispatchers.IO) {
         runCatching {
+            val deviceAbi = normalizeSupportedAbi(Build.SUPPORTED_ABIS?.firstOrNull())
             val cleanBase = controllerUrl.trim().trimEnd('/')
             if (cleanBase.isNotEmpty()) {
                 val controllerAttempt = runCatching {
@@ -735,7 +792,14 @@ object ControllerClient {
                     if (code in 200..299) {
                         val obj = JSONObject(body)
                         val available = obj.optBoolean("available", false)
-                        val dl = obj.optString("download_url", "").trim()
+                        val target = selectAbiUpdateTarget(
+                            preferredAbi = deviceAbi,
+                            defaultDownloadUrl = obj.optString("download_url", ""),
+                            defaultSha256 = obj.optString("sha256", ""),
+                            abiDownloads = parseJsonStringMap(obj.optJSONObject("abi_downloads")),
+                            abiSha256 = parseJsonStringMap(obj.optJSONObject("abi_sha256"))
+                        )
+                        val dl = target.downloadUrl
                         val vName = obj.optString("version_name", "").trim()
                         val vCode = obj.optInt("version_code", 0)
                         if (available && dl.isNotEmpty() && (vName.isNotEmpty() || vCode > 0)) {
@@ -744,7 +808,7 @@ object ControllerClient {
                                 versionCode = vCode,
                                 versionName = vName,
                                 downloadUrl = if (dl.startsWith("http://") || dl.startsWith("https://")) dl else "$cleanBase/${dl.trimStart('/')}",
-                                sha256 = obj.optString("sha256", "").trim(),
+                                sha256 = target.sha256,
                                 changelog = obj.optString("changelog", "").trim(),
                                 source = "controller"
                             )
@@ -782,17 +846,18 @@ object ControllerClient {
                 val tag = obj.optString("tag_name", "").trim()
                 val versionName = tag.removePrefix("v").removePrefix("V")
                 val assets = obj.optJSONArray("assets")
-                var apkUrl = ""
+                val assetPairs = ArrayList<Pair<String, String>>(assets?.length() ?: 0)
                 if (assets != null) {
                     for (i in 0 until assets.length()) {
                         val a = assets.optJSONObject(i) ?: continue
                         val name = a.optString("name", "")
-                        if (name.endsWith(".apk", ignoreCase = true)) {
-                            apkUrl = a.optString("browser_download_url", "").trim()
-                            if (apkUrl.isNotEmpty()) break
+                        val url = a.optString("browser_download_url", "").trim()
+                        if (name.isNotEmpty() && url.isNotEmpty()) {
+                            assetPairs.add(name to url)
                         }
                     }
                 }
+                val apkUrl = selectGithubApkAssetUrl(deviceAbi, assetPairs)
                 AppUpdateInfo(
                     available = apkUrl.isNotEmpty() && versionName.isNotEmpty(),
                     versionCode = 0,
@@ -883,6 +948,20 @@ object ControllerClient {
             "&path=${encodeQuery(remotePath)}" +
             "&token=${encodeQuery(token.trim())}"
         return if (inline) "$base&inline=1" else base
+    }
+
+    private fun parseJsonStringMap(obj: JSONObject?): Map<String, String> {
+        if (obj == null) return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            val v = obj.optString(k, "").trim()
+            if (v.isNotEmpty()) {
+                result[k] = v
+            }
+        }
+        return result
     }
 
     private fun encodeQuery(value: String): String {

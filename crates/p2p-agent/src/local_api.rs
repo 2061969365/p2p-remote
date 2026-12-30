@@ -636,19 +636,82 @@ fn parse_start_seconds(raw: Option<&str>) -> Option<f64> {
 }
 
 fn find_ffmpeg_in_path() -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
+    if let Some(explicit) = std::env::var_os("P2P_FFMPEG_PATH") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
     #[cfg(windows)]
     let names = ["ffmpeg.exe", "ffmpeg"];
     #[cfg(not(windows))]
     let names = ["ffmpeg"];
-    for dir in std::env::split_paths(&path_var) {
-        for name in names {
-            let candidate = dir.join(name);
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            #[cfg(windows)]
+            if let Some(local_app_data) = dir.parent() {
+                let winget_link = local_app_data
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("ffmpeg.exe");
+                if winget_link.is_file() {
+                    return Some(winget_link);
+                }
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut extras: Vec<PathBuf> = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            extras.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("ffmpeg.exe"),
+            );
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            extras.push(
+                PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Local")
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("ffmpeg.exe"),
+            );
+        }
+        extras.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"));
+        extras.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+        for candidate in extras {
             if candidate.is_file() {
                 return Some(candidate);
             }
         }
     }
+
     None
 }
 

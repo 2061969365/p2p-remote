@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 
 use tokio::io::unix::AsyncFd;
 
@@ -23,17 +23,18 @@ impl AndroidTun {
     /// `fd` must be a valid, open, uniquely owned file descriptor that will not
     /// be closed elsewhere.
     pub unsafe fn from_raw_fd(fd: RawFd, mtu: u16) -> io::Result<Self> {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
+        let file = File::from_raw_fd(fd);
+        let raw_fd = file.as_raw_fd();
+        let flags = libc::fcntl(raw_fd, libc::F_GETFL);
         if flags < 0 {
             return Err(io::Error::last_os_error());
         }
-        if libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+        if libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
             return Err(io::Error::last_os_error());
         }
 
-        let file = File::from_raw_fd(fd);
         let inner = AsyncFd::new(file)?;
-        tracing::info!(fd, mtu, "attached Android VpnService TUN descriptor");
+        tracing::info!(fd = raw_fd, mtu, "attached Android VpnService TUN descriptor");
 
         Ok(Self { mtu, inner })
     }

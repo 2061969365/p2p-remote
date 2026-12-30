@@ -522,9 +522,10 @@ private fun P2pRemoteApp(
         networkConfig.members
             .firstOrNull { it.deviceId == selfDeviceId }
             ?.virtualIp
+            ?.substringBefore('/')
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
-            ?: status.tunIp?.trim()?.takeIf { it.isNotEmpty() }
+            ?: status.tunIp?.substringBefore('/')?.trim()?.takeIf { it.isNotEmpty() }
             ?: P2pVpnService.DEFAULT_ADDRESS
     }
     val selfVirtualPrefix = remember(networkConfig.virtualCidr) {
@@ -548,10 +549,16 @@ private fun P2pRemoteApp(
             putStringArrayListExtra(P2pVpnService.EXTRA_SHARED_ROUTES, ArrayList(peerSharedRoutes))
             putExtra(P2pVpnService.EXTRA_ENABLE_FEC, useFec)
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(vpnIntent)
-        } else {
-            context.startService(vpnIntent)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(vpnIntent)
+            } else {
+                context.startService(vpnIntent)
+            }
+        }.onFailure { err ->
+            enableVpnMode = false
+            bindStore.enableVpnMode = false
+            bannerMessage = "启动虚拟网卡服务失败：${err.message ?: err.javaClass.simpleName}" to true
         }
     }
 
@@ -1455,11 +1462,15 @@ private fun P2pRemoteApp(
                                 } else {
                                     enableVpnMode = false
                                     bindStore.enableVpnMode = false
-                                    context.startService(
-                                        Intent(context, P2pVpnService::class.java).apply {
-                                            action = P2pVpnService.ACTION_STOP_VPN
-                                        }
-                                    )
+                                    runCatching {
+                                        context.startService(
+                                            Intent(context, P2pVpnService::class.java).apply {
+                                                action = P2pVpnService.ACTION_STOP_VPN
+                                            }
+                                        )
+                                    }.onFailure { err ->
+                                        bannerMessage = "停止虚拟网卡服务失败：${err.message ?: err.javaClass.simpleName}" to true
+                                    }
                                 }
                             },
                             enableFec = enableFec,

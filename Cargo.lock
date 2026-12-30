@@ -1102,6 +1102,7 @@ dependencies = [
  "base64 0.22.1",
  "hex",
  "jni",
+ "libc",
  "p2p-agent",
  "p2p-controller",
  "p2p-core",

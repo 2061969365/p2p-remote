@@ -482,7 +482,7 @@ impl P2pHandle {
             fs_enabled: self.config.fs_enabled,
             fs_allowed_roots,
             power_enabled: false,
-            tun_enabled: self.config.enable_tun,
+            tun_enabled: self.config.enable_tun || cfg!(target_os = "android"),
             psk_base64,
             disable_ipv6_discovery: self.config.disable_ipv6,
             ..AgentConfig::default()
@@ -942,7 +942,6 @@ impl P2pHandle {
                 Ok(g) => g,
                 Err(_) => return P2pErrorCode::RuntimeError,
             };
-            inner.attached_tun = Some((fd, mtu));
             if let Some(cfg) = inner.tun_config.as_mut() {
                 cfg.mtu = mtu;
             } else if let Ok(cfg) = parse_tun_cidr_config("10.88.0.2/24", mtu) {
@@ -953,33 +952,80 @@ impl P2pHandle {
                 .as_ref()
                 .map(|c| (c.address, c.prefix_len()))
                 .unwrap_or((Ipv4Addr::new(10, 88, 0, 2), 24));
+            #[cfg(not(target_os = "android"))]
+            {
+                inner.attached_tun = Some((fd, mtu));
+            }
             (inner.agent_manager.clone(), vip, prefix)
         };
 
         #[cfg(target_os = "android")]
         {
+            let dup_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            if dup_fd < 0 {
+                let err = std::io::Error::last_os_error();
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.attached_tun = None;
+                }
+                self.set_rpc_error(format!("attach_tun_fd dup failed: {err}"));
+                return P2pErrorCode::RuntimeError;
+            }
+
             if let Some(manager) = _manager_opt {
-                let tun_res = unsafe { p2p_tun::AndroidTun::from_raw_fd(fd, mtu) };
-                match tun_res {
-                    Ok(android_tun) => {
-                        let dev = Arc::new(p2p_tun::TunDevice::Android(android_tun));
-                        self.runtime.block_on(async move {
-                            let net = manager.network_config().await;
-                            let (vip, prefix) =
-                                p2p_agent::session_manager::resolve_local_virtual_ip(
-                                    manager.device_id(),
-                                    &net,
-                                )
-                                .unwrap_or((_vip, _prefix));
-                            manager.attach_external_tun(dev, vip, prefix).await;
-                        });
+                let attach_res: std::io::Result<()> = self.runtime.block_on(async move {
+                    let android_tun = unsafe { p2p_tun::AndroidTun::from_raw_fd(dup_fd, mtu) }?;
+                    let dev = Arc::new(p2p_tun::TunDevice::Android(android_tun));
+                    let net = manager.network_config().await;
+                    let (vip, prefix) = p2p_agent::session_manager::resolve_local_virtual_ip(
+                        manager.device_id(),
+                        &net,
+                    )
+                    .unwrap_or((_vip, _prefix));
+                    manager.attach_external_tun(dev, vip, prefix).await;
+                    Ok(())
+                });
+
+                match attach_res {
+                    Ok(()) => {
+                        if let Ok(mut inner) = self.inner.lock() {
+                            inner.attached_tun = Some((fd, mtu));
+                        }
                     }
                     Err(e) => {
+                        if let Ok(mut inner) = self.inner.lock() {
+                            inner.attached_tun = None;
+                        }
                         self.set_rpc_error(format!("attach_tun_fd failed: {e}"));
                         return P2pErrorCode::RuntimeError;
                     }
                 }
+            } else {
+                unsafe {
+                    libc::close(dup_fd);
+                }
+                if let Ok(mut inner) = self.inner.lock() {
+                    inner.attached_tun = Some((fd, mtu));
+                }
             }
+        }
+
+        P2pErrorCode::Ok
+    }
+
+    fn detach_tun(&self) -> P2pErrorCode {
+        let manager_opt = {
+            let mut inner = match self.inner.lock() {
+                Ok(g) => g,
+                Err(_) => return P2pErrorCode::RuntimeError,
+            };
+            inner.attached_tun = None;
+            inner.agent_manager.clone()
+        };
+
+        if let Some(manager) = manager_opt {
+            self.runtime.block_on(async move {
+                manager.detach_external_tun().await;
+            });
         }
 
         P2pErrorCode::Ok
@@ -2054,6 +2100,19 @@ pub unsafe extern "C" fn p2p_attach_tun_fd(
     (*handle).attach_tun_fd(fd, mtu)
 }
 
+/// Detach any previously attached Android `VpnService` TUN file descriptor from `handle`.
+///
+/// # Safety
+///
+/// `handle` must be a valid pointer returned by [`p2p_create`].
+#[no_mangle]
+pub unsafe extern "C" fn p2p_detach_tun(handle: *mut P2pHandle) -> P2pErrorCode {
+    if handle.is_null() {
+        return P2pErrorCode::NullPointer;
+    }
+    (*handle).detach_tun()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2393,5 +2452,56 @@ mod tests {
             link_path_kind_str(p2p_proto::LinkPathKind::Unknown),
             "unknown"
         );
+    }
+
+    #[test]
+    fn p2p_attach_and_detach_tun_fd_validates_args_and_updates_status() {
+        assert_eq!(
+            unsafe { p2p_attach_tun_fd(ptr::null_mut(), 10, 1400) },
+            P2pErrorCode::NullPointer
+        );
+        assert_eq!(
+            unsafe { p2p_detach_tun(ptr::null_mut()) },
+            P2pErrorCode::NullPointer
+        );
+
+        let cfg = serde_json::json!({
+            "controller_url": "http://127.0.0.1:9",
+            "master_token": "tok-123",
+            "device_id": "android-1"
+        });
+        let c_cfg = CString::new(cfg.to_string()).unwrap();
+        let mut handle: *mut P2pHandle = ptr::null_mut();
+        assert_eq!(
+            unsafe { p2p_create(c_cfg.as_ptr(), &mut handle) },
+            P2pErrorCode::Ok
+        );
+        assert!(!handle.is_null());
+
+        assert_eq!(
+            unsafe { p2p_attach_tun_fd(handle, -1, 1400) },
+            P2pErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            unsafe { p2p_attach_tun_fd(handle, 10, 500) },
+            P2pErrorCode::InvalidArgument
+        );
+
+        let snap_before = unsafe { (*handle).status_snapshot() };
+        assert!(!snap_before.tun_attached);
+
+        assert_eq!(
+            unsafe { p2p_attach_tun_fd(handle, 42, 1380) },
+            P2pErrorCode::Ok
+        );
+        let snap_attached = unsafe { (*handle).status_snapshot() };
+        assert!(snap_attached.tun_attached);
+        assert_eq!(snap_attached.tun_mtu, Some(1380));
+
+        assert_eq!(unsafe { p2p_detach_tun(handle) }, P2pErrorCode::Ok);
+        let snap_detached = unsafe { (*handle).status_snapshot() };
+        assert!(!snap_detached.tun_attached);
+
+        unsafe { p2p_destroy(handle) };
     }
 }

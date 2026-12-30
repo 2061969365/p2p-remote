@@ -25,6 +25,7 @@ base64.workspace = true
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
+libc = "0.2"
 
 [dev-dependencies]
 p2p-controller = { path = "../p2p-controller" }

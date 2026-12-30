@@ -396,6 +396,7 @@ class P2pForegroundService : Service() {
             } finally {
                 handleLock.writeLock().unlock()
             }
+            P2pVpnService.reattachActiveTunIfAny(handle)
             lastAutoReconnectMs = SystemClock.elapsedRealtime()
             val latest = refreshStatus()
             updateNotificationIfChanged(

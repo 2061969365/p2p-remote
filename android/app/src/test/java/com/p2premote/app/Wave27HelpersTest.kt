@@ -148,4 +148,14 @@ class Wave27HelpersTest {
         assertNull(parseIpv4CidrRoute("999.0.0.1/24"))
         assertNull(parseIpv4CidrRoute("not-a-cidr"))
     }
+
+    @Test
+    fun normalizeVirtualIpv4StripsPrefixAndWhitespace() {
+        assertEquals("10.3.2.4", normalizeVirtualIpv4("10.3.2.4/24"))
+        assertEquals("10.88.0.2", normalizeVirtualIpv4(" 10.88.0.2 "))
+        assertEquals("10.3.2.4", normalizeVirtualIpv4(" 10.3.2.4 / 24 "))
+        assertEquals("10.3.2.4", normalizeVirtualIpv4("10.3.2.4"))
+        assertEquals("", normalizeVirtualIpv4("   "))
+        assertEquals("", normalizeVirtualIpv4("/24"))
+    }
 }

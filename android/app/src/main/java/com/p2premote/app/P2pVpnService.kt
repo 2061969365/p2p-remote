@@ -17,6 +17,17 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.lang.ref.WeakReference
+
+/**
+ * Strips any optional `/prefix` CIDR suffix and surrounding whitespace from an IPv4 string,
+ * e.g. `"10.3.2.4/24"` -> `"10.3.2.4"`, `" 10.88.0.2 "` -> `"10.88.0.2"`.
+ */
+internal fun normalizeVirtualIpv4(rawIp: String): String =
+    rawIp.substringBefore('/').trim()
 
 /**
  * Pure IPv4 CIDR route parser returning `(networkAddress, prefixLength)` suitable for
@@ -50,9 +61,16 @@ internal fun parseIpv4CidrRoute(rawCidr: String): Pair<String, Int>? {
 class P2pVpnService : VpnService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val tunMutex = Mutex()
 
     @Volatile
     private var tunInterface: ParcelFileDescriptor? = null
+
+    @Volatile
+    private var activeMtu: Int = DEFAULT_MTU
+
+    @Volatile
+    private var destroyed: Boolean = false
 
     @Volatile
     var lastFecEnabled: Boolean = true
@@ -60,6 +78,8 @@ class P2pVpnService : VpnService() {
 
     override fun onCreate() {
         super.onCreate()
+        destroyed = false
+        activeServiceRef = WeakReference(this)
         P2pForegroundService.createNotificationChannel(this)
     }
 
@@ -67,22 +87,31 @@ class P2pVpnService : VpnService() {
         if (intent == null) {
             startForegroundCompat("P2P Remote 虚拟网卡已停止")
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-            closeTun()
-            stopSelf(startId)
+            scope.launch {
+                tunMutex.withLock {
+                    closeTunLocked()
+                }
+                stopSelf(startId)
+            }
             return START_NOT_STICKY
         }
         when (intent.action) {
             ACTION_STOP_VPN -> {
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
-                closeTun()
-                stopSelf(startId)
+                scope.launch {
+                    tunMutex.withLock {
+                        closeTunLocked()
+                    }
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
             ACTION_START_VPN -> {
                 val mtu = intent.getIntExtra(EXTRA_MTU, DEFAULT_MTU).coerceIn(576, 1500)
-                val virtualIp = intent.getStringExtra(EXTRA_VIRTUAL_IP)?.takeIf { it.isNotBlank() }
+                val rawVirtualIp = intent.getStringExtra(EXTRA_VIRTUAL_IP)?.takeIf { it.isNotBlank() }
                     ?: intent.getStringExtra(EXTRA_ADDRESS)?.takeIf { it.isNotBlank() }
                     ?: DEFAULT_ADDRESS
+                val virtualIp = normalizeVirtualIpv4(rawVirtualIp).ifBlank { DEFAULT_ADDRESS }
                 val virtualPrefix = intent.getIntExtra(
                     EXTRA_VIRTUAL_PREFIX,
                     intent.getIntExtra(EXTRA_PREFIX, DEFAULT_PREFIX)
@@ -110,6 +139,16 @@ class P2pVpnService : VpnService() {
         return START_STICKY
     }
 
+    override fun onRevoke() {
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        scope.launch {
+            tunMutex.withLock {
+                closeTunLocked()
+            }
+            stopSelf()
+        }
+    }
+
     override fun onTaskRemoved(rootIntent: Intent?) {
         // Keep optional VPN tunnel alive when task is swiped away.
         super.onTaskRemoved(rootIntent)
@@ -120,8 +159,20 @@ class P2pVpnService : VpnService() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        if (activeServiceRef?.get() === this) {
+            activeServiceRef = null
+        }
         scope.cancel()
-        closeTun()
+        if (tunMutex.isLocked || tunInterface != null || _isVpnRunning.value || _activeVirtualIp.value != null) {
+            Thread({
+                runBlocking {
+                    tunMutex.withLock {
+                        closeTunLocked()
+                    }
+                }
+            }, "p2p-vpn-cleanup").start()
+        }
         super.onDestroy()
     }
 
@@ -172,74 +223,106 @@ class P2pVpnService : VpnService() {
             .build()
     }
 
-    private fun establishAndAttach(
+    private suspend fun establishAndAttach(
         virtualIp: String,
         virtualPrefix: Int,
         virtualSubnet: String,
         sharedRoutes: List<String>,
         mtu: Int
     ) {
-        closeTun()
-        val builder = Builder()
-            .setSession("P2P Remote TUN ($virtualIp/$virtualPrefix)")
-            .setMtu(mtu)
+        tunMutex.withLock {
+            if (destroyed) return
+            closeTunLocked()
+            val normalizedIp = normalizeVirtualIpv4(virtualIp).ifBlank { DEFAULT_ADDRESS }
+            val builder = Builder()
+                .setSession("P2P Remote TUN ($normalizedIp/$virtualPrefix)")
+                .setMtu(mtu)
 
-        val addressAdded = runCatching {
-            builder.addAddress(virtualIp, virtualPrefix)
-            true
-        }.getOrDefault(false)
-        val effectiveIp = if (addressAdded) {
-            virtualIp
-        } else {
-            builder.addAddress(DEFAULT_ADDRESS, DEFAULT_PREFIX)
-            DEFAULT_ADDRESS
-        }
-        val effectivePrefix = if (addressAdded) virtualPrefix else DEFAULT_PREFIX
+            val addressAdded = runCatching {
+                builder.addAddress(normalizedIp, virtualPrefix)
+                true
+            }.getOrDefault(false)
+            val effectiveIp = if (addressAdded) {
+                normalizedIp
+            } else {
+                builder.addAddress(DEFAULT_ADDRESS, DEFAULT_PREFIX)
+                DEFAULT_ADDRESS
+            }
+            val effectivePrefix = if (addressAdded) virtualPrefix else DEFAULT_PREFIX
 
-        val addedRoutes = LinkedHashSet<Pair<String, Int>>()
-        val primaryRoute = parseIpv4CidrRoute(virtualSubnet)
-            ?: parseIpv4CidrRoute("$effectiveIp/$effectivePrefix")
-            ?: ("10.88.0.0" to 24)
-        addedRoutes.add(primaryRoute)
-        for (rawRoute in sharedRoutes) {
-            parseIpv4CidrRoute(rawRoute)?.let { addedRoutes.add(it) }
-        }
-        for ((routeNet, routePrefix) in addedRoutes) {
-            runCatching { builder.addRoute(routeNet, routePrefix) }
-        }
+            val addedRoutes = LinkedHashSet<Pair<String, Int>>()
+            val primaryRoute = parseIpv4CidrRoute(virtualSubnet)
+                ?: parseIpv4CidrRoute("$effectiveIp/$effectivePrefix")
+                ?: ("10.88.0.0" to 24)
+            addedRoutes.add(primaryRoute)
+            for (rawRoute in sharedRoutes) {
+                parseIpv4CidrRoute(rawRoute)?.let { addedRoutes.add(it) }
+            }
+            for ((routeNet, routePrefix) in addedRoutes) {
+                runCatching { builder.addRoute(routeNet, routePrefix) }
+            }
 
-        // Prevent P2P UDP sockets of our own process from looping back into the TUN interface.
-        runCatching { builder.addDisallowedApplication(packageName) }
+            // Prevent P2P UDP sockets of our own process from looping back into the TUN interface.
+            runCatching { builder.addDisallowedApplication(packageName) }
 
-        val pfd = runCatching { builder.establish() }.getOrNull() ?: run {
-            _isVpnRunning.value = false
-            _activeVirtualIp.value = null
-            return
-        }
+            val pfd = runCatching { builder.establish() }.getOrNull()
+            if (pfd == null) {
+                activeMtu = DEFAULT_MTU
+                _isVpnRunning.value = false
+                _activeVirtualIp.value = null
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return
+            }
 
-        // Keep ownership of `pfd` in `tunInterface` instead of calling detachFd(),
-        // because native P2pHandle::attach_tun_fd only records the descriptor number
-        // without taking ownership. That guarantees closeTun() never leaks the fd.
-        val attachResult = P2pForegroundService.withActiveHandle { h ->
-            P2pNative.nativeAttachTunFd(h, pfd.fd, mtu)
-        }
-        if (attachResult == null || attachResult == P2pNative.ERR_OK) {
-            tunInterface = pfd
-            _isVpnRunning.value = true
-            _activeVirtualIp.value = effectiveIp
-        } else {
-            runCatching { pfd.close() }
-            _isVpnRunning.value = false
-            _activeVirtualIp.value = null
+            // Rust `F_DUPFD_CLOEXEC`-duplicates the fd inside `nativeAttachTunFd`, so Kotlin
+            // cleanly owns `pfd` and closes it after `nativeDetachTun`.
+            val attachResult = P2pForegroundService.withActiveHandle { h ->
+                runCatching { P2pNative.nativeAttachTunFd(h, pfd.fd, mtu) }
+                    .getOrDefault(P2pNative.ERR_RUNTIME)
+            }
+            if (attachResult == null || attachResult == P2pNative.ERR_OK) {
+                tunInterface = pfd
+                activeMtu = mtu
+                _isVpnRunning.value = true
+                _activeVirtualIp.value = effectiveIp
+            } else {
+                runCatching { pfd.close() }
+                activeMtu = DEFAULT_MTU
+                _isVpnRunning.value = false
+                _activeVirtualIp.value = null
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                stopSelf()
+            }
         }
     }
 
-    private fun closeTun() {
+    private fun closeTunLocked() {
         val current = tunInterface
         tunInterface = null
+        activeMtu = DEFAULT_MTU
         _isVpnRunning.value = false
         _activeVirtualIp.value = null
+        P2pForegroundService.withActiveHandle { h ->
+            runCatching { P2pNative.nativeDetachTun(h) }
+        }
         runCatching { current?.close() }
+    }
+
+    private fun reattachTunForHandle(handle: Long) {
+        if (handle == 0L || destroyed) return
+        scope.launch {
+            tunMutex.withLock {
+                if (destroyed) return@withLock
+                val pfd = tunInterface ?: return@withLock
+                val mtu = activeMtu.coerceIn(576, 1500)
+                P2pForegroundService.withActiveHandle { active ->
+                    if (active == handle) {
+                        runCatching { P2pNative.nativeAttachTunFd(active, pfd.fd, mtu) }
+                    }
+                }
+            }
+        }
     }
 
     companion object {
@@ -258,10 +341,18 @@ class P2pVpnService : VpnService() {
         const val DEFAULT_PREFIX = 24
         private const val VPN_NOTIFICATION_ID = 1002
 
+        @Volatile
+        private var activeServiceRef: WeakReference<P2pVpnService>? = null
+
         private val _isVpnRunning = MutableStateFlow(false)
         val isVpnRunning: StateFlow<Boolean> = _isVpnRunning.asStateFlow()
 
         private val _activeVirtualIp = MutableStateFlow<String?>(null)
         val activeVirtualIp: StateFlow<String?> = _activeVirtualIp.asStateFlow()
+
+        fun reattachActiveTunIfAny(handle: Long) {
+            if (handle == 0L) return
+            activeServiceRef?.get()?.reattachTunForHandle(handle)
+        }
     }
 }

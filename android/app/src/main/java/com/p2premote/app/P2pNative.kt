@@ -42,6 +42,7 @@ object P2pNative {
     ): String
 
     external fun nativeAttachTunFd(handle: Long, fd: Int, mtu: Int): Int
+    external fun nativeDetachTun(handle: Long): Int
     external fun nativeReconnect(handle: Long): Int
     external fun nativeNetworkChanged(handle: Long): Int
 

@@ -1315,8 +1315,14 @@ impl SessionManager {
 
         self.mesh_router.update_routes(&config.members);
 
-        let tun_should_be_active =
-            self.config.tun_enabled && config.mode != NetworkMode::PortForward;
+        let has_external_tun = self
+            .tun_handle
+            .read()
+            .await
+            .as_ref()
+            .is_some_and(|h| h.external);
+        let tun_should_be_active = (self.config.tun_enabled || has_external_tun)
+            && config.mode != NetworkMode::PortForward;
         if !tun_should_be_active {
             if let Some(old) = self.tun_handle.write().await.take() {
                 old.shutdown();
@@ -1324,6 +1330,14 @@ impl SessionManager {
             *self.tun_last_error.write().await = None;
             *self.tun_active.write().await = false;
             debug!("TUN overlay remains inactive (PortForward mode or tun_enabled=false)");
+        } else if has_external_tun {
+            info!(
+                mode = ?config.mode,
+                cidr = %config.virtual_cidr,
+                "Preserving externally attached TUN overlay"
+            );
+            *self.tun_last_error.write().await = None;
+            *self.tun_active.write().await = true;
         } else {
             info!(mode = ?config.mode, cidr = %config.virtual_cidr, "TUN overlay enabled by policy");
             match resolve_local_virtual_ip(&self.config.device_id, &config) {
@@ -8100,5 +8114,52 @@ mod tests {
         assert!(!guest.tun_active().await);
         host.shutdown().await;
         guest.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn apply_network_config_preserves_external_tun_when_non_port_forward() {
+        let cfg = AgentConfig {
+            device_id: "android-ext-tun".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            master_token: "ext-tun-secret".to_string(),
+            tun_enabled: false,
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        let (mem_tun, _handle) = p2p_tun::MemoryTun::pair(&p2p_tun::TunConfig {
+            name: "mem-ext".to_string(),
+            address: Ipv4Addr::new(10, 88, 0, 2),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            mtu: p2p_tun::DEFAULT_TUN_MTU,
+        });
+        mgr.attach_external_tun(
+            Arc::new(p2p_tun::TunDevice::Memory(mem_tun)),
+            Ipv4Addr::new(10, 88, 0, 2),
+            24,
+        )
+        .await;
+        assert!(mgr.tun_active().await);
+
+        let overlay_net = NetworkConfig {
+            mode: NetworkMode::Hybrid,
+            virtual_cidr: "10.88.0.0/24".to_string(),
+            ..NetworkConfig::default()
+        };
+        mgr.apply_network_config(overlay_net).await.unwrap();
+        assert_eq!(
+            mgr.tun_status().await,
+            (true, Some("10.88.0.2/24".to_string()), None)
+        );
+
+        let port_forward_net = NetworkConfig {
+            mode: NetworkMode::PortForward,
+            virtual_cidr: "10.88.0.0/24".to_string(),
+            ..NetworkConfig::default()
+        };
+        mgr.apply_network_config(port_forward_net).await.unwrap();
+        assert!(!mgr.tun_active().await);
+        mgr.shutdown().await;
     }
 }

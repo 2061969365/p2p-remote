@@ -28,8 +28,35 @@ android {
         }
     }
 
+    val ciKeystorePath = System.getenv("ANDROID_KEYSTORE_FILE")?.takeIf { it.isNotBlank() }
+    val ciKeystoreFile = ciKeystorePath?.let { file(it) }
+    val hasCiKeystore = ciKeystoreFile != null &&
+        ciKeystoreFile.exists() &&
+        !System.getenv("ANDROID_KEYSTORE_PASSWORD").isNullOrBlank() &&
+        !System.getenv("ANDROID_KEY_ALIAS").isNullOrBlank() &&
+        !System.getenv("ANDROID_KEY_PASSWORD").isNullOrBlank()
+
+    signingConfigs {
+        if (hasCiKeystore) {
+            create("persistent") {
+                storeFile = ciKeystoreFile
+                storePassword = System.getenv("ANDROID_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("ANDROID_KEY_ALIAS")
+                keyPassword = System.getenv("ANDROID_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (hasCiKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
+        }
         release {
+            if (hasCiKeystore) {
+                signingConfig = signingConfigs.getByName("persistent")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

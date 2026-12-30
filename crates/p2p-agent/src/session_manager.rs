@@ -42,7 +42,7 @@ const PENDING_OFFER_ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
 const PENDING_OFFER_YIELD_AGE: Duration = Duration::from_secs(4);
 const PUNCH_ENGINE_FAST_TIMEOUT: Duration = Duration::from_secs(6);
 const PUNCH_ENGINE_SYMMETRIC_TIMEOUT: Duration = Duration::from_secs(16);
-const FAST_STUN_TIMEOUT: Duration = Duration::from_millis(500);
+const FAST_STUN_TIMEOUT: Duration = Duration::from_millis(1_000);
 const FALLBACK_CONTROLLER_STUN_TIMEOUT: Duration = Duration::from_millis(2_500);
 const IPV6_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -108,6 +108,45 @@ fn compute_v6_headstart(same_lan_24: bool, has_lan_path: bool) -> Duration {
     } else {
         Duration::ZERO
     }
+}
+
+/// Returns `true` when `PunchAnswer` should run fast concurrent STUN on freshly
+/// bound IPv4 WAN sockets. Never skips STUN solely because `same_lan_24` matched
+/// when `want_wan_sockets` is true (e.g. two peers on different WANs that both
+/// happen to use `192.168.1.0/24`).
+fn should_run_punch_answer_wan_stun(
+    loopback: bool,
+    want_wan_sockets: bool,
+    has_warm_v4: bool,
+    has_fresh_v4: bool,
+) -> bool {
+    !loopback && want_wan_sockets && !has_warm_v4 && has_fresh_v4
+}
+
+/// Returns `true` when the 2.5s controller STUN fallback probe must run because
+/// fast STUN yielded no public IPv4 mapping. Intentionally independent of
+/// `lan_candidates` / `lan_socket` / `v6_sock` so a host with a LAN interface
+/// never silently emits a LAN-only `PunchAnswer` or `PunchOffer` to a WAN peer.
+fn should_run_fallback_controller_stun(
+    loopback: bool,
+    want_wan_sockets: bool,
+    mapped_v4_empty: bool,
+) -> bool {
+    !loopback && want_wan_sockets && mapped_v4_empty
+}
+
+fn count_public_ipv4_candidates(candidates: &[String]) -> usize {
+    candidates
+        .iter()
+        .filter(|s| {
+            s.parse::<SocketAddr>()
+                .ok()
+                .is_some_and(|a| match a.ip() {
+                    IpAddr::V4(v4) => is_public_ipv4(v4),
+                    IpAddr::V6(_) => false,
+                })
+        })
+        .count()
 }
 const TUNNEL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1000);
 const ZOMBIE_SESSION_RX_STALE: Duration = Duration::from_millis(5000);
@@ -686,7 +725,13 @@ impl SessionManager {
             {
                 let mut in_flight = self.in_flight_peers.write().await;
                 for peer_id in &offline_ids {
-                    in_flight.remove(peer_id);
+                    let preserve_recent_inbound = in_flight.get(peer_id).is_some_and(|meta| {
+                        meta.is_inbound_responder
+                            && meta.started_at.elapsed() < INBOUND_DUPLICATE_OFFER_DEDUP_WINDOW
+                    });
+                    if !preserve_recent_inbound {
+                        in_flight.remove(peer_id);
+                    }
                 }
             }
             {
@@ -2454,7 +2499,12 @@ impl SessionManager {
                 }
             }
             let has_warm_v4 = !bound_v4.is_empty();
-            if !loopback && !same_lan_24 && !fresh_v4.is_empty() && !has_warm_v4 {
+            if should_run_punch_answer_wan_stun(
+                loopback,
+                want_wan_sockets,
+                has_warm_v4,
+                !fresh_v4.is_empty(),
+            ) {
                 let mapped_list = resolve_sockets_stun_concurrent(
                     &fresh_v4,
                     controller_stun.as_deref(),
@@ -2505,11 +2555,11 @@ impl SessionManager {
                 let adv = local.into_iter().collect();
                 (list, adv, "cone".to_string(), 1)
             } else {
-                if mapped_v4.is_empty()
-                    && lan_candidates.is_empty()
-                    && v6_sock_opt.is_none()
-                    && !same_lan_24
-                {
+                if should_run_fallback_controller_stun(
+                    loopback,
+                    want_wan_sockets,
+                    mapped_v4.is_empty(),
+                ) {
                     if let Some(fallback_addr) =
                         fallback_controller_stun_probe(&bound_v4[0], controller_stun.as_deref())
                             .await
@@ -2523,9 +2573,7 @@ impl SessionManager {
                 } else {
                     lan_candidates.clone()
                 };
-                let (nat, step) = if same_lan_24 {
-                    ("cone".to_string(), 1)
-                } else if !mapped_v4.is_empty() {
+                let (nat, step) = if !mapped_v4.is_empty() {
                     let cached = peek_or_trigger_discovery(
                         &self.config,
                         &self.network_config,
@@ -2536,6 +2584,8 @@ impl SessionManager {
                     )
                     .await;
                     (cached.nat_type, cached.port_step)
+                } else if same_lan_24 {
+                    ("cone".to_string(), 1)
                 } else {
                     ("unknown".to_string(), 1)
                 };
@@ -2554,6 +2604,17 @@ impl SessionManager {
                 return;
             }
             if let Some(tx) = self.ws_out_tx.read().await.clone() {
+                let public_v4_count = count_public_ipv4_candidates(&ans_v4);
+                info!(
+                    peer = %from_device_id,
+                    session_id = %session_id,
+                    v4 = ?ans_v4,
+                    v6 = ?ans_v6,
+                    public_v4_count,
+                    nat_type = %ans_nat,
+                    port_step = ans_step,
+                    "Sending PunchAnswer"
+                );
                 if tx
                     .send(AgentToController::PunchAnswer {
                         to_device_id: from_device_id.to_string(),
@@ -2739,7 +2800,12 @@ impl SessionManager {
                 let mut mapped_addrs = pre_mapped_v4;
                 let has_warm_v4 = !mapped_addrs.is_empty();
                 let fresh_start = mapped_addrs.len();
-                if !same_lan_24 && !has_warm_v4 && fresh_start < bound_sockets.len() {
+                if should_run_punch_answer_wan_stun(
+                    loopback,
+                    want_wan_sockets,
+                    has_warm_v4,
+                    fresh_start < bound_sockets.len(),
+                ) {
                     let mapped_list = resolve_sockets_stun_concurrent(
                         &bound_sockets[fresh_start..],
                         controller_stun.as_deref(),
@@ -2748,7 +2814,11 @@ impl SessionManager {
                     .await;
                     mapped_addrs.extend(mapped_list.into_iter().flatten());
                 }
-                if mapped_addrs.is_empty() && lan_candidates.is_empty() {
+                if should_run_fallback_controller_stun(
+                    loopback,
+                    want_wan_sockets,
+                    mapped_addrs.is_empty(),
+                ) {
                     if let Some(fallback_addr) = fallback_controller_stun_probe(
                         &bound_sockets[0],
                         controller_stun.as_deref(),
@@ -2778,9 +2848,7 @@ impl SessionManager {
                 } else {
                     lan_candidates.clone()
                 };
-                let (ans_nat, ans_step) = if same_lan_24 {
-                    ("cone".to_string(), 1)
-                } else if !mapped_addrs.is_empty() {
+                let (ans_nat, ans_step) = if !mapped_addrs.is_empty() {
                     let cached = peek_or_trigger_discovery(
                         &self.config,
                         &self.network_config,
@@ -2791,6 +2859,8 @@ impl SessionManager {
                     )
                     .await;
                     (cached.nat_type, cached.port_step)
+                } else if same_lan_24 {
+                    ("cone".to_string(), 1)
                 } else {
                     debug!(peer = %from_device_id, v4 = ?ans_v4, "STUN IPv4 unavailable; advertising responder LAN candidate");
                     ("unknown".to_string(), 1)
@@ -2799,6 +2869,17 @@ impl SessionManager {
             };
 
             if let Some(tx) = self.ws_out_tx.read().await.clone() {
+                let public_v4_count = count_public_ipv4_candidates(&ans_v4);
+                info!(
+                    peer = %from_device_id,
+                    session_id = %session_id,
+                    v4 = ?ans_v4,
+                    v6 = ?ans_v6,
+                    public_v4_count,
+                    nat_type = %ans_nat,
+                    port_step = ans_step,
+                    "Sending PunchAnswer"
+                );
                 if tx
                     .send(AgentToController::PunchAnswer {
                         to_device_id: from_device_id.to_string(),
@@ -4502,7 +4583,7 @@ impl ReconcileCtx {
             }
         }
         if !bound_sockets.is_empty() {
-            if mapped_addrs.is_empty() && v6_sock.is_none() && lan_socket.is_none() {
+            if should_run_fallback_controller_stun(loopback, true, mapped_addrs.is_empty()) {
                 if let Some(fallback_addr) =
                     fallback_controller_stun_probe(&bound_sockets[0], controller_stun.as_deref())
                         .await
@@ -7945,7 +8026,7 @@ mod tests {
     async fn a2_reconcile_prunes_unanswered_pending_offer_and_in_flight_after_timeout() {
         assert_eq!(PENDING_OFFER_ANSWER_TIMEOUT, Duration::from_secs(6));
         assert_eq!(PENDING_OFFER_YIELD_AGE, Duration::from_secs(4));
-        assert_eq!(FAST_STUN_TIMEOUT, Duration::from_millis(500));
+        assert_eq!(FAST_STUN_TIMEOUT, Duration::from_millis(1_000));
 
         let cfg = AgentConfig {
             device_id: "init-a".to_string(),
@@ -9706,5 +9787,177 @@ mod tests {
             false,
             has_live_offered_v6,
         ));
+    }
+
+    #[test]
+    fn wave28f_fallback_controller_stun_triggers_despite_lan_candidates() {
+        assert_eq!(FAST_STUN_TIMEOUT, Duration::from_millis(1_000));
+
+        // Even when the host has non-empty LAN candidates (e.g. 192.168.1.2:40000)
+        // and/or an IPv6 socket, fallback STUN MUST run whenever !loopback,
+        // want_wan_sockets, and mapped_v4 is empty.
+        let lan_candidates = vec!["192.168.1.2:40000".to_string()];
+        assert_eq!(count_public_ipv4_candidates(&lan_candidates), 0);
+        assert!(should_run_fallback_controller_stun(false, true, true));
+
+        // Once mapped_v4 is populated, or for loopback / LAN-only, fallback STUN is skipped.
+        assert!(!should_run_fallback_controller_stun(false, true, false));
+        assert!(!should_run_fallback_controller_stun(true, true, true));
+        assert!(!should_run_fallback_controller_stun(false, false, true));
+
+        let mixed = vec![
+            "203.0.113.10:51234".to_string(),
+            "192.168.1.2:40000".to_string(),
+            "198.51.100.20:51235".to_string(),
+            "[240e::1]:51234".to_string(),
+        ];
+        assert_eq!(count_public_ipv4_candidates(&mixed), 2);
+    }
+
+    #[test]
+    fn wave28f_same_lan_24_different_wan_still_runs_punch_answer_wan_stun() {
+        // Peer A (home Wi-Fi 192.168.1.5, WAN 203.0.113.10) offers to
+        // Peer B (different home Wi-Fi 192.168.1.2, WAN 198.51.100.20).
+        let offered: Vec<SocketAddr> = vec![
+            "203.0.113.10:41000".parse().unwrap(),
+            "192.168.1.5:41001".parse().unwrap(),
+        ];
+        let local_wan_ips = vec![IpAddr::V4(Ipv4Addr::new(198, 51, 100, 20))];
+        let local_lan_ip = Some(Ipv4Addr::new(192, 168, 1, 2));
+
+        let (prioritized, same_lan_24) =
+            prioritize_lan_candidates(offered, &local_wan_ips, local_lan_ip);
+        let (lan_targets, wan_targets) =
+            split_lan_wan_targets(prioritized, &local_wan_ips, local_lan_ip);
+
+        assert!(
+            same_lan_24,
+            "coincidental 192.168.1.0/24 sets same_lan_24=true"
+        );
+        assert!(!lan_targets.is_empty());
+        assert!(
+            !wan_targets.is_empty(),
+            "remote public WAN IP must remain in wan_targets"
+        );
+
+        let is_v4_public = true;
+        let want_wan_sockets = is_v4_public && (!same_lan_24 || !wan_targets.is_empty());
+        assert!(want_wan_sockets);
+        assert!(
+            should_run_punch_answer_wan_stun(false, want_wan_sockets, false, true),
+            "same_lan_24 with different public WAN IP must NOT skip PunchAnswer WAN STUN"
+        );
+        assert!(
+            should_run_fallback_controller_stun(false, want_wan_sockets, true),
+            "same_lan_24 with different public WAN IP must allow fallback controller STUN"
+        );
+        // When warm pool already supplied mapped v4 sockets, skip fresh STUN.
+        assert!(!should_run_punch_answer_wan_stun(
+            false,
+            want_wan_sockets,
+            true,
+            true
+        ));
+
+        // Genuine LAN-only offer (no public WAN target) skips WAN STUN.
+        let lan_only: Vec<SocketAddr> = vec!["192.168.1.5:41001".parse().unwrap()];
+        let (prioritized_lan, same_lan_only) =
+            prioritize_lan_candidates(lan_only, &local_wan_ips, local_lan_ip);
+        let (_lan_t, wan_t) =
+            split_lan_wan_targets(prioritized_lan, &local_wan_ips, local_lan_ip);
+        assert!(same_lan_only);
+        assert!(wan_t.is_empty());
+        let want_wan_lan_only = is_v4_public && (!same_lan_only || !wan_t.is_empty());
+        assert!(!want_wan_lan_only);
+        assert!(!should_run_punch_answer_wan_stun(
+            false,
+            want_wan_lan_only,
+            false,
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn wave28f_update_peer_endpoints_preserves_recent_inbound_in_flight_on_offline_blip() {
+        let cfg = AgentConfig {
+            device_id: "node-responder".to_string(),
+            master_token: "wave28f-blip-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        let now = Instant::now();
+        {
+            let mut in_flight = mgr.in_flight_peers.write().await;
+            in_flight.insert(
+                "peer-inbound-recent".to_string(),
+                InFlightPunchMeta::inbound(
+                    "sess-in-recent".to_string(),
+                    now,
+                    vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
+                ),
+            );
+            in_flight.insert(
+                "peer-inbound-stale".to_string(),
+                InFlightPunchMeta::inbound(
+                    "sess-in-stale".to_string(),
+                    now.checked_sub(INBOUND_DUPLICATE_OFFER_DEDUP_WINDOW + Duration::from_secs(1))
+                        .unwrap(),
+                    vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11))],
+                ),
+            );
+            in_flight.insert(
+                "peer-outbound-recent".to_string(),
+                InFlightPunchMeta::outbound("sess-out-recent".to_string(), now),
+            );
+        }
+
+        // Simulate a brief ConfigPush offline blip for all three peers.
+        mgr.update_peer_endpoints(vec![
+            PeerEndpointInfo {
+                device_id: "peer-inbound-recent".to_string(),
+                nat_type: "RandomSymmetric".to_string(),
+                port_step: 0,
+                ipv4_candidates: Vec::new(),
+                ipv6_candidates: Vec::new(),
+                online: false,
+            },
+            PeerEndpointInfo {
+                device_id: "peer-inbound-stale".to_string(),
+                nat_type: "RandomSymmetric".to_string(),
+                port_step: 0,
+                ipv4_candidates: Vec::new(),
+                ipv6_candidates: Vec::new(),
+                online: false,
+            },
+            PeerEndpointInfo {
+                device_id: "peer-outbound-recent".to_string(),
+                nat_type: "Cone".to_string(),
+                port_step: 0,
+                ipv4_candidates: Vec::new(),
+                ipv6_candidates: Vec::new(),
+                online: false,
+            },
+        ])
+        .await;
+
+        let in_flight = mgr.in_flight_peers.read().await;
+        assert!(
+            in_flight.contains_key("peer-inbound-recent"),
+            "recent (<6s) inbound responder entry must survive brief offline blip"
+        );
+        assert!(
+            !in_flight.contains_key("peer-inbound-stale"),
+            "stale (>=6s) inbound responder entry must be cleared on offline"
+        );
+        assert!(
+            !in_flight.contains_key("peer-outbound-recent"),
+            "outbound entry must still be cleared on offline"
+        );
+        drop(in_flight);
+
+        mgr.shutdown().await;
     }
 }

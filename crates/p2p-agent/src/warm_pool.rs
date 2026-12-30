@@ -18,10 +18,19 @@ use tracing::{debug, trace};
 use crate::discovery;
 
 /// Maximum number of pre-bound IPv4 sockets held in the warm pool.
-pub const WARM_POOL_CAPACITY: usize = 6;
+///
+/// Sized for 4 consecutive symmetric-NAT punch attempts (3 sockets each) before draining.
+pub const WARM_POOL_CAPACITY: usize = 12;
 
 /// Background STUN keepalive/refresh cadence (`20s`).
 pub const WARM_POOL_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+
+/// Maximum number of concurrent STUN probes launched per refill batch so warming up to
+/// [`WARM_POOL_CAPACITY`] sockets does not flood STUN servers in a single burst.
+const WARM_POOL_REFILL_BATCH_SIZE: usize = 4;
+
+/// Gentle pacing delay between consecutive refill batches.
+const WARM_POOL_REFILL_BATCH_DELAY: Duration = Duration::from_millis(50);
 
 /// Per-socket STUN timeout used during background warming and keepalive refreshes.
 const WARM_STUN_TIMEOUT: Duration = Duration::from_secs(3);
@@ -236,7 +245,7 @@ impl WarmUdpPool {
 
     /// Discard every socket cached for the previous network interface and wake the
     /// background task to immediately re-warm `capacity` fresh IPv4 STUN sockets in
-    /// parallel. Safe no-op for loopback controllers and already-stopped pools.
+    /// bounded batches. Safe no-op for loopback controllers and already-stopped pools.
     pub fn reset_for_network_change(&self) {
         if let Ok(mut state) = self.inner.state.lock() {
             state.entries.clear();
@@ -392,8 +401,42 @@ async fn refresh_and_refill(inner: &Arc<WarmPoolInner>) {
     }
 
     let deficit = capacity.saturating_sub(refreshed.len());
-    if deficit > 0 && !inner.stopped.load(Ordering::Acquire) {
-        let futs = (0..deficit).map(|_| {
+
+    if inner.stopped.load(Ordering::Acquire) {
+        return;
+    }
+    if !refreshed.is_empty() {
+        if let Ok(mut state) = inner.state.lock() {
+            if state.network_epoch != epoch {
+                debug!("WarmUdpPool discarded sockets warmed for a previous network");
+                return;
+            }
+            for entry in refreshed {
+                if state.entries.len() >= inner.capacity {
+                    break;
+                }
+                state.entries.push_back(entry);
+            }
+        }
+    }
+
+    let mut remaining = deficit;
+    while remaining > 0 && !inner.stopped.load(Ordering::Acquire) {
+        let current_epoch = inner
+            .state
+            .lock()
+            .ok()
+            .map(|s| s.network_epoch)
+            .unwrap_or(epoch);
+        if current_epoch != epoch {
+            debug!("WarmUdpPool aborted refill for a previous network");
+            return;
+        }
+
+        let batch_size = remaining.min(WARM_POOL_REFILL_BATCH_SIZE);
+        remaining -= batch_size;
+
+        let futs = (0..batch_size).map(|_| {
             let stun_servers = stun_servers.clone();
             let controller_stun = controller_stun.clone();
             async move {
@@ -422,25 +465,37 @@ async fn refresh_and_refill(inner: &Arc<WarmPoolInner>) {
                 })
             }
         });
-        let newly_warmed = futures_util::future::join_all(futs).await;
-        for entry in newly_warmed.into_iter().flatten() {
-            refreshed.push(entry);
-        }
-    }
+        let newly_warmed: Vec<WarmUdpEntry> = futures_util::future::join_all(futs)
+            .await
+            .into_iter()
+            .flatten()
+            .collect();
 
-    if inner.stopped.load(Ordering::Acquire) {
-        return;
-    }
-    if let Ok(mut state) = inner.state.lock() {
-        if state.network_epoch != epoch {
-            debug!("WarmUdpPool discarded sockets warmed for a previous network");
+        if inner.stopped.load(Ordering::Acquire) {
             return;
         }
-        for entry in refreshed {
-            if state.entries.len() >= inner.capacity {
-                break;
+        if newly_warmed.is_empty() {
+            debug!(
+                "WarmUdpPool refill batch yielded no sockets; deferring remaining refill until next cycle"
+            );
+            break;
+        }
+
+        if let Ok(mut state) = inner.state.lock() {
+            if state.network_epoch != epoch {
+                debug!("WarmUdpPool discarded sockets warmed for a previous network");
+                return;
             }
-            state.entries.push_back(entry);
+            for entry in newly_warmed {
+                if state.entries.len() >= inner.capacity {
+                    break;
+                }
+                state.entries.push_back(entry);
+            }
+        }
+
+        if remaining > 0 && !inner.stopped.load(Ordering::Acquire) {
+            tokio::time::sleep(WARM_POOL_REFILL_BATCH_DELAY).await;
         }
     }
 }
@@ -564,5 +619,36 @@ mod tests {
         assert!(!pool.is_stopped());
         pool.stop();
         assert!(pool.is_stopped());
+    }
+
+    #[tokio::test]
+    async fn warm_pool_capacity_12_sustains_four_consecutive_checkouts_of_three() {
+        assert_eq!(WARM_POOL_CAPACITY, 12);
+        assert!(WARM_POOL_REFILL_BATCH_SIZE <= 4);
+
+        let pool = WarmUdpPool::new("http://127.0.0.1:18080", Vec::new());
+        for _ in 0..(WARM_POOL_CAPACITY + 2) {
+            let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let addr = sock.local_addr().unwrap();
+            pool.insert_for_test(sock, addr);
+        }
+        assert_eq!(pool.len(), 12);
+
+        let mut seen = std::collections::HashSet::new();
+        for round in 1..=4 {
+            let batch = pool.checkout(3);
+            assert_eq!(batch.len(), 3, "round {round} should check out 3 sockets");
+            for entry in batch {
+                assert!(
+                    seen.insert(entry.mapped_addr),
+                    "checked-out socket address must be unique"
+                );
+            }
+            assert_eq!(pool.len(), 12 - round * 3);
+        }
+
+        assert_eq!(seen.len(), 12);
+        assert!(pool.is_empty());
+        assert!(pool.checkout(3).is_empty());
     }
 }

@@ -172,12 +172,35 @@ impl Store {
     }
 
     pub fn upsert_device(&self, device: &DeviceInfo) -> Result<(), StoreError> {
-        let json = serde_json::to_string(device)?;
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let existing: Option<DeviceInfo> = conn
+            .query_row(
+                "SELECT json FROM devices WHERE device_id = ?1",
+                params![device.device_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|raw| serde_json::from_str::<DeviceInfo>(&raw).ok());
+
+        let mut merged = device.clone();
+        if let Some(prev) = existing {
+            let incoming_inconclusive = is_inconclusive_nat(&merged.nat_type);
+            let prev_conclusive = !is_inconclusive_nat(&prev.nat_type);
+            if incoming_inconclusive && prev_conclusive {
+                let prev_wan = primary_public_ipv4(&prev.ipv4_candidates);
+                let new_wan = primary_public_ipv4(&merged.ipv4_candidates);
+                if new_wan.is_none() || new_wan == prev_wan {
+                    merged.nat_type = prev.nat_type;
+                    merged.port_step = prev.port_step;
+                }
+            }
+        }
+
+        let json = serde_json::to_string(&merged)?;
         conn.execute(
             "INSERT INTO devices (device_id, json, last_seen_unix) VALUES (?1, ?2, ?3)
              ON CONFLICT(device_id) DO UPDATE SET json = excluded.json, last_seen_unix = excluded.last_seen_unix",
-            params![device.device_id, json, device.last_seen_unix as i64],
+            params![merged.device_id, json, merged.last_seen_unix as i64],
         )?;
         Ok(())
     }
@@ -271,6 +294,23 @@ impl Store {
     }
 }
 
+fn is_inconclusive_nat(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed.eq_ignore_ascii_case("unclassified")
+}
+
+fn primary_public_ipv4(candidates: &[String]) -> Option<std::net::Ipv4Addr> {
+    candidates.iter().find_map(|s| {
+        let addr = s.parse::<std::net::SocketAddr>().ok()?;
+        match addr.ip() {
+            std::net::IpAddr::V4(v4) if !v4.is_private() && !v4.is_loopback() => Some(v4),
+            _ => None,
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -320,5 +360,45 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unclassified_heartbeat_preserves_known_nat_type() {
+        let store = Store::open_in_memory().expect("open_in_memory");
+        let base = DeviceInfo {
+            device_id: "onecloud-armv7".to_string(),
+            name: "OneCloud".to_string(),
+            os: p2p_proto::DeviceOs::Linux,
+            arch: "armv7".to_string(),
+            version: "0.1.0".to_string(),
+            online: true,
+            last_seen_unix: 100,
+            ipv4_candidates: vec!["203.0.113.20:4000".to_string()],
+            ipv6_candidates: Vec::new(),
+            nat_type: "RandomSymmetric".to_string(),
+            port_step: 3,
+            virtual_ip: None,
+            capabilities: p2p_proto::DeviceCapabilities::default(),
+        };
+        store.upsert_device(&base).expect("insert known nat");
+
+        // Same WAN IP with transient STUN unclassified must NOT wipe RandomSymmetric.
+        let mut transient = base.clone();
+        transient.nat_type = "unclassified".to_string();
+        transient.port_step = 1;
+        transient.last_seen_unix = 200;
+        transient.ipv4_candidates = vec!["203.0.113.20:4099".to_string()];
+        store
+            .upsert_device(&transient)
+            .expect("upsert transient unclassified");
+        let after = store
+            .list_devices()
+            .expect("list")
+            .into_iter()
+            .next()
+            .unwrap();
+        assert_eq!(after.nat_type, "RandomSymmetric");
+        assert_eq!(after.port_step, 3);
+        assert_eq!(after.ipv4_candidates, vec!["203.0.113.20:4099".to_string()]);
     }
 }

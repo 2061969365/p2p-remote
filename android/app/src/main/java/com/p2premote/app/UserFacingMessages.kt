@@ -32,6 +32,7 @@ object UserFacingMessages {
             lower.contains("linear") || lower.contains("limited") || lower.contains("symmetric") ->
                 "线性对称 NAT（较难直连）"
             lower.contains("cone") -> "锥型 NAT（较易直连）"
+            lower == "unknown" || lower == "unclassified" -> "探测中"
             else -> "其他 NAT 类型"
         }
     }

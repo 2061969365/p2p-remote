@@ -683,7 +683,7 @@ impl SessionManager {
                     )
                     .await;
                     flag.store(false, Ordering::Release);
-                    if !fresh.nat_type.eq_ignore_ascii_case("unknown") {
+                    if !is_inconclusive_nat(&fresh.nat_type) {
                         let disable_v6 = cfg.disable_ipv6_discovery
                             || net_cfg.read().await.transport_pref == TransportPreference::Ipv4Only;
                         if disable_v6 {
@@ -3640,8 +3640,15 @@ impl ReconcileCtx {
     }
 }
 
+fn is_inconclusive_nat(label: &str) -> bool {
+    let trimmed = label.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("unknown")
+        || trimmed.eq_ignore_ascii_case("unclassified")
+}
+
 fn is_cache_stale(c: &DiscoveredCandidates) -> bool {
-    let ttl = if c.nat_type.eq_ignore_ascii_case("unknown") {
+    let ttl = if is_inconclusive_nat(&c.nat_type) {
         UNKNOWN_CANDIDATE_CACHE_TTL
     } else {
         CANDIDATE_CACHE_TTL
@@ -4248,16 +4255,21 @@ async fn refresh_discovered_candidates(
     )
     .await;
     let mut guard = cache.write().await;
-    if fresh.nat_type.eq_ignore_ascii_case("unknown") && fresh.ipv4_candidates.is_empty() {
+    if is_inconclusive_nat(&fresh.nat_type) {
         if let Some(prev) = guard.as_ref() {
             let prev_valid =
-                !prev.nat_type.eq_ignore_ascii_case("unknown") || !prev.ipv4_candidates.is_empty();
+                !is_inconclusive_nat(&prev.nat_type) || !prev.ipv4_candidates.is_empty();
             if prev_valid && prev.updated_at.elapsed() < PRESERVE_STALE_CACHE_MAX_AGE {
                 let mut preserved = prev.clone();
+                if !fresh.ipv4_candidates.is_empty() {
+                    preserved.ipv4_candidates = fresh.ipv4_candidates;
+                }
                 preserved.ipv6_candidates = if disable_ipv6 {
                     Vec::new()
-                } else {
+                } else if !fresh.ipv6_candidates.is_empty() {
                     fresh.ipv6_candidates
+                } else {
+                    prev.ipv6_candidates.clone()
                 };
                 *guard = Some(preserved.clone());
                 return preserved;
@@ -7422,5 +7434,37 @@ mod tests {
 
         mgr.shutdown().await;
         drain_task.abort();
+    }
+
+    #[test]
+    fn wave26b_unclassified_nat_is_inconclusive_and_retries_fast() {
+        assert!(is_inconclusive_nat(""));
+        assert!(is_inconclusive_nat("unknown"));
+        assert!(is_inconclusive_nat("unclassified"));
+        assert!(is_inconclusive_nat(" UNCLASSIFIED "));
+        assert!(!is_inconclusive_nat("Cone"));
+        assert!(!is_inconclusive_nat("RandomSymmetric"));
+
+        let now = Instant::now();
+        let stale_unclassified = DiscoveredCandidates {
+            nat_type: "unclassified".to_string(),
+            port_step: 1,
+            ipv4_candidates: vec!["203.0.113.10:4000".to_string()],
+            ipv6_candidates: Vec::new(),
+            updated_at: now - Duration::from_secs(12),
+        };
+        assert!(
+            is_cache_stale(&stale_unclassified),
+            "unclassified cache must expire after 10s fast retry TTL, not 60s"
+        );
+
+        let fresh_sym = DiscoveredCandidates {
+            nat_type: "RandomSymmetric".to_string(),
+            port_step: 1,
+            ipv4_candidates: vec!["203.0.113.10:4000".to_string()],
+            ipv6_candidates: Vec::new(),
+            updated_at: now - Duration::from_secs(12),
+        };
+        assert!(!is_cache_stale(&fresh_sym));
     }
 }

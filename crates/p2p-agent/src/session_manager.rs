@@ -478,8 +478,11 @@ impl SessionManager {
         // Preserve active host_udp_sockets, guest_forwarders, and guest_udp_clients
         // across network switches so local streaming ports stay bound while roaming.
 
-        let mut sessions = self.sessions.write().await;
-        for (_, entry) in sessions.drain() {
+        let old_sessions: Vec<Arc<PeerSessionEntry>> = {
+            let mut sessions = self.sessions.write().await;
+            sessions.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in old_sessions {
             info!(
                 peer = %entry.peer_device_id,
                 session_gen = entry.session_gen,
@@ -488,7 +491,6 @@ impl SessionManager {
             entry.abort_tasks();
             entry.session.close().await;
         }
-        drop(sessions);
 
         self.link_report_notify.notify_one();
         self.heartbeat_notify.notify_one();
@@ -1151,14 +1153,18 @@ impl SessionManager {
                     .collect()
             };
             if !v6_sessions.is_empty() {
-                let mut phases = self.peer_phases.write().await;
+                {
+                    let mut phases = self.peer_phases.write().await;
+                    for entry in &v6_sessions {
+                        phases.remove(&entry.peer_device_id);
+                    }
+                }
                 for entry in v6_sessions {
                     info!(
                         peer = %entry.peer_device_id,
                         session_gen = entry.session_gen,
                         "Closing IPv6 session due to Ipv4Only transport preference"
                     );
-                    phases.remove(&entry.peer_device_id);
                     entry.abort_tasks();
                     entry.session.close().await;
                 }
@@ -1262,36 +1268,79 @@ impl SessionManager {
                 .as_ref()
                 .map(|c| c.nat_type.clone())
                 .unwrap_or_else(|| "unknown".to_string());
-            let mut in_flight = self.in_flight_peers.write().await;
-            in_flight.retain(|_, (_, started)| started.elapsed() < IN_FLIGHT_TTL);
-            if let Some((active_session_id, started_at)) = in_flight.get(&from_device_id).cloned() {
+            let mut drop_pending_sid: Option<String> = None;
+            let mut check_pending_sid: Option<String> = None;
+            {
+                let mut in_flight = self.in_flight_peers.write().await;
+                in_flight.retain(|_, (_, started)| started.elapsed() < IN_FLIGHT_TTL);
+                if let Some((active_session_id, started_at)) =
+                    in_flight.get(&from_device_id).cloned()
+                {
+                    if should_yield_glare(
+                        &self.config.device_id,
+                        &local_nat_label,
+                        &from_device_id,
+                        &nat_type,
+                    ) {
+                        debug!(
+                            peer = %from_device_id,
+                            dropped_offer = %active_session_id,
+                            incoming_offer = %session_id,
+                            "Yielding outbound PunchOffer to resolve glare deterministically"
+                        );
+                        in_flight
+                            .insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
+                        drop_pending_sid = Some(active_session_id);
+                    } else if started_at.elapsed() >= PENDING_OFFER_YIELD_AGE {
+                        check_pending_sid = Some(active_session_id);
+                    } else {
+                        debug!(peer = %from_device_id, session_id = %session_id, "Ignoring duplicate responder PunchOffer while authoritative outbound punch is in flight");
+                        return;
+                    }
+                } else {
+                    in_flight.insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
+                }
+            }
+            if let Some(active_session_id) = check_pending_sid {
+                // Never hold `in_flight_peers` while reading/writing `pending_offers`
+                // to prevent AB-BA deadlocks with `ReconcileCtx::reconcile`.
                 let has_pending_offer = self
                     .pending_offers
                     .read()
                     .await
                     .contains_key(&active_session_id);
-                let should_yield = should_yield_glare(
-                    &self.config.device_id,
-                    &local_nat_label,
-                    &from_device_id,
-                    &nat_type,
-                ) || (has_pending_offer
-                    && started_at.elapsed() >= PENDING_OFFER_YIELD_AGE);
-                if should_yield {
+                if !has_pending_offer {
+                    debug!(peer = %from_device_id, session_id = %session_id, "Ignoring duplicate responder PunchOffer while authoritative outbound punch is in flight");
+                    return;
+                }
+                let swapped = {
+                    let mut in_flight = self.in_flight_peers.write().await;
+                    if in_flight
+                        .get(&from_device_id)
+                        .is_some_and(|(sid, _)| sid == &active_session_id)
+                    {
+                        in_flight
+                            .insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if swapped {
                     debug!(
                         peer = %from_device_id,
                         dropped_offer = %active_session_id,
                         incoming_offer = %session_id,
-                        "Yielding outbound PunchOffer to resolve glare deterministically"
+                        "Yielding stale outbound PunchOffer to resolve glare deterministically"
                     );
-                    self.pending_offers.write().await.remove(&active_session_id);
-                    in_flight.insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
+                    drop_pending_sid = Some(active_session_id);
                 } else {
-                    debug!(peer = %from_device_id, session_id = %session_id, "Ignoring duplicate responder PunchOffer while authoritative outbound punch is in flight");
+                    debug!(peer = %from_device_id, session_id = %session_id, "Ignoring duplicate responder PunchOffer after in-flight offer changed");
                     return;
                 }
-            } else {
-                in_flight.insert(from_device_id.clone(), (session_id.clone(), Instant::now()));
+            }
+            if let Some(active_session_id) = drop_pending_sid {
+                self.pending_offers.write().await.remove(&active_session_id);
             }
         }
 
@@ -2687,8 +2736,11 @@ impl SessionManager {
         drop(forwarders);
         self.guest_udp_clients.write().await.clear();
 
-        let mut sessions = self.sessions.write().await;
-        for (_, entry) in sessions.drain() {
+        let old_sessions: Vec<Arc<PeerSessionEntry>> = {
+            let mut sessions = self.sessions.write().await;
+            sessions.drain().map(|(_, entry)| entry).collect()
+        };
+        for entry in old_sessions {
             entry.abort_tasks();
             entry.session.close().await;
         }
@@ -3191,7 +3243,8 @@ impl ReconcileCtx {
         }
 
         // Prune stale in-flight entries, expired/unanswered pending offers, and expired IPv6 cooldowns.
-        {
+        // Strictly drop `pending_offers` before acquiring `in_flight_peers` (no nested locks).
+        let timed_out_sessions = {
             let mut pending = self.pending_offers.write().await;
             let mut timed_out_sessions = BTreeSet::new();
             pending.retain(|sid, entry| {
@@ -3203,6 +3256,9 @@ impl ReconcileCtx {
                     elapsed < PENDING_OFFER_TTL
                 }
             });
+            timed_out_sessions
+        };
+        {
             let mut in_flight = self.in_flight_peers.write().await;
             in_flight.retain(|_, (sid, started)| {
                 started.elapsed() < IN_FLIGHT_TTL && !timed_out_sessions.contains(sid)
@@ -7275,5 +7331,96 @@ mod tests {
             other => panic!("expected PunchOffer from immediate reconcile, got {other:?}"),
         }
         mgr.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn wave25b_no_deadlock_between_glare_reconcile_and_config_push() {
+        let cfg = AgentConfig {
+            device_id: "onecloud-armv7".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = Arc::new(SessionManager::new(cfg).unwrap());
+        mgr.warm_pool().stop();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        mgr.set_ws_sender(Some(tx)).await;
+        let drain_task = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+
+        let net = NetworkConfig {
+            mode: NetworkMode::PortForward,
+            members: vec![p2p_proto::MemberConfig {
+                device_id: "android-peer".to_string(),
+                name: "android-peer".to_string(),
+                virtual_ip: None,
+                shared_routes: Vec::new(),
+                role_hint: None,
+            }],
+            ..NetworkConfig::default()
+        };
+        mgr.apply_network_config(net).await.unwrap();
+
+        let mgr_glare = Arc::clone(&mgr);
+        let t_glare = tokio::spawn(async move {
+            for i in 0..80 {
+                let sid = format!("onecloud-armv7-android-peer-stale-{i}");
+                mgr_glare
+                    .in_flight_peers
+                    .write()
+                    .await
+                    .insert("android-peer".to_string(), (sid.clone(), Instant::now()));
+                mgr_glare
+                    .insert_pending_offer_for_test(sid, None, None)
+                    .await;
+                mgr_glare
+                    .handle_peer_candidates(
+                        "android-peer".to_string(),
+                        format!("incoming-{i}"),
+                        false,
+                        Vec::new(),
+                        Vec::new(),
+                        "cone".to_string(),
+                        1,
+                    )
+                    .await;
+            }
+        });
+
+        let mgr_rec = Arc::clone(&mgr);
+        let t_rec = tokio::spawn(async move {
+            for _ in 0..120 {
+                mgr_rec.reconcile_peers().await;
+            }
+        });
+
+        let mgr_upd = Arc::clone(&mgr);
+        let t_upd = tokio::spawn(async move {
+            for i in 0..120 {
+                mgr_upd
+                    .update_peer_endpoints(vec![PeerEndpointInfo {
+                        device_id: "android-peer".to_string(),
+                        nat_type: "cone".to_string(),
+                        port_step: 1,
+                        ipv4_candidates: Vec::new(),
+                        ipv6_candidates: Vec::new(),
+                        online: i % 2 == 0,
+                    }])
+                    .await;
+            }
+        });
+
+        let res = tokio::time::timeout(Duration::from_secs(5), async {
+            let (r1, r2, r3) = tokio::join!(t_glare, t_rec, t_upd);
+            r1.unwrap();
+            r2.unwrap();
+            r3.unwrap();
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "deadlock detected between glare handle_peer_candidates, reconcile_peers, and update_peer_endpoints"
+        );
+
+        mgr.shutdown().await;
+        drain_task.abort();
     }
 }

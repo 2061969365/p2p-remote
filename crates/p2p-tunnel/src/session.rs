@@ -1061,8 +1061,17 @@ impl TunnelSession {
     }
 
     /// Gracefully close the tunnel session and send a `Close` frame.
+    /// Bounded so a stalled worker can never deadlock a caller holding session cleanup state.
     pub async fn close(&self) {
-        let _ = self.cmd_tx.send(SessionCmd::Close).await;
+        self.closed.store(true, Ordering::Release);
+        let send_res = tokio::time::timeout(
+            Duration::from_millis(200),
+            self.cmd_tx.send(SessionCmd::Close),
+        )
+        .await;
+        if !matches!(send_res, Ok(Ok(()))) {
+            self.task.abort();
+        }
     }
 }
 

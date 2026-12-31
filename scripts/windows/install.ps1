@@ -4,10 +4,11 @@
 
 .DESCRIPTION
     Writes agent.toml as UTF-8 without BOM using AgentConfig keys (master_token,
-    local_api_listen), downloads release binaries from the official repository
-    (or -BaseUrl / $env:P2P_BASE_URL), optionally downloads wintun.dll ONLY when
-    -EnableTun is explicitly specified, registers the P2PRemoteAgent Scheduled Task
-    (zero NSSM dependency), and creates a Startup shortcut for p2p-tray.exe.
+    local_api_listen), downloads release binaries directly from the controller VPS
+    (`/api/v1/releases/download/windows-x86_64/{agent,tray}` with SHA-256 check
+    against `/api/v1/releases/manifest`, falling back to -BaseUrl / GitHub only if
+    needed), registers the P2PRemoteAgent Scheduled Task (zero NSSM dependency),
+    and creates a Startup shortcut for p2p-tray.exe.
 
     Supports both named parameters and environment variables so
     `irm ... | iex` works seamlessly:
@@ -30,6 +31,13 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+# Ensure TLS 1.2 is enabled on Windows PowerShell 5.1 so HTTPS requests never abort.
+try {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+} catch {
+    # Ignore on platforms where SecurityProtocol is managed by the runtime.
+}
 
 $DefaultRepoBaseUrl = "https://github.com/2061969365/p2p-remote/releases/latest/download"
 $AgentArtifact = "p2p-agent-windows-x86_64.exe"
@@ -55,15 +63,13 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     if (-not [string]::IsNullOrWhiteSpace($envDir)) {
         $InstallDir = $envDir
     } else {
-        $InstallDir = Join-Path $env:ProgramFiles "P2PRemote"
+        $InstallDir = Join-Path $env:LOCALAPPDATA "P2PRemote"
     }
 }
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
     $envBase = [Environment]::GetEnvironmentVariable("P2P_BASE_URL")
     if (-not [string]::IsNullOrWhiteSpace($envBase)) {
         $BaseUrl = $envBase
-    } else {
-        $BaseUrl = $DefaultRepoBaseUrl
     }
 }
 if ([string]::IsNullOrWhiteSpace($LocalApiListen)) {
@@ -71,11 +77,23 @@ if ([string]::IsNullOrWhiteSpace($LocalApiListen)) {
 }
 
 $TaskName = "P2PRemoteAgent"
-$StartupShortcut = Join-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup" "P2PRemoteTray.lnk"
+$StartupDir = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"
+$StartupShortcut = Join-Path $StartupDir "P2PRemoteTray.lnk"
+$AgentStartupShortcut = Join-Path $StartupDir "P2PRemoteAgent.lnk"
 $ConfigPath = Join-Path $InstallDir "agent.toml"
 $AgentExe = Join-Path $InstallDir "p2p-agent.exe"
 $TrayExe = Join-Path $InstallDir "p2p-tray.exe"
 $WintunDll = Join-Path $InstallDir "wintun.dll"
+
+function Test-IsAdministrator {
+    try {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+        return $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
 
 function Escape-TomlString {
     param([string]$Value)
@@ -102,6 +120,21 @@ function Escape-TomlString {
     return $sb.ToString()
 }
 
+function Test-Sha256Expected {
+    param(
+        [string]$FilePath,
+        [string]$Label,
+        [string]$ExpectedSha256
+    )
+    if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) { return }
+    $expected = $ExpectedSha256.Trim().ToLowerInvariant()
+    $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($actual -ne $expected) {
+        throw "SHA-256 mismatch for ${Label}: expected $expected, got $actual"
+    }
+    Write-Host "SHA-256 verified OK for $Label"
+}
+
 function Test-Sha256IfListed {
     param(
         [string]$FilePath,
@@ -115,11 +148,7 @@ function Test-Sha256IfListed {
             $expected = $Matches[1].ToLowerInvariant()
             $name = $Matches[2].Trim()
             if ($name -eq $ArtifactName) {
-                $actual = (Get-FileHash -Path $FilePath -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($actual -ne $expected) {
-                    throw "SHA-256 mismatch for ${ArtifactName}: expected $expected, got $actual"
-                }
-                Write-Host "SHA-256 verified OK for $ArtifactName"
+                Test-Sha256Expected -FilePath $FilePath -Label $ArtifactName -ExpectedSha256 $expected
                 return
             }
         }
@@ -133,18 +162,20 @@ function Invoke-Uninstall {
     $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($null -ne $existingTask) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
         Write-Host "Removed scheduled task: $TaskName"
     } else {
         Write-Host "Scheduled task not found: $TaskName"
     }
 
-    if (Test-Path $StartupShortcut) {
-        Remove-Item -Path $StartupShortcut -Force
-        Write-Host "Removed tray startup shortcut: $StartupShortcut"
+    foreach ($lnk in @($StartupShortcut, $AgentStartupShortcut)) {
+        if (Test-Path $lnk) {
+            Remove-Item -Path $lnk -Force -ErrorAction SilentlyContinue
+            Write-Host "Removed startup shortcut: $lnk"
+        }
     }
 
-    Get-Process -Name "p2p-tray", "p2p-agent" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "p2p-tray", "p2p-tray-windows-x86_64", "p2p-agent", "p2p-agent-windows-x86_64" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
     if (Test-Path $InstallDir) {
         Remove-Item -Path $InstallDir -Recurse -Force
@@ -170,7 +201,53 @@ if (-not (Test-Path $InstallDir)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 }
 
-if (-not [string]::IsNullOrWhiteSpace($BaseUrl)) {
+# Stop existing processes before overwriting binaries so re-installs never hit file locks.
+try {
+    Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+} catch {}
+Get-Process -Name "p2p-agent", "p2p-agent-windows-x86_64", "p2p-tray", "p2p-tray-windows-x86_64" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 600
+
+$CtrlBase = $ControllerUrl.TrimEnd('/')
+$AuthHeaders = @{ Authorization = "Bearer $Token" }
+$DownloadedFromController = $false
+
+if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
+    $ExpectedAgentSha = ""
+    $ExpectedTraySha = ""
+    try {
+        $ManifestResp = Invoke-RestMethod -Uri "$CtrlBase/api/v1/releases/manifest" -Headers $AuthHeaders -TimeoutSec 15 -ErrorAction Stop
+        $WinTarget = $ManifestResp.manifest.targets.'windows-x86_64'
+        if ($null -ne $WinTarget -and $null -ne $WinTarget.artifacts) {
+            if ($null -ne $WinTarget.artifacts.agent) { $ExpectedAgentSha = [string]$WinTarget.artifacts.agent.sha256 }
+            if ($null -ne $WinTarget.artifacts.tray) { $ExpectedTraySha = [string]$WinTarget.artifacts.tray.sha256 }
+        }
+    } catch {
+        Write-Warning "Could not fetch controller release manifest: $($_.Exception.Message)"
+    }
+
+    try {
+        $AgentUrl = "$CtrlBase/api/v1/releases/download/windows-x86_64/agent"
+        Write-Host "Downloading $AgentArtifact from controller ($AgentUrl)..."
+        Invoke-WebRequest -Uri $AgentUrl -Headers $AuthHeaders -OutFile $AgentExe -UseBasicParsing -TimeoutSec 120
+        Test-Sha256Expected -FilePath $AgentExe -Label $AgentArtifact -ExpectedSha256 $ExpectedAgentSha
+        $DownloadedFromController = $true
+
+        $TrayUrl = "$CtrlBase/api/v1/releases/download/windows-x86_64/tray"
+        Write-Host "Downloading $TrayArtifact from controller..."
+        try {
+            Invoke-WebRequest -Uri $TrayUrl -Headers $AuthHeaders -OutFile $TrayExe -UseBasicParsing -TimeoutSec 120
+            Test-Sha256Expected -FilePath $TrayExe -Label $TrayArtifact -ExpectedSha256 $ExpectedTraySha
+        } catch {
+            Write-Warning "Optional tray binary $TrayArtifact could not be downloaded from controller: $($_.Exception.Message)"
+        }
+    } catch {
+        Write-Warning "Controller download failed ($($_.Exception.Message)); falling back to GitHub Releases..."
+        $BaseUrl = $DefaultRepoBaseUrl
+    }
+}
+
+if (-not $DownloadedFromController -and -not [string]::IsNullOrWhiteSpace($BaseUrl)) {
     $TrimmedBase = $BaseUrl.TrimEnd('/')
     $SumsContent = ""
     try {
@@ -197,7 +274,7 @@ if (-not [string]::IsNullOrWhiteSpace($BaseUrl)) {
         Invoke-WebRequest -Uri "$TrimmedBase/wintun.dll" -OutFile $WintunDll -UseBasicParsing
     }
 } elseif ($EnableTun -and -not (Test-Path $WintunDll)) {
-    Write-Warning "EnableTun is set, but -BaseUrl was not provided and $WintunDll does not exist. Place wintun.dll in $InstallDir before starting TUN mode."
+    Write-Warning "EnableTun is set, but $WintunDll does not exist. Place wintun.dll in $InstallDir before starting TUN mode."
 }
 
 $TunBool = if ($EnableTun) { "true" } else { "false" }
@@ -212,30 +289,47 @@ fs_read_only = false
 power_enabled = true
 power_dry_run = true
 tun_enabled = $TunBool
+self_update_enabled = true
 "@ + "`n"
 
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($ConfigPath, $TomlContent, $Utf8NoBom)
 Write-Host "Wrote configuration to $ConfigPath (UTF-8 without BOM, tun_enabled = $TunBool)"
 
-$Action = New-ScheduledTaskAction -Execute $AgentExe -Argument "--config `"$ConfigPath`"" -WorkingDirectory $InstallDir
-$Trigger = New-ScheduledTaskTrigger -AtStartup
-$Settings = New-ScheduledTaskSettingsSet `
-    -AllowStartIfOnBatteries `
-    -DontStopIfGoingOnBatteries `
-    -StartWhenAvailable `
-    -RestartCount 5 `
-    -RestartInterval (New-TimeSpan -Minutes 1) `
-    -ExecutionTimeLimit ([TimeSpan]::Zero)
+$IsAdmin = Test-IsAdministrator
+$TaskRegistered = $false
+try {
+    $Action = New-ScheduledTaskAction -Execute $AgentExe -Argument "--config `"$ConfigPath`"" -WorkingDirectory $InstallDir
+    $Trigger = if ($IsAdmin) { New-ScheduledTaskTrigger -AtStartup } else { New-ScheduledTaskTrigger -AtLogOn }
+    $Settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -StartWhenAvailable `
+        -RestartCount 5 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -ExecutionTimeLimit ([TimeSpan]::Zero)
 
-Register-ScheduledTask `
-    -TaskName $TaskName `
-    -Action $Action `
-    -Trigger $Trigger `
-    -Settings $Settings `
-    -Description "P2P Remote zero-relay background agent" `
-    -Force | Out-Null
-Write-Host "Registered scheduled task: $TaskName"
+    Register-ScheduledTask `
+        -TaskName $TaskName `
+        -Action $Action `
+        -Trigger $Trigger `
+        -Settings $Settings `
+        -Description "P2P Remote zero-relay background agent" `
+        -Force | Out-Null
+    $TaskRegistered = $true
+    Write-Host "Registered scheduled task: $TaskName"
+} catch {
+    Write-Warning "Could not register scheduled task ($($_.Exception.Message)); falling back to Startup shortcut."
+    $WshShell = New-Object -ComObject WScript.Shell
+    $AgentShortcut = $WshShell.CreateShortcut($AgentStartupShortcut)
+    $AgentShortcut.TargetPath = $AgentExe
+    $AgentShortcut.Arguments = "--config `"$ConfigPath`""
+    $AgentShortcut.WorkingDirectory = $InstallDir
+    $AgentShortcut.WindowStyle = 7
+    $AgentShortcut.Description = "P2P Remote Background Agent"
+    $AgentShortcut.Save()
+    Write-Host "Created agent autostart shortcut: $AgentStartupShortcut"
+}
 
 if (Test-Path $TrayExe) {
     $WshShell = New-Object -ComObject WScript.Shell
@@ -249,8 +343,18 @@ if (Test-Path $TrayExe) {
 }
 
 if (-not $NoStart) {
-    Start-ScheduledTask -TaskName $TaskName
-    Write-Host "Started scheduled task: $TaskName"
+    if ($TaskRegistered) {
+        Start-ScheduledTask -TaskName $TaskName
+        Write-Host "Started scheduled task: $TaskName"
+    } else {
+        Start-Process -FilePath $AgentExe -ArgumentList @("--config", $ConfigPath) -WorkingDirectory $InstallDir -WindowStyle Hidden
+        Write-Host "Started p2p-agent in background."
+    }
+    if (Test-Path $TrayExe) {
+        Start-Process -FilePath $TrayExe -ArgumentList @("--config", $ConfigPath, "--agent-api", "http://$LocalApiListen", "--console-url", $ControllerUrl) -WorkingDirectory $InstallDir -WindowStyle Hidden
+    }
 } else {
     Write-Host "Skipping immediate start due to -NoStart."
 }
+
+Write-Host "P2P Remote installation complete!"

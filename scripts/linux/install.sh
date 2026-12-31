@@ -10,7 +10,8 @@ set -eu
 CONTROLLER_URL="${P2P_CONTROLLER:-}"
 MASTER_TOKEN="${P2P_TOKEN:-}"
 DEVICE_NAME="$(hostname 2>/dev/null || printf '%s' 'linux-node')"
-BASE_URL="${P2P_BASE_URL:-https://github.com/2061969365/p2p-remote/releases/latest/download}"
+BASE_URL="${P2P_BASE_URL:-}"
+DEFAULT_GITHUB_BASE_URL="https://github.com/2061969365/p2p-remote/releases/latest/download"
 LOCAL_API_LISTEN="127.0.0.1:18800"
 ENABLE_TUN="false"
 INSTALL_BIN="/usr/local/bin/p2p-agent"
@@ -121,30 +122,44 @@ case "${RAW_ARCH}" in
     ;;
 esac
 
-BASE_URL="${BASE_URL%/}"
 ARTIFACT="p2p-agent-linux-${TARGET_ARCH}"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "${TMP_DIR}"' EXIT INT TERM
 
 echo "==> Detected Linux architecture: ${RAW_ARCH} -> ${TARGET_ARCH}"
-echo "==> Downloading ${BASE_URL}/${ARTIFACT}"
-curl -fsSL "${BASE_URL}/${ARTIFACT}" -o "${TMP_DIR}/${ARTIFACT}"
-
-if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
-  echo "==> Verifying SHA-256 checksum"
-  EXPECTED="$(awk -v name="${ARTIFACT}" '$2 == name || $2 == "*" name { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
-  if [ -n "${EXPECTED}" ]; then
-    ACTUAL="$(sha256sum "${TMP_DIR}/${ARTIFACT}" | awk '{ print $1 }')"
-    if [ "${EXPECTED}" != "${ACTUAL}" ]; then
-      echo "ERROR: SHA-256 mismatch! expected=${EXPECTED} actual=${ACTUAL}" >&2
-      exit 1
-    fi
-    echo "==> SHA-256 verified OK"
+DOWNLOADED=0
+if [ -z "${BASE_URL}" ]; then
+  CTRL_DOWNLOAD_URL="${CONTROLLER_URL%/}/api/v1/releases/download/linux-${TARGET_ARCH}/agent"
+  echo "==> Downloading ${ARTIFACT} from controller (${CTRL_DOWNLOAD_URL})"
+  if curl -fsSL -H "Authorization: Bearer ${MASTER_TOKEN}" "${CTRL_DOWNLOAD_URL}" -o "${TMP_DIR}/${ARTIFACT}"; then
+    DOWNLOADED=1
   else
-    echo "==> Warning: ${ARTIFACT} not listed in SHA256SUMS.txt; skipping checksum check"
+    echo "==> Warning: controller download failed; falling back to GitHub Releases"
+    BASE_URL="${DEFAULT_GITHUB_BASE_URL}"
   fi
-else
-  echo "==> Warning: SHA256SUMS.txt not available; skipping checksum check"
+fi
+
+if [ "${DOWNLOADED}" -ne 1 ]; then
+  BASE_URL="${BASE_URL%/}"
+  echo "==> Downloading ${BASE_URL}/${ARTIFACT}"
+  curl -fsSL "${BASE_URL}/${ARTIFACT}" -o "${TMP_DIR}/${ARTIFACT}"
+
+  if curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMP_DIR}/SHA256SUMS.txt" 2>/dev/null; then
+    echo "==> Verifying SHA-256 checksum"
+    EXPECTED="$(awk -v name="${ARTIFACT}" '$2 == name || $2 == "*" name { print $1; exit }' "${TMP_DIR}/SHA256SUMS.txt")"
+    if [ -n "${EXPECTED}" ]; then
+      ACTUAL="$(sha256sum "${TMP_DIR}/${ARTIFACT}" | awk '{ print $1 }')"
+      if [ "${EXPECTED}" != "${ACTUAL}" ]; then
+        echo "ERROR: SHA-256 mismatch! expected=${EXPECTED} actual=${ACTUAL}" >&2
+        exit 1
+      fi
+      echo "==> SHA-256 verified OK"
+    else
+      echo "==> Warning: ${ARTIFACT} not listed in SHA256SUMS.txt; skipping checksum check"
+    fi
+  else
+    echo "==> Warning: SHA256SUMS.txt not available; skipping checksum check"
+  fi
 fi
 
 $SUDO install -d -m 0755 /usr/local/bin

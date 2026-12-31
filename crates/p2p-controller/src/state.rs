@@ -5,8 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use p2p_proto::{
-    ControllerToAgent, DeviceInfo, LinkStatus, NetworkConfig, PeerEndpointInfo, PowerActionKind,
-    PowerResult, RpcData, RpcOp, UpdateStage,
+    ControllerToAgent, DeviceInfo, LinkStatus, MemberConfig, NetworkConfig, NetworkMode,
+    PeerEndpointInfo, PowerActionKind, PowerResult, RpcData, RpcOp, UpdateStage,
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TrySendError;
@@ -395,6 +395,71 @@ impl AppState {
             }
         }
         Ok(())
+    }
+
+    /// Ensures a newly registered device is included in `network_config.members`
+    /// with a unique `virtual_ip` when running in TUN/mesh modes (`mode != PortForward`).
+    /// Returns `(current_config, changed)` so callers can broadcast updates when modified.
+    pub async fn ensure_device_in_network_members(
+        &self,
+        device: &DeviceInfo,
+    ) -> (NetworkConfig, bool) {
+        let mut cfg = self.cached_config.write().await;
+        if cfg.mode == NetworkMode::PortForward {
+            return (cfg.clone(), false);
+        }
+
+        let mut next = cfg.clone();
+        let mut needs_save = false;
+        match next
+            .members
+            .iter()
+            .find(|m| m.device_id == device.device_id)
+        {
+            Some(existing) => {
+                if existing
+                    .virtual_ip
+                    .as_deref()
+                    .is_none_or(|ip| ip.trim().is_empty())
+                {
+                    needs_save = true;
+                }
+            }
+            None => {
+                next.members.push(MemberConfig {
+                    device_id: device.device_id.clone(),
+                    name: device.name.clone(),
+                    virtual_ip: None,
+                    shared_routes: Vec::new(),
+                    role_hint: None,
+                });
+                needs_save = true;
+            }
+        }
+
+        if !needs_save {
+            return (cfg.clone(), false);
+        }
+
+        crate::api::reconcile_member_virtual_ips(&mut next);
+        next.updated_at_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        if let Err(err) = self.store.set_network_config(&next) {
+            warn!(
+                device_id = %device.device_id,
+                error = %err,
+                "failed to persist auto-added network member"
+            );
+            return (cfg.clone(), false);
+        }
+
+        self.allow_file_proxy_cached
+            .store(next.allow_file_proxy, Ordering::Release);
+        *cfg = next.clone();
+        (next, true)
     }
 
     pub async fn is_active_conn(&self, device_id: &str, conn_id: u64) -> bool {

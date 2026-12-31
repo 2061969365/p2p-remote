@@ -293,7 +293,8 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                     }
                 }
 
-                let config = state.cached_network_config().await;
+                let (config, network_changed) =
+                    state.ensure_device_in_network_members(&device).await;
                 let stun_addr = state.stun_public_addr.clone();
                 last_endpoint_fingerprint = Some(endpoint_fingerprint(&device));
                 last_endpoint_broadcast_at = None;
@@ -301,13 +302,17 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 last_device_snapshot = Some(device);
                 state.emit_event("devices");
 
-                info!(device_id = %id, conn_id, "agent registered");
+                info!(device_id = %id, conn_id, network_changed, "agent registered");
                 let _ = tx.try_send(ControllerToAgent::Welcome {
                     protocol_version: PROTOCOL_VERSION,
                     device_id: id,
-                    config,
+                    config: config.clone(),
                     stun_addr,
                 });
+                if network_changed {
+                    state.emit_event("network");
+                    let _ = state.broadcast_config(&config).await;
+                }
                 let peer_endpoints = state.build_peer_endpoints().await;
                 if peer_endpoints.len() > 1 {
                     state.broadcast_peer_endpoints_except(None).await;

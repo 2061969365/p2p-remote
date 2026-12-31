@@ -168,11 +168,23 @@ impl WindowsTun {
         let adapter =
             unsafe { (api.create_adapter)(name_wide.as_ptr(), tunnel_type.as_ptr(), ptr::null()) };
         if adapter.is_null() {
+            let os_err = std::io::Error::last_os_error();
+            tracing::error!(
+                iface = %config.name,
+                os_error = %os_err,
+                "WintunCreateAdapter returned null (run as Administrator and verify wintun.dll)"
+            );
             return Err(TunError::WintunFailed("WintunCreateAdapter returned null"));
         }
 
         let session = unsafe { (api.start_session)(adapter, WINTUN_RING_CAPACITY) };
         if session.is_null() {
+            let os_err = std::io::Error::last_os_error();
+            tracing::error!(
+                iface = %config.name,
+                os_error = %os_err,
+                "WintunStartSession returned null"
+            );
             unsafe { (api.close_adapter)(adapter) };
             return Err(TunError::WintunFailed("WintunStartSession returned null"));
         }

@@ -25,6 +25,7 @@ param(
     [string]$BaseUrl = "",
     [string]$LocalApiListen = "127.0.0.1:18800",
     [switch]$EnableTun,
+    [switch]$DisableTun,
     [switch]$NoStart,
     [switch]$Uninstall
 )
@@ -77,6 +78,7 @@ if ([string]::IsNullOrWhiteSpace($LocalApiListen)) {
 }
 
 $TaskName = "P2PRemoteAgent"
+$FirewallRuleName = "P2P Remote Agent (UDP)"
 $StartupDir = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup"
 $StartupShortcut = Join-Path $StartupDir "P2PRemoteTray.lnk"
 $AgentStartupShortcut = Join-Path $StartupDir "P2PRemoteAgent.lnk"
@@ -84,6 +86,20 @@ $ConfigPath = Join-Path $InstallDir "agent.toml"
 $AgentExe = Join-Path $InstallDir "p2p-agent.exe"
 $TrayExe = Join-Path $InstallDir "p2p-tray.exe"
 $WintunDll = Join-Path $InstallDir "wintun.dll"
+
+# TUN (Wintun) is enabled by default unless -DisableTun or P2P_DISABLE_TUN=1 is set.
+$TunEnabled = $true
+if ($DisableTun) {
+    $TunEnabled = $false
+} else {
+    $envDisableTun = [Environment]::GetEnvironmentVariable("P2P_DISABLE_TUN")
+    if (-not [string]::IsNullOrWhiteSpace($envDisableTun) -and @("1", "true", "yes") -contains $envDisableTun.Trim().ToLowerInvariant()) {
+        $TunEnabled = $false
+    }
+}
+if ($EnableTun) {
+    $TunEnabled = $true
+}
 
 function Test-IsAdministrator {
     try {
@@ -177,6 +193,10 @@ function Invoke-Uninstall {
 
     Get-Process -Name "p2p-tray", "p2p-tray-windows-x86_64", "p2p-agent", "p2p-agent-windows-x86_64" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
+    try {
+        Remove-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue | Out-Null
+    } catch {}
+
     if (Test-Path $InstallDir) {
         Remove-Item -Path $InstallDir -Recurse -Force
         Write-Host "Removed install directory: $InstallDir"
@@ -215,12 +235,14 @@ $DownloadedFromController = $false
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
     $ExpectedAgentSha = ""
     $ExpectedTraySha = ""
+    $ExpectedWintunSha = ""
     try {
         $ManifestResp = Invoke-RestMethod -Uri "$CtrlBase/api/v1/releases/manifest" -Headers $AuthHeaders -TimeoutSec 15 -ErrorAction Stop
         $WinTarget = $ManifestResp.manifest.targets.'windows-x86_64'
         if ($null -ne $WinTarget -and $null -ne $WinTarget.artifacts) {
             if ($null -ne $WinTarget.artifacts.agent) { $ExpectedAgentSha = [string]$WinTarget.artifacts.agent.sha256 }
             if ($null -ne $WinTarget.artifacts.tray) { $ExpectedTraySha = [string]$WinTarget.artifacts.tray.sha256 }
+            if ($null -ne $WinTarget.artifacts.wintun) { $ExpectedWintunSha = [string]$WinTarget.artifacts.wintun.sha256 }
         }
     } catch {
         Write-Warning "Could not fetch controller release manifest: $($_.Exception.Message)"
@@ -240,6 +262,17 @@ if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
             Test-Sha256Expected -FilePath $TrayExe -Label $TrayArtifact -ExpectedSha256 $ExpectedTraySha
         } catch {
             Write-Warning "Optional tray binary $TrayArtifact could not be downloaded from controller: $($_.Exception.Message)"
+        }
+
+        if ($TunEnabled) {
+            $WintunUrl = "$CtrlBase/api/v1/releases/download/windows-x86_64/wintun"
+            Write-Host "Downloading wintun.dll from controller..."
+            try {
+                Invoke-WebRequest -Uri $WintunUrl -Headers $AuthHeaders -OutFile $WintunDll -UseBasicParsing -TimeoutSec 60
+                Test-Sha256Expected -FilePath $WintunDll -Label "wintun.dll" -ExpectedSha256 $ExpectedWintunSha
+            } catch {
+                Write-Warning "wintun.dll could not be downloaded from controller ($($_.Exception.Message)); TUN requires wintun.dll in $InstallDir."
+            }
         }
     } catch {
         Write-Warning "Controller download failed ($($_.Exception.Message)); falling back to GitHub Releases..."
@@ -269,15 +302,19 @@ if (-not $DownloadedFromController -and -not [string]::IsNullOrWhiteSpace($BaseU
         Write-Warning "Optional tray binary $TrayArtifact could not be downloaded: $($_.Exception.Message)"
     }
 
-    if ($EnableTun) {
-        Write-Host "EnableTun requested: downloading wintun.dll..."
-        Invoke-WebRequest -Uri "$TrimmedBase/wintun.dll" -OutFile $WintunDll -UseBasicParsing
+    if ($TunEnabled) {
+        Write-Host "Downloading wintun.dll from $TrimmedBase..."
+        try {
+            Invoke-WebRequest -Uri "$TrimmedBase/wintun.dll" -OutFile $WintunDll -UseBasicParsing
+        } catch {
+            Write-Warning "Could not download wintun.dll from $TrimmedBase ($($_.Exception.Message))."
+        }
     }
-} elseif ($EnableTun -and -not (Test-Path $WintunDll)) {
-    Write-Warning "EnableTun is set, but $WintunDll does not exist. Place wintun.dll in $InstallDir before starting TUN mode."
+} elseif ($TunEnabled -and -not (Test-Path $WintunDll)) {
+    Write-Warning "TUN is enabled, but $WintunDll does not exist. Place wintun.dll in $InstallDir before starting TUN mode."
 }
 
-$TunBool = if ($EnableTun) { "true" } else { "false" }
+$TunBool = if ($TunEnabled) { "true" } else { "false" }
 $TomlContent = @"
 controller_url = "$(Escape-TomlString $ControllerUrl)"
 master_token = "$(Escape-TomlString $Token)"
@@ -297,6 +334,24 @@ $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 Write-Host "Wrote configuration to $ConfigPath (UTF-8 without BOM, tun_enabled = $TunBool)"
 
 $IsAdmin = Test-IsAdministrator
+if ($IsAdmin) {
+    try {
+        Remove-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue | Out-Null
+        New-NetFirewallRule `
+            -DisplayName $FirewallRuleName `
+            -Direction Inbound `
+            -Program $AgentExe `
+            -Protocol UDP `
+            -Action Allow `
+            -Profile Any | Out-Null
+        Write-Host "Configured Windows Firewall inbound UDP rule: $FirewallRuleName"
+    } catch {
+        Write-Warning "Could not configure Windows Firewall rule ($($_.Exception.Message))."
+    }
+} else {
+    Write-Warning "Not running as Administrator: Wintun virtual NIC creation and Windows Firewall rules require an elevated PowerShell window. Re-run as Administrator if TUN does not start."
+}
+
 $TaskRegistered = $false
 try {
     $Action = New-ScheduledTaskAction -Execute $AgentExe -Argument "--config `"$ConfigPath`"" -WorkingDirectory $InstallDir
@@ -309,15 +364,28 @@ try {
         -RestartInterval (New-TimeSpan -Minutes 1) `
         -ExecutionTimeLimit ([TimeSpan]::Zero)
 
-    Register-ScheduledTask `
-        -TaskName $TaskName `
-        -Action $Action `
-        -Trigger $Trigger `
-        -Settings $Settings `
-        -Description "P2P Remote zero-relay background agent" `
-        -Force | Out-Null
+    if ($IsAdmin) {
+        $Principal = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
+        Register-ScheduledTask `
+            -TaskName $TaskName `
+            -Action $Action `
+            -Trigger $Trigger `
+            -Principal $Principal `
+            -Settings $Settings `
+            -Description "P2P Remote zero-relay background agent (elevated)" `
+            -Force | Out-Null
+        Write-Host "Registered elevated scheduled task: $TaskName (SYSTEM / Highest)"
+    } else {
+        Register-ScheduledTask `
+            -TaskName $TaskName `
+            -Action $Action `
+            -Trigger $Trigger `
+            -Settings $Settings `
+            -Description "P2P Remote zero-relay background agent" `
+            -Force | Out-Null
+        Write-Host "Registered user scheduled task: $TaskName"
+    }
     $TaskRegistered = $true
-    Write-Host "Registered scheduled task: $TaskName"
 } catch {
     Write-Warning "Could not register scheduled task ($($_.Exception.Message)); falling back to Startup shortcut."
     $WshShell = New-Object -ComObject WScript.Shell

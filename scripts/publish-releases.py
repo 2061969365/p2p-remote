@@ -18,6 +18,7 @@ from typing import Any
 TARGET_FILE_MAP = [
     ("windows-x86_64", "agent", "p2p-agent-windows-x86_64.exe"),
     ("windows-x86_64", "tray", "p2p-tray-windows-x86_64.exe"),
+    ("windows-x86_64", "wintun", "wintun.dll"),
     ("linux-x86_64", "agent", "p2p-agent-linux-x86_64"),
     ("linux-aarch64", "agent", "p2p-agent-linux-aarch64"),
     ("linux-armv7", "agent", "p2p-agent-linux-armv7"),

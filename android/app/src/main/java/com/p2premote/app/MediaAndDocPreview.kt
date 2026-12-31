@@ -598,7 +598,7 @@ internal fun ExoVideoPreviewPlayer(
                 isBuffering = false
                 isPlaying = false
                 controlsVisible = true
-                playerError = "播放失败：${error.errorCodeName}（${error.message ?: "格式或网络异常"}）"
+                playerError = "视频暂时无法播放，请检查网络或尝试下载后查看"
             }
         }
         exoPlayer.addListener(listener)
@@ -1376,7 +1376,7 @@ internal fun ExoAudioPreviewPlayer(
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
                 isPlaying = false
-                playerError = "音频播放失败：${error.errorCodeName}（${error.message ?: "格式或网络异常"}）"
+                playerError = "音频暂时无法播放，请检查网络或尝试下载后查看"
             }
         }
         exoPlayer.addListener(listener)

@@ -2183,3 +2183,44 @@ test("Wave 33 Batch 2 TDD: saveNetwork does not double-submit POST on network er
   const natPillMatches = css.match(/\.nat-pill\s*\{/g) || [];
   assert.equal(natPillMatches.length, 1, "styles.css must not duplicate .nat-pill block inside @media");
 });
+
+test("UI/UX v2 Beta: dual-mode theme tokens, Home de-clutter, honest streaming guide, silent files fallback, and clean copy", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  // 1) Dual-mode Light + Dark tokens & switcher
+  assert.ok(html.includes('<meta name="color-scheme" content="light dark"'));
+  assert.ok(html.includes('id="themeSwitcher"'));
+  assert.ok(css.includes(':root[data-theme="dark"]'));
+  assert.ok(css.includes("@media (prefers-color-scheme: dark)"));
+  assert.ok(css.includes("theme-switching"));
+  assert.ok(app.includes("p2p_theme_mode"));
+
+  // 2) Home de-clutter: diagnostics drawer & power menu inside more dropdown
+  assert.ok(html.includes('id="homeDiagDrawer"'));
+  assert.ok(html.includes('id="btnToolMore"'));
+  const moreMenuIdx = html.indexOf('id="toolMoreMenu"');
+  const rebootIdx = html.indexOf('id="toolReboot"');
+  const shutdownIdx = html.indexOf('id="toolShutdown"');
+  assert.ok(moreMenuIdx > 0 && rebootIdx > moreMenuIdx && shutdownIdx > moreMenuIdx);
+
+  // 3) Honest streaming CTA & guided modal
+  assert.ok(app.includes("串流到此电脑"));
+  assert.ok(!app.includes('"启动 Moonlight"'));
+  assert.ok(html.includes('id="streamGuideModal"'));
+  assert.ok(html.includes('id="streamCopyFeedback"'));
+
+  // 4) Silent fallback drawer on #files
+  const connDrawerIdx = html.indexOf('id="fileConnSettingsDrawer"');
+  const channelTabsIdx = html.indexOf('id="fileChannelTabs"');
+  const localAgentIdx = html.indexOf('id="localAgentControl"');
+  assert.ok(connDrawerIdx > 0 && channelTabsIdx > connDrawerIdx && localAgentIdx > connDrawerIdx);
+
+  // 5) De-jargonized copy
+  assert.ok(!html.includes("allow_relay = false"));
+  assert.ok(!app.includes("allow_file_proxy = ${"));
+  assert.ok(!html.includes("GET /api/v1/releases"));
+  assert.ok(!html.includes("latest.json"));
+  assert.ok(!html.includes("VPS"));
+});

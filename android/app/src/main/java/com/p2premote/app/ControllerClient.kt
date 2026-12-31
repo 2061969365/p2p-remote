@@ -1101,6 +1101,16 @@ class BindStore(context: Context) {
         get() = prefs.getBoolean(KEY_ENABLE_VPN_MODE, false)
         set(value) = prefs.edit().putBoolean(KEY_ENABLE_VPN_MODE, value).apply()
 
+    /** "system" | "light" | "dark" (default "system") */
+    var themeMode: String
+        get() = prefs.getString(KEY_THEME_MODE, "system")?.takeIf {
+            it == "system" || it == "light" || it == "dark"
+        } ?: "system"
+        set(value) {
+            val normalized = if (value == "light" || value == "dark") value else "system"
+            prefs.edit().putString(KEY_THEME_MODE, normalized).apply()
+        }
+
     fun isBound(): Boolean = controllerUrl.isNotBlank() && masterToken.isNotBlank()
 
     fun saveBind(payload: BindPayload) {
@@ -1218,6 +1228,7 @@ class BindStore(context: Context) {
         private const val KEY_PSK_B64 = "psk_b64"
         private const val KEY_ENABLE_FEC = "enable_fec"
         private const val KEY_ENABLE_VPN_MODE = "enable_vpn_mode"
+        private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_CUSTOM_SHORTCUTS_PREFIX = "custom_shortcuts_"
         private const val KEY_DEFAULT_HOME_PREFIX = "default_home_dir_"
     }

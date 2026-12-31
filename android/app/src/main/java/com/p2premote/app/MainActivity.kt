@@ -17,6 +17,9 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -84,7 +87,9 @@ import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.LaptopMac
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
@@ -145,9 +150,12 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -207,44 +215,148 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
-// Apple / Google Precision Palette
-private val D1Canvas = Color(0xFFF5F5F7)
-private val D1Card = Color(0xFFFFFFFF)
-private val D1Border = Color(0xFFE5E7EB)
-private val D1InkPrimary = Color(0xFF1D1D1F)
-private val D1InkSecondary = Color(0xFF6E6E73)
-private val D1InkMuted = Color(0xFF8E8E93)
-private val D1Cobalt = Color(0xFF0071E3)
-private val D1CobaltSoft = Color(0xFFEBF5FF)
-private val D1Green = Color(0xFF34C759)
-private val D1GreenSoft = Color(0xFFEDFBF0)
-private val D1Amber = Color(0xFFFF9F0A)
-private val D1AmberSoft = Color(0xFFFFF7E6)
-private val D1Danger = Color(0xFFFF3B30)
-private val D1DangerSoft = Color(0xFFFFEFEF)
-private val D1Violet = Color(0xFF7C3AED)
-private val D1VioletSoft = Color(0xFFF5F3FF)
-private val D1Slate = Color(0xFF475569)
-private val D1SlateSoft = Color(0xFFF1F5F9)
+// Unified Light + Dark Semantic Palette (WCAG-AA)
+private data class D1Palette(
+    val canvas: Color,
+    val card: Color,
+    val surfaceElevated: Color,
+    val border: Color,
+    val inkPrimary: Color,
+    val inkSecondary: Color,
+    val inkMuted: Color,
+    val cobalt: Color,
+    val cobaltSoft: Color,
+    val cobaltBorder: Color,
+    val green: Color,
+    val greenSoft: Color,
+    val greenBorder: Color,
+    val amber: Color,
+    val amberSoft: Color,
+    val amberBorder: Color,
+    val danger: Color,
+    val dangerSoft: Color,
+    val dangerBorder: Color,
+    val violet: Color,
+    val violetSoft: Color,
+    val slate: Color,
+    val slateSoft: Color
+)
 
-private val D1ColorScheme = lightColorScheme(
-    primary = D1Cobalt,
+private val D1LightPalette = D1Palette(
+    canvas = Color(0xFFF5F5F7),
+    card = Color(0xFFFFFFFF),
+    surfaceElevated = Color(0xFFECEFF4),
+    border = Color(0xFFE5E7EB),
+    inkPrimary = Color(0xFF1D1D1F),
+    inkSecondary = Color(0xFF57606A),
+    inkMuted = Color(0xFF57606A),
+    cobalt = Color(0xFF0071E3),
+    cobaltSoft = Color(0xFFEBF5FF),
+    cobaltBorder = Color(0xFFBFDBFE),
+    green = Color(0xFF16A34A),
+    greenSoft = Color(0xFFECFDF5),
+    greenBorder = Color(0xFFBBF7D0),
+    amber = Color(0xFFB45309),
+    amberSoft = Color(0xFFFFFBEB),
+    amberBorder = Color(0xFFFDE68A),
+    danger = Color(0xFFDC2626),
+    dangerSoft = Color(0xFFFEF2F2),
+    dangerBorder = Color(0xFFFECACA),
+    violet = Color(0xFF6D28D9),
+    violetSoft = Color(0xFFF5F3FF),
+    slate = Color(0xFF57606A),
+    slateSoft = Color(0xFFF1F5F9)
+)
+
+private val D1DarkPalette = D1Palette(
+    canvas = Color(0xFF0B0C0E),
+    card = Color(0xFF14161A),
+    surfaceElevated = Color(0xFF1C1F26),
+    border = Color(0xFF2A2F3A),
+    inkPrimary = Color(0xFFF3F4F6),
+    inkSecondary = Color(0xFFA8B3CF),
+    inkMuted = Color(0xFF8B949E),
+    cobalt = Color(0xFF4F8BFF),
+    cobaltSoft = Color(0xFF17253F),
+    cobaltBorder = Color(0xFF284374),
+    green = Color(0xFF34D399),
+    greenSoft = Color(0xFF0F2922),
+    greenBorder = Color(0xFF1C4F3E),
+    amber = Color(0xFFFBBF24),
+    amberSoft = Color(0xFF2D220D),
+    amberBorder = Color(0xFF5C4214),
+    danger = Color(0xFFF87171),
+    dangerSoft = Color(0xFF2F1517),
+    dangerBorder = Color(0xFF5D262B),
+    violet = Color(0xFFA78BFA),
+    violetSoft = Color(0xFF23193A),
+    slate = Color(0xFF8B949E),
+    slateSoft = Color(0xFF1C1F26)
+)
+
+private val LocalD1Palette = staticCompositionLocalOf { D1LightPalette }
+
+private val D1Canvas: Color @Composable get() = LocalD1Palette.current.canvas
+private val D1Card: Color @Composable get() = LocalD1Palette.current.card
+private val D1Border: Color @Composable get() = LocalD1Palette.current.border
+private val D1InkPrimary: Color @Composable get() = LocalD1Palette.current.inkPrimary
+private val D1InkSecondary: Color @Composable get() = LocalD1Palette.current.inkSecondary
+private val D1InkMuted: Color @Composable get() = LocalD1Palette.current.inkMuted
+private val D1Cobalt: Color @Composable get() = LocalD1Palette.current.cobalt
+private val D1CobaltSoft: Color @Composable get() = LocalD1Palette.current.cobaltSoft
+private val D1CobaltBorder: Color @Composable get() = LocalD1Palette.current.cobaltBorder
+private val D1Green: Color @Composable get() = LocalD1Palette.current.green
+private val D1GreenSoft: Color @Composable get() = LocalD1Palette.current.greenSoft
+private val D1GreenBorder: Color @Composable get() = LocalD1Palette.current.greenBorder
+private val D1Amber: Color @Composable get() = LocalD1Palette.current.amber
+private val D1AmberSoft: Color @Composable get() = LocalD1Palette.current.amberSoft
+private val D1AmberBorder: Color @Composable get() = LocalD1Palette.current.amberBorder
+private val D1Danger: Color @Composable get() = LocalD1Palette.current.danger
+private val D1DangerSoft: Color @Composable get() = LocalD1Palette.current.dangerSoft
+private val D1DangerBorder: Color @Composable get() = LocalD1Palette.current.dangerBorder
+private val D1Violet: Color @Composable get() = LocalD1Palette.current.violet
+private val D1VioletSoft: Color @Composable get() = LocalD1Palette.current.violetSoft
+private val D1Slate: Color @Composable get() = LocalD1Palette.current.slate
+private val D1SlateSoft: Color @Composable get() = LocalD1Palette.current.slateSoft
+
+private val D1LightColorScheme = lightColorScheme(
+    primary = D1LightPalette.cobalt,
     onPrimary = Color.White,
-    primaryContainer = D1CobaltSoft,
-    onPrimaryContainer = D1Cobalt,
-    secondary = D1Green,
+    primaryContainer = D1LightPalette.cobaltSoft,
+    onPrimaryContainer = D1LightPalette.cobalt,
+    secondary = D1LightPalette.green,
     onSecondary = Color.White,
-    secondaryContainer = D1GreenSoft,
-    onSecondaryContainer = D1Green,
-    background = D1Canvas,
-    onBackground = D1InkPrimary,
-    surface = D1Card,
-    onSurface = D1InkPrimary,
-    surfaceVariant = Color(0xFFECEFF4),
-    onSurfaceVariant = D1InkSecondary,
-    outline = D1Border,
-    error = D1Danger,
+    secondaryContainer = D1LightPalette.greenSoft,
+    onSecondaryContainer = D1LightPalette.green,
+    background = D1LightPalette.canvas,
+    onBackground = D1LightPalette.inkPrimary,
+    surface = D1LightPalette.card,
+    onSurface = D1LightPalette.inkPrimary,
+    surfaceVariant = D1LightPalette.surfaceElevated,
+    onSurfaceVariant = D1LightPalette.inkSecondary,
+    outline = D1LightPalette.border,
+    error = D1LightPalette.danger,
     onError = Color.White
+)
+
+private val D1DarkColorScheme = darkColorScheme(
+    primary = D1DarkPalette.cobalt,
+    onPrimary = Color(0xFF0B0C0E),
+    primaryContainer = D1DarkPalette.cobaltSoft,
+    onPrimaryContainer = D1DarkPalette.cobalt,
+    secondary = D1DarkPalette.green,
+    onSecondary = Color(0xFF0B0C0E),
+    secondaryContainer = D1DarkPalette.greenSoft,
+    onSecondaryContainer = D1DarkPalette.green,
+    background = D1DarkPalette.canvas,
+    onBackground = D1DarkPalette.inkPrimary,
+    surface = D1DarkPalette.card,
+    onSurface = D1DarkPalette.inkPrimary,
+    surfaceVariant = D1DarkPalette.surfaceElevated,
+    onSurfaceVariant = D1DarkPalette.inkSecondary,
+    outline = D1DarkPalette.border,
+    error = D1DarkPalette.danger,
+    onError = Color(0xFF0B0C0E)
 )
 
 private val TnumStyle = TextStyle(fontFeatureSettings = "tnum")
@@ -338,13 +450,42 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         handleIncomingIntent(intent)
         setContent {
-            MaterialTheme(colorScheme = D1ColorScheme) {
-                P2pRemoteApp(
-                    pendingDeepLinkBind = pendingDeepLinkBind,
-                    onConsumeDeepLinkBind = { pendingDeepLinkBind.value = null }
-                )
+            val context = LocalContext.current
+            val bindStore = remember { BindStore(context) }
+            var themeMode by remember { mutableStateOf(bindStore.themeMode) }
+            val systemDark = isSystemInDarkTheme()
+            val isDark = when (themeMode) {
+                "dark" -> true
+                "light" -> false
+                else -> systemDark
+            }
+            DisposableEffect(isDark) {
+                val style = if (isDark) {
+                    SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(
+                        android.graphics.Color.TRANSPARENT,
+                        android.graphics.Color.TRANSPARENT
+                    )
+                }
+                enableEdgeToEdge(statusBarStyle = style, navigationBarStyle = style)
+                onDispose {}
+            }
+            CompositionLocalProvider(LocalD1Palette provides if (isDark) D1DarkPalette else D1LightPalette) {
+                MaterialTheme(colorScheme = if (isDark) D1DarkColorScheme else D1LightColorScheme) {
+                    P2pRemoteApp(
+                        pendingDeepLinkBind = pendingDeepLinkBind,
+                        onConsumeDeepLinkBind = { pendingDeepLinkBind.value = null },
+                        themeMode = themeMode,
+                        onThemeModeChange = { next ->
+                            themeMode = next
+                            bindStore.themeMode = next
+                        }
+                    )
+                }
             }
         }
     }
@@ -365,7 +506,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun P2pRemoteApp(
     pendingDeepLinkBind: MutableStateFlow<BindPayload?>,
-    onConsumeDeepLinkBind: () -> Unit
+    onConsumeDeepLinkBind: () -> Unit,
+    themeMode: String = "system",
+    onThemeModeChange: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1205,8 +1348,8 @@ private fun P2pRemoteApp(
                             ) {
                                 val tabs = listOf(
                                     Triple("设备", Icons.Rounded.Devices, Icons.Outlined.Devices),
-                                    Triple("传输", Icons.Rounded.SwapVert, Icons.Outlined.SwapVert),
-                                    Triple("我的", Icons.Rounded.Person, Icons.Outlined.Person)
+                                    Triple("文件", Icons.Rounded.FolderOpen, Icons.Rounded.Folder),
+                                    Triple("设置", Icons.Rounded.Tune, Icons.Rounded.Tune)
                                 )
                                 tabs.forEachIndexed { idx, (label, selectedIcon, unselectedIcon) ->
                                     val selected = selectedTab == idx
@@ -1278,7 +1421,7 @@ private fun P2pRemoteApp(
                             .padding(horizontal = 16.dp, vertical = 6.dp)
                             .clickable { showUpdateDialog = true },
                         shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(0.5.dp, Color(0xFFBFDBFE))
+                        border = BorderStroke(0.5.dp, D1CobaltBorder)
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1468,6 +1611,8 @@ private fun P2pRemoteApp(
                         )
 
                         else -> ProfileTab(
+                            themeMode = themeMode,
+                            onThemeModeChange = onThemeModeChange,
                             controllerUrl = controllerUrl,
                             hasToken = masterToken.isNotBlank(),
                             isBoundVerified = isBoundVerified,
@@ -1688,7 +1833,7 @@ private fun StatusBanner(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp),
         shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, if (isError) Color(0xFFFECACA) else Color(0xFFBFDBFE))
+        border = BorderStroke(1.dp, if (isError) D1DangerBorder else D1CobaltBorder)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1721,7 +1866,7 @@ private fun ThirdPartyVpnNoticeBanner() {
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp),
         shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, Color(0xFFFDE68A))
+        border = BorderStroke(1.dp, D1AmberBorder)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -1766,7 +1911,7 @@ private fun KeepaliveWarningBanner(
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 6.dp),
         shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, Color(0xFFFDE68A))
+        border = BorderStroke(1.dp, D1AmberBorder)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
@@ -1991,7 +2136,7 @@ private fun DevicesTab(
                             if (parsed != null) {
                                 onPasteBind(parsed)
                             } else {
-                                onError("剪贴板中未检测到有效的 p2p-remote://bind 链接")
+                                onError("剪贴板里没有找到有效的绑定口令，请重新复制后再试")
                             }
                         },
                         onManualBind = onManualBind
@@ -2093,7 +2238,7 @@ private fun DevicesTab(
                             Surface(
                                 shape = RoundedCornerShape(8.dp),
                                 color = D1DangerSoft,
-                                border = BorderStroke(1.dp, Color(0xFFFECACA)),
+                                border = BorderStroke(1.dp, D1DangerBorder),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(8.dp))
                                     .clickable(enabled = !isPruningOffline) { showPruneConfirm = true }
@@ -2297,7 +2442,7 @@ private fun HostCard(
         BadgeTone.GREEN -> D1GreenSoft
         BadgeTone.AMBER -> D1AmberSoft
         BadgeTone.BLUE_MUTED -> D1CobaltSoft
-        BadgeTone.MUTED -> Color(0xFFF1F5F9)
+        BadgeTone.MUTED -> D1SlateSoft
     }
     val badgeFg = when (badge.tone) {
         BadgeTone.GREEN -> D1Green
@@ -2328,7 +2473,7 @@ private fun HostCard(
                         if (host.online) {
                             Brush.linearGradient(listOf(Color(0xFF1E3A8A), Color(0xFF2563EB)))
                         } else {
-                            Brush.linearGradient(listOf(Color(0xFF94A3B8), Color(0xFFCBD5E1)))
+                            Brush.linearGradient(listOf(Color(0xFF94A3B8), D1Border))
                         }
                     ),
                 contentAlignment = Alignment.Center
@@ -2443,6 +2588,7 @@ private fun HostCard(
 // ============================================================
 // Host Detail View
 // ============================================================
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HostDetailScreen(
     host: DeviceItem,
@@ -2487,6 +2633,8 @@ private fun HostDetailScreen(
     var detectedMoonlights by remember { mutableStateOf<List<MoonlightClientInfo>>(emptyList()) }
     var pendingSunshineSwitch by remember(host.deviceId) { mutableStateOf(false) }
     var showRemoveDialog by remember(host.deviceId) { mutableStateOf(false) }
+    var showMoreSheet by remember(host.deviceId) { mutableStateOf(false) }
+    var showPairingHelp by remember(host.deviceId) { mutableStateOf(false) }
 
     LaunchedEffect(host.deviceId) {
         detectedMoonlights = withContext(Dispatchers.IO) { detectInstalledMoonlightApps(context) }
@@ -2551,8 +2699,8 @@ private fun HostDetailScreen(
             )
             Surface(
                 shape = RoundedCornerShape(999.dp),
-                color = if (host.online) D1GreenSoft else Color(0xFFF1F5F9),
-                modifier = Modifier.padding(end = 10.dp)
+                color = if (host.online) D1GreenSoft else D1SlateSoft,
+                modifier = Modifier.padding(end = 4.dp)
             ) {
                 Text(
                     text = if (host.online) "● 在线" else "● 离线",
@@ -2560,6 +2708,13 @@ private fun HostDetailScreen(
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+            IconButton(onClick = { showMoreSheet = true }) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreHoriz,
+                    contentDescription = "更多操作",
+                    tint = D1InkPrimary
                 )
             }
         }
@@ -2640,7 +2795,7 @@ private fun HostDetailScreen(
                                             when {
                                                 badge.isConnected -> Color(0xFF4ADE80)
                                                 host.online -> Color(0xFF93C5FD)
-                                                else -> Color(0xFFCBD5E1)
+                                                else -> D1Border
                                             }
                                         )
                                 )
@@ -2763,8 +2918,8 @@ private fun HostDetailScreen(
                             border = BorderStroke(
                                 1.dp,
                                 when {
-                                    isDirectConnected && sunshineReachable == true -> Color(0xFFBBF7D0)
-                                    isDirectConnected && sunshineReachable == false -> Color(0xFFFDE68A)
+                                    isDirectConnected && sunshineReachable == true -> D1GreenBorder
+                                    isDirectConnected && sunshineReachable == false -> D1AmberBorder
                                     else -> D1Border
                                 }
                             ),
@@ -2810,139 +2965,7 @@ private fun HostDetailScreen(
                 }
             }
 
-            // Sleek Moonlight Local Address Card
-            item {
-                D1SurfaceCard {
-                    Column(
-                        modifier = Modifier.padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = "Moonlight 连接地址",
-                                    fontSize = 12.sp,
-                                    color = D1InkSecondary,
-                                    fontWeight = FontWeight.Medium
-                                )
-                                Text(
-                                    text = "127.0.0.1:47989",
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    color = D1InkPrimary,
-                                    fontFamily = FontFamily.Monospace,
-                                    style = TnumStyle
-                                )
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = D1CobaltSoft
-                            ) {
-                                Text(
-                                    text = "免 VPN 本机映射",
-                                    color = D1Cobalt,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = if (primaryClient != null) D1GreenSoft else D1AmberSoft,
-                            border = BorderStroke(
-                                1.dp,
-                                if (primaryClient != null) Color(0xFFBBF7D0) else Color(0xFFFDE68A)
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (primaryClient != null) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
-                                    contentDescription = null,
-                                    tint = if (primaryClient != null) D1Green else D1Amber,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                                Text(
-                                    text = if (primaryClient != null) {
-                                        val extra = if (detectedMoonlights.size > 1) " 等 ${detectedMoonlights.size} 个客户端" else ""
-                                        "已检测到客户端: ${primaryClient.appLabel} (${primaryClient.packageName})$extra"
-                                    } else {
-                                        "未检测到 Moonlight / Artemis，请先安装串流客户端"
-                                    },
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = if (primaryClient != null) D1Green else D1Amber,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            OutlinedButton(
-                                onClick = onCopyLocalAddress,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, D1Border)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ContentCopy,
-                                    contentDescription = null,
-                                    tint = D1Cobalt,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text("复制 127.0.0.1:47989", fontSize = 11.sp, color = D1InkPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                            Button(
-                                onClick = onOpenMoonlightOnly,
-                                enabled = !isSwitchingHost,
-                                modifier = Modifier.weight(1f),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt)
-                            ) {
-                                if (isSwitchingHost) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(14.dp),
-                                        strokeWidth = 2.dp,
-                                        color = Color.White
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Rounded.PlayArrow,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                }
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = if (isSwitchingHost) "准备中..." else "打开 Moonlight",
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                        Text(
-                            text = "在 Moonlight 点右上角「+」手动添加 127.0.0.1:47989（自动发现不支持本机回环地址），首次配对需在电脑 Sunshine 输入 4 位 PIN",
-                            fontSize = 11.sp,
-                            color = D1InkSecondary,
-                            lineHeight = 16.sp
-                        )
-                    }
-                }
-            }
-
-            // Primary Launch Moonlight CTA
+            // Single Primary Moonlight CTA
             item {
                 Button(
                     onClick = {
@@ -2959,7 +2982,7 @@ private fun HostDetailScreen(
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = D1Cobalt,
-                        disabledContainerColor = Color(0xFFCBD5E1)
+                        disabledContainerColor = D1Border
                     )
                 ) {
                     if (isSwitchingHost) {
@@ -2978,9 +3001,9 @@ private fun HostDetailScreen(
                     Spacer(Modifier.width(8.dp))
                     Text(
                         text = when {
-                            isSwitchingHost -> "正在配置 9 端口 Sunshine 规则..."
-                            isActiveSunshine -> "启动 Moonlight"
-                            else -> "切换并启动 Moonlight"
+                            isSwitchingHost -> "正在准备连接..."
+                            isActiveSunshine -> "打开 Moonlight"
+                            else -> "切换并打开"
                         },
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold
@@ -2988,7 +3011,122 @@ private fun HostDetailScreen(
                 }
             }
 
-            // 4 Quick Tool Buttons
+            // Collapsible First-Time Pairing Help (127.0.0.1:47989 + client detection)
+            item {
+                D1SurfaceCard {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showPairingHelp = !showPairingHelp }
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "首次配对帮助",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = D1InkPrimary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "127.0.0.1:47989",
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = D1InkSecondary,
+                                style = TnumStyle
+                            )
+                            Icon(
+                                imageVector = if (showPairingHelp) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                contentDescription = null,
+                                tint = D1InkSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        AnimatedVisibility(visible = showPairingHelp) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = if (primaryClient != null) D1GreenSoft else D1AmberSoft,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (primaryClient != null) D1GreenBorder else D1AmberBorder
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (primaryClient != null) Icons.Rounded.CheckCircle else Icons.Rounded.WarningAmber,
+                                            contentDescription = null,
+                                            tint = if (primaryClient != null) D1Green else D1Amber,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Text(
+                                            text = if (primaryClient != null) {
+                                                val extra = if (detectedMoonlights.size > 1) " 等 ${detectedMoonlights.size} 个客户端" else ""
+                                                "已检测到客户端：${primaryClient.appLabel}$extra"
+                                            } else {
+                                                "未检测到 Moonlight / Artemis，请先安装串流客户端"
+                                            },
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = if (primaryClient != null) D1Green else D1Amber,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    OutlinedButton(
+                                        onClick = onCopyLocalAddress,
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, D1Border)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ContentCopy,
+                                            contentDescription = null,
+                                            tint = D1Cobalt,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("复制连接地址", fontSize = 12.sp, color = D1InkPrimary, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    TextButton(
+                                        onClick = onOpenMoonlightOnly,
+                                        enabled = !isSwitchingHost
+                                    ) {
+                                        Text("直接启动", fontSize = 12.sp, color = D1Cobalt, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                                Text(
+                                    text = "在 Moonlight 点右上角「+」手动添加 127.0.0.1:47989，首次配对时在电脑 Sunshine 输入 4 位 PIN 码即可。",
+                                    fontSize = 11.sp,
+                                    color = D1InkSecondary,
+                                    lineHeight = 16.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Clean 2-Item Primary Quick Actions (Power / Mappings / Diagnostics live in ··· More Sheet)
             item {
                 D1SurfaceCard {
                     Row(
@@ -3005,32 +3143,115 @@ private fun HostDetailScreen(
                             onClick = onOpenFiles
                         )
                         QuickToolButton(
-                            icon = Icons.Rounded.Lan,
-                            label = "端口映射",
-                            tint = D1Green,
-                            bg = D1GreenSoft,
-                            onClick = { showPortsDialog = true }
-                        )
-                        QuickToolButton(
-                            icon = Icons.Rounded.RestartAlt,
-                            label = "重启",
-                            tint = D1Amber,
-                            bg = D1AmberSoft,
-                            onClick = { pendingPowerAction = "reboot" }
-                        )
-                        QuickToolButton(
-                            icon = Icons.Rounded.PowerSettingsNew,
-                            label = "关机",
-                            tint = D1Danger,
-                            bg = D1DangerSoft,
-                            onClick = { pendingPowerAction = "shutdown" }
+                            icon = Icons.Rounded.MoreHoriz,
+                            label = "更多控制",
+                            tint = D1Slate,
+                            bg = D1SlateSoft,
+                            onClick = { showMoreSheet = true }
                         )
                     }
                 }
             }
 
-            // Custom Port Mapping Card
-            item {
+            if (!host.online) {
+                item {
+                    OutlinedButton(
+                        onClick = { showRemoveDialog = true },
+                        enabled = !isRemovingHost,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, D1DangerBorder),
+                        colors = ButtonDefaults.outlinedButtonColors(
+                            containerColor = D1DangerSoft,
+                            contentColor = D1Danger
+                        )
+                    ) {
+                        if (isRemovingHost) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = D1Danger
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.DeleteOutline,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (isRemovingHost) "正在移除..." else "移除设备",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (showMoreSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showMoreSheet = false },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = D1Card
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "更多操作与诊断",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = D1InkPrimary,
+                    modifier = Modifier.padding(horizontal = 2.dp)
+                )
+                D1SurfaceCard {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 12.dp, horizontal = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        QuickToolButton(
+                            icon = Icons.Rounded.Lan,
+                            label = "端口规则",
+                            tint = D1Green,
+                            bg = D1GreenSoft,
+                            onClick = {
+                                showMoreSheet = false
+                                showPortsDialog = true
+                            }
+                        )
+                        QuickToolButton(
+                            icon = Icons.Rounded.RestartAlt,
+                            label = "远程重启",
+                            tint = D1Amber,
+                            bg = D1AmberSoft,
+                            onClick = {
+                                showMoreSheet = false
+                                pendingPowerAction = "reboot"
+                            }
+                        )
+                        QuickToolButton(
+                            icon = Icons.Rounded.PowerSettingsNew,
+                            label = "远程关机",
+                            tint = D1Danger,
+                            bg = D1DangerSoft,
+                            onClick = {
+                                showMoreSheet = false
+                                pendingPowerAction = "shutdown"
+                            }
+                        )
+                    }
+                }
                 D1SurfaceCard {
                     Column(
                         modifier = Modifier.padding(14.dp),
@@ -3118,11 +3339,11 @@ private fun HostDetailScreen(
                                             val isUdp = rule.proto.equals("udp", ignoreCase = true)
                                             Surface(
                                                 shape = RoundedCornerShape(6.dp),
-                                                color = if (isUdp) Color(0xFFF3E8FF) else D1CobaltSoft
+                                                color = if (isUdp) D1VioletSoft else D1CobaltSoft
                                             ) {
                                                 Text(
                                                     text = rule.proto.uppercase(Locale.US),
-                                                    color = if (isUdp) Color(0xFF7C3AED) else D1Cobalt,
+                                                    color = if (isUdp) D1Violet else D1Cobalt,
                                                     fontSize = 10.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -3193,7 +3414,7 @@ private fun HostDetailScreen(
                                             checkedThumbColor = Color.White,
                                             checkedTrackColor = D1Cobalt,
                                             uncheckedThumbColor = Color.White,
-                                            uncheckedTrackColor = Color(0xFFCBD5E1)
+                                            uncheckedTrackColor = D1Border
                                         )
                                     )
                                 }
@@ -3201,10 +3422,7 @@ private fun HostDetailScreen(
                         }
                     }
                 }
-            }
 
-            // Host Details Card
-            item {
                 D1SurfaceCard {
                     Column(
                         modifier = Modifier.padding(16.dp),
@@ -3232,44 +3450,8 @@ private fun HostDetailScreen(
                         MetricRow("生效映射规则", "${hostRules.size} 条")
                     }
                 }
-            }
 
-            if (!host.online) {
-                item {
-                    OutlinedButton(
-                        onClick = { showRemoveDialog = true },
-                        enabled = !isRemovingHost,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, Color(0xFFFECACA)),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            containerColor = D1DangerSoft,
-                            contentColor = D1Danger
-                        )
-                    ) {
-                        if (isRemovingHost) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = D1Danger
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.DeleteOutline,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (isRemovingHost) "正在移除..." else "移除设备",
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-                }
+                Spacer(Modifier.height(20.dp))
             }
         }
     }
@@ -3392,7 +3574,7 @@ private fun HostDetailScreen(
                     Surface(
                         color = D1AmberSoft,
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                        border = BorderStroke(1.dp, D1AmberBorder)
                     ) {
                         Text(
                             text = "演练模式提示：电脑端若开启了演练模式，指令只会被记录、不会真的执行。手机暂时无法提前读取该开关；若不确定，请先在电脑托盘中确认。",
@@ -3901,7 +4083,7 @@ private fun TransferRecordCard(rec: TransferRecord) {
                         overflow = TextOverflow.Ellipsis
                     )
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Surface(shape = RoundedCornerShape(5.dp), color = Color(0xFFF1F5F9)) {
+                        Surface(shape = RoundedCornerShape(5.dp), color = D1SlateSoft) {
                             Text(
                                 text = rec.hostName,
                                 fontSize = 10.sp,
@@ -5023,7 +5205,7 @@ private fun TransferTab(
                     Surface(
                         shape = RoundedCornerShape(999.dp),
                         color = D1AmberSoft,
-                        border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                        border = BorderStroke(1.dp, D1AmberBorder)
                     ) {
                         Text(
                             text = "应急文件代理（经控制中心）",
@@ -5175,7 +5357,7 @@ private fun TransferTab(
                         Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = D1CobaltSoft,
-                            border = BorderStroke(0.5.dp, Color(0xFFBFDBFE)),
+                            border = BorderStroke(0.5.dp, D1CobaltBorder),
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clickable { openFolder(homeDirPath) }
@@ -5443,7 +5625,7 @@ private fun TransferTab(
                                     Surface(
                                         shape = RoundedCornerShape(999.dp),
                                         color = D1AmberSoft,
-                                        border = BorderStroke(1.dp, Color(0xFFFDE68A)),
+                                        border = BorderStroke(1.dp, D1AmberBorder),
                                         modifier = Modifier.clickable { openFolder(sc.path) }
                                     ) {
                                         Row(
@@ -5674,7 +5856,7 @@ private fun TransferTab(
                         Surface(
                             shape = RoundedCornerShape(999.dp),
                             color = if (isHomeDir) D1CobaltSoft else D1Canvas,
-                            border = BorderStroke(0.5.dp, if (isHomeDir) Color(0xFFBFDBFE) else D1Border),
+                            border = BorderStroke(0.5.dp, if (isHomeDir) D1CobaltBorder else D1Border),
                             modifier = Modifier.clickable {
                                 if (activeHostKey.isNotBlank()) {
                                     if (isHomeDir) {
@@ -5703,7 +5885,7 @@ private fun TransferTab(
                         Surface(
                             shape = RoundedCornerShape(999.dp),
                             color = if (isPinned) D1AmberSoft else D1Canvas,
-                            border = BorderStroke(0.75.dp, if (isPinned) Color(0xFFFDE68A) else D1Border),
+                            border = BorderStroke(0.75.dp, if (isPinned) D1AmberBorder else D1Border),
                             modifier = Modifier.clickable {
                                 if (activeHostKey.isNotBlank()) {
                                     if (isPinned) {
@@ -5809,7 +5991,7 @@ private fun TransferTab(
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = if (isLast) D1CobaltSoft else D1Canvas,
-                                    border = BorderStroke(0.75.dp, if (isLast) Color(0xFFBFDBFE) else D1Border),
+                                    border = BorderStroke(0.75.dp, if (isLast) D1CobaltBorder else D1Border),
                                     modifier = Modifier.clickable(enabled = !isLast && !isLoadingDir) {
                                         openFolder(crumb.path)
                                     }
@@ -6348,7 +6530,7 @@ private fun TransferTab(
                             modifier = Modifier.fillMaxWidth(),
                             shape = rowShape,
                             color = if (isSelected) D1CobaltSoft else D1Card,
-                            border = BorderStroke(0.5.dp, if (isSelected) Color(0xFFBFDBFE) else D1Border)
+                            border = BorderStroke(0.5.dp, if (isSelected) D1CobaltBorder else D1Border)
                         ) {
                             Column {
                                 Row(
@@ -6968,6 +7150,8 @@ private fun SettingsAccordionCard(
 
 @Composable
 private fun ProfileTab(
+    themeMode: String,
+    onThemeModeChange: (String) -> Unit,
     controllerUrl: String,
     hasToken: Boolean,
     isBoundVerified: Boolean,
@@ -7073,6 +7257,66 @@ private fun ProfileTab(
                     color = D1InkSecondary,
                     style = TnumStyle
                 )
+            }
+        }
+
+        // Theme Mode Switcher (system / light / dark)
+        item {
+            D1SurfaceCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = D1CobaltSoft,
+                        modifier = Modifier.size(34.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Palette,
+                                contentDescription = null,
+                                tint = D1Cobalt,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        text = "外观",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = D1InkPrimary
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = D1Canvas,
+                        border = BorderStroke(0.5.dp, D1Border)
+                    ) {
+                        Row(modifier = Modifier.padding(2.dp)) {
+                            listOf("system" to "跟随系统", "light" to "浅色", "dark" to "深色").forEach { (key, label) ->
+                                val active = themeMode == key
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (active) D1Card else Color.Transparent,
+                                    shadowElevation = if (active) 1.dp else 0.dp,
+                                    modifier = Modifier.clickable { onThemeModeChange(key) }
+                                ) {
+                                    Text(
+                                        text = label,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = if (active) D1Cobalt else D1InkSecondary,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -7221,7 +7465,7 @@ private fun ProfileTab(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = D1Amber,
                             uncheckedThumbColor = Color.White,
-                            uncheckedTrackColor = Color(0xFFCBD5E1)
+                            uncheckedTrackColor = D1Border
                         )
                     )
                 }
@@ -7346,7 +7590,7 @@ private fun ProfileTab(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = D1Cobalt,
                             uncheckedThumbColor = Color.White,
-                            uncheckedTrackColor = Color(0xFFCBD5E1)
+                            uncheckedTrackColor = D1Border
                         )
                     )
                 }
@@ -7364,7 +7608,7 @@ private fun ProfileTab(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = D1Cobalt,
                             uncheckedThumbColor = Color.White,
-                            uncheckedTrackColor = Color(0xFFCBD5E1)
+                            uncheckedTrackColor = D1Border
                         )
                     )
                 }
@@ -7884,7 +8128,7 @@ private fun MoonlightAddressDialog(
                 Surface(
                     shape = RoundedCornerShape(12.dp),
                     color = D1CobaltSoft,
-                    border = BorderStroke(1.dp, Color(0xFFBFDBFE)),
+                    border = BorderStroke(1.dp, D1CobaltBorder),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(
@@ -7905,7 +8149,7 @@ private fun MoonlightAddressDialog(
                 }
                 Text(
                     text = if (detectedClient != null) {
-                        "已检测到客户端：${detectedClient.appLabel} (${detectedClient.packageName})"
+                        "已检测到客户端：${detectedClient.appLabel}"
                     } else {
                         "未检测到 Moonlight / Artemis，请先安装后再打开"
                     },
@@ -7926,7 +8170,7 @@ private fun MoonlightAddressDialog(
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = D1AmberSoft,
-                        border = BorderStroke(1.dp, Color(0xFFFDE68A)),
+                        border = BorderStroke(1.dp, D1AmberBorder),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable(onClick = onSetupKeepalive)
@@ -8112,7 +8356,7 @@ private fun BindConfirmDialog(
                     Surface(
                         color = D1AmberSoft,
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                        border = BorderStroke(1.dp, D1AmberBorder)
                     ) {
                         Text(
                             text = "请确认这是你本人发起的绑定。来源不明的链接可能尝试接管你的控制中心绑定。",
@@ -8141,7 +8385,7 @@ private fun BindConfirmDialog(
                         Surface(
                             color = D1AmberSoft,
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                            border = BorderStroke(1.dp, D1AmberBorder)
                         ) {
                             Text(
                                 text = "警告：目标是明文 HTTP 地址，Token 与文件流量可能在局域网内被截获。如非局域网自托管，请取消并改用 HTTPS。",
@@ -8790,6 +9034,7 @@ private data class FileBadgeStyle(
     val bg: Color
 )
 
+@Composable
 private fun fileBadgeStyle(isDir: Boolean, previewKind: String): FileBadgeStyle = when {
     isDir -> FileBadgeStyle(Icons.Rounded.Folder, D1Amber, D1AmberSoft)
     previewKind == "video" -> FileBadgeStyle(Icons.Rounded.Movie, D1Cobalt, D1CobaltSoft)
@@ -9210,7 +9455,7 @@ private fun ImagePreviewBody(
                         strokeWidth = 2.5.dp,
                         color = D1Cobalt
                     )
-                    Text("正在加载图片…", fontSize = 12.sp, color = Color(0xFFCBD5E1))
+                    Text("正在加载图片…", fontSize = 12.sp, color = D1Border)
                 }
             }
             loadError != null -> {
@@ -9315,7 +9560,7 @@ private fun TunVirtualNicBanner(
             Surface(
                 color = D1GreenSoft,
                 shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(0.75.dp, Color(0xFFBBF7D0)),
+                border = BorderStroke(0.75.dp, D1GreenBorder),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = horizontalPadding, vertical = 4.dp)
@@ -9356,7 +9601,7 @@ private fun TunVirtualNicBanner(
             Surface(
                 color = D1CobaltSoft,
                 shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(0.75.dp, Color(0xFFBFDBFE)),
+                border = BorderStroke(0.75.dp, D1CobaltBorder),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = horizontalPadding, vertical = 4.dp)

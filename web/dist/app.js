@@ -64,7 +64,53 @@ import { renderQrSvg } from "./qr.js";
 const VALID_ROUTES = new Set(["home", "network", "files", "install"]);
 
 const SUNSHINE_PORTS = new Set([47984, 47989, 47990, 48010, 47998, 47999, 48000, 48002]);
+const THEME_MODE_STORAGE_KEY = "p2p_theme_mode";
 const LOCAL_AGENT_PROBE_COOLDOWN_MS = 8_000;
+
+function loadThemeMode() {
+  try {
+    const raw = localStorage.getItem(THEME_MODE_STORAGE_KEY);
+    if (raw === "light" || raw === "dark" || raw === "system") return raw;
+  } catch {
+    // Ignore storage restriction.
+  }
+  return "system";
+}
+
+function applyThemeMode(mode, { suppressTransition = true } = {}) {
+  const normalized = mode === "light" || mode === "dark" ? mode : "system";
+  const root = document.documentElement;
+  if (suppressTransition && root) {
+    root.classList.add("theme-switching");
+  }
+  if (root) {
+    if (normalized === "system") {
+      delete root.dataset.theme;
+    } else {
+      root.dataset.theme = normalized;
+    }
+  }
+  try {
+    localStorage.setItem(THEME_MODE_STORAGE_KEY, normalized);
+  } catch {
+    // Ignore storage restriction.
+  }
+  const switcher = document.getElementById("themeSwitcher");
+  if (switcher) {
+    switcher.querySelectorAll("[data-theme-mode]").forEach((btn) => {
+      const active = btn.dataset.themeMode === normalized;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    });
+  }
+  if (suppressTransition && root) {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        root.classList.remove("theme-switching");
+      });
+    });
+  }
+}
 const SSE_BACKOFF_MS = [1000, 2000, 5000];
 const POLL_FAST_MS = 2000;
 const POLL_SAFE_MS = 10000;
@@ -1630,7 +1676,7 @@ function renderHostStage(dev, sunshineTargetId) {
   // Hero primary CTA: switch Sunshine mapping target OR launch Moonlight info
   if (primaryBtn && !primaryLoading) primaryBtn.disabled = false;
   if (isSunshineActive) {
-    if (primaryLabel) primaryLabel.textContent = "启动 Moonlight";
+    if (primaryLabel) primaryLabel.textContent = "串流到此电脑";
   } else {
     if (primaryLabel) primaryLabel.textContent = "设为当前串流主机";
   }
@@ -1736,6 +1782,21 @@ function renderHome() {
   const summaryBadge = $("homeSummaryBadge");
   if (summaryBadge) {
     summaryBadge.textContent = `${onlineCount} 在线 · ${state.links.length} 隧道`;
+  }
+  const diagSummary = $("homeDiagSummary");
+  if (diagSummary) {
+    const connectedLinks = state.links.filter((l) => formatLinkPhase(l).connected);
+    const rtts = connectedLinks
+      .map((l) => Number(l.rtt_ms))
+      .filter((v) => Number.isFinite(v) && v >= 0);
+    if (connectedLinks.length > 0) {
+      const minRtt = rtts.length > 0 ? ` · 最低延迟 ${Math.round(Math.min(...rtts))} ms` : "";
+      diagSummary.textContent = `${connectedLinks.length} 条直连正常${minRtt}`;
+    } else if (onlineCount > 0) {
+      diagSummary.textContent = `${onlineCount} 台设备在线 · 展开查看链路详情`;
+    } else {
+      diagSummary.textContent = "暂无活跃直连链路";
+    }
   }
   renderLinksTable($("homeLinksBody"));
 }
@@ -2121,10 +2182,10 @@ function openPowerModal(deviceId, action) {
   if (modeBadge) {
     modeBadge.textContent =
       knownMode === "dry"
-        ? "演练模式（不会真正执行）"
+        ? "安全测试模式（不会实际关机或重启）"
         : knownMode === "real"
           ? "真实模式（将实际执行）"
-          : "模式待回执确认（演练模式不会实际执行）";
+          : "模式待回执确认（测试模式不会实际执行）";
     modeBadge.className = `power-mode-badge ${knownMode === "dry" ? "is-dry" : knownMode === "real" ? "is-real" : "is-unknown"}`;
   }
 
@@ -2137,7 +2198,7 @@ function openPowerModal(deviceId, action) {
     abortController: null,
   };
   $("powerModalTitle").textContent = `确认${label}：${name}`;
-  $("powerModalDesc").textContent = `即将向设备「${name}」下发远程${label}指令。5 秒倒计时内可点击「立即取消」撤销；发送后不可撤销。目标若处于演练模式，回执会明确标注且不会实际执行。`;
+  $("powerModalDesc").textContent = `即将向设备「${name}」下发远程${label}指令。5 秒倒计时内可点击「立即取消」撤销；发送后不可撤销。目标若处于安全测试模式，将仅返回模拟结果而不会实际执行。`;
   $("powerConfirmLabel").textContent = `请输入 ${keyword} 以确认`;
   $("powerConfirmInput").value = "";
   $("powerConfirmField").hidden = false;
@@ -2264,11 +2325,10 @@ async function handlePowerProceed() {
 
 // ---- Render: Network & Mappings ----
 function networkStatusHint(dirty) {
-  const proxyState = state.network.allow_file_proxy ? "true" : "false";
   const policy = formatRelayPolicyLabel(Boolean(state.network.allow_file_proxy));
   return dirty
-    ? `存在未保存的更改 · 点击「保存并下发」生效 · ${policy} · allow_file_proxy = ${proxyState}`
-    : `配置已同步 · ${policy} · allow_file_proxy = ${proxyState}`;
+    ? `存在未保存的更改 · 点击「保存并下发」生效 · ${policy}`
+    : `配置已同步 · ${policy}`;
 }
 
 function markNetworkDirty(dirty = true) {
@@ -5036,7 +5096,7 @@ function bindEvents() {
         if (res?.manifest) state.releaseManifest = res.manifest;
         await loadReleases();
         renderHome();
-        toast("已重新扫描 VPS 在线发布清单");
+        toast("已刷新在线更新源");
       } catch (err) {
         if (err.status !== 401) toast(humanizeError(err, "重扫清单失败"), "error");
       }
@@ -5104,15 +5164,42 @@ function bindEvents() {
     const sunshineTargetId = activeSunshineTargetId();
     if (sunshineTargetId && dev.device_id === sunshineTargetId) {
       const endpoint = "127.0.0.1:47989";
+      const hintEl = $("streamGuideHostHint");
+      if (hintEl) {
+        hintEl.textContent = `当前串流通道已指向「${dev.name || dev.device_id}」。请在本地打开 Moonlight 客户端并连接到下方地址：`;
+      }
+      const inputEl = $("streamEndpointInput");
+      if (inputEl) inputEl.value = endpoint;
+      const feedbackEl = $("streamCopyFeedback");
+      openModal("streamGuideModal");
       try {
         await copyText(endpoint);
+        if (feedbackEl) {
+          feedbackEl.textContent = `已自动复制 ${endpoint} 到剪贴板，可直接粘贴到 Moonlight。`;
+        }
       } catch {
-        // Non-fatal clipboard refusal.
+        if (feedbackEl) {
+          feedbackEl.textContent = "自动复制未获浏览器授权，请手动选中上方地址按 Ctrl+C / Cmd+C 复制。";
+        }
       }
-      toast(`当前串流主机已就绪：${dev.name || dev.device_id}（Moonlight 地址 ${endpoint} 已复制）`);
       return;
     }
     await setSelectedAsSunshineHost(dev);
+  });
+
+  $("btnCopyStreamEndpoint")?.addEventListener("click", async () => {
+    const endpoint = $("streamEndpointInput")?.value || "127.0.0.1:47989";
+    const feedbackEl = $("streamCopyFeedback");
+    try {
+      await copyText(endpoint);
+      if (feedbackEl) feedbackEl.textContent = `已复制 ${endpoint} 到剪贴板。`;
+      toast(`已复制串流地址 ${endpoint}`);
+    } catch {
+      if (feedbackEl) {
+        feedbackEl.textContent = "浏览器拒绝剪贴板访问，请手动选中上方地址复制。";
+      }
+      $("streamEndpointInput")?.select?.();
+    }
   });
 
   $("btnHeroSecondary").addEventListener("click", async () => {
@@ -5138,11 +5225,41 @@ function bindEvents() {
     await loadFileRoots(dev.device_id);
   });
   $("toolMappings").addEventListener("click", () => navigate("network"));
+  const closeToolMoreMenu = () => {
+    const menu = $("toolMoreMenu");
+    const btn = $("btnToolMore");
+    if (menu) menu.hidden = true;
+    if (btn) btn.setAttribute("aria-expanded", "false");
+  };
+  $("btnToolMore")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    const menu = $("toolMoreMenu");
+    const btn = $("btnToolMore");
+    if (!menu) return;
+    const nextOpen = menu.hidden;
+    menu.hidden = !nextOpen;
+    if (btn) btn.setAttribute("aria-expanded", nextOpen ? "true" : "false");
+  });
+  document.addEventListener("click", (e) => {
+    const menu = $("toolMoreMenu");
+    if (!menu || menu.hidden) return;
+    if (!e.target.closest(".tool-more-wrap")) closeToolMoreMenu();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") closeToolMoreMenu();
+  });
+  $("themeSwitcher")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-theme-mode]");
+    if (!btn) return;
+    applyThemeMode(btn.dataset.themeMode, { suppressTransition: true });
+  });
   $("toolReboot").addEventListener("click", () => {
+    closeToolMoreMenu();
     const dev = ensureSelectedDevice();
     if (dev && deviceSupportsPower(dev)) openPowerModal(dev.device_id, "reboot");
   });
   $("toolShutdown").addEventListener("click", () => {
+    closeToolMoreMenu();
     const dev = ensureSelectedDevice();
     if (dev && deviceSupportsPower(dev)) openPowerModal(dev.device_id, "shutdown");
   });
@@ -5994,6 +6111,7 @@ function init() {
   ) {
     api.localAgentOrigin = window.location.origin;
   }
+  applyThemeMode(loadThemeMode(), { suppressTransition: false });
   bindEvents();
   const initialRoute = window.location.hash.replace(/^#/, "") || "home";
   navigate(initialRoute);

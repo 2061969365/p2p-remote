@@ -128,7 +128,7 @@ fun QrScannerScreen(
                 scanError = null
                 onBindScanned(parsed)
             } else {
-                scanError = "剪贴板中未检测到有效的 p2p-remote://bind 链接或 JSON"
+                scanError = "剪贴板里没有找到有效的绑定口令，请重新复制后再试"
             }
         }
     }

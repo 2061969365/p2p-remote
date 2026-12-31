@@ -3,7 +3,16 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
   <title>P2P Remote — 晴空直连控制台</title>
+  <script>
+    (function () {
+      try {
+        var m = localStorage.getItem("p2p_theme_mode");
+        if (m === "light" || m === "dark") document.documentElement.dataset.theme = m;
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -39,6 +48,11 @@
           <span class="status-dot" aria-hidden="true"></span>
           <span id="connStatusText">等待连接</span>
         </span>
+        <div class="seg-tabs seg-tabs-compact theme-switcher" id="themeSwitcher" role="group" aria-label="外观模式">
+          <button type="button" class="seg-tab active" data-theme-mode="system" title="跟随系统" aria-pressed="true">系统</button>
+          <button type="button" class="seg-tab" data-theme-mode="light" title="浅色模式" aria-pressed="false">浅色</button>
+          <button type="button" class="seg-tab" data-theme-mode="dark" title="深色模式" aria-pressed="false">深色</button>
+        </div>
         <button type="button" class="btn btn-sm" id="btnOpenToken">Token</button>
         <button type="button" class="ghost-icon-btn" id="btnRefreshAll" title="刷新全部" aria-label="刷新全部">
           <svg class="icon icon-sm" viewBox="0 0 24 24">
@@ -149,7 +163,7 @@
                   <span class="hero-live-dot is-offline" id="heroLiveDot"></span>
                   <span id="heroLiveText">等待设备</span>
                 </div>
-                <div class="hero-stream-tag tabular" id="heroStreamTag">P2P 直连</div>
+                <div class="hero-stream-tag tabular sr-only" id="heroStreamTag" hidden>P2P 直连</div>
               </div>
 
               <div class="hero-cta-wrap">
@@ -168,7 +182,7 @@
               </div>
             </div>
 
-            <!-- 4-Item Inline Quick Tool Row -->
+            <!-- 3-Item Quick Tool Row (Power controls moved into More menu) -->
             <div class="quick-tools" role="toolbar" aria-label="快捷操作">
               <button type="button" class="tool-btn" id="toolFiles">
                 <svg class="icon icon-sm" viewBox="0 0 24 24">
@@ -186,20 +200,32 @@
                 </svg>
                 <span>端口映射</span>
               </button>
-              <button type="button" class="tool-btn" id="toolReboot">
-                <svg class="icon icon-sm" viewBox="0 0 24 24">
-                  <path d="M20 12a8 8 0 1 1-2.3-5.6" />
-                  <path d="M20 4v4h-4" />
-                </svg>
-                <span>重启</span>
-              </button>
-              <button type="button" class="tool-btn danger" id="toolShutdown">
-                <svg class="icon icon-sm" viewBox="0 0 24 24">
-                  <path d="M12 3v8" />
-                  <path d="M17.6 6.4a8 8 0 1 1-11.2 0" />
-                </svg>
-                <span>关机</span>
-              </button>
+              <div class="tool-more-wrap">
+                <button type="button" class="tool-btn" id="btnToolMore" aria-haspopup="menu" aria-expanded="false">
+                  <svg class="icon icon-sm" viewBox="0 0 24 24">
+                    <circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none" />
+                    <circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none" />
+                    <circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none" />
+                  </svg>
+                  <span>更多操作</span>
+                </button>
+                <div class="tool-more-menu" id="toolMoreMenu" role="menu" hidden>
+                  <button type="button" class="tool-more-item" id="toolReboot" role="menuitem">
+                    <svg class="icon icon-sm" viewBox="0 0 24 24">
+                      <path d="M20 12a8 8 0 1 1-2.3-5.6" />
+                      <path d="M20 4v4h-4" />
+                    </svg>
+                    <span>远程重启</span>
+                  </button>
+                  <button type="button" class="tool-more-item danger" id="toolShutdown" role="menuitem">
+                    <svg class="icon icon-sm" viewBox="0 0 24 24">
+                      <path d="M12 3v8" />
+                      <path d="M17.6 6.4a8 8 0 1 1-11.2 0" />
+                    </svg>
+                    <span>远程关机</span>
+                  </button>
+                </div>
+              </div>
             </div>
 
             <!-- 4-Slot Single-Datum Telemetry Strip -->
@@ -255,39 +281,51 @@
           </div>
         </div>
 
-        <!-- Compact Live Links Summary Card (all peers) -->
-        <section class="card" style="margin-top:16px;">
-          <div class="card-header">
-            <div>
-              <h2 class="card-title">实时链路摘要</h2>
-              <p class="card-subtitle" id="homeLinksPolicy">当前活跃的设备直连状态（直连优先 · 零中继）</p>
+        <!-- Collapsible Network Diagnostics Drawer (default collapsed) -->
+        <details class="card diag-drawer" id="homeDiagDrawer" style="margin-top:16px;">
+          <summary class="diag-drawer-summary">
+            <div class="diag-drawer-title-group">
+              <span class="card-title">网络诊断</span>
+              <span class="diag-health-line muted tabular" id="homeDiagSummary">等待探测链路状态</span>
             </div>
             <div class="btn-group">
               <span class="pill pill-info tabular" id="homeSummaryBadge">0 在线 · 0 隧道</span>
-              <button type="button" class="btn btn-sm" id="btnReconnectAll">重新探测 / 重连</button>
-              <button type="button" class="btn btn-sm" data-nav="network">组网与映射</button>
+              <svg class="icon icon-xs accordion-chevron" viewBox="0 0 24 24">
+                <path d="M9 18l6-6-6-6" />
+              </svg>
+            </div>
+          </summary>
+          <div class="diag-drawer-body">
+            <div class="card-header" style="padding-top:12px;">
+              <div>
+                <p class="card-subtitle" id="homeLinksPolicy">当前活跃的设备直连状态（直连优先 · 零中继）</p>
+              </div>
+              <div class="btn-group">
+                <button type="button" class="btn btn-sm" id="btnReconnectAll">重新连接</button>
+                <button type="button" class="btn btn-sm" data-nav="network">组网与映射</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="link-table">
+                <thead>
+                  <tr>
+                    <th>来源 → 目标</th>
+                    <th>状态</th>
+                    <th>路径</th>
+                    <th>RTT</th>
+                    <th>丢包</th>
+                    <th>重传</th>
+                    <th>FEC 发送 / 恢复</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="homeLinksBody">
+                  <tr><td colspan="8" class="empty-state">暂无活跃直连链路</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
-          <div class="table-wrap">
-            <table class="link-table">
-              <thead>
-                <tr>
-                  <th>来源 → 目标</th>
-                  <th>状态</th>
-                  <th>路径</th>
-                  <th>RTT</th>
-                  <th>丢包</th>
-                  <th>重传</th>
-                  <th>FEC 发送 / 恢复</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody id="homeLinksBody">
-                <tr><td colspan="8" class="empty-state">暂无活跃直连链路</td></tr>
-              </tbody>
-            </table>
-          </div>
-        </section>
+        </details>
       </section>
 
       <!-- Page 2: 组网与映射 (#network) -->
@@ -385,7 +423,7 @@
           </div>
 
           <div class="save-bar">
-            <span class="muted" id="networkDirtyHint">配置已同步 · allow_relay = false</span>
+            <span class="muted" id="networkDirtyHint">配置已同步 · 仅直连</span>
             <span class="muted tabular" id="networkUpdatedAt"></span>
           </div>
         </div>
@@ -495,21 +533,24 @@
               <span>零中继直连加密传输（字节不经过控制中心）</span>
             </span>
           </div>
-          <div class="banner-controls">
-            <div class="channel-switch" role="group" aria-label="通道模式">
-              <span class="channel-switch-label">通道模式</span>
-              <div class="seg-tabs seg-tabs-compact" id="fileChannelTabs">
-                <button type="button" class="seg-tab active" data-file-channel="auto">自动</button>
-                <button type="button" class="seg-tab" data-file-channel="direct">本机直连</button>
-                <button type="button" class="seg-tab" data-file-channel="proxy">应急代理</button>
+          <details class="conn-settings-drawer" id="fileConnSettingsDrawer">
+            <summary class="btn btn-sm conn-settings-trigger">连接设置</summary>
+            <div class="banner-controls conn-settings-popover">
+              <div class="channel-switch" role="group" aria-label="通道模式">
+                <span class="channel-switch-label">通道模式</span>
+                <div class="seg-tabs seg-tabs-compact" id="fileChannelTabs">
+                  <button type="button" class="seg-tab active" data-file-channel="auto">自动</button>
+                  <button type="button" class="seg-tab" data-file-channel="direct">本机直连</button>
+                  <button type="button" class="seg-tab" data-file-channel="proxy">应急代理</button>
+                </div>
+              </div>
+              <div class="agent-control" id="localAgentControl">
+                <label for="localAgentOriginInput">本地 Agent</label>
+                <input class="input mono" id="localAgentOriginInput" type="text" placeholder="http://127.0.0.1:18800" />
+                <button type="button" class="btn btn-sm" id="btnSaveLocalAgent">应用</button>
               </div>
             </div>
-            <div class="agent-control" id="localAgentControl">
-              <label for="localAgentOriginInput">本地 Agent</label>
-              <input class="input mono" id="localAgentOriginInput" type="text" placeholder="http://127.0.0.1:18800" />
-              <button type="button" class="btn btn-sm" id="btnSaveLocalAgent">应用</button>
-            </div>
-          </div>
+          </details>
         </div>
 
         <!-- Live Upload / Transfer Queue on Files page -->
@@ -705,11 +746,11 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">客户端版本与 SHA-256 校验</h2>
-              <p class="card-subtitle">来自控制中心 GET /api/v1/releases 与 VPS 在线推送清单（latest.json）</p>
+              <p class="card-subtitle">来自控制中心在线更新源与校验清单</p>
             </div>
             <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button type="button" class="btn btn-sm btn-primary" id="btnUpdateAllReleases">一键更新在线设备</button>
-              <button type="button" class="btn btn-sm" id="btnRefreshManifest">重扫 VPS 清单</button>
+              <button type="button" class="btn btn-sm" id="btnRefreshManifest">刷新更新源</button>
               <button type="button" class="btn btn-sm" id="btnRefreshReleases">刷新版本</button>
             </div>
           </div>
@@ -854,6 +895,33 @@
           <button type="submit" class="btn btn-primary" id="btnRuleSubmit">添加并下发</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Moonlight Streaming Connection Guide Modal -->
+  <div class="modal-overlay" id="streamGuideModal" role="dialog" aria-modal="true" aria-labelledby="streamGuideModalTitle">
+    <div class="modal">
+      <div class="modal-header">
+        <h3 id="streamGuideModalTitle">串流到此电脑</h3>
+      </div>
+      <div class="modal-body">
+        <p class="muted" id="streamGuideHostHint" style="margin:0;font-size:13px;">
+          当前串流通道已指向目标主机。请在本地打开 Moonlight 客户端并连接到下方地址：
+        </p>
+        <div class="stream-endpoint-row">
+          <input class="input mono" id="streamEndpointInput" type="text" value="127.0.0.1:47989" readonly aria-label="Moonlight 连接地址" />
+          <button type="button" class="btn btn-primary" id="btnCopyStreamEndpoint">复制地址</button>
+        </div>
+        <p class="muted" id="streamCopyFeedback" style="margin:0;font-size:12px;" aria-live="polite"></p>
+        <ol class="stream-guide-steps">
+          <li>打开本机安装的 Moonlight 客户端。</li>
+          <li>点击右上角「+」手动添加主机，粘贴上方地址 <code>127.0.0.1:47989</code>。</li>
+          <li>首次配对时，在目标电脑的 Sunshine 界面输入 4 位配对 PIN 码即可开始串流。</li>
+        </ol>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-primary" data-close-modal="streamGuideModal">知道了</button>
+      </div>
     </div>
   </div>
 

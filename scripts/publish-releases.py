@@ -82,7 +82,9 @@ def build_manifests(
         t_obj["artifacts"][component] = entry
 
     android_apks: dict[str, Any] = {}
-    legacy_apks: dict[str, Any] = {}
+    abi_downloads: dict[str, str] = {}
+    abi_sha256: dict[str, str] = {}
+    abi_sizes: dict[str, int] = {}
     for abi, filename in ANDROID_APK_MAP.items():
         found = find_artifact(artifacts_dir, filename)
         if not found:
@@ -96,28 +98,34 @@ def build_manifests(
             "size_bytes": size,
             "url": f"/api/v1/releases/download/android-apk/{abi}",
         }
-        legacy_apks[abi] = {
-            "filename": filename,
-            "sha256": digest,
-            "size_bytes": size,
-            "url": f"/api/v1/app/download/{abi}",
-        }
+        abi_downloads[abi] = f"/api/v1/releases/android/latest.apk?abi={abi}"
+        abi_sha256[abi] = digest
+        abi_sizes[abi] = size
 
     android_manifest: dict[str, Any] | None = None
     if android_apks:
+        notes = release_notes or f"P2P Remote v{version}"
         targets["android-apk"] = {
             "version": version,
             "version_code": android_version_code,
             "published_at": now_iso,
-            "changelog": release_notes or f"P2P Remote v{version}",
+            "changelog": notes,
             "artifacts": android_apks,
         }
+        primary_abi = "arm64-v8a" if "arm64-v8a" in android_apks else next(iter(android_apks))
         android_manifest = {
+            "available": True,
             "version_code": android_version_code,
             "version_name": version,
-            "release_notes": release_notes or f"P2P Remote v{version}",
+            "changelog": notes,
+            "download_url": abi_downloads[primary_abi],
+            "sha256": abi_sha256[primary_abi],
+            "file_size": abi_sizes[primary_abi],
             "published_at": now_iso,
-            "apks": legacy_apks,
+            "force": False,
+            "abi_downloads": abi_downloads,
+            "abi_sha256": abi_sha256,
+            "abi_sizes": abi_sizes,
         }
 
     unified_manifest = {

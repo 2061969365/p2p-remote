@@ -51,9 +51,11 @@ const IPV6_FAILURE_COOLDOWN_MAX: Duration = Duration::from_secs(600);
 const IPV6_FAILURE_COOLDOWN_DOUBLE_SYMMETRIC: Duration = Duration::from_secs(5);
 const IPV6_ESTABLISHED_NO_BLACKLIST_MIN_AGE: Duration = Duration::from_secs(5);
 const IPV6_WARMUP_MAGIC: &[u8; 8] = b"P2PV6PN\0";
-const IPV6_WARMUP_COUNT: usize = 4;
-const IPV6_WARMUP_INTERVAL: Duration = Duration::from_millis(60);
-const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(250);
+/// Front-loaded simultaneous-open warmup inter-packet intervals (10 packets over 900ms):
+/// 5 fast intervals (60ms) for low-RTT links followed by 4 steady intervals (150ms) so overseas
+/// controller signaling latency (~150-300ms) never outlasts the pinhole warmup window.
+const IPV6_WARMUP_INTERVALS_MS: &[u64] = &[60, 60, 60, 60, 60, 150, 150, 150, 150];
+const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(450);
 const LAN_OVER_IPV6_HEADSTART: Duration = Duration::from_millis(40);
 
 fn ipv6_cooldown_for_failures(failures: u32) -> Duration {
@@ -100,18 +102,40 @@ fn should_blacklist_ipv6_on_session_close(
     rx_packets == 0 && uptime < IPV6_ESTABLISHED_NO_BLACKLIST_MIN_AGE
 }
 
-/// Send a bounded burst of 4 lightweight 8-byte IPv6 simultaneous-open warmup datagrams
-/// (`b"P2PV6PN\0"`, every 60ms) so stateful IPv6 firewalls open a bidirectional pinhole
-/// on both initiator and responder sides before/during the tunnel handshake.
-fn spawn_ipv6_simultaneous_open_warmup(sock: Arc<UdpSocket>, target: SocketAddr) {
-    tokio::spawn(async move {
-        for idx in 0..IPV6_WARMUP_COUNT {
+/// RAII handle that immediately aborts the IPv6 simultaneous-open warmup task when dropped
+/// (e.g., as soon as the IPv6 handshake succeeds, fails, or is cancelled by `race_three_way`).
+#[must_use]
+struct Ipv6WarmupGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for Ipv6WarmupGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Send a bounded, front-loaded burst of lightweight 8-byte IPv6 simultaneous-open warmup
+/// datagrams (`b"P2PV6PN\0"`) so stateful IPv6 firewalls open a bidirectional pinhole on both
+/// initiator and responder sides across overseas signaling delays. Returns an [`Ipv6WarmupGuard`]
+/// whose `Drop` immediately aborts the task so cancelled/completed races never leak packets.
+fn spawn_ipv6_simultaneous_open_warmup(
+    sock: Arc<UdpSocket>,
+    target: SocketAddr,
+) -> Ipv6WarmupGuard {
+    let local_addr = sock.local_addr().ok();
+    debug!(
+        ?local_addr,
+        %target,
+        packets = IPV6_WARMUP_INTERVALS_MS.len() + 1,
+        "Starting lifecycle-bound IPv6 simultaneous-open warmup"
+    );
+    let handle = tokio::spawn(async move {
+        let _ = sock.send_to(IPV6_WARMUP_MAGIC, target).await;
+        for &delay_ms in IPV6_WARMUP_INTERVALS_MS {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             let _ = sock.send_to(IPV6_WARMUP_MAGIC, target).await;
-            if idx + 1 < IPV6_WARMUP_COUNT {
-                tokio::time::sleep(IPV6_WARMUP_INTERVAL).await;
-            }
         }
     });
+    Ipv6WarmupGuard(handle)
 }
 
 fn compute_v6_headstart(same_lan_24: bool, has_lan_path: bool) -> Duration {
@@ -3261,7 +3285,8 @@ impl SessionManager {
                         if !v6_headstart.is_zero() {
                             tokio::time::sleep(v6_headstart).await;
                         }
-                        spawn_ipv6_simultaneous_open_warmup(Arc::clone(&v6_sock), v6_target);
+                        let _warmup_guard =
+                            spawn_ipv6_simultaneous_open_warmup(Arc::clone(&v6_sock), v6_target);
                         let transport: Arc<dyn TunnelTransport> =
                             Arc::new(UdpTransport::single(v6_sock, v6_target));
                         let tcfg = TunnelConfig {
@@ -3605,9 +3630,14 @@ impl SessionManager {
             adaptive_udp_fec: true,
             ..TunnelConfig::default()
         };
-        if established_kind == LinkPathKind::DirectIpv6 {
-            spawn_ipv6_simultaneous_open_warmup(Arc::clone(&final_pairs[0].0), final_pairs[0].1);
-        }
+        let _warmup_guard = if established_kind == LinkPathKind::DirectIpv6 {
+            Some(spawn_ipv6_simultaneous_open_warmup(
+                Arc::clone(&final_pairs[0].0),
+                final_pairs[0].1,
+            ))
+        } else {
+            None
+        };
         let transport: Arc<dyn TunnelTransport> = if final_pairs.len() > 1 {
             match UdpTransport::new(final_pairs) {
                 Ok(t) => Arc::new(t),
@@ -3629,6 +3659,7 @@ impl SessionManager {
         } else {
             TunnelSession::accept_responder(transport, tcfg).await
         };
+        drop(_warmup_guard);
 
         match result {
             Ok((session, events_rx)) => {
@@ -8037,7 +8068,47 @@ mod tests {
         assert_eq!(TUNNEL_HEARTBEAT_INTERVAL, Duration::from_millis(1000));
         assert_eq!(TUNNEL_IDLE_TIMEOUT, Duration::from_secs(15));
         assert_eq!(ZOMBIE_SESSION_RX_STALE, Duration::from_millis(5000));
-        assert_eq!(HAPPY_EYEBALLS_WAN_HEADSTART, Duration::from_millis(250));
+        assert_eq!(HAPPY_EYEBALLS_WAN_HEADSTART, Duration::from_millis(450));
+    }
+
+    #[test]
+    fn wave31_ipv6_warmup_schedule_is_front_loaded_and_bounded() {
+        let total_packets = IPV6_WARMUP_INTERVALS_MS.len() + 1;
+        let total_span_ms: u64 = IPV6_WARMUP_INTERVALS_MS.iter().sum();
+        assert_eq!(total_packets, 10);
+        assert_eq!(total_span_ms, 900);
+        assert!(IPV6_WARMUP_INTERVALS_MS[0] < *IPV6_WARMUP_INTERVALS_MS.last().unwrap());
+    }
+
+    #[tokio::test]
+    async fn wave31_ipv6_warmup_guard_aborts_on_drop_without_leaking_packets() {
+        let rx = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = rx.local_addr().unwrap();
+        let tx = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+
+        let guard = spawn_ipv6_simultaneous_open_warmup(tx, target);
+        let mut buf = [0u8; 32];
+        let (n, _) = tokio::time::timeout(Duration::from_millis(300), rx.recv_from(&mut buf))
+            .await
+            .expect("first warmup packet should arrive")
+            .unwrap();
+        assert_eq!(&buf[..n], IPV6_WARMUP_MAGIC);
+
+        // Dropping the guard must immediately abort the spawned warmup loop.
+        drop(guard);
+        // Drain any datagram already queued in the OS socket buffer before drop took effect.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        while rx.try_recv_from(&mut buf).is_ok() {}
+
+        let mut extra = 0usize;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(220);
+        while let Ok(Ok(_)) = tokio::time::timeout_at(deadline, rx.recv_from(&mut buf)).await {
+            extra += 1;
+        }
+        assert_eq!(
+            extra, 0,
+            "warmup guard should abort on drop without leaking remaining packets, got {extra} extra"
+        );
     }
 
     #[test]

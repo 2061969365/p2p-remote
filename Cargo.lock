@@ -1030,7 +1030,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "p2p-agent"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1059,7 +1059,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-controller"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1083,7 +1083,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-core"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "rand 0.8.8",
  "reqwest",
@@ -1097,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-ffi"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1129,7 +1129,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-rpc"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -1145,7 +1145,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-tray"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "clap",
  "p2p-proto",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-tun"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "libc",
  "libloading",
@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "p2p-tunnel"
-version = "0.2.21"
+version = "0.2.22"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",

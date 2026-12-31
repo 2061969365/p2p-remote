@@ -336,11 +336,22 @@ Write-Host "Wrote configuration to $ConfigPath (UTF-8 without BOM, tun_enabled =
 $IsAdmin = Test-IsAdministrator
 if ($IsAdmin) {
     try {
+        $AgentExeFull = [System.IO.Path]::GetFullPath($AgentExe)
         Remove-NetFirewallRule -DisplayName $FirewallRuleName -ErrorAction SilentlyContinue | Out-Null
+        # Also remove any auto-created Windows Defender inbound UDP/Any Block rules for this binary,
+        # because explicit Block rules take precedence over Allow rules on Windows.
+        Get-NetFirewallApplicationFilter -Program $AgentExeFull -ErrorAction SilentlyContinue |
+            Get-NetFirewallRule -ErrorAction SilentlyContinue |
+            Where-Object {
+                $_.Direction -eq 'Inbound' -and
+                $_.Action -eq 'Block' -and
+                ((Get-NetFirewallPortFilter -AssociatedNetFirewallRule $_ -ErrorAction SilentlyContinue).Protocol -in @('UDP', 'Any'))
+            } |
+            Remove-NetFirewallRule -ErrorAction SilentlyContinue | Out-Null
         New-NetFirewallRule `
             -DisplayName $FirewallRuleName `
             -Direction Inbound `
-            -Program $AgentExe `
+            -Program $AgentExeFull `
             -Protocol UDP `
             -Action Allow `
             -Profile Any | Out-Null

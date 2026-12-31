@@ -10,8 +10,9 @@ use crate::memory::MemoryTun;
 /// Default virtual interface name.
 pub const DEFAULT_TUN_NAME: &str = "p2p0";
 
-/// Default TUN MTU sized to fit safely inside UDP + AEAD + XOR FEC overhead.
-pub const DEFAULT_TUN_MTU: u16 = 1360;
+/// Default TUN MTU aligned with `UDP_FRAG_THRESHOLD` (1280 B) so full-MTU
+/// packets stay on the unfragmented `Frame::UdpData` path.
+pub const DEFAULT_TUN_MTU: u16 = 1280;
 
 /// Configuration for opening a virtual TUN interface.
 #[derive(Debug, Clone, PartialEq, Eq)]

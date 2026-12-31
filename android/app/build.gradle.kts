@@ -14,8 +14,8 @@ android {
         applicationId = "com.p2premote.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 38
-        versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.2.18"
+        versionCode = (project.findProperty("versionCode") as String?)?.toIntOrNull() ?: 39
+        versionName = (project.findProperty("versionName") as String?)?.takeIf { it.isNotBlank() } ?: "0.2.19"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

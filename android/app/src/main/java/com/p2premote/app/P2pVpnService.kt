@@ -336,7 +336,7 @@ class P2pVpnService : VpnService() {
         const val EXTRA_VIRTUAL_SUBNET = "virtual_subnet"
         const val EXTRA_SHARED_ROUTES = "shared_routes"
         const val EXTRA_ENABLE_FEC = "enable_fec"
-        const val DEFAULT_MTU = 1360
+        const val DEFAULT_MTU = 1280
         const val DEFAULT_ADDRESS = "10.88.0.2"
         const val DEFAULT_PREFIX = 24
         private const val VPN_NOTIFICATION_ID = 1002

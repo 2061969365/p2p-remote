@@ -17,6 +17,9 @@ const FRAME_HEARTBEAT_ACK: u8 = 10;
 const FRAME_CLOSE: u8 = 11;
 /// Fragmented UDP datagram (`0x0C`; `FRAME_CLOSE` already occupies `11` / `0x0B`).
 const FRAME_UDP_FRAG: u8 = 12;
+/// Receiver-reported UDP RX loss in basis points (`0..=10_000` = `0.00%..=100.00%`).
+/// Sent alongside `HeartbeatAck` so Wave 28h peers ignore it without dropping RTT acks.
+const FRAME_UDP_LOSS_REPORT: u8 = 13;
 
 /// Errors produced when decoding multiplexed tunnel frames.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -84,6 +87,9 @@ pub enum Frame {
     },
     HeartbeatAck {
         ts_us: u64,
+    },
+    UdpLossReport {
+        loss_bps: u16,
     },
     Close,
 }
@@ -207,6 +213,12 @@ pub fn encode_frame(frame: &Frame) -> Vec<u8> {
             out.extend_from_slice(&ts_us.to_be_bytes());
             out
         }
+        Frame::UdpLossReport { loss_bps } => {
+            let mut out = Vec::with_capacity(3);
+            out.push(FRAME_UDP_LOSS_REPORT);
+            out.extend_from_slice(&loss_bps.min(&10_000).to_be_bytes());
+            out
+        }
         Frame::Close => vec![FRAME_CLOSE],
     }
 }
@@ -304,6 +316,9 @@ pub fn decode_frame(data: &[u8]) -> Result<Frame, FrameError> {
         FRAME_HEARTBEAT_ACK => Frame::HeartbeatAck {
             ts_us: r.read_u64()?,
         },
+        FRAME_UDP_LOSS_REPORT => Frame::UdpLossReport {
+            loss_bps: r.read_u16()?.min(10_000),
+        },
         FRAME_CLOSE => Frame::Close,
         other => return Err(FrameError::UnknownType(other)),
     };
@@ -369,5 +384,33 @@ mod tests {
         assert_eq!(encoded[0], FRAME_UDP_FRAG);
         let decoded = decode_frame(&encoded).expect("decode UdpFrag");
         assert_eq!(decoded, frame);
+    }
+
+    #[test]
+    fn wave28i_udp_loss_report_roundtrip_and_heartbeat_ack_exact_9_bytes() {
+        let ack = encode_frame(&Frame::HeartbeatAck { ts_us: 123_456 });
+        assert_eq!(ack.len(), 9);
+        assert_eq!(ack[0], FRAME_HEARTBEAT_ACK);
+        let mut oversized_ack = ack.clone();
+        oversized_ack.extend_from_slice(&[0u8, 0u8]);
+        assert!(matches!(
+            decode_frame(&oversized_ack),
+            Err(FrameError::LengthMismatch)
+        ));
+
+        for bps in [0u16, 250, 2500, 10_000] {
+            let encoded = encode_frame(&Frame::UdpLossReport { loss_bps: bps });
+            assert_eq!(encoded.len(), 3);
+            assert_eq!(encoded[0], FRAME_UDP_LOSS_REPORT);
+            assert_eq!(
+                decode_frame(&encoded).expect("decode UdpLossReport"),
+                Frame::UdpLossReport { loss_bps: bps }
+            );
+        }
+        let clamped = encode_frame(&Frame::UdpLossReport { loss_bps: 15_000 });
+        assert_eq!(
+            decode_frame(&clamped).expect("decode clamped UdpLossReport"),
+            Frame::UdpLossReport { loss_bps: 10_000 }
+        );
     }
 }

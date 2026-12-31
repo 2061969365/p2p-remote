@@ -777,8 +777,8 @@ pub const NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS: usize = 5;
 pub const NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT: usize = 500;
 /// Non-fidelity Mode 6/7/8/9 controller ephemeral socket count for symmetric NAT.
 pub const NON_FIDELITY_MODE9_INITIATOR_SOCKETS: usize = 200;
-/// Non-fidelity Mode 6/7/8/9 responder persistent socket count (12x collision grid multiplication).
-pub const NON_FIDELITY_MODE9_RESPONDER_SOCKETS: usize = 8;
+/// Non-fidelity Mode 6/7/8/9 responder persistent socket count (reduced from 8 -> 4 for ONT conntrack safety).
+pub const NON_FIDELITY_MODE9_RESPONDER_SOCKETS: usize = 4;
 /// Max focused public targets kept for Mode 6/7/8/9 controller (preserves distinct port blocks).
 pub const NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS: usize = 4;
 /// Maximum port distance within the same clustered CGNAT port block.
@@ -1331,7 +1331,7 @@ pub fn build_mode9_responder_targets(
 /// (`BothLinearSymmetric`, `Linear<->Random`, `Random<->Linear`, `BothRandomSymmetric`):
 /// - Controller (`ice_role == 1`): `200` ephemeral sockets, focused public port-block targets,
 ///   `rotate_ms = 3000`.
-/// - Controlled (`ice_role == 0`): `8` persistent sockets (`rotate_ms = 0`) with `352` centered
+/// - Controlled (`ice_role == 0`): `4` persistent sockets (`rotate_ms = 0`) with `352` centered
 ///   tiered targets (optional small-step linear Tier-1 probes for Mode 6/8 when `|port_step| in 1..=8`,
 ///   observed STUN ports, centered symmetric cluster up to `192`, plus `160` random ports in
 ///   `[1024..=65535]`), refreshed on each resend cycle.

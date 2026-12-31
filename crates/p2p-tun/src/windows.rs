@@ -8,14 +8,19 @@ use std::io;
 use std::net::Ipv4Addr;
 use std::process::Command;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use libloading::{Library, Symbol};
+use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
 use crate::device::{TunBackend, TunConfig, TunError};
 
 /// Default Wintun ring buffer capacity (4 MiB, power of two).
 const WINTUN_RING_CAPACITY: u32 = 0x0040_0000;
+/// Bounded queue depth between the persistent Wintun reader thread and async callers.
+const WINTUN_RX_CHANNEL_CAP: usize = 1024;
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 const WAIT_TIMEOUT_MS: u32 = 50;
 const WAIT_OBJECT_0: u32 = 0;
@@ -103,6 +108,7 @@ struct WintunInner {
     read_event: *mut c_void,
     rx_lock: Mutex<()>,
     tx_lock: Mutex<()>,
+    shutdown: AtomicBool,
 }
 
 // Wintun session handles are safe to share across threads when receive/send
@@ -128,6 +134,17 @@ pub struct WindowsTun {
     name: String,
     mtu: u16,
     inner: Arc<WintunInner>,
+    rx_rx: AsyncMutex<mpsc::Receiver<io::Result<Vec<u8>>>>,
+    rx_thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for WindowsTun {
+    fn drop(&mut self) {
+        self.inner.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.rx_thread.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
@@ -164,18 +181,91 @@ impl WindowsTun {
 
         tracing::info!(iface = %config.name, mtu = config.mtu, "opened Windows Wintun device");
 
+        let inner = Arc::new(WintunInner {
+            api,
+            adapter,
+            session,
+            read_event,
+            rx_lock: Mutex::new(()),
+            tx_lock: Mutex::new(()),
+            shutdown: AtomicBool::new(false),
+        });
+        let (rx_tx, rx_rx) = mpsc::channel(WINTUN_RX_CHANNEL_CAP);
+        let thread_inner = Arc::clone(&inner);
+        let rx_thread = std::thread::Builder::new()
+            .name("wintun-rx".to_string())
+            .spawn(move || Self::rx_reader_loop(thread_inner, rx_tx))
+            .map_err(|e| {
+                tracing::error!(error = %e, "failed to spawn wintun reader thread");
+                TunError::WintunFailed("failed to spawn wintun reader thread")
+            })?;
+
         Ok(Self {
             name: config.name.clone(),
             mtu: config.mtu,
-            inner: Arc::new(WintunInner {
-                api,
-                adapter,
-                session,
-                read_event,
-                rx_lock: Mutex::new(()),
-                tx_lock: Mutex::new(()),
-            }),
+            inner,
+            rx_rx: AsyncMutex::new(rx_rx),
+            rx_thread: Some(rx_thread),
         })
+    }
+
+    fn rx_reader_loop(
+        inner: Arc<WintunInner>,
+        tx: mpsc::Sender<io::Result<Vec<u8>>>,
+    ) {
+        while !inner.shutdown.load(Ordering::Acquire) {
+            let pkt = {
+                let _guard = match inner.rx_lock.lock() {
+                    Ok(g) => g,
+                    Err(_) => {
+                        let _ = tx.try_send(Err(io::Error::other("wintun rx lock poisoned")));
+                        return;
+                    }
+                };
+
+                let mut packet_size: u32 = 0;
+                let ptr = unsafe { (inner.api.receive_packet)(inner.session, &mut packet_size) };
+                if !ptr.is_null() {
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, packet_size as usize) };
+                    let copy = slice.to_vec();
+                    unsafe { (inner.api.release_receive_packet)(inner.session, ptr) };
+                    Some(Ok(copy))
+                } else {
+                    let err = unsafe { GetLastError() };
+                    drop(_guard);
+
+                    if err != ERROR_NO_MORE_ITEMS {
+                        Some(Err(io::Error::from_raw_os_error(err as i32)))
+                    } else if !inner.read_event.is_null() {
+                        let wait_res =
+                            unsafe { WaitForSingleObject(inner.read_event, WAIT_TIMEOUT_MS) };
+                        if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_TIMEOUT {
+                            Some(Err(io::Error::last_os_error()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        None
+                    }
+                }
+            };
+
+            if let Some(item) = pkt {
+                let is_err = item.is_err();
+                match tx.try_send(item) {
+                    Ok(()) => {}
+                    Err(mpsc::error::TrySendError::Full(_)) => {
+                        // Drop newest packet under backpressure so Wintun ring stays drained
+                        // and shutdown never deadlocks.
+                    }
+                    Err(mpsc::error::TrySendError::Closed(_)) => return,
+                }
+                if is_err {
+                    return;
+                }
+            }
+        }
     }
 
     /// Returns the configured adapter name.
@@ -195,43 +285,19 @@ impl WindowsTun {
 
     /// Receives the next raw IPv4 packet from the Wintun ring buffer.
     pub async fn read_packet(&self, buf: &mut [u8]) -> io::Result<usize> {
-        let inner = Arc::clone(&self.inner);
-        let pkt = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
-            loop {
-                let _guard = inner
-                    .rx_lock
-                    .lock()
-                    .map_err(|_| io::Error::other("wintun rx lock poisoned"))?;
-
-                let mut packet_size: u32 = 0;
-                let ptr = unsafe { (inner.api.receive_packet)(inner.session, &mut packet_size) };
-                if !ptr.is_null() {
-                    let slice = unsafe { std::slice::from_raw_parts(ptr, packet_size as usize) };
-                    let copy = slice.to_vec();
-                    unsafe { (inner.api.release_receive_packet)(inner.session, ptr) };
-                    return Ok(copy);
-                }
-
-                let err = unsafe { GetLastError() };
-                drop(_guard);
-
-                if err != ERROR_NO_MORE_ITEMS {
-                    return Err(io::Error::from_raw_os_error(err as i32));
-                }
-
-                if !inner.read_event.is_null() {
-                    let wait_res =
-                        unsafe { WaitForSingleObject(inner.read_event, WAIT_TIMEOUT_MS) };
-                    if wait_res != WAIT_OBJECT_0 && wait_res != WAIT_TIMEOUT {
-                        return Err(io::Error::last_os_error());
-                    }
-                } else {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-            }
-        })
-        .await
-        .map_err(|e| io::Error::other(format!("wintun read task failed: {e}")))??;
+        if self.inner.shutdown.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "wintun device closed",
+            ));
+        }
+        let pkt = self
+            .rx_rx
+            .lock()
+            .await
+            .recv()
+            .await
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "wintun reader closed"))??;
 
         if pkt.len() > buf.len() {
             return Err(io::Error::new(

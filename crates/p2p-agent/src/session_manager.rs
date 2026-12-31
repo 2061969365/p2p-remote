@@ -73,6 +73,18 @@ fn ipv6_cooldown_for_pair(failures: u32, both_symmetric: bool) -> Duration {
     }
 }
 
+/// Exponential backoff after 2+ consecutive dual-symmetric (Mode 6/7/8/9) failures
+/// to protect ONT conntrack tables from tight retry storms (`10s -> 30s -> 60s -> 120s`).
+fn dual_sym_cooldown_for_failures(failures: u32) -> Option<Duration> {
+    match failures {
+        0 | 1 => None,
+        2 => Some(Duration::from_secs(10)),
+        3 => Some(Duration::from_secs(30)),
+        4 => Some(Duration::from_secs(60)),
+        _ => Some(Duration::from_secs(120)),
+    }
+}
+
 /// Returns `true` only when a closed `DirectIpv6` session died before proving
 /// established traffic (i.e. handshake/immediate path failure). An established
 /// session that lived `>= 5s` or received authenticated packets died due to
@@ -561,6 +573,23 @@ fn extract_ipv6_ips(candidates: &[String]) -> BTreeSet<std::net::Ipv6Addr> {
         .collect()
 }
 
+fn extract_public_ipv4_ips(candidates: &[String]) -> BTreeSet<Ipv4Addr> {
+    candidates
+        .iter()
+        .filter_map(|s| {
+            let trimmed = s.trim();
+            if let Ok(SocketAddr::V4(v4)) = trimmed.parse::<SocketAddr>() {
+                is_public_ipv4(*v4.ip()).then_some(*v4.ip())
+            } else {
+                trimmed
+                    .parse::<Ipv4Addr>()
+                    .ok()
+                    .filter(|ip| is_public_ipv4(*ip))
+            }
+        })
+        .collect()
+}
+
 type GuestUdpClientState = Arc<RwLock<HashMap<u16, (Arc<UdpSocket>, Option<SocketAddr>)>>>;
 type HostUdpSockets = Arc<RwLock<HashMap<(String, u16), HostUdpSocketEntry>>>;
 type PendingClientPorts = Arc<RwLock<HashMap<(String, u16), u16>>>;
@@ -568,6 +597,8 @@ type PendingOffers = Arc<RwLock<HashMap<String, PendingOffer>>>;
 type InFlightPeers = Arc<RwLock<HashMap<String, InFlightPunchMeta>>>;
 type Ipv6Cooldowns = Arc<RwLock<HashMap<String, Instant>>>;
 type Ipv6FailureCounts = Arc<RwLock<HashMap<String, u32>>>;
+type DualSymCooldowns = Arc<RwLock<HashMap<String, Instant>>>;
+type DualSymFailureCounts = Arc<RwLock<HashMap<String, u32>>>;
 type PeerPhases = Arc<RwLock<HashMap<String, PeerPunchPhase>>>;
 
 fn is_transient_udp_error(err: &std::io::Error) -> bool {
@@ -634,6 +665,10 @@ pub struct SessionManager {
     ipv6_failed_until: Ipv6Cooldowns,
     /// Per-peer consecutive IPv6 failure counts driving exponential backoff (`30s -> 120s -> 600s`).
     ipv6_failure_counts: Ipv6FailureCounts,
+    /// Per-peer dual-symmetric (Mode 6/7/8/9) backoff deadlines.
+    dual_sym_failed_until: DualSymCooldowns,
+    /// Per-peer consecutive Mode 6/7/8/9 failure counts (`10s -> 30s -> 60s -> 120s` after 2 failures).
+    dual_sym_failure_counts: DualSymFailureCounts,
     /// Live per-peer punch/handshake/failure phase state for `link_statuses()`.
     peer_phases: PeerPhases,
     /// Notifier waking `ws_client` whenever link state or punch phase changes.
@@ -696,6 +731,8 @@ impl SessionManager {
             in_flight_peers: Arc::new(RwLock::new(HashMap::new())),
             ipv6_failed_until: Arc::new(RwLock::new(HashMap::new())),
             ipv6_failure_counts: Arc::new(RwLock::new(HashMap::new())),
+            dual_sym_failed_until: Arc::new(RwLock::new(HashMap::new())),
+            dual_sym_failure_counts: Arc::new(RwLock::new(HashMap::new())),
             peer_phases: Arc::new(RwLock::new(HashMap::new())),
             link_report_notify: Arc::new(Notify::new()),
             heartbeat_notify: Arc::new(Notify::new()),
@@ -736,6 +773,7 @@ impl SessionManager {
         let mut offline_ids: Vec<String> = Vec::new();
         let mut reconnected_ids: Vec<(String, Instant)> = Vec::new();
         let mut v6_changed_ids: Vec<String> = Vec::new();
+        let mut pub_ip_changed_ids: Vec<String> = Vec::new();
         let transition_now = Instant::now();
         {
             let mut peers_guard = self.known_peers.write().await;
@@ -754,6 +792,17 @@ impl SessionManager {
                         .unwrap_or_default();
                     if new_v6_ips != prev_v6_ips {
                         v6_changed_ids.push(info.device_id.clone());
+                        pub_ip_changed_ids.push(info.device_id.clone());
+                    }
+                }
+                let new_pub_v4_ips = extract_public_ipv4_ips(&info.ipv4_candidates);
+                if !new_pub_v4_ips.is_empty() {
+                    let prev_pub_v4_ips = peers_guard
+                        .get(&info.device_id)
+                        .map(|p| extract_public_ipv4_ips(&p.ipv4_candidates))
+                        .unwrap_or_default();
+                    if new_pub_v4_ips != prev_pub_v4_ips {
+                        pub_ip_changed_ids.push(info.device_id.clone());
                     }
                 }
                 let nat = info.nat_type.trim();
@@ -795,6 +844,20 @@ impl SessionManager {
                     info!(
                         peer = %peer_id,
                         "Peer IPv6 address set changed; cleared IPv6 failure cooldown"
+                    );
+                }
+            }
+        }
+        if !pub_ip_changed_ids.is_empty() {
+            let mut cooldowns = self.dual_sym_failed_until.write().await;
+            let mut counts = self.dual_sym_failure_counts.write().await;
+            for peer_id in &pub_ip_changed_ids {
+                let cleared_cd = cooldowns.remove(peer_id).is_some();
+                let cleared_cnt = counts.remove(peer_id).is_some();
+                if cleared_cd || cleared_cnt {
+                    info!(
+                        peer = %peer_id,
+                        "Peer public IP changed; cleared dual-symmetric punch backoff"
                     );
                 }
             }
@@ -935,6 +998,8 @@ impl SessionManager {
         self.in_flight_peers.write().await.clear();
         self.ipv6_failed_until.write().await.clear();
         self.ipv6_failure_counts.write().await.clear();
+        self.dual_sym_failed_until.write().await.clear();
+        self.dual_sym_failure_counts.write().await.clear();
         self.peer_phases.write().await.clear();
         self.ipv6_degraded_samples.write().await.clear();
         // Preserve active host_udp_sockets, guest_forwarders, and guest_udp_clients
@@ -965,6 +1030,8 @@ impl SessionManager {
     pub async fn force_repunch_peers(&self) {
         self.in_flight_peers.write().await.clear();
         self.pending_offers.write().await.clear();
+        self.dual_sym_failed_until.write().await.clear();
+        self.dual_sym_failure_counts.write().await.clear();
         self.peer_phases.write().await.clear();
 
         let old_sessions: Vec<Arc<PeerSessionEntry>> = {
@@ -1242,6 +1309,7 @@ impl SessionManager {
             in_flight_peers: Arc::clone(&self.in_flight_peers),
             ipv6_failed_until: Arc::clone(&self.ipv6_failed_until),
             ipv6_failure_counts: Arc::clone(&self.ipv6_failure_counts),
+            dual_sym_failed_until: Arc::clone(&self.dual_sym_failed_until),
             peer_phases: Arc::clone(&self.peer_phases),
             link_report_notify: Arc::clone(&self.link_report_notify),
             controller_stun_addr: Arc::clone(&self.controller_stun_addr),
@@ -1582,6 +1650,14 @@ impl SessionManager {
                 .remove(&peer_device_id);
             self.ipv6_failed_until.write().await.remove(&peer_device_id);
         }
+        self.dual_sym_failure_counts
+            .write()
+            .await
+            .remove(&peer_device_id);
+        self.dual_sym_failed_until
+            .write()
+            .await
+            .remove(&peer_device_id);
 
         // Reconcile guest forwarders so any rule targeting this newly connected peer
         // re-binds cleanly to the new session generation.
@@ -3455,6 +3531,16 @@ impl SessionManager {
             if !res.1 && !target_is_lan && !same_lan_24 {
                 mark_discovered_cache_stale(&self.discovered_cache).await;
                 self.warm_pool.trigger_refill();
+                let dual_sym_cooldown = if matches!(punch_mode, 6 | 7 | 8 | 9) {
+                    record_dual_sym_failure(
+                        &self.dual_sym_failed_until,
+                        &self.dual_sym_failure_counts,
+                        from_device_id,
+                    )
+                    .await
+                } else {
+                    None
+                };
                 self.set_peer_phase(
                     from_device_id,
                     "failed",
@@ -3468,6 +3554,7 @@ impl SessionManager {
                     peer = %from_device_id,
                     target = %primary_peer,
                     punch_mode,
+                    backoff_secs = dual_sym_cooldown.map(|d| d.as_secs()).unwrap_or(0),
                     "PunchEngine did not establish bidirectional IPv4 pinhole; failing immediately"
                 );
                 return;
@@ -3581,9 +3668,20 @@ impl SessionManager {
                 } else {
                     mark_discovered_cache_stale(&self.discovered_cache).await;
                     self.warm_pool.trigger_refill();
+                    let dual_sym_cooldown = if matches!(punch_mode, 6 | 7 | 8 | 9) {
+                        record_dual_sym_failure(
+                            &self.dual_sym_failed_until,
+                            &self.dual_sym_failure_counts,
+                            from_device_id,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
                     warn!(
                         peer = %from_device_id,
                         punch_mode,
+                        backoff_secs = dual_sym_cooldown.map(|d| d.as_secs()).unwrap_or(0),
                         error = %e,
                         "Direct P2P punch failed"
                     );
@@ -3830,6 +3928,8 @@ impl SessionManager {
         self.in_flight_peers.write().await.clear();
         self.ipv6_failed_until.write().await.clear();
         self.ipv6_failure_counts.write().await.clear();
+        self.dual_sym_failed_until.write().await.clear();
+        self.dual_sym_failure_counts.write().await.clear();
         self.peer_phases.write().await.clear();
         self.ipv6_degraded_samples.write().await.clear();
         self.pending_client_ports.write().await.clear();
@@ -4352,6 +4452,7 @@ struct ReconcileCtx {
     in_flight_peers: InFlightPeers,
     ipv6_failed_until: Ipv6Cooldowns,
     ipv6_failure_counts: Ipv6FailureCounts,
+    dual_sym_failed_until: DualSymCooldowns,
     peer_phases: PeerPhases,
     link_report_notify: Arc<Notify>,
     controller_stun_addr: Arc<RwLock<Option<String>>>,
@@ -4416,6 +4517,10 @@ impl ReconcileCtx {
         {
             let now = Instant::now();
             self.ipv6_failed_until
+                .write()
+                .await
+                .retain(|_, until| *until > now);
+            self.dual_sym_failed_until
                 .write()
                 .await
                 .retain(|_, until| *until > now);
@@ -4486,6 +4591,10 @@ impl ReconcileCtx {
                 .get(&peer_id)
                 .is_some_and(|e| e.is_alive())
             {
+                continue;
+            }
+            if is_dual_sym_in_cooldown(&self.dual_sym_failed_until, &peer_id).await {
+                debug!(peer = %peer_id, "Dual-symmetric backoff active; deferring PunchOffer");
                 continue;
             }
             let mut rand_bytes = [0u8; 4];
@@ -4762,6 +4871,54 @@ impl ReconcileCtx {
                 nat_type = "cone".to_string();
                 port_step = 1;
             }
+        }
+
+        let (peer_same_lan_24, peer_want_wan) = {
+            let local_lan_ip = discovery::discover_local_ipv4().filter(|ip| !ip.is_loopback());
+            let peers_guard = self.known_peers.read().await;
+            if let Some(info) = peers_guard.get(peer_id) {
+                let peer_pub_v4 = !extract_public_ipv4_ips(&info.ipv4_candidates).is_empty();
+                let peer_lan_ips: Vec<Ipv4Addr> = info
+                    .ipv4_candidates
+                    .iter()
+                    .filter_map(|s| {
+                        let ip = s
+                            .parse::<SocketAddr>()
+                            .ok()
+                            .and_then(|a| match a.ip() {
+                                IpAddr::V4(v4) => Some(v4),
+                                IpAddr::V6(_) => None,
+                            })
+                            .or_else(|| s.parse::<Ipv4Addr>().ok())?;
+                        is_lan_ipv4(IpAddr::V4(ip)).then_some(ip)
+                    })
+                    .collect();
+                let same_24 = local_lan_ip.is_some_and(|local| {
+                    peer_lan_ips.iter().any(|peer_ip| {
+                        let a = local.octets();
+                        let b = peer_ip.octets();
+                        a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+                    })
+                });
+                let want_wan = peer_pub_v4 || !same_24;
+                (same_24, want_wan)
+            } else {
+                (false, true)
+            }
+        };
+        if should_abort_wan_punch_answer(
+            loopback,
+            peer_want_wan,
+            peer_same_lan_24,
+            mapped_addrs.is_empty(),
+            ipv6_candidates.is_empty(),
+        ) {
+            warn!(
+                peer = %peer_id,
+                v4 = ?candidates,
+                "Aborting PunchOffer: zero public IPv4/IPv6 candidates for WAN peer"
+            );
+            return None;
         }
 
         if candidates.is_empty() && ipv6_candidates.is_empty() {
@@ -5907,7 +6064,40 @@ async fn record_ipv6_failure(
     cooldown
 }
 
+async fn is_dual_sym_in_cooldown(cooldowns: &DualSymCooldowns, peer_id: &str) -> bool {
+    let guard = cooldowns.read().await;
+    guard
+        .get(peer_id)
+        .is_some_and(|&until| Instant::now() < until)
+}
+
+async fn record_dual_sym_failure(
+    cooldowns: &DualSymCooldowns,
+    failure_counts: &DualSymFailureCounts,
+    peer_id: &str,
+) -> Option<Duration> {
+    let failures = {
+        let mut counts = failure_counts.write().await;
+        let count = counts.entry(peer_id.to_string()).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    };
+    let cooldown = dual_sym_cooldown_for_failures(failures)?;
+    cooldowns
+        .write()
+        .await
+        .insert(peer_id.to_string(), Instant::now() + cooldown);
+    Some(cooldown)
+}
+
 async fn evict_dead_sessions_inner(ctx: &ReconcileCtx) -> bool {
+    let has_dead = {
+        let guard = ctx.sessions.read().await;
+        guard.values().any(|entry| !entry.is_alive())
+    };
+    if !has_dead {
+        return false;
+    }
     let dead: Vec<Arc<PeerSessionEntry>> = {
         let mut guard = ctx.sessions.write().await;
         let dead_ids: Vec<String> = guard
@@ -10503,5 +10693,119 @@ mod tests {
         assert!(!should_abort_wan_punch_answer(
             true, true, false, true, true
         ));
+    }
+
+    #[tokio::test]
+    async fn wave28i_dual_sym_backoff_schedule_and_reset_triggers() {
+        assert_eq!(dual_sym_cooldown_for_failures(0), None);
+        assert_eq!(dual_sym_cooldown_for_failures(1), None);
+        assert_eq!(
+            dual_sym_cooldown_for_failures(2),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            dual_sym_cooldown_for_failures(3),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            dual_sym_cooldown_for_failures(4),
+            Some(Duration::from_secs(60))
+        );
+        assert_eq!(
+            dual_sym_cooldown_for_failures(5),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            dual_sym_cooldown_for_failures(10),
+            Some(Duration::from_secs(120))
+        );
+
+        let cfg = AgentConfig {
+            device_id: "wave28i-local".to_string(),
+            master_token: "wave28i-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        assert_eq!(
+            record_dual_sym_failure(
+                &mgr.dual_sym_failed_until,
+                &mgr.dual_sym_failure_counts,
+                "peer-sym"
+            )
+            .await,
+            None
+        );
+        assert!(!is_dual_sym_in_cooldown(&mgr.dual_sym_failed_until, "peer-sym").await);
+        assert_eq!(
+            record_dual_sym_failure(
+                &mgr.dual_sym_failed_until,
+                &mgr.dual_sym_failure_counts,
+                "peer-sym"
+            )
+            .await,
+            Some(Duration::from_secs(10))
+        );
+        assert!(is_dual_sym_in_cooldown(&mgr.dual_sym_failed_until, "peer-sym").await);
+
+        // Peer public IP change clears dual-symmetric backoff immediately.
+        mgr.update_peer_endpoints(vec![PeerEndpointInfo {
+            device_id: "peer-sym".to_string(),
+            nat_type: "RandomSymmetric".to_string(),
+            port_step: 0,
+            ipv4_candidates: vec!["203.0.113.50:40000".to_string()],
+            ipv6_candidates: Vec::new(),
+            online: true,
+        }])
+        .await;
+        assert!(!is_dual_sym_in_cooldown(&mgr.dual_sym_failed_until, "peer-sym").await);
+
+        // Manual reconnect (force_repunch_peers) also clears dual-symmetric backoff.
+        let _ = record_dual_sym_failure(
+            &mgr.dual_sym_failed_until,
+            &mgr.dual_sym_failure_counts,
+            "peer-sym",
+        )
+        .await;
+        let _ = record_dual_sym_failure(
+            &mgr.dual_sym_failed_until,
+            &mgr.dual_sym_failure_counts,
+            "peer-sym",
+        )
+        .await;
+        assert!(is_dual_sym_in_cooldown(&mgr.dual_sym_failed_until, "peer-sym").await);
+        mgr.force_repunch_peers().await;
+        assert!(!is_dual_sym_in_cooldown(&mgr.dual_sym_failed_until, "peer-sym").await);
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave28i_evict_dead_sessions_skips_write_lock_when_none_dead() {
+        let cfg = AgentConfig {
+            device_id: "wave28i-evict".to_string(),
+            master_token: "wave28i-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        // Hold an active read lock on sessions; evict_dead_sessions_inner must complete
+        // immediately without blocking for a write lock when 0 dead sessions exist.
+        let _read_guard = mgr.sessions.read().await;
+        let ctx = mgr.reconcile_ctx();
+        let evicted = tokio::time::timeout(
+            Duration::from_millis(200),
+            evict_dead_sessions_inner(&ctx),
+        )
+        .await
+        .expect("evict_dead_sessions_inner must not wait for write lock when 0 dead sessions");
+        assert!(!evicted);
+        drop(_read_guard);
+
+        mgr.shutdown().await;
     }
 }

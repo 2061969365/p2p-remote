@@ -33,7 +33,7 @@ data class P2pConfig(
     val udpFecK: Int = 0,
     val allowRelay: Boolean = false,
     val enableTun: Boolean = false,
-    val tunMtu: Int = 1360,
+    val tunMtu: Int = 1280,
     val tunCidr: String = "10.88.0.2/24",
     val handshakeTimeoutMs: Long = 10_000L,
     val disableIpv6: Boolean = false,

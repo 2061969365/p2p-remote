@@ -52,6 +52,8 @@ const UDP_FRAG_FEC_TAG: u32 = 0x8000_0000;
 const ZERO_WINDOW_PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_CONSECUTIVE_FATAL_SEND_ERRORS: u8 = 2;
 const UDP_LOSS_WINDOW: Duration = Duration::from_secs(3);
+/// Remote-reported UDP RX loss decays back to 0% if no fresh report arrives within 2x window.
+const REMOTE_UDP_LOSS_TTL: Duration = Duration::from_secs(6);
 const PATH_PROBE_IDLE_THRESHOLD: Duration = Duration::from_millis(1500);
 const PATH_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(400);
 
@@ -1150,6 +1152,9 @@ impl TunnelSession {
             udp_frag_completed_set: HashSet::new(),
             udp_frag_completed_order: VecDeque::new(),
             udp_loss: UdpLossEstimator::default(),
+            remote_udp_loss_bps: 0,
+            remote_udp_loss_at: None,
+            last_reported_loss_bps: 0,
             consecutive_fatal_send_errs: 0,
             first_fatal_send_err_at: None,
             start_instant,
@@ -1283,6 +1288,9 @@ struct SessionWorker {
     udp_frag_completed_set: HashSet<(u16, u32)>,
     udp_frag_completed_order: VecDeque<(u16, u32)>,
     udp_loss: UdpLossEstimator,
+    remote_udp_loss_bps: u16,
+    remote_udp_loss_at: Option<Instant>,
+    last_reported_loss_bps: u16,
     consecutive_fatal_send_errs: u8,
     first_fatal_send_err_at: Option<Instant>,
     start_instant: Instant,
@@ -1644,7 +1652,7 @@ impl SessionWorker {
             .store(loss_pct.to_bits(), Ordering::Relaxed);
     }
 
-    fn effective_udp_loss_pct(&mut self, now: Instant) -> f64 {
+    fn local_effective_udp_loss_pct(&mut self, now: Instant) -> f64 {
         let loss_pct = self.udp_loss.loss_pct(now);
         self.counters
             .udp_loss_pct_bits
@@ -1655,6 +1663,21 @@ impl SessionWorker {
         } else {
             loss_pct
         }
+    }
+
+    fn effective_udp_loss_pct(&mut self, now: Instant) -> f64 {
+        let local_loss = self.local_effective_udp_loss_pct(now);
+        let remote_loss = match self.remote_udp_loss_at {
+            Some(ts) if now.saturating_duration_since(ts) <= REMOTE_UDP_LOSS_TTL => {
+                (self.remote_udp_loss_bps.min(10_000) as f64) / 100.0
+            }
+            _ => {
+                self.remote_udp_loss_bps = 0;
+                self.remote_udp_loss_at = None;
+                0.0
+            }
+        };
+        local_loss.max(remote_loss)
     }
 
     fn prune_expired_udp_frags(&mut self) {
@@ -2197,6 +2220,13 @@ impl SessionWorker {
             }
             Frame::Heartbeat { ts_us } => {
                 let _ = self.send_frame(&Frame::HeartbeatAck { ts_us }).await;
+                let now = Instant::now();
+                let loss_bps = (self.local_effective_udp_loss_pct(now).clamp(0.0, 100.0) * 100.0)
+                    .round() as u16;
+                if loss_bps > 0 || self.last_reported_loss_bps > 0 {
+                    self.last_reported_loss_bps = loss_bps;
+                    let _ = self.send_frame(&Frame::UdpLossReport { loss_bps }).await;
+                }
             }
             Frame::HeartbeatAck { ts_us } => {
                 let now_us = self.start_instant.elapsed().as_micros() as u64;
@@ -2205,6 +2235,16 @@ impl SessionWorker {
                 let mut stats = self.stats_meta.write().await;
                 stats.rtt_ms = Some(rtt_ms);
                 stats.current_rto_ms = Some(self.rtt.rto_ms);
+            }
+            Frame::UdpLossReport { loss_bps } => {
+                let clamped = loss_bps.min(10_000);
+                if clamped == 0 {
+                    self.remote_udp_loss_bps = 0;
+                    self.remote_udp_loss_at = None;
+                } else {
+                    self.remote_udp_loss_bps = clamped;
+                    self.remote_udp_loss_at = Some(Instant::now());
+                }
             }
             Frame::Close => {
                 return false;

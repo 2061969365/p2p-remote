@@ -637,6 +637,8 @@ impl PunchEngine {
     }
 
     async fn ensure_extra_sockets(&mut self, count: usize, force: bool) {
+        const EXTRA_SOCKET_YIELD_BATCH: usize = 8;
+
         if count == self.extras.len() && !force {
             return;
         }
@@ -647,13 +649,16 @@ impl PunchEngine {
                 IpAddr::V4(_) => SocketAddr::new(bind_ip, 0),
                 IpAddr::V6(_) => SocketAddr::new(bind_ip, 0),
             };
-            for _ in 0..count {
+            for i in 0..count {
                 match Self::bind_direct_socket(bind_addr).await {
                     Ok(sock) => self.extras.push(sock),
                     Err(e) => {
                         debug!(error = %e, bound = self.extras.len(), wanted = count, "extra socket bind failed");
                         break;
                     }
+                }
+                if !self.config.fidelity && (i + 1) % EXTRA_SOCKET_YIELD_BATCH == 0 {
+                    tokio::task::yield_now().await;
                 }
             }
         }
@@ -1114,8 +1119,8 @@ impl PunchEngine {
         }
 
         // Non-fidelity Mode 6/7/8/9 responder: send centered clustered prefix (Tier 1 + Tier 2,
-        // <= 192 targets) across up to 8 persistent sockets interleaved target-first, plus
-        // disjoint Tier 3 random tail (~160 ports) on 1 socket (~1,696 pkts/round <= 2.12s).
+        // <= 192 targets) across up to 4 persistent sockets interleaved target-first, plus
+        // disjoint Tier 3 random tail (~160 ports) on 1 socket (~928 pkts/round <= 1.16s).
         if !self.config.fidelity
             && matches!(plan_mode, 6 | 7 | 8 | 9)
             && self.ice_role != ROLE_CONTROLLER
@@ -1379,7 +1384,7 @@ impl PunchEngine {
         if senders.is_empty() || targets.is_empty() {
             return;
         }
-        // Take up to 8 persistent sockets (prebound candidate_sockets first, then extras, deduplicated).
+        // Take up to 4 persistent sockets (prebound candidate_sockets first, then extras, deduplicated).
         let mut persistent_sockets: Vec<Arc<UdpSocket>> =
             Vec::with_capacity(NON_FIDELITY_MODE9_RESPONDER_SOCKETS);
         let mut seen_ptrs: HashSet<*const UdpSocket> =
@@ -1406,7 +1411,7 @@ impl PunchEngine {
         let (clustered_prefix, random_tail) = targets.split_at(clustered_len);
 
         // Interleave target-first across all persistent sockets so even the first 0.5s
-        // covers the tight centered core across all 8 sockets (8 * <=192 = <=1,536 pkts).
+        // covers the tight centered core across all 4 sockets (4 * <=192 = <=768 pkts).
         for &target in clustered_prefix
             .iter()
             .take(NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS)
@@ -1417,7 +1422,7 @@ impl PunchEngine {
         }
 
         // Send disjoint Tier 3 random tail (capped at 160 ports) on 1 persistent socket
-        // so total volume stays <= ~1,696 pkts/round (~2.12s at 800 pps < 3.0s repost_ms).
+        // so total volume stays <= ~928 pkts/round (~1.16s at 800 pps < 3.0s repost_ms).
         const MAX_RANDOM_TAIL_SENDS: usize = 160;
         let tail_sock = persistent_sockets
             .last()
@@ -3159,7 +3164,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mode9_responder_uses_8_persistent_sockets_within_repost_budget() {
+    async fn mode9_responder_uses_4_persistent_sockets_within_repost_budget() {
         let mut prebound = Vec::new();
         let mut local_candidates = Vec::new();
         for _ in 0..2 {
@@ -3207,7 +3212,7 @@ mod tests {
         let now = Instant::now();
         engine.enqueue_mode9_responder_sends(&targets, random_len, &senders, now);
 
-        // Total packets per round: 8 * 192 clustered + 160 random = 1,696 <= 1,900 (~2.12s at 800 pps).
+        // Total packets per round: 4 * 192 clustered + 160 random = 928 <= 1,900 (~1.16s at 800 pps).
         assert!(
             engine.pace_queue.len() <= 1_900,
             "Mode 9 responder volume exceeded 1,900 pkts/round: {}",
@@ -3215,36 +3220,36 @@ mod tests {
         );
         assert_eq!(
             engine.pace_queue.len(),
-            8 * NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS + random_len
+            4 * NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS + random_len
         );
 
-        // Exactly 8 distinct persistent sockets used, starting with prebound candidate_sockets.
+        // Exactly 4 distinct persistent sockets used, starting with prebound candidate_sockets.
         let mut distinct_socks = HashSet::new();
         for (sock, _) in &engine.pace_queue {
             distinct_socks.insert(Arc::as_ptr(sock));
         }
-        assert_eq!(distinct_socks.len(), 8);
+        assert_eq!(distinct_socks.len(), 4);
         assert!(distinct_socks.contains(&Arc::as_ptr(&prebound[0])));
         assert!(distinct_socks.contains(&Arc::as_ptr(&prebound[1])));
 
-        // Target-first interleaving: the first 8 packets all probe targets[0] across 8 distinct sockets.
+        // Target-first interleaving: the first 4 packets all probe targets[0] across 4 distinct sockets.
         let first_target = targets[0];
-        let first8_socks: HashSet<*const UdpSocket> = engine
+        let first4_socks: HashSet<*const UdpSocket> = engine
             .pace_queue
             .iter()
-            .take(8)
+            .take(4)
             .map(|(s, t)| {
                 assert_eq!(*t, first_target, "expected target-first interleaving");
                 Arc::as_ptr(s)
             })
             .collect();
-        assert_eq!(first8_socks.len(), 8);
+        assert_eq!(first4_socks.len(), 4);
 
         // Tier 3 random tail is sent on 1 socket only (last persistent socket).
         let tail_socks: HashSet<*const UdpSocket> = engine
             .pace_queue
             .iter()
-            .skip(8 * NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS)
+            .skip(4 * NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS)
             .map(|(s, _)| Arc::as_ptr(s))
             .collect();
         assert_eq!(tail_socks.len(), 1);

@@ -385,7 +385,7 @@ impl P2pHandle {
         };
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .thread_name("p2p-ffi-rt")
             .build()

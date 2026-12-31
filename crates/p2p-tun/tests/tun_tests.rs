@@ -14,7 +14,7 @@ fn defaults_and_constants_match_spec() {
     assert_eq!(cfg.name, DEFAULT_TUN_NAME);
     assert_eq!(cfg.name, "p2p0");
     assert_eq!(cfg.mtu, DEFAULT_TUN_MTU);
-    assert_eq!(cfg.mtu, 1360);
+    assert_eq!(cfg.mtu, 1280);
     assert_eq!(cfg.prefix_len(), 24);
     assert!(cfg.validate().is_ok());
 

@@ -69,8 +69,16 @@ def build_manifests(
             "size_bytes": found.stat().st_size,
             "url": f"/api/v1/releases/download/{target_key}/{component}",
         }
-        t_obj = targets.setdefault(target_key, {"version": version})
-        t_obj[component] = entry
+        t_obj = targets.setdefault(
+            target_key,
+            {
+                "version": version,
+                "published_at": now_iso,
+                "changelog": release_notes or f"P2P Remote v{version}",
+                "artifacts": {},
+            },
+        )
+        t_obj["artifacts"][component] = entry
 
     android_apks: dict[str, Any] = {}
     legacy_apks: dict[str, Any] = {}
@@ -99,7 +107,9 @@ def build_manifests(
         targets["android-apk"] = {
             "version": version,
             "version_code": android_version_code,
-            "apks": android_apks,
+            "published_at": now_iso,
+            "changelog": release_notes or f"P2P Remote v{version}",
+            "artifacts": android_apks,
         }
         android_manifest = {
             "version_code": android_version_code,
@@ -111,9 +121,7 @@ def build_manifests(
 
     unified_manifest = {
         "schema_version": 1,
-        "latest_version": version,
-        "published_at": now_iso,
-        "release_notes": release_notes or f"P2P Remote v{version}",
+        "generated_at": now_iso,
         "targets": targets,
     }
     return unified_manifest, android_manifest, collected_files

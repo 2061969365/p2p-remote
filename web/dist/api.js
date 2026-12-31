@@ -2850,6 +2850,7 @@ export function evaluateDeviceUpdate(device, manifest) {
   const targetVersion = String(target?.version || manifest?.latest_version || "").trim();
 
   let downloadUrl = "";
+  const artifacts = target?.artifacts && typeof target.artifacts === "object" ? target.artifacts : null;
   if (isAndroid) {
     const a = String(device?.arch || "").trim().toLowerCase();
     const abi =
@@ -2858,10 +2859,11 @@ export function evaluateDeviceUpdate(device, manifest) {
         : a === "x86_64" || a === "amd64"
           ? "x86_64"
           : "arm64-v8a";
-    const entry = target?.apks?.[abi] || target?.apks?.["arm64-v8a"] || target?.agent;
+    const entry = artifacts?.[abi] || artifacts?.["arm64-v8a"] || target?.apks?.[abi] || target?.apks?.["arm64-v8a"] || target?.agent;
     downloadUrl = entry?.url || `/api/v1/releases/download/android-apk/${abi}`;
-  } else if (target?.agent) {
-    downloadUrl = target.agent.url || `/api/v1/releases/download/${targetKey}/agent`;
+  } else if (artifacts?.agent || target?.agent) {
+    const entry = artifacts?.agent || target?.agent;
+    downloadUrl = entry.url || `/api/v1/releases/download/${targetKey}/agent`;
   }
 
   const hasTarget = Boolean(target && targetVersion);

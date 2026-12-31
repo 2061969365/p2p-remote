@@ -2025,16 +2025,18 @@ test("Wave 29: OTA helpers compareSemver, normalizePlatformKey, evaluateDeviceUp
   assert.equal(normalizePlatformKey("android", "aarch64"), "android-apk");
 
   const manifest = {
-    latest_version: "0.2.20",
+    schema_version: 1,
     targets: {
       "windows-x86_64": {
         version: "0.2.20",
-        agent: { filename: "p2p-agent-windows-x86_64.exe", sha256: "a".repeat(64), size_bytes: 100 },
+        artifacts: {
+          agent: { filename: "p2p-agent-windows-x86_64.exe", sha256: "a".repeat(64), size_bytes: 100, url: "/api/v1/releases/download/windows-x86_64/agent" },
+        },
       },
       "android-apk": {
         version: "0.2.20",
-        apks: {
-          "arm64-v8a": { filename: "p2p-remote-android-arm64-v8a.apk", sha256: "b".repeat(64), size_bytes: 200 },
+        artifacts: {
+          "arm64-v8a": { filename: "p2p-remote-android-arm64-v8a.apk", sha256: "b".repeat(64), size_bytes: 200, url: "/api/v1/releases/download/android-apk/arm64-v8a" },
         },
       },
     },

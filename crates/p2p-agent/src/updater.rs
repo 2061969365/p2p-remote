@@ -240,12 +240,17 @@ pub fn is_running_under_systemd() -> bool {
 fn spawn_windows_restart_watchdog(exe_path: &Path, old_path: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
 
     let pid = std::process::id();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let exe_escaped = exe_path.display().to_string().replace('\'', "''");
     let old_escaped = old_path.display().to_string().replace('\'', "''");
+    let workdir_escaped = exe_path
+        .parent()
+        .map(|p| p.display().to_string().replace('\'', "''"))
+        .unwrap_or_default();
     let args_ps = if args.is_empty() {
         "@()".to_string()
     } else {
@@ -257,28 +262,46 @@ fn spawn_windows_restart_watchdog(exe_path: &Path, old_path: &Path) -> Result<()
     };
 
     // Wait for current PID to exit cleanly (releasing Wintun & local API port),
-    // start the new binary (or P2PRemoteAgent scheduled task if direct launch isn't needed),
+    // start the new binary (avoiding empty -ArgumentList which fails in PowerShell),
     // then verify it stays alive for 8s; if it crashes, automatically roll back to `.old`.
     let script = format!(
         "$oldPid={pid}; \
          for ($i=0; $i -lt 40; $i++) {{ if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 250 }}; \
-         Start-Sleep -Milliseconds 300; \
-         $exe='{exe_escaped}'; $old='{old_escaped}'; $argList={args_ps}; \
-         $p = Start-Process -FilePath $exe -ArgumentList $argList -WindowStyle Hidden -PassThru; \
+         Start-Sleep -Milliseconds 400; \
+         $exe='{exe_escaped}'; $old='{old_escaped}'; $wd='{workdir_escaped}'; $argList={args_ps}; \
+         $sp = @{{ FilePath = $exe; WindowStyle = 'Hidden'; PassThru = $true }}; \
+         if ($wd -ne '') {{ $sp['WorkingDirectory'] = $wd }}; \
+         if ($argList.Count -gt 0) {{ $sp['ArgumentList'] = $argList }}; \
+         $p = Start-Process @sp; \
          Start-Sleep -Seconds 8; \
-         if (-not (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) {{ \
+         if (-not $p -or -not (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) {{ \
            if (Test-Path $old) {{ \
              Move-Item -Force $exe ($exe + '.bad') -ErrorAction SilentlyContinue; \
              Move-Item -Force $old $exe -ErrorAction SilentlyContinue; \
-             Start-Process -FilePath $exe -ArgumentList $argList -WindowStyle Hidden; \
+             Start-Process @sp | Out-Null; \
            }} \
          }}"
     );
 
-    std::process::Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
-        .spawn()
+    let spawn_with_flags = |flags: u32| {
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                &script,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .creation_flags(flags)
+            .spawn()
+    };
+
+    spawn_with_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB)
+        .or_else(|_| spawn_with_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP))
         .map_err(|e| format!("failed to spawn Windows restart watchdog: {e}"))?;
     Ok(())
 }

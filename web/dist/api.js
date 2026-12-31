@@ -1406,33 +1406,68 @@ export class ConsoleApi {
     );
   }
 
-  sendPowerAction(deviceId, action, delaySecs = 5, confirmToken = "", options = {}) {
-    return this.request(
-      "/local-api/power",
-      {
-        method: "POST",
-        signal: options?.signal,
-        body: JSON.stringify({
-          peer: deviceId,
-          action,
-          delay_secs: delaySecs,
-          confirm_token: confirmToken || "web-console-confirm",
-        }),
-      },
-      { base: this.localAgentOrigin, includeAuth: true },
-    );
+  sendPowerActionViaController(deviceId, action, delaySecs = 5, confirmToken = "", options = {}) {
+    return this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}/power`, {
+      method: "POST",
+      signal: options?.signal,
+      body: JSON.stringify({
+        action,
+        delay_secs: delaySecs,
+        confirm_token: confirmToken || "web-console-confirm",
+      }),
+    });
+  }
+
+  async sendPowerAction(deviceId, action, delaySecs = 5, confirmToken = "", options = {}) {
+    if (options?.preferController) {
+      return this.sendPowerActionViaController(deviceId, action, delaySecs, confirmToken, options);
+    }
+    try {
+      return await this.request(
+        "/local-api/power",
+        {
+          method: "POST",
+          signal: options?.signal,
+          body: JSON.stringify({
+            peer: deviceId,
+            action,
+            delay_secs: delaySecs,
+            confirm_token: confirmToken || "web-console-confirm",
+          }),
+        },
+        { base: this.localAgentOrigin, includeAuth: true },
+      );
+    } catch (err) {
+      const status = Number(err?.status);
+      if (isLocalAgentUnreachable(err) || status === 502 || status === 503 || status === 504) {
+        return this.sendPowerActionViaController(deviceId, action, delaySecs, confirmToken, options);
+      }
+      throw err;
+    }
   }
 
   getNetwork() {
     return this.request("/api/v1/network");
   }
 
-  saveNetwork(draft) {
+  async saveNetwork(draft) {
     const payload = buildNetworkPayload(draft);
-    return this.request("/api/v1/network", {
-      method: "PUT",
-      body: JSON.stringify(payload),
-    });
+    const body = JSON.stringify(payload);
+    try {
+      return await this.request("/api/v1/network", {
+        method: "PUT",
+        body,
+      });
+    } catch (err) {
+      const status = Number(err?.status);
+      if (status === 405 || status === 501 || isLocalAgentUnreachable(err)) {
+        return this.request("/api/v1/network", {
+          method: "POST",
+          body,
+        });
+      }
+      throw err;
+    }
   }
 
   getLinks() {
@@ -1445,6 +1480,36 @@ export class ConsoleApi {
 
   getReleases() {
     return this.request("/api/v1/releases");
+  }
+
+  getReleaseManifest() {
+    return this.request("/api/v1/releases/manifest");
+  }
+
+  refreshReleaseManifest() {
+    return this.request("/api/v1/releases/refresh", { method: "POST" });
+  }
+
+  getUpdateJobs() {
+    return this.request("/api/v1/updates");
+  }
+
+  triggerDeviceUpdate(deviceId, { force = false } = {}) {
+    return this.request(`/api/v1/devices/${encodeURIComponent(deviceId)}/update`, {
+      method: "POST",
+      body: JSON.stringify({ force: Boolean(force) }),
+    });
+  }
+
+  triggerAllDevicesUpdate({ force = false, platforms = [] } = {}) {
+    const payload = { force: Boolean(force) };
+    if (Array.isArray(platforms) && platforms.length) {
+      payload.platforms = platforms;
+    }
+    return this.request("/api/v1/devices/update-all", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
   }
 
   // Local Agent zero-relay file proxy endpoints (data never transits controller)
@@ -2734,4 +2799,113 @@ export function removeHostCustomShortcut(deviceId, path) {
   }
   writeJsonStorageMap(HOST_CUSTOM_SHORTCUTS_STORAGE_KEY, map);
   return list;
+}
+
+// ---- Wave 29: Cross-platform OTA Update Helpers ----
+
+export function compareSemver(a, b) {
+  const parse = (v) => {
+    const clean = String(v || "")
+      .trim()
+      .replace(/^[vV]/, "")
+      .split("-")[0];
+    const parts = clean.split(".").map((p) => Number.parseInt(p, 10));
+    return [
+      Number.isFinite(parts[0]) ? parts[0] : 0,
+      Number.isFinite(parts[1]) ? parts[1] : 0,
+      Number.isFinite(parts[2]) ? parts[2] : 0,
+    ];
+  };
+  const pa = parse(a);
+  const pb = parse(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+export function normalizePlatformKey(os, arch) {
+  const o = String(os || "").trim().toLowerCase();
+  const a = String(arch || "").trim().toLowerCase();
+  let normArch = a;
+  if (a === "amd64" || a === "x86_64" || a === "x64") normArch = "x86_64";
+  else if (a === "arm64" || a === "aarch64" || a === "arm64-v8a") normArch = "aarch64";
+  else if (a === "arm" || a === "armv7" || a === "armv7l" || a === "armeabi-v7a") normArch = "armv7";
+  else if (a === "x86" || a === "i686") normArch = "x86";
+
+  if (o === "windows") return `windows-${normArch || "x86_64"}`;
+  if (o === "linux") return `linux-${normArch || "x86_64"}`;
+  if (o === "macos" || o === "darwin") return `macos-${normArch || "aarch64"}`;
+  if (o === "android") return "android-apk";
+  return o && normArch ? `${o}-${normArch}` : o || "unknown";
+}
+
+export function evaluateDeviceUpdate(device, manifest) {
+  const currentVersion = String(device?.version || "").trim();
+  const os = String(device?.os || "").trim().toLowerCase();
+  const isAndroid = os === "android";
+  const targetKey = normalizePlatformKey(device?.os, device?.arch);
+  const targets = manifest && typeof manifest.targets === "object" ? manifest.targets : null;
+  const target = targets ? targets[targetKey] : null;
+  const targetVersion = String(target?.version || manifest?.latest_version || "").trim();
+
+  let downloadUrl = "";
+  if (isAndroid) {
+    const a = String(device?.arch || "").trim().toLowerCase();
+    const abi =
+      a === "armv7" || a === "arm" || a === "armeabi-v7a"
+        ? "armeabi-v7a"
+        : a === "x86_64" || a === "amd64"
+          ? "x86_64"
+          : "arm64-v8a";
+    const entry = target?.apks?.[abi] || target?.apks?.["arm64-v8a"] || target?.agent;
+    downloadUrl = entry?.url || `/api/v1/releases/download/android-apk/${abi}`;
+  } else if (target?.agent) {
+    downloadUrl = target.agent.url || `/api/v1/releases/download/${targetKey}/agent`;
+  }
+
+  const hasTarget = Boolean(target && targetVersion);
+  const hasUpdate =
+    hasTarget && (!currentVersion || compareSemver(targetVersion, currentVersion) > 0);
+  const otaCap = device?.capabilities?.ota_update;
+  const canAutoUpdate = !isAndroid && Boolean(device?.online) && otaCap !== false;
+
+  return {
+    hasUpdate,
+    hasTarget,
+    targetKey,
+    currentVersion,
+    targetVersion,
+    isAndroid,
+    downloadUrl,
+    canAutoUpdate,
+  };
+}
+
+export function formatUpdateStage(job) {
+  if (!job || typeof job !== "object") {
+    return { label: "", pct: 0, tone: "info", active: false, terminal: false, detail: "" };
+  }
+  const stage = String(job.stage || "").toLowerCase();
+  const pct = Number.isFinite(Number(job.progress_pct)) ? Math.max(0, Math.min(100, Number(job.progress_pct))) : 0;
+  const ver = job.target_version ? `v${String(job.target_version).replace(/^v/i, "")}` : "";
+
+  switch (stage) {
+    case "queued":
+      return { label: `排队中 ${ver}`.trim(), pct: Math.max(pct, 5), tone: "info", active: true, terminal: false, detail: job.message || "等待设备响应更新指令…" };
+    case "downloading":
+      return { label: `下载中 ${pct}%`, pct, tone: "info", active: true, terminal: false, detail: job.message || `正在从控制中心下载 ${ver}…` };
+    case "verifying":
+      return { label: "校验 SHA-256…", pct: Math.max(pct, 88), tone: "info", active: true, terminal: false, detail: job.message || "正在校验固件完整性与自检…" };
+    case "installing":
+      return { label: "替换安装中…", pct: Math.max(pct, 94), tone: "warn", active: true, terminal: false, detail: job.message || "正在原子替换程序文件…" };
+    case "restarting":
+      return { label: "重启并重连中…", pct: Math.max(pct, 98), tone: "warn", active: true, terminal: false, detail: job.message || "新版本已启动，等待设备重新上线…" };
+    case "completed":
+      return { label: `已更新至 ${ver || "最新版"}`, pct: 100, tone: "online", active: false, terminal: true, detail: job.message || "实时更新已完成" };
+    case "failed":
+      return { label: "更新失败", pct, tone: "danger", active: false, terminal: true, detail: job.error || job.message || "更新未完成" };
+    default:
+      return { label: stage || "处理中", pct, tone: "info", active: true, terminal: false, detail: job.message || "" };
+  }
 }

@@ -104,6 +104,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cli = Cli::parse();
 
+    // Best-effort cleanup of stale .old / .update.tmp.* files from prior self-updates.
+    p2p_agent::updater::cleanup_old_binaries();
+
     let mut cfg = match cli.config {
         Some(ref path) => AgentConfig::from_toml_file(path)?,
         None => AgentConfig::default(),
@@ -218,8 +221,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let router = build_local_api_router(api_state);
 
     let server = axum::serve(listener, router).with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-        info!("Received shutdown signal");
+        let update_shutdown = p2p_agent::updater::update_shutdown_notify();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("Received shutdown signal");
+            }
+            _ = update_shutdown.notified() => {
+                info!("Received self-update graceful shutdown signal");
+            }
+        }
     });
     server.await?;
 

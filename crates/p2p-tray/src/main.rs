@@ -14,7 +14,11 @@ use tracing_subscriber::EnvFilter;
 use crate::status::{collect_once_report, load_tray_config};
 
 #[derive(Debug, Parser)]
-#[command(name = "p2p-tray", about = "System tray companion for p2p-remote")]
+#[command(
+    name = "p2p-tray",
+    version,
+    about = "System tray companion for p2p-remote"
+)]
 struct Args {
     /// Optional path to agent.toml (reads master_token and local_api_listen).
     #[arg(long)]
@@ -100,6 +104,11 @@ fn main() {
         .init();
 
     let args = Args::parse();
+    if let Ok(exe) = std::env::current_exe() {
+        let mut old = exe.as_os_str().to_os_string();
+        old.push(".old");
+        let _ = std::fs::remove_file(old);
+    }
     let cfg = load_tray_config(args.config.as_deref());
 
     let agent_api = args

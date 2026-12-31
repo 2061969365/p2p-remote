@@ -485,6 +485,7 @@ impl P2pHandle {
             tun_enabled: self.config.enable_tun || cfg!(target_os = "android"),
             psk_base64,
             disable_ipv6_discovery: self.config.disable_ipv6,
+            self_update_enabled: false,
             ..AgentConfig::default()
         }
     }

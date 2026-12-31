@@ -4139,3 +4139,143 @@ tbody tr:last-child td {
   border: 1px solid var(--hairline);
   font-size: 12.5px;
 }
+
+/* ── Wave 29: Real-time OTA Update UI ── */
+.rail-top-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rail-update-all-btn {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, transform 0.12s ease;
+}
+
+.rail-update-all-btn:hover {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.update-pill.is-warn {
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
+}
+
+.update-pill.is-online {
+  background: color-mix(in srgb, var(--live-ink) 16%, transparent);
+  color: var(--live-ink);
+}
+
+.update-pill.is-danger {
+  background: color-mix(in srgb, var(--danger) 16%, transparent);
+  color: var(--danger);
+}
+
+.btn-update-host {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: var(--radius-pill);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-update-host:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.btn-update-host:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
+.host-update-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--hairline));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface-subtle));
+  font-size: 12.5px;
+}
+
+.host-update-banner.is-online {
+  border-color: color-mix(in srgb, var(--live-ink) 35%, var(--hairline));
+  background: color-mix(in srgb, var(--live-ink) 8%, var(--surface-subtle));
+}
+
+.host-update-banner.is-warn {
+  border-color: color-mix(in srgb, var(--warn) 38%, var(--hairline));
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface-subtle));
+}
+
+.host-update-banner.is-danger {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--hairline));
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface-subtle));
+}
+
+.host-update-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.update-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-inset);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.25s ease;
+}
+
+.host-update-banner.is-online .update-progress-fill {
+  background: var(--live-ink);
+}
+
+.host-update-banner.is-warn .update-progress-fill {
+  background: var(--warn);
+}
+
+.host-update-banner.is-danger .update-progress-fill {
+  background: var(--danger);
+}

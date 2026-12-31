@@ -25,7 +25,9 @@ import {
   classifyFileFilterKind,
   classifyPreviewKind,
   columnRefToIndex,
+  compareSemver,
   computeBufferedAhead,
+  evaluateDeviceUpdate,
   evaluateSunshineTarget,
   explainError,
   filterFileEntries,
@@ -40,9 +42,11 @@ import {
   formatRtt,
   formatSpeed,
   formatTopbarFleetSummary,
+  formatUpdateStage,
   getHostCustomShortcuts,
   getHostHomeDir,
   humanizeError,
+  normalizePlatformKey,
   isLocalAgentUnreachable,
   isRootActive,
   isSafeHttpUrl,
@@ -2008,4 +2012,106 @@ test("reconcileMemberVirtualIps leaves members untouched when virtualCidr is inc
     assert.notEqual(out[0], members[0]);
   }
   assert.deepEqual(reconcileMemberVirtualIps("10.3.1.0/24", null), []);
+});
+
+test("Wave 29: OTA helpers compareSemver, normalizePlatformKey, evaluateDeviceUpdate, formatUpdateStage", () => {
+  assert.equal(compareSemver("0.2.20", "0.2.19"), 1);
+  assert.equal(compareSemver("v0.2.20", "0.2.20"), 0);
+  assert.equal(compareSemver("0.2.19", "0.2.20"), -1);
+
+  assert.equal(normalizePlatformKey("windows", "amd64"), "windows-x86_64");
+  assert.equal(normalizePlatformKey("linux", "arm"), "linux-armv7");
+  assert.equal(normalizePlatformKey("linux", "arm64"), "linux-aarch64");
+  assert.equal(normalizePlatformKey("android", "aarch64"), "android-apk");
+
+  const manifest = {
+    latest_version: "0.2.20",
+    targets: {
+      "windows-x86_64": {
+        version: "0.2.20",
+        agent: { filename: "p2p-agent-windows-x86_64.exe", sha256: "a".repeat(64), size_bytes: 100 },
+      },
+      "android-apk": {
+        version: "0.2.20",
+        apks: {
+          "arm64-v8a": { filename: "p2p-remote-android-arm64-v8a.apk", sha256: "b".repeat(64), size_bytes: 200 },
+        },
+      },
+    },
+  };
+
+  const winEval = evaluateDeviceUpdate(
+    { device_id: "win-1", os: "windows", arch: "x86_64", version: "0.2.19", online: true, capabilities: { ota_update: true } },
+    manifest,
+  );
+  assert.equal(winEval.hasUpdate, true);
+  assert.equal(winEval.canAutoUpdate, true);
+  assert.equal(winEval.targetKey, "windows-x86_64");
+
+  const winSame = evaluateDeviceUpdate(
+    { device_id: "win-1", os: "windows", arch: "x86_64", version: "0.2.20", online: true, capabilities: { ota_update: true } },
+    manifest,
+  );
+  assert.equal(winSame.hasUpdate, false);
+
+  const andEval = evaluateDeviceUpdate(
+    { device_id: "and-1", os: "android", arch: "aarch64", version: "0.2.19", online: true },
+    manifest,
+  );
+  assert.equal(andEval.isAndroid, true);
+  assert.equal(andEval.canAutoUpdate, false);
+  assert.equal(andEval.hasUpdate, true);
+
+  const stage = formatUpdateStage({ stage: "downloading", progress_pct: 64, target_version: "0.2.20" });
+  assert.equal(stage.active, true);
+  assert.equal(stage.pct, 64);
+  assert.ok(stage.label.includes("64%"));
+});
+
+test("Wave 29: non-punched browser controller fallback for sendPowerAction and saveNetwork POST alias", async () => {
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method || "GET" });
+    if (String(url).includes("/local-api/power")) {
+      throw new TypeError("Failed to fetch");
+    }
+    if (String(url).endsWith("/api/v1/network") && init?.method === "PUT") {
+      return new Response(JSON.stringify({ error: "method not allowed" }), {
+        status: 405,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true, mode: "port_forward", pushed_to: 2 }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  };
+  try {
+    const api = new ConsoleApi({ baseUrl: "https://ctrl.example.test" });
+    api.token = "test-tok";
+
+    const powerRes = await api.sendPowerAction("win-1", "reboot", 5, "REBOOT");
+    assert.equal(powerRes.ok, true);
+    assert.equal(calls[0].url, "http://127.0.0.1:18800/local-api/power");
+    assert.equal(calls[1].url, "https://ctrl.example.test/api/v1/devices/win-1/power");
+
+    const netRes = await api.saveNetwork({ mode: "port_forward", virtual_cidr: "10.3.1.0/24", members: [], port_mappings: [] });
+    assert.equal(netRes.pushed_to, 2);
+    assert.equal(calls[2].method, "PUT");
+    assert.equal(calls[3].method, "POST");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("Wave 29: HTML and app.js include OTA update triggers and live SSE progress handler", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+  assert.ok(html.includes('id="btnUpdateHost"'));
+  assert.ok(html.includes('id="btnUpdateAllOnline"'));
+  assert.ok(html.includes('id="hostUpdateBanner"'));
+  assert.ok(html.includes('id="btnRefreshManifest"'));
+  assert.ok(app.includes('parsed?.kind === "update_progress"'));
+  assert.ok(app.includes("preferController: state.localAgentReachable === false"));
 });

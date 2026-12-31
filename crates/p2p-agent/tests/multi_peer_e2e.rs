@@ -49,6 +49,7 @@ fn make_config(
         psk_base64: None,
         disable_ipv6_discovery: false,
         os_override: None,
+        self_update_enabled: true,
         heartbeat_interval_secs: 5,
         link_report_interval_secs: 1,
     }

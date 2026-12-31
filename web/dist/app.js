@@ -14,7 +14,9 @@ import {
   buildSunshinePreset,
   chooseVideoPlaybackStrategy,
   classifyPreviewKind,
+  compareSemver,
   computeBufferedAhead,
+  evaluateDeviceUpdate,
   evaluateSunshineTarget,
   filterFileEntries,
   findActiveRoot,
@@ -30,12 +32,14 @@ import {
   formatRtt,
   formatSpeed,
   formatTopbarFleetSummary,
+  formatUpdateStage,
   getHostCustomShortcuts,
   getHostHomeDir,
   humanizeError,
   isLocalAgentUnreachable,
   isSafeHttpUrl,
   joinRemotePath,
+  normalizePlatformKey,
   normalizePortAddrInput,
   normalizeUdpFecK,
   parentRemotePath,
@@ -122,6 +126,9 @@ const state = {
   installBindPayload: "",
   installAndroidBindPayload: "",
   releases: [],
+  releaseManifest: null,
+  updateJobs: {},
+  updateReconnectGraceUntil: {},
   powerCtx: null,
   powerTimer: null,
   promptCallback: null,
@@ -782,6 +789,21 @@ function connectEventStream() {
 
   const onEvent = (evt) => {
     if (state.sseSource !== es) return;
+    if (evt && typeof evt.data === "string" && evt.data.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(evt.data);
+        if (parsed?.kind === "update_progress" && parsed.job) {
+          handleIncomingUpdateJob(parsed.job);
+          return;
+        }
+        if (parsed?.kind === "snapshot" && Array.isArray(parsed.updates)) {
+          syncUpdateJobsList(parsed.updates);
+          renderHome();
+        }
+      } catch {
+        // Ignore non-JSON payloads.
+      }
+    }
     scheduleLiveRefresh(200, eventDomains(evt?.type || "message"));
   };
   es.onmessage = onEvent;
@@ -935,12 +957,23 @@ async function refreshAll({ confirmDiscard = false } = {}) {
   state.unauthorizedHandled = false;
   beginBusy();
   try {
-    const [devRes, netRes, linkRes] = await Promise.allSettled([
+    const [devRes, netRes, linkRes, _probeRes, manifestRes, updatesRes] = await Promise.allSettled([
       api.getDevices(),
       api.getNetwork(),
       api.getLinks(),
       probeLocalAgentStatus(),
+      api.getReleaseManifest().catch(() => null),
+      api.getUpdateJobs().catch(() => null),
     ]);
+
+    if (manifestRes?.status === "fulfilled" && manifestRes.value?.manifest) {
+      state.releaseManifest = manifestRes.value.manifest;
+    } else if (manifestRes?.status === "fulfilled" && manifestRes.value?.targets) {
+      state.releaseManifest = manifestRes.value;
+    }
+    if (updatesRes?.status === "fulfilled" && Array.isArray(updatesRes.value?.updates)) {
+      syncUpdateJobsList(updatesRes.value.updates);
+    }
 
     const got401 = [devRes, netRes, linkRes].some(
       (r) => r.status === "rejected" && r.reason?.status === 401,
@@ -1099,6 +1132,120 @@ async function reconnectDevices(deviceIds, triggerBtn = null) {
   });
 }
 
+// ---- Wave 29: Real-time OTA Update State & Actions ----
+function syncUpdateJobsList(jobs) {
+  if (!Array.isArray(jobs)) return;
+  for (const job of jobs) {
+    if (!job || !job.device_id) continue;
+    const prev = state.updateJobs[job.device_id];
+    if (!prev || Number(job.updated_at_unix || 0) >= Number(prev.updated_at_unix || 0)) {
+      state.updateJobs[job.device_id] = job;
+      if (String(job.stage || "").toLowerCase() === "restarting") {
+        state.updateReconnectGraceUntil[job.device_id] = Date.now() + 90_000;
+      } else if (String(job.stage || "").toLowerCase() === "completed") {
+        delete state.updateReconnectGraceUntil[job.device_id];
+      }
+    }
+  }
+}
+
+function latestUpdateJobForDevice(deviceId) {
+  return state.updateJobs[deviceId] || null;
+}
+
+function isInUpdateReconnectGrace(deviceId) {
+  const until = state.updateReconnectGraceUntil[deviceId] || 0;
+  return until > Date.now();
+}
+
+function handleIncomingUpdateJob(job) {
+  if (!job || !job.device_id) return;
+  const prev = state.updateJobs[job.device_id];
+  const prevStage = String(prev?.stage || "").toLowerCase();
+  const nextStage = String(job.stage || "").toLowerCase();
+  state.updateJobs[job.device_id] = job;
+
+  if (nextStage === "restarting") {
+    state.updateReconnectGraceUntil[job.device_id] = Date.now() + 90_000;
+  } else if (nextStage === "completed") {
+    delete state.updateReconnectGraceUntil[job.device_id];
+    if (prevStage !== "completed") {
+      toast(`${deviceLabel(job.device_id)} 已实时更新至 v${String(job.target_version || "").replace(/^v/i, "")}`);
+    }
+    scheduleLiveRefresh(250, ["devices", "links"]);
+  } else if (nextStage === "failed") {
+    delete state.updateReconnectGraceUntil[job.device_id];
+    if (prevStage !== "failed") {
+      toast(`${deviceLabel(job.device_id)} 更新失败：${job.error || job.message || "未知错误"}`, "error");
+    }
+  }
+  renderHome();
+}
+
+async function triggerUpdateForDevice(dev, { force = false, buttonEl = null } = {}) {
+  if (!dev) return;
+  const info = evaluateDeviceUpdate(dev, state.releaseManifest);
+  if (info.isAndroid && info.downloadUrl) {
+    // Open direct APK download for Android while also optionally notifying the device.
+    const url = info.downloadUrl.startsWith("http")
+      ? info.downloadUrl
+      : `${api.baseUrl}${info.downloadUrl}`;
+    window.open(url, "_blank", "noopener,noreferrer");
+    toast(`已打开 Android 新版 APK 下载（v${info.targetVersion || "最新"}）`);
+    return;
+  }
+  if (!dev.online) {
+    toast("设备离线，无法推送实时更新", "warn");
+    return;
+  }
+  const run = async () => {
+    try {
+      const res = await api.triggerDeviceUpdate(dev.device_id, { force });
+      if (res?.job) {
+        handleIncomingUpdateJob(res.job);
+      }
+      toast(`已向「${dev.name || dev.device_id}」推送实时更新指令`);
+    } catch (err) {
+      if (err.status !== 401) {
+        toast(humanizeError(err, "推送更新失败"), "error");
+      }
+    }
+  };
+  if (buttonEl) {
+    await withButtonLoading(buttonEl, "推送中…", run);
+  } else {
+    await run();
+  }
+}
+
+async function triggerUpdateAllOnlineDevices(buttonEl = null) {
+  const run = async () => {
+    try {
+      const res = await api.triggerAllDevicesUpdate({ force: false });
+      if (Array.isArray(res?.jobs)) {
+        syncUpdateJobsList(res.jobs);
+      }
+      const triggered = Number(res?.triggered_count || (res?.jobs?.length ?? 0));
+      const skipped = Array.isArray(res?.skipped) ? res.skipped.length : 0;
+      if (triggered > 0) {
+        toast(`已向 ${triggered} 台在线设备推送实时更新${skipped ? `（跳过 ${skipped} 台）` : ""}`);
+      } else {
+        toast("所有在线设备均已是最新版本");
+      }
+      renderHome();
+    } catch (err) {
+      if (err.status !== 401) {
+        toast(humanizeError(err, "批量推送更新失败"), "error");
+      }
+    }
+  };
+  if (buttonEl) {
+    await withButtonLoading(buttonEl, "推送中…", run);
+  } else {
+    await run();
+  }
+}
+
 // ---- Render: Unified Multi-Host Stage (#home) ----
 function renderDeviceRail(selectedDev, sunshineTargetId) {
   const railEl = $("deviceRailList");
@@ -1117,12 +1264,19 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
     const nat = formatNatBadge(dev.nat_type, dev.online);
     const hasSelf = Boolean(state.selfDeviceId);
     const isSelfDev = hasSelf && dev.device_id === state.selfDeviceId;
+    const updJob = latestUpdateJobForDevice(dev.device_id);
+    const updFmt = updJob ? formatUpdateStage(updJob) : null;
+    const updEval = evaluateDeviceUpdate(dev, state.releaseManifest);
+    const inUpdateGrace = !dev.online && (updFmt?.active || isInUpdateReconnectGrace(dev.device_id));
 
     let dotCls = "offline";
     let subHtml = "";
     let extraMetaHtml = "";
 
-    if (!dev.online) {
+    if (inUpdateGrace) {
+      dotCls = "warn";
+      subHtml = `<span>更新重启重连中…</span>`;
+    } else if (!dev.online) {
       dotCls = "offline";
       subHtml = `<span>离线</span><span>·</span><span class="tabular">${escapeHtml(formatRelativeTime(dev.last_seen_unix))}</span>`;
     } else if (isSelfDev) {
@@ -1175,13 +1329,21 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
       }
     }
 
+    const rightBadgeHtml = updFmt?.active
+      ? `<span class="update-pill is-${escapeHtml(updFmt.tone)}">${escapeHtml(updFmt.label)}</span>`
+      : updEval.hasUpdate && dev.online
+        ? `<span class="update-pill">可更新</span>`
+        : isSunshine
+          ? `<span class="sunshine-chip">串流</span>`
+          : `<span class="nat-pill is-${escapeHtml(nat.tone)}">${escapeHtml(nat.label)}</span>`;
+
     return `
-      <button type="button" class="device-item ${isActive ? "active" : ""} ${dev.online ? "" : "offline"}" data-select-device="${escapeHtml(dev.device_id)}">
+      <button type="button" class="device-item ${isActive ? "active" : ""} ${dev.online || inUpdateGrace ? "" : "offline"}" data-select-device="${escapeHtml(dev.device_id)}">
         <span class="device-icon-wrap">${osIconSvg(dev.os)}</span>
         <span class="device-body">
           <span class="device-row-top">
             <span class="device-name">${escapeHtml(dev.name || dev.device_id)}</span>
-            ${isSunshine ? `<span class="sunshine-chip">串流</span>` : `<span class="nat-pill is-${escapeHtml(nat.tone)}">${escapeHtml(nat.label)}</span>`}
+            ${rightBadgeHtml}
           </span>
           <span class="device-sub">
             <span class="mini-dot ${dotCls}"></span>
@@ -1203,6 +1365,18 @@ function renderDeviceRail(selectedDev, sunshineTargetId) {
     html += `<div class="rail-list">${offlineList.map(renderItem).join("")}</div>`;
   }
   setHtmlPreservingFocus(railEl, html);
+
+  const updateAllBtn = $("btnUpdateAllOnline");
+  if (updateAllBtn) {
+    const updatableCount = state.devices.filter((d) => {
+      const ev = evaluateDeviceUpdate(d, state.releaseManifest);
+      return ev.hasUpdate && ev.canAutoUpdate;
+    }).length;
+    updateAllBtn.hidden = updatableCount === 0;
+    if (updatableCount > 0) {
+      updateAllBtn.textContent = `一键更新 (${updatableCount})`;
+    }
+  }
 
   const selfDev = state.devices.find((d) => Boolean(d.is_self));
   const footer = $("railSelfFooter");
@@ -1238,6 +1412,9 @@ function renderHostStage(dev, sunshineTargetId) {
   const detailsBtn = $("btnToggleHostDetails");
   const removeBtn = $("btnRemoveSelectedHost");
   const reconnectBtn = $("btnReconnectHost");
+  const updateBtn = $("btnUpdateHost");
+  const updateBtnLabel = $("btnUpdateHostLabel");
+  const updateBanner = $("hostUpdateBanner");
   const natBadgeEl = $("stageHostNatBadge");
   const detailsCard = $("hostDetailsCard");
   const primaryBtn = $("btnHeroPrimary");
@@ -1250,6 +1427,8 @@ function renderHostStage(dev, sunshineTargetId) {
     $("stageHostSpec").textContent = "接入节点后即可管理串流、文件与电源";
     natBadgeEl.hidden = true;
     reconnectBtn.hidden = true;
+    if (updateBtn) updateBtn.hidden = true;
+    if (updateBanner) updateBanner.hidden = true;
     detailsBtn.hidden = true;
     removeBtn.hidden = true;
     detailsCard.hidden = true;
@@ -1285,8 +1464,14 @@ function renderHostStage(dev, sunshineTargetId) {
     : "";
   const nat = formatNatBadge(dev.nat_type, dev.online);
   const isSunshineActive = sunshineTargetId && dev.device_id === sunshineTargetId;
+  const updJob = latestUpdateJobForDevice(dev.device_id);
+  const updFmt = updJob ? formatUpdateStage(updJob) : null;
+  const updEval = evaluateDeviceUpdate(dev, state.releaseManifest);
+  const verLabel = dev.version ? `v${String(dev.version).replace(/^v/i, "")}` : null;
   const specParts = [
     String(dev.os || "").toUpperCase(),
+    dev.arch || null,
+    verLabel,
     dev.virtual_ip || null,
     isSelfDev ? "本机" : null,
     hasSelf && !isSelfDev && (!selfLink || !phase?.connected) && otherConnectedCount > 0
@@ -1303,6 +1488,51 @@ function renderHostStage(dev, sunshineTargetId) {
   reconnectBtn.hidden = !dev.online;
   detailsBtn.hidden = false;
   removeBtn.hidden = false;
+
+  if (updateBtn && updateBtnLabel) {
+    const showBtn = updEval.hasTarget && (dev.online || updEval.isAndroid);
+    updateBtn.hidden = !showBtn;
+    if (showBtn) {
+      updateBtn.disabled = Boolean(updFmt?.active);
+      if (updFmt?.active) {
+        updateBtnLabel.textContent = updFmt.label;
+      } else if (updEval.isAndroid) {
+        updateBtnLabel.textContent = updEval.hasUpdate
+          ? `下载 APK v${updEval.targetVersion}`
+          : "下载最新 APK";
+      } else if (updEval.hasUpdate) {
+        updateBtnLabel.textContent = `立即更新 v${updEval.targetVersion}`;
+      } else {
+        updateBtnLabel.textContent = `重推更新 v${updEval.targetVersion}`;
+      }
+    }
+  }
+
+  if (updateBanner) {
+    if (updJob && (updFmt.active || (updFmt.terminal && Date.now() / 1000 - Number(updJob.updated_at_unix || 0) < 120))) {
+      updateBanner.hidden = false;
+      updateBanner.className = `host-update-banner is-${updFmt.tone}`;
+      const sizeMeta =
+        updJob.downloaded_bytes && updJob.total_bytes
+          ? `${formatBytes(updJob.downloaded_bytes)} / ${formatBytes(updJob.total_bytes)}`
+          : updJob.target_version
+            ? `目标版本 v${String(updJob.target_version).replace(/^v/i, "")}`
+            : "";
+      updateBanner.innerHTML = `
+        <div class="host-update-banner-row">
+          <strong>${escapeHtml(updFmt.label)}</strong>
+          <span class="muted mono tabular">${escapeHtml(sizeMeta)}</span>
+        </div>
+        <div class="update-progress-track"><div class="update-progress-fill" style="width:${updFmt.pct}%"></div></div>
+        <div class="host-update-banner-row">
+          <span class="muted">${escapeHtml(updFmt.detail)}</span>
+          ${updJob.stage === "failed" ? `<button type="button" class="btn btn-sm" data-retry-update="${escapeHtml(dev.device_id)}">重试更新</button>` : ""}
+        </div>
+      `;
+    } else {
+      updateBanner.hidden = true;
+    }
+  }
 
   // Hero status pill & tag
   if (!dev.online) {
@@ -1964,6 +2194,7 @@ async function handlePowerProceed() {
     try {
       const res = await api.sendPowerAction(ctx.deviceId, ctx.action, 5, ctx.keyword, {
         signal: ctx.abortController.signal,
+        preferController: state.localAgentReachable === false,
       });
       if (ctx.cancelled || state.powerCtx !== ctx) return;
 
@@ -4764,6 +4995,42 @@ function bindEvents() {
   });
 
   // Host Stage actions
+  $("btnUpdateHost")?.addEventListener("click", () => {
+    const dev = ensureSelectedDevice();
+    if (!dev) return;
+    const updEval = evaluateDeviceUpdate(dev, state.releaseManifest);
+    triggerUpdateForDevice(dev, { force: !updEval.hasUpdate, buttonEl: $("btnUpdateHost") });
+  });
+
+  $("btnUpdateAllOnline")?.addEventListener("click", () => {
+    triggerUpdateAllOnlineDevices($("btnUpdateAllOnline"));
+  });
+
+  $("btnUpdateAllReleases")?.addEventListener("click", () => {
+    triggerUpdateAllOnlineDevices($("btnUpdateAllReleases"));
+  });
+
+  $("btnRefreshManifest")?.addEventListener("click", () =>
+    withButtonLoading($("btnRefreshManifest"), "扫描中…", async () => {
+      try {
+        const res = await api.refreshReleaseManifest();
+        if (res?.manifest) state.releaseManifest = res.manifest;
+        await loadReleases();
+        renderHome();
+        toast("已重新扫描 VPS 在线发布清单");
+      } catch (err) {
+        if (err.status !== 401) toast(humanizeError(err, "重扫清单失败"), "error");
+      }
+    }),
+  );
+
+  $("hostUpdateBanner")?.addEventListener("click", (e) => {
+    const retryBtn = e.target.closest("[data-retry-update]");
+    if (!retryBtn) return;
+    const dev = state.devices.find((d) => d.device_id === retryBtn.dataset.retryUpdate);
+    if (dev) triggerUpdateForDevice(dev, { force: true, buttonEl: retryBtn });
+  });
+
   $("btnReconnectHost").addEventListener("click", () => {
     const dev = ensureSelectedDevice();
     if (!dev) return;

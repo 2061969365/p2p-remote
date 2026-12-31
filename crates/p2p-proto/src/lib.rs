@@ -28,7 +28,7 @@ pub use rpc::{FileEntry, PowerActionKind, PowerResult, RpcData, RpcOp, RpcReques
 pub use types::{
     sunshine_preset_rules, DeviceCapabilities, DeviceInfo, DeviceOs, LinkPathKind, LinkStatus,
     MappingProto, MemberConfig, NetworkConfig, NetworkMode, PortMappingRule, ReleaseArtifact,
-    TransportPreference,
+    TransportPreference, UpdateStage,
 };
 pub use ws::{AgentToController, ControllerToAgent, PeerEndpointInfo};
 
@@ -66,6 +66,7 @@ mod tests {
                 file_manager: true,
                 power_control: true,
                 tun_supported: true,
+                ota_update: true,
             },
         }
     }
@@ -693,5 +694,63 @@ mod tests {
             }],
         };
         roundtrip(&with_peers);
+    }
+
+    #[test]
+    fn ota_update_and_power_control_ws_roundtrip_and_compat() {
+        let legacy_caps: DeviceCapabilities = serde_json::from_value(serde_json::json!({
+            "file_manager": true,
+            "power_control": false,
+            "tun_supported": true
+        }))
+        .expect("legacy DeviceCapabilities");
+        assert!(!legacy_caps.ota_update);
+
+        let cmd = ControllerToAgent::UpdateCommand {
+            job_id: "upd-42".to_string(),
+            target_version: "0.2.20".to_string(),
+            download_url: "/api/v1/releases/download/windows-x86_64/agent".to_string(),
+            sha256: "a".repeat(64),
+            size_bytes: 12_345_678,
+            force: false,
+            component: Some("agent".to_string()),
+            tray_download_url: Some("/api/v1/releases/download/windows-x86_64/tray".to_string()),
+            tray_sha256: Some("b".repeat(64)),
+        };
+        roundtrip(&cmd);
+
+        let prog = AgentToController::UpdateProgress {
+            job_id: "upd-42".to_string(),
+            stage: UpdateStage::Downloading,
+            progress_pct: Some(55),
+            downloaded_bytes: Some(6_790_000),
+            total_bytes: Some(12_345_678),
+            current_version: Some("0.2.19".to_string()),
+            target_version: Some("0.2.20".to_string()),
+            message: None,
+            error: None,
+        };
+        roundtrip(&prog);
+
+        let pwr_req = ControllerToAgent::PowerControlRequest {
+            request_id: "pwr-1".to_string(),
+            action: PowerActionKind::Reboot,
+            delay_secs: 5,
+            confirm_token: "REBOOT".to_string(),
+        };
+        roundtrip(&pwr_req);
+
+        let pwr_resp = AgentToController::PowerControlResponse {
+            request_id: "pwr-1".to_string(),
+            ok: true,
+            result: Some(PowerResult {
+                accepted: true,
+                dry_run: true,
+                executed_command: "shutdown /r /t 5".to_string(),
+                message: "dry run".to_string(),
+            }),
+            error: None,
+        };
+        roundtrip(&pwr_resp);
     }
 }

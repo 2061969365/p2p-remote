@@ -297,6 +297,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 let stun_addr = state.stun_public_addr.clone();
                 last_endpoint_fingerprint = Some(endpoint_fingerprint(&device));
                 last_endpoint_broadcast_at = None;
+                state.on_device_registered_for_update(&device).await;
                 last_device_snapshot = Some(device);
                 state.emit_event("devices");
 
@@ -505,11 +506,64 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                     FileProxyReply { ok, error, data },
                 );
             }
+
+            AgentToController::UpdateProgress {
+                job_id,
+                stage,
+                progress_pct,
+                downloaded_bytes,
+                total_bytes,
+                message,
+                error,
+                ..
+            } => {
+                let Some(registered_id) = device_id.as_deref() else {
+                    let _ = tx.try_send(ControllerToAgent::Error {
+                        code: "not_registered".to_string(),
+                        message: "send register before update_progress".to_string(),
+                    });
+                    continue;
+                };
+                state
+                    .apply_update_progress(
+                        registered_id,
+                        &job_id,
+                        stage,
+                        progress_pct,
+                        downloaded_bytes,
+                        total_bytes,
+                        message,
+                        error,
+                    )
+                    .await;
+            }
+
+            AgentToController::PowerControlResponse {
+                request_id,
+                ok,
+                result,
+                error,
+            } => {
+                let Some(registered_id) = device_id.as_deref() else {
+                    let _ = tx.try_send(ControllerToAgent::Error {
+                        code: "not_registered".to_string(),
+                        message: "send register before power_control_response".to_string(),
+                    });
+                    continue;
+                };
+                state.resolve_power_control_response_for_device(
+                    registered_id,
+                    conn_id,
+                    &request_id,
+                    crate::state::PowerControlReply { ok, result, error },
+                );
+            }
         }
     }
 
     if let Some(id) = device_id {
         if state.unregister_agent(&id, conn_id).await {
+            state.on_agent_disconnected_for_update(&id).await;
             state.emit_event("devices");
             let notified = state.broadcast_peer_endpoints_except(Some(&id)).await;
             info!(

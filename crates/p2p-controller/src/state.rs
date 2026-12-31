@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use p2p_proto::{
-    ControllerToAgent, DeviceInfo, LinkStatus, NetworkConfig, PeerEndpointInfo, RpcData, RpcOp,
+    ControllerToAgent, DeviceInfo, LinkStatus, NetworkConfig, PeerEndpointInfo, PowerActionKind,
+    PowerResult, RpcData, RpcOp, UpdateStage,
 };
 use thiserror::Error;
 use tokio::sync::mpsc::error::TrySendError;
@@ -14,6 +15,11 @@ use tracing::warn;
 
 use crate::auth::MasterToken;
 use crate::store::{Store, StoreError};
+use crate::updates::{
+    load_unified_manifest, normalize_version, UnifiedReleaseManifest, UpdateJob,
+    MAX_UPDATE_HISTORY, UPDATE_ACK_TIMEOUT_SECS, UPDATE_DOWNLOAD_TIMEOUT_SECS,
+    UPDATE_RESTART_TIMEOUT_SECS,
+};
 
 /// Window in seconds after the last heartbeat during which a device is considered online
 /// if its control WebSocket is not currently tracked and it has not cleanly disconnected.
@@ -190,6 +196,32 @@ fn prune_removed_devices_from_network(
     config.members.len() != members_before || config.port_mappings.len() != mappings_before
 }
 
+/// Reply payload from an agent for a controller-mediated power control request.
+#[derive(Debug)]
+pub struct PowerControlReply {
+    pub ok: bool,
+    pub result: Option<PowerResult>,
+    pub error: Option<String>,
+}
+
+type PendingPowerMap = HashMap<String, (String, u64, oneshot::Sender<PowerControlReply>)>;
+
+struct PendingPowerGuard {
+    map: Arc<Mutex<PendingPowerMap>>,
+    request_id: String,
+    active: bool,
+}
+
+impl Drop for PendingPowerGuard {
+    fn drop(&mut self) {
+        if self.active {
+            if let Ok(mut pending) = self.map.lock() {
+                pending.remove(&self.request_id);
+            }
+        }
+    }
+}
+
 /// Shared control-plane state. Holds metadata, signaling channels, and transient in-memory
 /// request/response waiters for the opt-in emergency file proxy (zero disk writes).
 #[derive(Clone)]
@@ -205,9 +237,13 @@ pub struct AppState {
     shutdown_tx: watch::Sender<bool>,
     next_conn_id: Arc<AtomicU64>,
     next_proxy_req_id: Arc<AtomicU64>,
+    next_update_job_id: Arc<AtomicU64>,
     online_agents: Arc<RwLock<HashMap<String, ConnectedAgent>>>,
     links: Arc<RwLock<HashMap<(String, String), LinkStatus>>>,
     pending_file_proxy: Arc<Mutex<PendingProxyMap>>,
+    pending_power_control: Arc<Mutex<PendingPowerMap>>,
+    update_jobs: Arc<RwLock<HashMap<String, UpdateJob>>>,
+    manifest_cache: Arc<RwLock<Option<(u64, UnifiedReleaseManifest)>>>,
     cached_config: Arc<RwLock<NetworkConfig>>,
     allow_file_proxy_cached: Arc<AtomicBool>,
 }
@@ -235,9 +271,13 @@ impl AppState {
             shutdown_tx,
             next_conn_id: Arc::new(AtomicU64::new(1)),
             next_proxy_req_id: Arc::new(AtomicU64::new(1)),
+            next_update_job_id: Arc::new(AtomicU64::new(1)),
             online_agents: Arc::new(RwLock::new(HashMap::new())),
             links: Arc::new(RwLock::new(HashMap::new())),
             pending_file_proxy: Arc::new(Mutex::new(HashMap::new())),
+            pending_power_control: Arc::new(Mutex::new(HashMap::new())),
+            update_jobs: Arc::new(RwLock::new(HashMap::new())),
+            manifest_cache: Arc::new(RwLock::new(None)),
             cached_config: Arc::new(RwLock::new(initial_config)),
             allow_file_proxy_cached: Arc::new(AtomicBool::new(initial_proxy)),
         }
@@ -272,6 +312,11 @@ impl AppState {
         })
         .to_string();
         let _ = self.events_tx.send(payload);
+    }
+
+    /// Publishes a structured JSON SSE payload directly on `events_tx`.
+    pub fn emit_event_payload(&self, payload: serde_json::Value) {
+        let _ = self.events_tx.send(payload.to_string());
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<String> {
@@ -876,9 +921,360 @@ impl AppState {
             links.len() != before
         };
         self.cancel_pending_file_proxy(device_id);
+        self.cancel_pending_power_control(device_id);
         if links_changed {
             self.emit_event("links");
         }
+    }
+
+    fn cancel_pending_power_control(&self, device_id: &str) {
+        if let Ok(mut pending) = self.pending_power_control.lock() {
+            pending.retain(|_, (owner, _, _)| owner != device_id);
+        }
+    }
+
+    pub async fn send_power_control_request(
+        &self,
+        device_id: &str,
+        action: PowerActionKind,
+        delay_secs: u32,
+        confirm_token: String,
+        timeout: Duration,
+    ) -> Result<PowerResult, ProxyError> {
+        let Some(agent) = ({
+            let agents = self.online_agents.read().await;
+            agents.get(device_id).cloned()
+        }) else {
+            return Err(ProxyError::AgentOffline(device_id.to_string()));
+        };
+
+        let seq = self.next_proxy_req_id.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("pwr-{seq}");
+        let (tx, rx) = oneshot::channel::<PowerControlReply>();
+
+        {
+            let mut pending = self
+                .pending_power_control
+                .lock()
+                .map_err(|_| ProxyError::Canceled)?;
+            pending.insert(
+                request_id.clone(),
+                (device_id.to_string(), agent.conn_id, tx),
+            );
+        }
+
+        let mut guard = PendingPowerGuard {
+            map: Arc::clone(&self.pending_power_control),
+            request_id: request_id.clone(),
+            active: true,
+        };
+
+        match agent.tx.try_send(ControllerToAgent::PowerControlRequest {
+            request_id,
+            action,
+            delay_secs,
+            confirm_token,
+        }) {
+            Ok(()) => {}
+            Err(AgentSendError::Full) => {
+                return Err(ProxyError::Backpressure(device_id.to_string()));
+            }
+            Err(AgentSendError::Closed) => {
+                return Err(ProxyError::AgentOffline(device_id.to_string()));
+            }
+        }
+
+        let reply = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => {
+                guard.active = false;
+                reply
+            }
+            Ok(Err(_)) => return Err(ProxyError::Canceled),
+            Err(_) => return Err(ProxyError::Timeout),
+        };
+
+        if reply.ok {
+            reply
+                .result
+                .ok_or_else(|| ProxyError::Remote("empty power result".to_string()))
+        } else {
+            Err(ProxyError::Remote(
+                reply
+                    .error
+                    .unwrap_or_else(|| "power control rejected".to_string()),
+            ))
+        }
+    }
+
+    pub fn resolve_power_control_response_for_device(
+        &self,
+        device_id: &str,
+        conn_id: u64,
+        request_id: &str,
+        reply: PowerControlReply,
+    ) {
+        let waiter = if let Ok(mut pending) = self.pending_power_control.lock() {
+            match pending.get(request_id) {
+                Some((owner, owner_conn, _)) if owner == device_id && *owner_conn == conn_id => {
+                    pending.remove(request_id).map(|(_, _, tx)| tx)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(tx) = waiter {
+            let _ = tx.send(reply);
+        }
+    }
+
+    pub async fn load_or_refresh_manifest(
+        &self,
+        force_reload: bool,
+    ) -> Result<(u64, UnifiedReleaseManifest), String> {
+        if !force_reload {
+            if let Some(cached) = self.manifest_cache.read().await.clone() {
+                return Ok(cached);
+            }
+        }
+        let dir = self.releases_dir.clone();
+        let manifest = tokio::task::spawn_blocking(move || load_unified_manifest(&dir))
+            .await
+            .map_err(|e| format!("manifest loader failed: {e}"))??;
+        let ts = unix_now();
+        *self.manifest_cache.write().await = Some((ts, manifest.clone()));
+        Ok((ts, manifest))
+    }
+
+    pub async fn list_update_jobs(&self) -> Vec<UpdateJob> {
+        let jobs = self.update_jobs.read().await;
+        let mut out: Vec<UpdateJob> = jobs.values().cloned().collect();
+        out.sort_by(|a, b| {
+            b.updated_at_unix
+                .cmp(&a.updated_at_unix)
+                .then_with(|| b.job_id.cmp(&a.job_id))
+        });
+        out
+    }
+
+    pub async fn has_active_update_job(&self, device_id: &str) -> bool {
+        let jobs = self.update_jobs.read().await;
+        jobs.values()
+            .any(|j| j.device_id == device_id && !j.is_terminal())
+    }
+
+    pub async fn create_update_job(
+        &self,
+        device_id: &str,
+        target: &str,
+        from_version: &str,
+        target_version: &str,
+        total_bytes: Option<u64>,
+        force: bool,
+    ) -> UpdateJob {
+        let seq = self.next_update_job_id.fetch_add(1, Ordering::Relaxed);
+        let now = unix_now();
+        let job = UpdateJob {
+            job_id: format!("upd-{seq}"),
+            device_id: device_id.to_string(),
+            target: target.to_string(),
+            from_version: from_version.to_string(),
+            target_version: target_version.to_string(),
+            stage: UpdateStage::Queued,
+            progress_pct: Some(0),
+            downloaded_bytes: Some(0),
+            total_bytes,
+            message: Some("queued".to_string()),
+            error: None,
+            force,
+            created_at_unix: now,
+            updated_at_unix: now,
+        };
+        {
+            let mut jobs = self.update_jobs.write().await;
+            jobs.insert(job.job_id.clone(), job.clone());
+            if jobs.len() > MAX_UPDATE_HISTORY {
+                let mut completed_keys: Vec<(u64, String)> = jobs
+                    .iter()
+                    .filter(|(_, j)| j.is_terminal())
+                    .map(|(k, j)| (j.updated_at_unix, k.clone()))
+                    .collect();
+                completed_keys.sort_by_key(|(ts, _)| *ts);
+                let excess = jobs.len().saturating_sub(MAX_UPDATE_HISTORY);
+                for (_, key) in completed_keys.into_iter().take(excess) {
+                    jobs.remove(&key);
+                }
+            }
+        }
+        self.emit_update_progress_event(&job);
+        job
+    }
+
+    pub async fn fail_update_job(&self, job_id: &str, error: String) -> Option<UpdateJob> {
+        let updated = {
+            let mut jobs = self.update_jobs.write().await;
+            let job = jobs.get_mut(job_id)?;
+            job.stage = UpdateStage::Failed;
+            job.error = Some(error);
+            job.updated_at_unix = unix_now();
+            job.clone()
+        };
+        self.emit_update_progress_event(&updated);
+        Some(updated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_update_progress(
+        &self,
+        device_id: &str,
+        job_id: &str,
+        stage: UpdateStage,
+        progress_pct: Option<u8>,
+        downloaded_bytes: Option<u64>,
+        total_bytes: Option<u64>,
+        message: Option<String>,
+        error: Option<String>,
+    ) -> Option<UpdateJob> {
+        let updated = {
+            let mut jobs = self.update_jobs.write().await;
+            let job = jobs.get_mut(job_id)?;
+            if job.device_id != device_id || job.is_terminal() {
+                return None;
+            }
+            job.stage = stage;
+            if let Some(pct) = progress_pct {
+                job.progress_pct = Some(pct.min(100));
+            } else if stage == UpdateStage::Completed {
+                job.progress_pct = Some(100);
+            }
+            if downloaded_bytes.is_some() {
+                job.downloaded_bytes = downloaded_bytes;
+            }
+            if total_bytes.is_some() {
+                job.total_bytes = total_bytes;
+            }
+            if message.is_some() {
+                job.message = message;
+            }
+            if error.is_some() {
+                job.error = error;
+            }
+            job.updated_at_unix = unix_now();
+            job.clone()
+        };
+        self.emit_update_progress_event(&updated);
+        Some(updated)
+    }
+
+    pub async fn on_device_registered_for_update(&self, device: &DeviceInfo) {
+        let finished: Vec<UpdateJob> = {
+            let mut jobs = self.update_jobs.write().await;
+            let now = unix_now();
+            let mut changed = Vec::new();
+            for job in jobs.values_mut() {
+                if job.device_id != device.device_id || job.is_terminal() {
+                    continue;
+                }
+                if normalize_version(&device.version) == normalize_version(&job.target_version) {
+                    job.stage = UpdateStage::Completed;
+                    job.progress_pct = Some(100);
+                    job.message = Some(format!("updated to v{}", normalize_version(&device.version)));
+                    job.error = None;
+                    job.updated_at_unix = now;
+                    changed.push(job.clone());
+                } else if job.is_restarting() {
+                    job.stage = UpdateStage::Failed;
+                    job.error = Some(format!(
+                        "reconnected with version {} instead of {}",
+                        device.version, job.target_version
+                    ));
+                    job.updated_at_unix = now;
+                    changed.push(job.clone());
+                }
+            }
+            changed
+        };
+        for job in finished {
+            self.emit_update_progress_event(&job);
+        }
+    }
+
+    pub async fn on_agent_disconnected_for_update(&self, device_id: &str) {
+        let changed: Vec<UpdateJob> = {
+            let mut jobs = self.update_jobs.write().await;
+            let now = unix_now();
+            let mut out = Vec::new();
+            for job in jobs.values_mut() {
+                if job.device_id != device_id || job.is_terminal() {
+                    continue;
+                }
+                if job.is_restarting() {
+                    // Expected disconnect while swapping binary and restarting.
+                    job.stage = UpdateStage::Restarting;
+                    job.message = Some("restarting and waiting for reconnect".to_string());
+                    job.updated_at_unix = now;
+                    out.push(job.clone());
+                } else {
+                    job.stage = UpdateStage::Failed;
+                    job.error = Some("agent disconnected before install".to_string());
+                    job.updated_at_unix = now;
+                    out.push(job.clone());
+                }
+            }
+            out
+        };
+        for job in changed {
+            self.emit_update_progress_event(&job);
+        }
+    }
+
+    pub async fn reap_stale_update_jobs(&self) {
+        let now = unix_now();
+        let expired: Vec<UpdateJob> = {
+            let mut jobs = self.update_jobs.write().await;
+            let mut out = Vec::new();
+            for job in jobs.values_mut() {
+                if job.is_terminal() {
+                    continue;
+                }
+                let elapsed = now.saturating_sub(job.updated_at_unix);
+                let reason = match job.stage {
+                    UpdateStage::Queued if elapsed >= UPDATE_ACK_TIMEOUT_SECS => Some(
+                        "agent did not acknowledge update command (likely older agent version)"
+                            .to_string(),
+                    ),
+                    UpdateStage::Downloading | UpdateStage::Verifying
+                        if elapsed >= UPDATE_DOWNLOAD_TIMEOUT_SECS =>
+                    {
+                        Some("update download/verify timed out".to_string())
+                    }
+                    UpdateStage::Installing | UpdateStage::Restarting
+                        if elapsed >= UPDATE_RESTART_TIMEOUT_SECS =>
+                    {
+                        Some("reconnect timeout after restart".to_string())
+                    }
+                    _ => None,
+                };
+                if let Some(err) = reason {
+                    job.stage = UpdateStage::Failed;
+                    job.error = Some(err);
+                    job.updated_at_unix = now;
+                    out.push(job.clone());
+                }
+            }
+            out
+        };
+        for job in expired {
+            self.emit_update_progress_event(&job);
+        }
+    }
+
+    fn emit_update_progress_event(&self, job: &UpdateJob) {
+        self.emit_event_payload(serde_json::json!({
+            "kind": "update_progress",
+            "ts": unix_now(),
+            "job": job,
+        }));
     }
 }
 

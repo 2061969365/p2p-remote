@@ -6,6 +6,7 @@ pub mod proxy_fs;
 pub mod state;
 pub mod store;
 pub mod stun_server;
+pub mod updates;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -51,15 +52,33 @@ pub async fn build_router(state: AppState) -> Router {
             "/api/v1/devices/prune-offline",
             post(api::prune_offline_devices),
         )
+        .route(
+            "/api/v1/devices/update-all",
+            post(api::trigger_update_all),
+        )
         .route("/api/v1/devices/:id", delete(api::delete_device))
         .route("/api/v1/devices/:id/reconnect", post(api::reconnect_device))
+        .route("/api/v1/devices/:id/update", post(api::trigger_device_update))
+        .route("/api/v1/devices/:id/power", post(api::trigger_device_power))
+        .route("/api/v1/updates", get(api::list_update_jobs))
         .route(
             "/api/v1/network",
-            get(api::get_network).put(api::put_network),
+            get(api::get_network)
+                .put(api::put_network)
+                .post(api::put_network),
         )
         .route("/api/v1/links", get(api::list_links))
         .route("/api/v1/install/:platform", get(api::get_install_payload))
         .route("/api/v1/releases", get(api::list_releases))
+        .route("/api/v1/releases/manifest", get(api::get_release_manifest))
+        .route(
+            "/api/v1/releases/refresh",
+            post(api::refresh_release_manifest),
+        )
+        .route(
+            "/api/v1/releases/download/:target/:component",
+            get(api::download_release_artifact).head(api::head_release_artifact),
+        )
         .route("/api/v1/app/version", get(api::get_app_version))
         .route(
             "/api/v1/releases/android/latest.apk",

@@ -335,6 +335,7 @@ fn test_config(device_id: &str, controller_url: &str) -> AgentConfig {
         psk_base64: None,
         disable_ipv6_discovery: false,
         os_override: None,
+        self_update_enabled: true,
         heartbeat_interval_secs: 15,
         link_report_interval_secs: 2,
     }

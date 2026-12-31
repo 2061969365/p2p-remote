@@ -11,6 +11,10 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+fn default_true() -> bool {
+    true
+}
+
 /// Full runtime configuration for a `p2p-agent` instance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -41,6 +45,9 @@ pub struct AgentConfig {
     /// when embedded via `p2p-ffi` where compile-time `cfg!(target_os)` may differ).
     #[serde(default)]
     pub os_override: Option<DeviceOs>,
+    /// Whether remote OTA self-update commands from `p2p-controller` are enabled.
+    #[serde(default = "default_true")]
+    pub self_update_enabled: bool,
     pub heartbeat_interval_secs: u64,
     pub link_report_interval_secs: u64,
 }
@@ -63,6 +70,7 @@ impl Default for AgentConfig {
             psk_base64: None,
             disable_ipv6_discovery: false,
             os_override: None,
+            self_update_enabled: true,
             heartbeat_interval_secs: 15,
             link_report_interval_secs: 2,
         }
@@ -181,6 +189,7 @@ impl AgentConfig {
                 file_manager: self.fs_enabled,
                 power_control: self.power_enabled,
                 tun_supported: cfg!(any(target_os = "linux", windows, target_os = "android")),
+                ota_update: self.self_update_enabled,
             },
         }
     }

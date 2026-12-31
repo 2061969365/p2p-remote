@@ -57,11 +57,14 @@
           <aside class="device-rail" aria-label="设备列表">
             <div class="rail-top">
               <span class="rail-title">设备列表</span>
-              <button type="button" class="rail-add-btn" data-nav="install" title="绑定新设备" aria-label="绑定新设备">
-                <svg class="icon icon-xs" viewBox="0 0 24 24">
-                  <path d="M12 5v14M5 12h14" />
-                </svg>
-              </button>
+              <div class="rail-top-actions">
+                <button type="button" class="rail-update-all-btn" id="btnUpdateAllOnline" title="一键更新全部可更新在线设备" hidden>一键更新</button>
+                <button type="button" class="rail-add-btn" data-nav="install" title="绑定新设备" aria-label="绑定新设备">
+                  <svg class="icon icon-xs" viewBox="0 0 24 24">
+                    <path d="M12 5v14M5 12h14" />
+                  </svg>
+                </button>
+              </div>
             </div>
 
             <div class="rail-scroll" id="deviceRailList">
@@ -86,6 +89,13 @@
                 <span class="stage-host-spec" id="stageHostSpec">接入节点后即可管理串流、文件与电源</span>
               </div>
               <div class="stage-header-actions">
+                <button type="button" class="btn-update-host" id="btnUpdateHost" title="在线实时更新此设备" hidden>
+                  <svg class="icon icon-xs" viewBox="0 0 24 24">
+                    <path d="M12 3v12m0 0-4-4m4 4 4-4" />
+                    <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+                  </svg>
+                  <span id="btnUpdateHostLabel">立即更新</span>
+                </button>
                 <button type="button" class="ghost-icon-btn" id="btnReconnectHost" title="重新探测 / 重连" aria-label="重新探测 / 重连" hidden>
                   <svg class="icon icon-sm" viewBox="0 0 24 24">
                     <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
@@ -109,6 +119,9 @@
                 </button>
               </div>
             </div>
+
+            <!-- Wave 29: Live OTA Update Progress Banner -->
+            <div class="host-update-banner" id="hostUpdateBanner" hidden></div>
 
             <!-- Hero Preview Card -->
             <div class="hero-card" id="hostHeroCard">
@@ -692,9 +705,13 @@
           <div class="card-header">
             <div>
               <h2 class="card-title">客户端版本与 SHA-256 校验</h2>
-              <p class="card-subtitle">来自控制中心 GET /api/v1/releases 的发布清单</p>
+              <p class="card-subtitle">来自控制中心 GET /api/v1/releases 与 VPS 在线推送清单（latest.json）</p>
             </div>
-            <button type="button" class="btn btn-sm" id="btnRefreshReleases">刷新版本</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" class="btn btn-sm btn-primary" id="btnUpdateAllReleases">一键更新在线设备</button>
+              <button type="button" class="btn btn-sm" id="btnRefreshManifest">重扫 VPS 清单</button>
+              <button type="button" class="btn btn-sm" id="btnRefreshReleases">刷新版本</button>
+            </div>
           </div>
           <div class="table-wrap">
             <table>

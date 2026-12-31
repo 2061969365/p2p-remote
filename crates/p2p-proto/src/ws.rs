@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
-use crate::rpc::{RpcData, RpcOp};
-use crate::types::{DeviceInfo, LinkStatus, NetworkConfig};
+use crate::rpc::{PowerActionKind, PowerResult, RpcData, RpcOp};
+use crate::types::{DeviceInfo, LinkStatus, NetworkConfig, UpdateStage};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerEndpointInfo {
@@ -51,6 +51,32 @@ pub enum AgentToController {
         #[serde(default)]
         data: Option<RpcData>,
     },
+    UpdateProgress {
+        job_id: String,
+        stage: UpdateStage,
+        #[serde(default)]
+        progress_pct: Option<u8>,
+        #[serde(default)]
+        downloaded_bytes: Option<u64>,
+        #[serde(default)]
+        total_bytes: Option<u64>,
+        #[serde(default)]
+        current_version: Option<String>,
+        #[serde(default)]
+        target_version: Option<String>,
+        #[serde(default)]
+        message: Option<String>,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    PowerControlResponse {
+        request_id: String,
+        ok: bool,
+        #[serde(default)]
+        result: Option<PowerResult>,
+        #[serde(default)]
+        error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +116,28 @@ pub enum ControllerToAgent {
     FileProxyRequest {
         request_id: String,
         op: RpcOp,
+    },
+    UpdateCommand {
+        job_id: String,
+        target_version: String,
+        download_url: String,
+        sha256: String,
+        #[serde(default)]
+        size_bytes: u64,
+        #[serde(default)]
+        force: bool,
+        #[serde(default)]
+        component: Option<String>,
+        #[serde(default)]
+        tray_download_url: Option<String>,
+        #[serde(default)]
+        tray_sha256: Option<String>,
+    },
+    PowerControlRequest {
+        request_id: String,
+        action: PowerActionKind,
+        delay_secs: u32,
+        confirm_token: String,
     },
     Error {
         code: String,

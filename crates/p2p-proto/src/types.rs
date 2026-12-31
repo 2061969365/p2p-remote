@@ -24,6 +24,20 @@ pub struct DeviceCapabilities {
     pub file_manager: bool,
     pub power_control: bool,
     pub tun_supported: bool,
+    #[serde(default)]
+    pub ota_update: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateStage {
+    Queued,
+    Downloading,
+    Verifying,
+    Installing,
+    Restarting,
+    Completed,
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

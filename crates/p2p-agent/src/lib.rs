@@ -4,6 +4,7 @@ pub mod config;
 pub mod discovery;
 pub mod local_api;
 pub mod session_manager;
+pub mod updater;
 pub mod warm_pool;
 pub mod ws_client;
 

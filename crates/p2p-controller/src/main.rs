@@ -206,6 +206,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .with_stun_public_addr(stun_public_addr.clone())
     .with_dynamic_public_url(!public_url_explicit);
     let shutdown_state = state.clone();
+    let watchdog_state = state.clone();
+    let mut watchdog_shutdown = state.subscribe_shutdown();
+    let _ = state.load_or_refresh_manifest(true).await;
+    let watchdog_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    watchdog_state.reap_stale_update_jobs().await;
+                }
+                _ = watchdog_shutdown.changed() => {
+                    break;
+                }
+            }
+        }
+    });
     let router = build_router(state).await;
 
     let listener = TcpListener::bind(cli.listen).await?;
@@ -235,6 +251,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(task) = stun_task {
         let _ = task.await;
     }
+    let _ = watchdog_task.await;
 
     Ok(())
 }

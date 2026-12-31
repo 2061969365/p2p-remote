@@ -785,6 +785,75 @@ async fn handle_server_message(
                     .await;
             });
         }
+        ControllerToAgent::UpdateCommand {
+            job_id,
+            target_version,
+            download_url,
+            sha256,
+            size_bytes,
+            force,
+            component: _,
+            tray_download_url,
+            tray_sha256,
+        } => {
+            info!(
+                %job_id,
+                %target_version,
+                size_bytes,
+                force,
+                "Received controller UpdateCommand"
+            );
+            let mgr = Arc::clone(manager);
+            let tx = ctrl_tx.clone();
+            tokio::spawn(async move {
+                crate::updater::handle_update_command(
+                    mgr,
+                    tx,
+                    job_id,
+                    target_version,
+                    download_url,
+                    sha256,
+                    size_bytes,
+                    force,
+                    tray_download_url,
+                    tray_sha256,
+                )
+                .await;
+            });
+        }
+        ControllerToAgent::PowerControlRequest {
+            request_id,
+            action,
+            delay_secs,
+            confirm_token,
+        } => {
+            info!(%request_id, ?action, delay_secs, "Received controller PowerControlRequest");
+            let mgr = Arc::clone(manager);
+            let tx = ctrl_tx.clone();
+            tokio::spawn(async move {
+                let policy = mgr.config().power_policy();
+                let res = p2p_rpc::handle_power_action_async(
+                    policy,
+                    Arc::new(p2p_rpc::OsPowerExecutor),
+                    action,
+                    delay_secs,
+                    confirm_token,
+                )
+                .await;
+                let (ok, result, error) = match res {
+                    Ok(power_res) => (true, Some(power_res), None),
+                    Err(err) => (false, None, Some(err)),
+                };
+                let _ = tx
+                    .send(AgentToController::PowerControlResponse {
+                        request_id,
+                        ok,
+                        result,
+                        error,
+                    })
+                    .await;
+            });
+        }
         ControllerToAgent::Error { code, message } => {
             warn!(%code, %message, "Controller reported error");
             if code == "peer_offline" {

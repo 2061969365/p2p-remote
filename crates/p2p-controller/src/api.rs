@@ -12,7 +12,8 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 use futures_util::stream;
 use p2p_proto::{
-    ControllerToAgent, DeviceInfo, LinkPathKind, NetworkConfig, NetworkMode, PROTOCOL_VERSION,
+    ControllerToAgent, DeviceInfo, DeviceOs, LinkPathKind, NetworkConfig, NetworkMode,
+    PowerActionKind, PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -20,7 +21,11 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 use tokio::sync::broadcast;
 
 use crate::auth::is_authorized;
-use crate::state::{unix_now, AppState};
+use crate::state::{unix_now, AppState, ProxyError};
+use crate::updates::{
+    android_abi_for_arch, canonical_target_key, compare_semver, is_safe_artifact_filename,
+    manifest_to_release_artifacts, normalize_version,
+};
 
 #[derive(Debug, Default, Deserialize)]
 pub struct TokenQuery {
@@ -246,11 +251,13 @@ async fn build_sse_snapshot_json(state: &AppState) -> Result<String, String> {
     let mut devices = build_devices_snapshot(state).await?;
     let links = state.list_links().await;
     let network = state.cached_network_config().await;
+    let updates = state.list_update_jobs().await;
     enrich_devices_virtual_ips(&mut devices, &network);
     Ok(json!({
         "devices": devices,
         "links": links,
         "network": network,
+        "updates": updates,
     })
     .to_string())
 }
@@ -1138,8 +1145,659 @@ pub async fn list_releases(
     }
 
     match state.store.list_releases() {
-        Ok(releases) => Json(releases).into_response(),
+        Ok(releases) if !releases.is_empty() => Json(releases).into_response(),
+        Ok(_) => match state.load_or_refresh_manifest(false).await {
+            Ok((_, manifest)) => Json(manifest_to_release_artifacts(&manifest)).into_response(),
+            Err(_) => Json(Vec::<p2p_proto::ReleaseArtifact>::new()).into_response(),
+        },
         Err(err) => internal_error(err.to_string()),
+    }
+}
+
+/// `GET /api/v1/releases/manifest`
+pub async fn get_release_manifest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+
+    match state.load_or_refresh_manifest(false).await {
+        Ok((loaded_at_unix, manifest)) => Json(json!({
+            "ok": true,
+            "available": true,
+            "loaded_at_unix": loaded_at_unix,
+            "manifest": manifest,
+        }))
+        .into_response(),
+        Err(err) => Json(json!({
+            "ok": true,
+            "available": false,
+            "error": err,
+            "manifest": null,
+        }))
+        .into_response(),
+    }
+}
+
+/// `POST /api/v1/releases/refresh`
+pub async fn refresh_release_manifest(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+
+    match state.load_or_refresh_manifest(true).await {
+        Ok((loaded_at_unix, manifest)) => {
+            state.emit_event("releases");
+            Json(json!({
+                "ok": true,
+                "available": true,
+                "loaded_at_unix": loaded_at_unix,
+                "targets": manifest.targets.len(),
+                "manifest": manifest,
+            }))
+            .into_response()
+        }
+        Err(err) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({
+                "ok": false,
+                "error": "manifest_unavailable",
+                "message": err,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+async fn serve_release_artifact_impl(
+    state: AppState,
+    headers: HeaderMap,
+    target: String,
+    component: String,
+    is_head: bool,
+) -> Response {
+    let (_, manifest) = match state.load_or_refresh_manifest(false).await {
+        Ok(m) => m,
+        Err(_) => match state.load_or_refresh_manifest(true).await {
+            Ok(m) => m,
+            Err(_) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "ok": false, "error": "manifest_not_found" })),
+                )
+                    .into_response();
+            }
+        },
+    };
+
+    let Some(target_rel) = manifest.targets.get(&target) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "target_not_found" })),
+        )
+            .into_response();
+    };
+    let Some(art) = target_rel.artifacts.get(&component) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "component_not_found" })),
+        )
+            .into_response();
+    };
+    if !is_safe_artifact_filename(&art.filename) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid_filename" })),
+        )
+            .into_response();
+    }
+
+    let file_path = state.releases_dir.join(&art.filename);
+    let mut file = match tokio::fs::File::open(&file_path).await {
+        Ok(f) => f,
+        Err(_) => {
+            if is_head {
+                return Response::builder()
+                    .status(StatusCode::NOT_FOUND)
+                    .body(Body::empty())
+                    .unwrap_or_else(|e| internal_error(e.to_string()));
+            }
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "artifact_file_not_found" })),
+            )
+                .into_response();
+        }
+    };
+
+    let meta = match file.metadata().await {
+        Ok(m) if m.is_file() => m,
+        _ => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "ok": false, "error": "artifact_file_not_found" })),
+            )
+                .into_response();
+        }
+    };
+
+    let total_size = meta.len();
+    let range_res = headers
+        .get(header::RANGE)
+        .and_then(|v| v.to_str().ok())
+        .map(|raw| parse_byte_range(raw, total_size))
+        .unwrap_or(ByteRangeParse::Ignore);
+
+    let (status, start, len, content_range) = match range_res {
+        ByteRangeParse::Satisfiable(start, end) => (
+            StatusCode::PARTIAL_CONTENT,
+            start,
+            end.saturating_sub(start).saturating_add(1),
+            Some(format!("bytes {start}-{end}/{total_size}")),
+        ),
+        ByteRangeParse::Unsatisfiable => {
+            return Response::builder()
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::ACCEPT_RANGES, "bytes")
+                .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                .body(Body::empty())
+                .unwrap_or_else(|e| internal_error(e.to_string()));
+        }
+        ByteRangeParse::Ignore => (StatusCode::OK, 0, total_size, None),
+    };
+
+    let content_type = if art.filename.ends_with(".apk") {
+        "application/vnd.android.package-archive"
+    } else {
+        "application/octet-stream"
+    };
+    let content_disposition = format!("attachment; filename=\"{}\"", art.filename);
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, content_type)
+        .header(header::CONTENT_DISPOSITION, content_disposition)
+        .header(header::ACCEPT_RANGES, "bytes")
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header("x-artifact-sha256", &art.sha256);
+
+    if let Some(cr) = content_range {
+        builder = builder.header(header::CONTENT_RANGE, cr);
+    }
+
+    if is_head {
+        return builder
+            .body(Body::empty())
+            .unwrap_or_else(|e| internal_error(e.to_string()));
+    }
+
+    if start > 0 {
+        if let Err(err) = file.seek(SeekFrom::Start(start)).await {
+            return internal_error(err.to_string());
+        }
+    }
+
+    let byte_stream = stream::unfold((file, len), |(mut file, remaining)| async move {
+        if remaining == 0 {
+            return None;
+        }
+        let to_read = remaining.min(64 * 1024) as usize;
+        let mut buf = vec![0u8; to_read];
+        match file.read(&mut buf).await {
+            Ok(0) => None,
+            Ok(n) => {
+                buf.truncate(n);
+                Some((
+                    Ok::<Bytes, std::io::Error>(Bytes::from(buf)),
+                    (file, remaining.saturating_sub(n as u64)),
+                ))
+            }
+            Err(e) => Some((Err(e), (file, 0))),
+        }
+    });
+
+    builder
+        .body(Body::from_stream(byte_stream))
+        .unwrap_or_else(|e| internal_error(e.to_string()))
+}
+
+/// `GET /api/v1/releases/download/:target/:component` (public, strict allowlist from `latest.json`)
+pub async fn download_release_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((target, component)): AxumPath<(String, String)>,
+) -> Response {
+    serve_release_artifact_impl(state, headers, target, component, false).await
+}
+
+/// `HEAD /api/v1/releases/download/:target/:component` (public, strict allowlist from `latest.json`)
+pub async fn head_release_artifact(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath((target, component)): AxumPath<(String, String)>,
+) -> Response {
+    serve_release_artifact_impl(state, headers, target, component, true).await
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TriggerUpdateRequest {
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub component: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TriggerUpdateAllRequest {
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub target_filter: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TriggerPowerRequest {
+    pub action: PowerActionKind,
+    #[serde(default = "default_power_delay_secs")]
+    pub delay_secs: u32,
+    #[serde(default)]
+    pub confirm_token: String,
+}
+
+fn default_power_delay_secs() -> u32 {
+    5
+}
+
+fn resolve_artifact_url(public_base: &str, raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.starts_with('/') {
+        format!("{}{}", public_base.trim_end_matches('/'), trimmed)
+    } else {
+        format!("{}/{}", public_base.trim_end_matches('/'), trimmed)
+    }
+}
+
+async fn dispatch_update_for_device(
+    state: &AppState,
+    public_base: &str,
+    device: &DeviceInfo,
+    manifest: &crate::updates::UnifiedReleaseManifest,
+    force: bool,
+    requested_component: Option<&str>,
+) -> Result<crate::updates::UpdateJob, (StatusCode, &'static str, String)> {
+    if !state
+        .is_device_online(&device.device_id, device.online, device.last_seen_unix)
+        .await
+    {
+        return Err((
+            StatusCode::CONFLICT,
+            "device_offline",
+            format!("device '{}' is currently offline", device.device_id),
+        ));
+    }
+
+    if !device.capabilities.ota_update && !force {
+        return Err((
+            StatusCode::CONFLICT,
+            "ota_unsupported",
+            format!(
+                "device '{}' (v{}) does not advertise OTA self-update capability; upgrade once manually or pass force=true",
+                device.device_id, device.version
+            ),
+        ));
+    }
+
+    if state.has_active_update_job(&device.device_id).await {
+        return Err((
+            StatusCode::CONFLICT,
+            "update_in_progress",
+            format!("device '{}' already has an active update job", device.device_id),
+        ));
+    }
+
+    let Some(target_key) = canonical_target_key(device.os, &device.arch) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "unsupported_platform",
+            format!("unsupported platform {:?}/{}", device.os, device.arch),
+        ));
+    };
+
+    let Some(target_rel) = manifest.targets.get(target_key) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "target_release_not_found",
+            format!("no release entry for target '{target_key}' in latest.json"),
+        ));
+    };
+
+    if !force {
+        if let Some(ord) = compare_semver(&device.version, &target_rel.version) {
+            if ord == std::cmp::Ordering::Equal {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "already_up_to_date",
+                    format!(
+                        "device '{}' is already at v{}",
+                        device.device_id,
+                        normalize_version(&target_rel.version)
+                    ),
+                ));
+            }
+            if ord == std::cmp::Ordering::Greater {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "downgrade_blocked",
+                    format!(
+                        "device '{}' is running newer version v{} > v{} (pass force=true to downgrade)",
+                        device.device_id,
+                        normalize_version(&device.version),
+                        normalize_version(&target_rel.version)
+                    ),
+                ));
+            }
+        }
+    }
+
+    let component_key = if let Some(c) = requested_component.map(str::trim).filter(|s| !s.is_empty())
+    {
+        c.to_string()
+    } else if device.os == DeviceOs::Android {
+        let abi = android_abi_for_arch(&device.arch);
+        if target_rel.artifacts.contains_key(abi) {
+            abi.to_string()
+        } else {
+            "universal".to_string()
+        }
+    } else {
+        "agent".to_string()
+    };
+
+    let Some(art) = target_rel.artifacts.get(&component_key) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "artifact_not_found",
+            format!("component '{component_key}' missing for target '{target_key}'"),
+        ));
+    };
+
+    let download_url = resolve_artifact_url(public_base, &art.url);
+    let (tray_download_url, tray_sha256) = if device.os == DeviceOs::Windows && component_key == "agent"
+    {
+        match target_rel.artifacts.get("tray") {
+            Some(tray) => (
+                Some(resolve_artifact_url(public_base, &tray.url)),
+                Some(tray.sha256.clone()),
+            ),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+
+    let job = state
+        .create_update_job(
+            &device.device_id,
+            target_key,
+            &device.version,
+            &target_rel.version,
+            Some(art.size_bytes),
+            force,
+        )
+        .await;
+
+    let cmd = ControllerToAgent::UpdateCommand {
+        job_id: job.job_id.clone(),
+        target_version: target_rel.version.clone(),
+        download_url,
+        sha256: art.sha256.clone(),
+        size_bytes: art.size_bytes,
+        force,
+        component: Some(component_key),
+        tray_download_url,
+        tray_sha256,
+    };
+
+    if !state.send_to_device(&device.device_id, cmd).await {
+        let _ = state
+            .fail_update_job(&job.job_id, "failed to push update command over WebSocket".to_string())
+            .await;
+        return Err((
+            StatusCode::CONFLICT,
+            "device_offline",
+            format!("device '{}' disconnected before dispatch", device.device_id),
+        ));
+    }
+
+    Ok(job)
+}
+
+/// `POST /api/v1/devices/:id/update`
+pub async fn trigger_device_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    AxumPath(device_id): AxumPath<String>,
+    body: Option<Json<TriggerUpdateRequest>>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let (_, manifest) = match state.load_or_refresh_manifest(false).await {
+        Ok(m) => m,
+        Err(_) => match state.load_or_refresh_manifest(true).await {
+            Ok(m) => m,
+            Err(err) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "ok": false,
+                        "error": "manifest_unavailable",
+                        "message": err,
+                    })),
+                )
+                    .into_response();
+            }
+        },
+    };
+
+    let devices = match build_devices_snapshot(&state).await {
+        Ok(d) => d,
+        Err(err) => return internal_error(err),
+    };
+    let Some(device) = devices.into_iter().find(|d| d.device_id == device_id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "ok": false, "error": "device_not_found" })),
+        )
+            .into_response();
+    };
+
+    let public_base = resolve_controller_url(&state, &headers);
+    match dispatch_update_for_device(
+        &state,
+        &public_base,
+        &device,
+        &manifest,
+        req.force,
+        req.component.as_deref(),
+    )
+    .await
+    {
+        Ok(job) => (
+            StatusCode::ACCEPTED,
+            Json(json!({ "ok": true, "job": job })),
+        )
+            .into_response(),
+        Err((status, code, message)) => (
+            status,
+            Json(json!({ "ok": false, "error": code, "message": message })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/v1/devices/update-all`
+pub async fn trigger_update_all(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    body: Option<Json<TriggerUpdateAllRequest>>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+
+    let req = body.map(|Json(v)| v).unwrap_or_default();
+    let (_, manifest) = match state.load_or_refresh_manifest(false).await {
+        Ok(m) => m,
+        Err(_) => match state.load_or_refresh_manifest(true).await {
+            Ok(m) => m,
+            Err(err) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({
+                        "ok": false,
+                        "error": "manifest_unavailable",
+                        "message": err,
+                    })),
+                )
+                    .into_response();
+            }
+        },
+    };
+
+    let devices = match build_devices_snapshot(&state).await {
+        Ok(d) => d,
+        Err(err) => return internal_error(err),
+    };
+    let public_base = resolve_controller_url(&state, &headers);
+    let mut queued = Vec::new();
+    let mut skipped = Vec::new();
+
+    for dev in devices {
+        if !dev.online {
+            continue;
+        }
+        if let Some(filter) = req.target_filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if canonical_target_key(dev.os, &dev.arch) != Some(filter) {
+                continue;
+            }
+        }
+        match dispatch_update_for_device(&state, &public_base, &dev, &manifest, req.force, None)
+            .await
+        {
+            Ok(job) => queued.push(job),
+            Err((_, code, message)) => skipped.push(json!({
+                "device_id": dev.device_id,
+                "reason": code,
+                "message": message,
+            })),
+        }
+    }
+
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "ok": true,
+            "queued_count": queued.len(),
+            "queued": queued,
+            "skipped": skipped,
+        })),
+    )
+        .into_response()
+}
+
+/// `GET /api/v1/updates`
+pub async fn list_update_jobs(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+    Json(json!({
+        "ok": true,
+        "updates": state.list_update_jobs().await,
+    }))
+    .into_response()
+}
+
+/// `POST /api/v1/devices/:id/power` (controller-mediated remote power control over `/ws/agent`)
+pub async fn trigger_device_power(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    AxumPath(device_id): AxumPath<String>,
+    Json(req): Json<TriggerPowerRequest>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+
+    match state
+        .send_power_control_request(
+            &device_id,
+            req.action,
+            req.delay_secs,
+            req.confirm_token,
+            Duration::from_secs(15),
+        )
+        .await
+    {
+        Ok(result) => Json(json!({
+            "ok": true,
+            "peer": device_id,
+            "result": result,
+        }))
+        .into_response(),
+        Err(ProxyError::AgentOffline(_)) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "device_offline",
+                "message": "target device is offline",
+            })),
+        )
+            .into_response(),
+        Err(ProxyError::Timeout) => (
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({
+                "ok": false,
+                "error": "power_timeout",
+                "message": "device did not respond to power control request (may be running older agent)",
+            })),
+        )
+            .into_response(),
+        Err(ProxyError::Remote(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "error": "power_rejected",
+                "message": msg,
+            })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({
+                "ok": false,
+                "error": "power_failed",
+                "message": err.to_string(),
+            })),
+        )
+            .into_response(),
     }
 }
 

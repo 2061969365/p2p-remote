@@ -859,6 +859,7 @@ fn build_content_disposition_with_mode(raw_path: &str, inline: bool) -> String {
 struct StatusSnapshot {
     device_id: String,
     device_name: String,
+    version: String,
     controller_connected: bool,
     active_mode: NetworkMode,
     tun_active: bool,
@@ -1047,6 +1048,7 @@ async fn get_status(State(state): State<LocalApiState>) -> Json<StatusSnapshot> 
     Json(StatusSnapshot {
         device_id: state.manager.device_id().to_string(),
         device_name: state.manager.config().device_name.clone(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
         controller_connected,
         active_mode: cfg.mode,
         tun_active,

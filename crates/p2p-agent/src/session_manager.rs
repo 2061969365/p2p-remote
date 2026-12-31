@@ -42,7 +42,7 @@ const PENDING_OFFER_ANSWER_TIMEOUT: Duration = Duration::from_secs(6);
 const PENDING_OFFER_YIELD_AGE: Duration = Duration::from_secs(4);
 const PUNCH_ENGINE_FAST_TIMEOUT: Duration = Duration::from_secs(6);
 const PUNCH_ENGINE_SYMMETRIC_TIMEOUT: Duration = Duration::from_secs(16);
-const FAST_STUN_TIMEOUT: Duration = Duration::from_millis(1_000);
+const FAST_STUN_TIMEOUT: Duration = Duration::from_millis(1_400);
 const FALLBACK_CONTROLLER_STUN_TIMEOUT: Duration = Duration::from_millis(2_500);
 const IPV6_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 const IPV4_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(6);
@@ -135,6 +135,20 @@ fn should_run_fallback_controller_stun(
     !loopback && want_wan_sockets && mapped_v4_empty
 }
 
+/// Returns `true` when a `PunchAnswer` to a true WAN peer (`want_wan_sockets && !same_lan_24`)
+/// has neither a public IPv4 STUN mapping nor any IPv6 candidate. Sending a LAN-only
+/// `PunchAnswer` (e.g. `192.168.1.2`) to a WAN peer is guaranteed to fail after a 16s punch
+/// timeout; aborting cleanly lets peers retry immediately.
+fn should_abort_wan_punch_answer(
+    loopback: bool,
+    want_wan_sockets: bool,
+    same_lan_24: bool,
+    mapped_v4_empty: bool,
+    ans_v6_empty: bool,
+) -> bool {
+    !loopback && want_wan_sockets && !same_lan_24 && mapped_v4_empty && ans_v6_empty
+}
+
 fn count_public_ipv4_candidates(candidates: &[String]) -> usize {
     candidates
         .iter()
@@ -150,6 +164,7 @@ fn count_public_ipv4_candidates(candidates: &[String]) -> usize {
 }
 const TUNNEL_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(1000);
 const ZOMBIE_SESSION_RX_STALE: Duration = Duration::from_millis(5000);
+const HEALTHY_SESSION_OFFER_RX_STALE: Duration = Duration::from_millis(1_500);
 const OFFER_GLARE_PROTECTION_WINDOW: Duration = Duration::from_secs(2);
 const TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const IPV6_DEGRADATION_MIN_AGE_SECS: u64 = 10;
@@ -404,7 +419,7 @@ struct InFlightPunchMeta {
     session_id: String,
     is_inbound_responder: bool,
     started_at: Instant,
-    remote_v4_ips: Vec<IpAddr>,
+    remote_v4_endpoints: Vec<SocketAddr>,
 }
 
 impl InFlightPunchMeta {
@@ -413,16 +428,20 @@ impl InFlightPunchMeta {
             session_id,
             is_inbound_responder: false,
             started_at,
-            remote_v4_ips: Vec::new(),
+            remote_v4_endpoints: Vec::new(),
         }
     }
 
-    fn inbound(session_id: String, started_at: Instant, remote_v4_ips: Vec<IpAddr>) -> Self {
+    fn inbound(
+        session_id: String,
+        started_at: Instant,
+        remote_v4_endpoints: Vec<SocketAddr>,
+    ) -> Self {
         Self {
             session_id,
             is_inbound_responder: true,
             started_at,
-            remote_v4_ips,
+            remote_v4_endpoints,
         }
     }
 }
@@ -436,24 +455,92 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         && !ip.is_multicast()
 }
 
-fn extract_remote_v4_ips(candidates: &[String]) -> Vec<IpAddr> {
-    let parsed = parse_ipv4_candidates(candidates);
-    let mut public_ips: Vec<IpAddr> = parsed
+fn is_public_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && (seg0 & 0xffc0) != 0xfe80
+        && (seg0 & 0xfe00) != 0xfc00
+}
+
+fn extract_public_v4_endpoints(candidates: &[String]) -> Vec<SocketAddr> {
+    let mut endpoints: Vec<SocketAddr> = parse_ipv4_candidates(candidates)
+        .into_iter()
+        .filter(|addr| matches!(addr.ip(), IpAddr::V4(v4) if is_public_ipv4(v4)))
+        .collect();
+    endpoints.sort_unstable();
+    endpoints.dedup();
+    endpoints
+}
+
+fn peer_public_ip_changed(
+    existing_peer_endpoint: &str,
+    candidates: &[String],
+    ipv6_candidates: &[String],
+) -> bool {
+    let Some(existing_ip) = existing_peer_endpoint
+        .parse::<SocketAddr>()
+        .ok()
+        .map(|a| a.ip())
+    else {
+        return false;
+    };
+    let parsed_v4 = parse_ipv4_candidates(candidates);
+    let incoming_pub_v4: Vec<Ipv4Addr> = parsed_v4
         .iter()
         .filter_map(|addr| match addr.ip() {
-            IpAddr::V4(v4) if is_public_ipv4(v4) => Some(IpAddr::V4(v4)),
+            IpAddr::V4(v4) if is_public_ipv4(v4) => Some(v4),
             _ => None,
         })
         .collect();
-    public_ips.sort_unstable();
-    public_ips.dedup();
-    if !public_ips.is_empty() {
-        return public_ips;
+    let incoming_pub_v6: Vec<std::net::Ipv6Addr> = extract_ipv6_ips(ipv6_candidates)
+        .into_iter()
+        .filter(|v6| is_public_ipv6(*v6))
+        .collect();
+
+    if incoming_pub_v4.is_empty() && incoming_pub_v6.is_empty() {
+        return false;
     }
-    let mut all_ips: Vec<IpAddr> = parsed.into_iter().map(|addr| addr.ip()).collect();
-    all_ips.sort_unstable();
-    all_ips.dedup();
-    all_ips
+
+    match existing_ip {
+        IpAddr::V4(cur_v4) => {
+            if is_public_ipv4(cur_v4) {
+                if !incoming_pub_v4.is_empty() {
+                    !incoming_pub_v4.contains(&cur_v4)
+                } else {
+                    !incoming_pub_v6.is_empty()
+                }
+            } else {
+                let still_has_cur_v4 = parsed_v4.iter().any(|a| a.ip() == IpAddr::V4(cur_v4));
+                !still_has_cur_v4
+            }
+        }
+        IpAddr::V6(cur_v6) => {
+            if is_public_ipv6(cur_v6) {
+                if !incoming_pub_v6.is_empty() {
+                    !incoming_pub_v6.contains(&cur_v6)
+                } else {
+                    !incoming_pub_v4.is_empty()
+                }
+            } else {
+                true
+            }
+        }
+    }
+}
+
+fn should_evict_existing_session_on_offer(
+    established: bool,
+    session_age: Duration,
+    rx_elapsed: Duration,
+    peer_restarted: bool,
+    peer_ip_changed: bool,
+) -> bool {
+    if !established || rx_elapsed >= HEALTHY_SESSION_OFFER_RX_STALE || peer_restarted {
+        return true;
+    }
+    peer_ip_changed && session_age >= OFFER_GLARE_PROTECTION_WINDOW
 }
 
 fn extract_ipv6_ips(candidates: &[String]) -> BTreeSet<std::net::Ipv6Addr> {
@@ -2004,32 +2091,46 @@ impl SessionManager {
                         .await
                         .get(&from_device_id)
                         .copied();
+                    let stats = existing.session.stats().await;
                     let rx_elapsed = existing.session.last_rx_elapsed();
                     let session_age = existing.established_at.elapsed();
                     let peer_restarted =
                         reconnected_at.is_some_and(|t| t >= existing.established_at);
-                    if session_age >= OFFER_GLARE_PROTECTION_WINDOW
-                        || rx_elapsed >= ZOMBIE_SESSION_RX_STALE
-                        || peer_restarted
-                    {
+                    let peer_ip_changed = peer_public_ip_changed(
+                        &existing.peer_endpoint,
+                        &candidates,
+                        &ipv6_candidates,
+                    );
+                    if should_evict_existing_session_on_offer(
+                        stats.established,
+                        session_age,
+                        rx_elapsed,
+                        peer_restarted,
+                        peer_ip_changed,
+                    ) {
                         info!(
                             peer = %from_device_id,
                             session_id = %session_id,
                             session_gen = existing.session_gen,
+                            established = stats.established,
                             session_age_ms = session_age.as_millis() as u64,
                             rx_elapsed_ms = rx_elapsed.as_millis() as u64,
                             peer_restarted,
+                            peer_ip_changed,
                             "Evicting existing session on fresh PunchOffer"
                         );
                         let _ = self
                             .evict_session_for_peer(&from_device_id, existing.session_gen)
                             .await;
                     } else {
-                        debug!(
+                        info!(
                             peer = %from_device_id,
                             session_id = %session_id,
+                            session_gen = existing.session_gen,
                             session_age_ms = session_age.as_millis() as u64,
-                            "Ignoring simultaneous-glare PunchOffer for freshly established peer session"
+                            rx_elapsed_ms = rx_elapsed.as_millis() as u64,
+                            peer_ip_changed,
+                            "Ignoring stale/glare PunchOffer for healthy established peer session"
                         );
                         return;
                     }
@@ -2043,7 +2144,14 @@ impl SessionManager {
                 .as_ref()
                 .map(|c| c.nat_type.clone())
                 .unwrap_or_else(|| "unknown".to_string());
-            let incoming_v4_ips = extract_remote_v4_ips(&candidates);
+            let resolved_peer_nat_label = resolve_remote_nat_label(
+                &nat_type,
+                &from_device_id,
+                &self.known_peer_nats,
+                &self.known_peers,
+            )
+            .await;
+            let incoming_v4_endpoints = extract_public_v4_endpoints(&candidates);
             let mut drop_pending_sid: Option<String> = None;
             let mut check_pending_sid: Option<String> = None;
             {
@@ -2051,9 +2159,10 @@ impl SessionManager {
                 in_flight.retain(|_, meta| meta.started_at.elapsed() < IN_FLIGHT_TTL);
                 if let Some(active) = in_flight.get(&from_device_id).cloned() {
                     if active.is_inbound_responder {
-                        let ips_unchanged = active.remote_v4_ips == incoming_v4_ips;
+                        let endpoints_unchanged = !incoming_v4_endpoints.is_empty()
+                            && active.remote_v4_endpoints == incoming_v4_endpoints;
                         let elapsed = active.started_at.elapsed();
-                        if ips_unchanged && elapsed < INBOUND_DUPLICATE_OFFER_DEDUP_WINDOW {
+                        if endpoints_unchanged && elapsed < INBOUND_DUPLICATE_OFFER_DEDUP_WINDOW {
                             info!(
                                 peer = %from_device_id,
                                 active_session_id = %active.session_id,
@@ -2067,7 +2176,7 @@ impl SessionManager {
                             peer = %from_device_id,
                             replaced_session_id = %active.session_id,
                             incoming_session_id = %session_id,
-                            ips_unchanged,
+                            endpoints_unchanged,
                             elapsed_ms = elapsed.as_millis() as u64,
                             "Replacing in-flight inbound responder PunchOffer"
                         );
@@ -2076,14 +2185,14 @@ impl SessionManager {
                             InFlightPunchMeta::inbound(
                                 session_id.clone(),
                                 Instant::now(),
-                                incoming_v4_ips.clone(),
+                                incoming_v4_endpoints.clone(),
                             ),
                         );
                     } else if should_yield_glare(
                         &self.config.device_id,
                         &local_nat_label,
                         &from_device_id,
-                        &nat_type,
+                        &resolved_peer_nat_label,
                     ) {
                         debug!(
                             peer = %from_device_id,
@@ -2096,7 +2205,7 @@ impl SessionManager {
                             InFlightPunchMeta::inbound(
                                 session_id.clone(),
                                 Instant::now(),
-                                incoming_v4_ips.clone(),
+                                incoming_v4_endpoints.clone(),
                             ),
                         );
                         drop_pending_sid = Some(active.session_id);
@@ -2112,7 +2221,7 @@ impl SessionManager {
                         InFlightPunchMeta::inbound(
                             session_id.clone(),
                             Instant::now(),
-                            incoming_v4_ips.clone(),
+                            incoming_v4_endpoints.clone(),
                         ),
                     );
                 }
@@ -2140,7 +2249,7 @@ impl SessionManager {
                             InFlightPunchMeta::inbound(
                                 session_id.clone(),
                                 Instant::now(),
-                                incoming_v4_ips,
+                                incoming_v4_endpoints,
                             ),
                         );
                         true
@@ -2591,6 +2700,30 @@ impl SessionManager {
                 };
                 (list, adv, nat, step)
             };
+            if should_abort_wan_punch_answer(
+                loopback,
+                want_wan_sockets,
+                same_lan_24,
+                mapped_v4.is_empty(),
+                ans_v6.is_empty(),
+            ) {
+                warn!(
+                    peer = %from_device_id,
+                    session_id = %session_id,
+                    v4 = ?ans_v4,
+                    "Aborting PunchAnswer: zero public IPv4/IPv6 candidates for WAN peer"
+                );
+                self.set_peer_phase(
+                    from_device_id,
+                    "failed",
+                    LinkPathKind::DirectIpv4,
+                    "",
+                    "zero public IPv4/IPv6 candidates for WAN peer",
+                    false,
+                )
+                .await;
+                return;
+            }
             if ans_v4.is_empty() && ans_v6.is_empty() {
                 self.set_peer_phase(
                     from_device_id,
@@ -2830,6 +2963,30 @@ impl SessionManager {
                 }
                 let ans_v4 =
                     collect_advertised_ipv4_candidates_multi(&mapped_addrs, &lan_candidates);
+                if should_abort_wan_punch_answer(
+                    loopback,
+                    want_wan_sockets,
+                    same_lan_24,
+                    mapped_addrs.is_empty(),
+                    true,
+                ) {
+                    warn!(
+                        peer = %from_device_id,
+                        session_id = %session_id,
+                        v4 = ?ans_v4,
+                        "Aborting PunchAnswer: zero public IPv4/IPv6 candidates for WAN peer"
+                    );
+                    self.set_peer_phase(
+                        from_device_id,
+                        "failed",
+                        LinkPathKind::DirectIpv4,
+                        addr.to_string(),
+                        "zero public IPv4/IPv6 candidates for WAN peer",
+                        false,
+                    )
+                    .await;
+                    return;
+                }
                 if ans_v4.is_empty() {
                     warn!(peer = %from_device_id, "Failed to resolve responder IPv4 STUN or LAN address");
                     self.set_peer_phase(
@@ -4307,28 +4464,12 @@ impl ReconcileCtx {
             }
             // Smart NAT-aware initiator selection: Symmetric ALWAYS initiates to Cone;
             // equal or unknown NAT falls back deterministically to `local_id < peer_id`.
-            let peer_nat_label = {
-                let from_known = self
-                    .known_peers
-                    .read()
-                    .await
-                    .get(&peer_id)
-                    .map(|p| p.nat_type.clone());
-                match from_known {
-                    Some(n)
-                        if !n.trim().is_empty() && !n.trim().eq_ignore_ascii_case("unknown") =>
-                    {
-                        n
-                    }
-                    _ => self
-                        .known_peer_nats
-                        .read()
-                        .await
-                        .get(&peer_id)
-                        .cloned()
-                        .unwrap_or_else(|| "unknown".to_string()),
-                }
-            };
+            let peer_nat_label = resolve_reconcile_peer_nat_label(
+                &peer_id,
+                &self.known_peers,
+                &self.known_peer_nats,
+            )
+            .await;
             if !should_initiate_punch(
                 &self.config.device_id,
                 &local_nat_label,
@@ -4696,6 +4837,26 @@ async fn resolve_remote_nat_label(
     trimmed.to_string()
 }
 
+async fn resolve_reconcile_peer_nat_label(
+    peer_id: &str,
+    known_peers: &Arc<RwLock<HashMap<String, PeerEndpointInfo>>>,
+    known_peer_nats: &Arc<RwLock<HashMap<String, String>>>,
+) -> String {
+    if let Some(info) = known_peers.read().await.get(peer_id) {
+        let trimmed = info.nat_type.trim();
+        if !is_inconclusive_nat(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    if let Some(known) = known_peer_nats.read().await.get(peer_id) {
+        let trimmed = known.trim();
+        if !is_inconclusive_nat(trimmed) {
+            return trimmed.to_string();
+        }
+    }
+    "unknown".to_string()
+}
+
 fn is_lan_ipv4(ip: IpAddr) -> bool {
     matches!(ip, IpAddr::V4(v4) if v4.is_private() || v4.is_link_local())
 }
@@ -4715,8 +4876,8 @@ async fn fallback_controller_stun_probe(
     sock: &Arc<UdpSocket>,
     controller_stun: Option<&str>,
 ) -> Option<SocketAddr> {
-    let stun = controller_stun?;
-    let fut = discovery::resolve_socket_public_addr_with_controller_stun(sock, &[], Some(stun));
+    let fut =
+        discovery::resolve_socket_public_addr_with_controller_stun(sock, &[], controller_stun);
     tokio::time::timeout(FALLBACK_CONTROLLER_STUN_TIMEOUT, fut)
         .await
         .ok()
@@ -8026,7 +8187,7 @@ mod tests {
     async fn a2_reconcile_prunes_unanswered_pending_offer_and_in_flight_after_timeout() {
         assert_eq!(PENDING_OFFER_ANSWER_TIMEOUT, Duration::from_secs(6));
         assert_eq!(PENDING_OFFER_YIELD_AGE, Duration::from_secs(4));
-        assert_eq!(FAST_STUN_TIMEOUT, Duration::from_millis(1_000));
+        assert_eq!(FAST_STUN_TIMEOUT, Duration::from_millis(1_400));
 
         let cfg = AgentConfig {
             device_id: "init-a".to_string(),
@@ -8420,9 +8581,11 @@ mod tests {
             sessions.insert("peer-b".to_string(), Arc::new(owned));
         }
 
+        // Wave 28h: a healthy established session (rx_elapsed < 1.5s, same/unchanged IP)
+        // is protected from stale/redelivered PunchOffers even past OFFER_GLARE_PROTECTION_WINDOW.
         mgr.handle_peer_candidates(
             "peer-b".to_string(),
-            "peer-b-node-a-repunch".to_string(),
+            "peer-b-node-a-stale-same-ip".to_string(),
             false,
             Vec::new(),
             Vec::new(),
@@ -8431,9 +8594,27 @@ mod tests {
         )
         .await;
 
+        assert_eq!(
+            mgr.sessions.read().await.get("peer-b").map(|e| e.session_gen),
+            Some(session_gen),
+            "healthy established session on unchanged IP must NOT be evicted by stale PunchOffer"
+        );
+
+        // When the peer roams to a different public IP past the glare window, evict immediately.
+        mgr.handle_peer_candidates(
+            "peer-b".to_string(),
+            "peer-b-node-a-roam".to_string(),
+            false,
+            vec!["198.51.100.20:41000".to_string()],
+            Vec::new(),
+            "cone".to_string(),
+            1,
+        )
+        .await;
+
         assert!(
             mgr.sessions.read().await.get("peer-b").is_none(),
-            "established session older than OFFER_GLARE_PROTECTION_WINDOW must be evicted on fresh PunchOffer"
+            "established session past OFFER_GLARE_PROTECTION_WINDOW must be evicted when peer public IP changes"
         );
         sess_b.close().await;
         mgr.shutdown().await;
@@ -9417,23 +9598,23 @@ mod tests {
         });
 
         let active_sid = "android-a-onecloud-z-first".to_string();
-        let active_ips = extract_remote_v4_ips(&[
+        let active_endpoints = extract_public_v4_endpoints(&[
             "203.0.113.10:40000".to_string(),
             "192.168.1.50:40000".to_string(),
         ]);
         mgr.in_flight_peers.write().await.insert(
             "android-a".to_string(),
-            InFlightPunchMeta::inbound(active_sid.clone(), Instant::now(), active_ips),
+            InFlightPunchMeta::inbound(active_sid.clone(), Instant::now(), active_endpoints.clone()),
         );
 
-        // 1) Duplicate inbound PunchOffer within 6s with same public IPv4 (different port):
+        // 1) Duplicate inbound PunchOffer within 6s with IDENTICAL public IPv4 IP AND port:
         //    MUST be ignored without replacing `active_sid`.
         mgr.handle_peer_candidates(
             "android-a".to_string(),
             "android-a-onecloud-z-dup".to_string(),
             false,
             vec![
-                "203.0.113.10:40005".to_string(),
+                "203.0.113.10:40000".to_string(),
                 "192.168.1.50:40005".to_string(),
             ],
             Vec::new(),
@@ -9444,7 +9625,7 @@ mod tests {
         assert_eq!(
             mgr.in_flight_session_ids_for_test().await,
             vec![("android-a".to_string(), active_sid.clone())],
-            "duplicate inbound PunchOffer with unchanged public IPv4 within 6s must be ignored"
+            "duplicate inbound PunchOffer with identical public IPv4 IP+port within 6s must be ignored"
         );
 
         // 2) Inbound PunchOffer with CHANGED public IPv4:
@@ -9464,14 +9645,14 @@ mod tests {
             "inbound PunchOffer with changed IPv4 set must replace active entry and run"
         );
 
-        // 3) Stale inbound responder entry (>= 6s old) with same IPv4:
+        // 3) Stale inbound responder entry (>= 6s old) with identical IP+port:
         //    MUST be allowed to proceed.
         mgr.in_flight_peers.write().await.insert(
             "android-a".to_string(),
             InFlightPunchMeta::inbound(
                 "android-a-onecloud-z-old".to_string(),
                 Instant::now() - Duration::from_secs(7),
-                Vec::new(),
+                active_endpoints,
             ),
         );
         mgr.handle_peer_candidates(
@@ -9791,7 +9972,7 @@ mod tests {
 
     #[test]
     fn wave28f_fallback_controller_stun_triggers_despite_lan_candidates() {
-        assert_eq!(FAST_STUN_TIMEOUT, Duration::from_millis(1_000));
+        assert_eq!(FAST_STUN_TIMEOUT, Duration::from_millis(1_400));
 
         // Even when the host has non-empty LAN candidates (e.g. 192.168.1.2:40000)
         // and/or an IPv6 socket, fallback STUN MUST run whenever !loopback,
@@ -9896,7 +10077,10 @@ mod tests {
                 InFlightPunchMeta::inbound(
                     "sess-in-recent".to_string(),
                     now,
-                    vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))],
+                    vec![SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)),
+                        40000,
+                    )],
                 ),
             );
             in_flight.insert(
@@ -9905,7 +10089,10 @@ mod tests {
                     "sess-in-stale".to_string(),
                     now.checked_sub(INBOUND_DUPLICATE_OFFER_DEDUP_WINDOW + Duration::from_secs(1))
                         .unwrap(),
-                    vec![IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11))],
+                    vec![SocketAddr::new(
+                        IpAddr::V4(Ipv4Addr::new(203, 0, 113, 11)),
+                        40000,
+                    )],
                 ),
             );
             in_flight.insert(
@@ -9959,5 +10146,362 @@ mod tests {
         drop(in_flight);
 
         mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave28h_inbound_dedup_allows_same_ip_with_new_port() {
+        let cfg = AgentConfig {
+            device_id: "onecloud-z".to_string(),
+            master_token: "wave28h-dedup-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        let active_sid = "android-a-onecloud-z-port1".to_string();
+        let active_endpoints = extract_public_v4_endpoints(&[
+            "203.0.113.10:40000".to_string(),
+            "192.168.1.50:40000".to_string(),
+        ]);
+        assert_eq!(
+            active_endpoints,
+            vec!["203.0.113.10:40000".parse::<SocketAddr>().unwrap()]
+        );
+
+        mgr.in_flight_peers.write().await.insert(
+            "android-a".to_string(),
+            InFlightPunchMeta::inbound(active_sid.clone(), Instant::now(), active_endpoints),
+        );
+
+        // Identical public IP + identical port within 6s -> deduplicated.
+        mgr.handle_peer_candidates(
+            "android-a".to_string(),
+            "android-a-onecloud-z-dup-same-port".to_string(),
+            false,
+            vec!["203.0.113.10:40000".to_string()],
+            Vec::new(),
+            "Cone".to_string(),
+            1,
+        )
+        .await;
+        assert_eq!(
+            mgr.in_flight_session_ids_for_test().await,
+            vec![("android-a".to_string(), active_sid.clone())],
+            "identical public IP+port within 6s must be deduplicated"
+        );
+
+        // Same public IP with NEW port within 6s (e.g. Wi-Fi reconnect) -> MUST NOT be deduplicated!
+        mgr.handle_peer_candidates(
+            "android-a".to_string(),
+            "android-a-onecloud-z-fresh-port".to_string(),
+            false,
+            vec![
+                "203.0.113.10:40005".to_string(),
+                "192.168.1.50:40005".to_string(),
+            ],
+            Vec::new(),
+            "Cone".to_string(),
+            1,
+        )
+        .await;
+        assert!(
+            !mgr.in_flight_peers.read().await.contains_key("android-a"),
+            "same public IP with a new port must NOT be deduplicated; fresh offer must proceed"
+        );
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave28h_healthy_session_protected_from_stale_offer_and_evicts_on_stale_rx_or_roam() {
+        // Pure helper truth table for Wave 28h eviction policy.
+        assert!(
+            !should_evict_existing_session_on_offer(
+                true,
+                Duration::from_secs(30),
+                Duration::from_millis(500),
+                false,
+                false,
+            ),
+            "healthy established session on same IP (rx < 1.5s) must NOT be evicted"
+        );
+        assert!(
+            should_evict_existing_session_on_offer(
+                false,
+                Duration::from_millis(200),
+                Duration::from_millis(100),
+                false,
+                false,
+            ),
+            "non-established session must be evicted"
+        );
+        assert!(
+            should_evict_existing_session_on_offer(
+                true,
+                Duration::from_secs(30),
+                Duration::from_millis(1_500),
+                false,
+                false,
+            ),
+            "session with rx_elapsed >= 1.5s must be evicted"
+        );
+        assert!(
+            should_evict_existing_session_on_offer(
+                true,
+                Duration::from_millis(200),
+                Duration::from_millis(100),
+                true,
+                false,
+            ),
+            "session whose peer restarted must be evicted"
+        );
+        assert!(
+            should_evict_existing_session_on_offer(
+                true,
+                Duration::from_secs(3),
+                Duration::from_millis(100),
+                false,
+                true,
+            ),
+            "session past glare window whose peer public IP changed (roam) must be evicted"
+        );
+        assert!(
+            !should_evict_existing_session_on_offer(
+                true,
+                Duration::from_millis(500),
+                Duration::from_millis(100),
+                false,
+                true,
+            ),
+            "fresh session within OFFER_GLARE_PROTECTION_WINDOW with healthy RX stays protected"
+        );
+
+        // peer_public_ip_changed cases:
+        assert!(!peer_public_ip_changed(
+            "203.0.113.10:40000",
+            &["203.0.113.10:40005".to_string()],
+            &[],
+        ));
+        assert!(peer_public_ip_changed(
+            "203.0.113.10:40000",
+            &["198.51.100.20:40005".to_string()],
+            &[],
+        ));
+        assert!(!peer_public_ip_changed(
+            "192.168.1.50:40000",
+            &[
+                "203.0.113.10:40005".to_string(),
+                "192.168.1.50:40005".to_string(),
+            ],
+            &[],
+        ));
+        assert!(peer_public_ip_changed(
+            "192.168.1.50:40000",
+            &["198.51.100.20:40005".to_string()],
+            &[],
+        ));
+        assert!(!peer_public_ip_changed(
+            "[240e:1111::1]:40000",
+            &[],
+            &["[240e:1111::1]:40005".to_string()],
+        ));
+        assert!(peer_public_ip_changed(
+            "[240e:1111::1]:40000",
+            &[],
+            &["[2409:2222::1]:40005".to_string()],
+        ));
+
+        // End-to-end SessionManager check with a real TunnelSession pair.
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let psk = [0x88u8; 32];
+        let tr_a = Arc::new(p2p_tunnel::UdpTransport::single(sock_a, addr_b));
+        let tr_b = Arc::new(p2p_tunnel::UdpTransport::single(sock_b, addr_a));
+        let tcfg = TunnelConfig {
+            psk,
+            handshake_timeout: Duration::from_secs(3),
+            heartbeat_interval: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(30),
+            ..TunnelConfig::default()
+        };
+        let (ra, rb) = tokio::join!(
+            TunnelSession::connect_initiator(tr_a, tcfg.clone()),
+            TunnelSession::accept_responder(tr_b, tcfg),
+        );
+        let (sess_a, rx_a) = ra.unwrap();
+        let (sess_b, _rx_b) = rb.unwrap();
+
+        let cfg = AgentConfig {
+            device_id: "node-a".to_string(),
+            master_token: "tok".to_string(),
+            controller_url: "http://127.0.0.1:9".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        let entry = mgr
+            .register_session(
+                "peer-b".to_string(),
+                sess_a,
+                rx_a,
+                LinkPathKind::DirectIpv4,
+                "203.0.113.10:40000".to_string(),
+            )
+            .await;
+        let session_gen = entry.session_gen;
+        drop(entry);
+
+        // Age session beyond OFFER_GLARE_PROTECTION_WINDOW while keeping rx_elapsed < 1.5s.
+        {
+            let mut sessions = mgr.sessions.write().await;
+            let removed = sessions.remove("peer-b").unwrap();
+            let mut owned = Arc::try_unwrap(removed).ok().expect("unique Arc in test");
+            owned.established_at = Instant::now() - Duration::from_secs(10);
+            sessions.insert("peer-b".to_string(), Arc::new(owned));
+        }
+
+        // Same public IP offer -> healthy session MUST be preserved.
+        mgr.handle_peer_candidates(
+            "peer-b".to_string(),
+            "peer-b-same-ip-stale".to_string(),
+            false,
+            vec!["203.0.113.10:40099".to_string()],
+            Vec::new(),
+            "Cone".to_string(),
+            1,
+        )
+        .await;
+        assert_eq!(
+            mgr.sessions.read().await.get("peer-b").map(|e| e.session_gen),
+            Some(session_gen),
+            "healthy session on 203.0.113.10 must ignore stale PunchOffer from same public IP"
+        );
+
+        // Different public IP offer (Wi-Fi -> 5G roam) -> MUST evict immediately.
+        mgr.handle_peer_candidates(
+            "peer-b".to_string(),
+            "peer-b-5g-roam".to_string(),
+            false,
+            vec!["198.51.100.20:40099".to_string()],
+            Vec::new(),
+            "RandomSymmetric".to_string(),
+            0,
+        )
+        .await;
+        assert!(
+            mgr.sessions.read().await.get("peer-b").is_none(),
+            "session must be evicted immediately when incoming PunchOffer carries a new public IP"
+        );
+
+        sess_b.close().await;
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave28h_unclassified_nat_resolved_for_glare_and_reconcile() {
+        // Local ID "aaa-cone" < peer ID "zzz-sym": without NAT resolution, Cone would NOT yield
+        // glare to an "unclassified" peer, and reconcile would falsely initiate Cone -> Symmetric.
+        let cfg = AgentConfig {
+            device_id: "aaa-cone".to_string(),
+            master_token: "wave28h-nat-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        *mgr.discovered_cache.write().await = Some(DiscoveredCandidates {
+            nat_type: "Cone".to_string(),
+            port_step: 1,
+            ipv4_candidates: vec!["198.51.100.1:41000".to_string()],
+            ipv6_candidates: Vec::new(),
+            updated_at: Instant::now(),
+        });
+        mgr.known_peer_nats
+            .write()
+            .await
+            .insert("zzz-sym".to_string(), "RandomSymmetric".to_string());
+        mgr.known_peers.write().await.insert(
+            "zzz-sym".to_string(),
+            PeerEndpointInfo {
+                device_id: "zzz-sym".to_string(),
+                nat_type: "unclassified".to_string(),
+                port_step: 0,
+                ipv4_candidates: Vec::new(),
+                ipv6_candidates: Vec::new(),
+                online: true,
+            },
+        );
+
+        // 1) reconcile_peers NAT resolution ignores "unclassified" in known_peers and falls back
+        //    to known_peer_nats ("RandomSymmetric"), so Cone does NOT initiate to Symmetric.
+        let reconcile_nat = resolve_reconcile_peer_nat_label(
+            "zzz-sym",
+            &mgr.known_peers,
+            &mgr.known_peer_nats,
+        )
+        .await;
+        assert_eq!(reconcile_nat, "RandomSymmetric");
+        assert!(
+            !should_initiate_punch("aaa-cone", "Cone", "zzz-sym", &reconcile_nat),
+            "Cone must NOT initiate to Symmetric when known_peers reports unclassified"
+        );
+
+        // 2) handle_peer_candidates glare resolution resolves incoming "unclassified" through
+        //    resolve_remote_nat_label -> "RandomSymmetric", so Cone yields to Symmetric even
+        //    though local_id ("aaa-cone") < peer_id ("zzz-sym").
+        let outbound_sid = "aaa-cone-zzz-sym-out".to_string();
+        mgr.insert_pending_offer_for_test(outbound_sid.clone(), None, None)
+            .await;
+        mgr.in_flight_peers.write().await.insert(
+            "zzz-sym".to_string(),
+            InFlightPunchMeta::outbound(outbound_sid.clone(), Instant::now()),
+        );
+        mgr.handle_peer_candidates(
+            "zzz-sym".to_string(),
+            "zzz-sym-aaa-cone-in".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "unclassified".to_string(),
+            0,
+        )
+        .await;
+        assert!(
+            !mgr.pending_offers.read().await.contains_key(&outbound_sid),
+            "Cone must yield outbound glare when incoming PunchOffer has unclassified NAT but peer is known Symmetric"
+        );
+
+        mgr.shutdown().await;
+    }
+
+    #[test]
+    fn wave28h_wan_punch_answer_aborts_when_zero_public_candidates() {
+        // True WAN peer (!loopback, want_wan_sockets, !same_lan_24) with zero mapped IPv4
+        // and zero IPv6 MUST abort instead of sending a doomed LAN-only PunchAnswer.
+        assert!(should_abort_wan_punch_answer(
+            false, true, false, true, true
+        ));
+
+        // Any public IPv4 or IPv6 candidate, or same_lan_24, or LAN-only, or loopback -> do NOT abort.
+        assert!(!should_abort_wan_punch_answer(
+            false, true, false, false, true
+        ));
+        assert!(!should_abort_wan_punch_answer(
+            false, true, false, true, false
+        ));
+        assert!(!should_abort_wan_punch_answer(
+            false, true, true, true, true
+        ));
+        assert!(!should_abort_wan_punch_answer(
+            false, false, false, true, true
+        ));
+        assert!(!should_abort_wan_punch_answer(
+            true, true, false, true, true
+        ));
     }
 }

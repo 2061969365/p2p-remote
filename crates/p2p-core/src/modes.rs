@@ -757,12 +757,16 @@ pub const FAST_PROBE_EARLY_MS: u64 = 150;
 pub const FAST_PROBE_STEADY_MS: u64 = 500;
 /// Maximum fallback delay in non-fidelity product mode.
 pub const FAST_FALLBACK_AFTER_MAX_MS: u64 = 2_000;
+/// Fast fallback delay for non-fidelity Mode 2 / Mode 3 (`Cone <-> LinearSymmetric`).
+pub const FAST_MODE23_FALLBACK_MS: u64 = 1_500;
 /// Minimum safe probe interval for linear/hybrid spraying modes (Mode 2/3/6).
 pub const SAFE_SPRAY_MODE_236_REPOST_MS: u64 = 2_000;
 /// Minimum safe probe interval for heavy random spraying modes (Mode 4/5/7+).
 pub const SAFE_SPRAY_MODE_457_REPOST_MS: u64 = 3_000;
 /// Safe pre-send delay for Mode 5 responder so Initiator receives `PunchAnswer` first.
 pub const SAFE_MODE5_SLEEP_BEFORE_MS: u64 = 300;
+/// Non-fidelity Mode 5 socket rotation interval (ms).
+pub const NON_FIDELITY_MODE5_ROTATE_MS: u64 = 2_000;
 /// Maximum target count considered a "direct low-target" mode for fast 150ms/500ms probing.
 pub const FAST_PROBE_MAX_TARGETS: usize = 8;
 /// Non-fidelity Mode 7/8/9 controller ephemeral socket count for clustered symmetric NAT.
@@ -771,18 +775,22 @@ pub const NON_FIDELITY_MODE789_INITIATOR_SOCKETS: usize = 150;
 pub const NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS: usize = 5;
 /// Total unique target budget for Mode 7/8/9 responder.
 pub const NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT: usize = 500;
-/// Non-fidelity Mode 9 controller ephemeral socket count for double-random-symmetric NAT.
+/// Non-fidelity Mode 6/7/8/9 controller ephemeral socket count for symmetric NAT.
 pub const NON_FIDELITY_MODE9_INITIATOR_SOCKETS: usize = 200;
-/// Non-fidelity Mode 9 responder persistent socket count (12x collision grid multiplication).
+/// Non-fidelity Mode 6/7/8/9 responder persistent socket count (12x collision grid multiplication).
 pub const NON_FIDELITY_MODE9_RESPONDER_SOCKETS: usize = 8;
-/// Max focused public targets kept for Mode 9 controller (preserves distinct port blocks).
+/// Max focused public targets kept for Mode 6/7/8/9 controller (preserves distinct port blocks).
 pub const NON_FIDELITY_MODE9_MAX_INITIATOR_TARGETS: usize = 4;
 /// Maximum port distance within the same clustered CGNAT port block.
 pub const NON_FIDELITY_MODE9_PORT_BLOCK_GAP: u16 = 256;
-/// Maximum distinct remote port-block anchors tracked by Mode 9.
+/// Maximum distinct remote port-block anchors tracked by Mode 6/7/8/9.
 pub const NON_FIDELITY_MODE9_MAX_PORT_BLOCKS: usize = 3;
-/// Non-fidelity Mode 9 controller socket rotation interval (ms).
-pub const NON_FIDELITY_MODE9_ROTATE_MS: u64 = 5_000;
+/// Non-fidelity Mode 6/7/8/9 controller socket rotation interval (ms).
+pub const NON_FIDELITY_MODE9_ROTATE_MS: u64 = 3_000;
+/// Maximum absolute port step considered a genuine small linear step for Mode 6/8 Tier-1 probes.
+pub const NON_FIDELITY_MODE68_MAX_LINEAR_STEP: i32 = 8;
+/// Number of deduplicated linear predicted ports prepended at Tier 1 for small-step Mode 6/8.
+pub const NON_FIDELITY_MODE68_LINEAR_PROBES: usize = 8;
 /// Maximum Tier 1 + Tier 2 centered clustered ports in Mode 9 responder's target budget.
 pub const NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS: usize = 192;
 /// Total unique target budget per scan cycle for Mode 9 responder (192 clustered + 160 random).
@@ -832,15 +840,91 @@ fn tune_plan_non_fidelity_recursive(plan: &mut ModePlan) {
         }
         if plan.mode == 5 {
             plan.sleep_before_ms = SAFE_MODE5_SLEEP_BEFORE_MS;
-        } else if plan.mode != 3 {
+        } else {
             plan.sleep_before_ms = 0;
         }
+        let max_fallback_ms = if matches!(plan.mode, 2 | 3) {
+            FAST_MODE23_FALLBACK_MS
+        } else {
+            FAST_FALLBACK_AFTER_MAX_MS
+        };
         if let Some(ref mut after_ms) = plan.fallback_after_ms {
-            *after_ms = (*after_ms).min(FAST_FALLBACK_AFTER_MAX_MS);
+            *after_ms = (*after_ms).min(max_fallback_ms);
         }
     }
     if let Some(ref mut fb) = plan.fallback {
         tune_plan_non_fidelity_recursive(fb);
+    }
+}
+
+fn build_non_fidelity_mode23_fallback(
+    plan: &ModePlan,
+    remote_candidates: &[(String, u16)],
+) -> Option<ModePlan> {
+    let mut seen = HashSet::new();
+    let mut targets = Vec::new();
+    for (ip, port) in remote_candidates {
+        if *port != 0 && seen.insert((ip.clone(), *port)) {
+            targets.push((ip.clone(), *port));
+        }
+    }
+    if targets.is_empty() {
+        for (ip, port) in &plan.targets {
+            if *port != 0 && seen.insert((ip.clone(), *port)) {
+                targets.push((ip.clone(), *port));
+            }
+        }
+    }
+    let remote_ips = if !plan.remote_ips.is_empty() {
+        plan.remote_ips.clone()
+    } else {
+        unique_ips(&targets)
+    };
+    let base = PlanBase {
+        local_ip: plan.local_ip.clone(),
+        local_nat: plan.local_nat,
+        remote_nat: plan.remote_nat,
+        epoch: plan.epoch,
+        remote_ips,
+    };
+    match plan.mode {
+        2 => Some(make_plan(
+            4,
+            "ConePunchToRandomSymmeric",
+            &base,
+            plan.port_step,
+            0,
+            targets,
+            Vec::new(),
+            Vec::new(),
+            SAFE_SPRAY_MODE_457_REPOST_MS,
+            MODE2_FALLBACK_RETRY_MS,
+            0,
+            None,
+            None,
+            "",
+        )),
+        3 => {
+            let mut fb = make_plan(
+                5,
+                "RandomSymmericPunchToCone",
+                &base,
+                plan.port_step,
+                MODE_5_LOCAL_SOCKETS,
+                targets,
+                Vec::new(),
+                Vec::new(),
+                SAFE_SPRAY_MODE_457_REPOST_MS,
+                MODE3_FALLBACK_RETRY_MS,
+                0,
+                None,
+                None,
+                "",
+            );
+            fb.rotate_ms = NON_FIDELITY_MODE5_ROTATE_MS;
+            Some(fb)
+        }
+        _ => None,
     }
 }
 
@@ -851,7 +935,10 @@ fn tune_plan_non_fidelity_recursive(plan: &mut ModePlan) {
 /// - Lower `5s`/`120s` resend intervals to fast probes (`150ms` early, `500ms` steady)
 ///   ONLY for direct low-target modes (`mode 0 | 1` with `<= 8` targets).
 /// - Preserve sane M13-grade pacing for spraying/symmetric modes (`>= 2_000ms` for Mode 2/3/6,
-///   `>= 3_000ms` for Mode 4/5/7+) and keep Mode 5 `sleep_before_ms = 300ms`.
+///   `>= 3_000ms` for Mode 4/5/7+) and keep standalone Mode 5 `sleep_before_ms = 300ms`.
+/// - For Mode 2 / Mode 3 (`Cone <-> LinearSymmetric`), attach a 1.5s fast fallback to
+///   Mode 4 / Mode 5 so misclassified `LinearSymmetric` peers seamlessly escalate to
+///   disjoint birthday punching (`150` sockets on Mode 5, immediate send on activation).
 ///
 /// Legacy `build_mode_plan` remains untouched so golden-vector / fidelity tests stay exact.
 pub fn apply_non_fidelity_tuning(plan: &mut ModePlan, remote_candidates: &[(String, u16)]) {
@@ -867,9 +954,34 @@ pub fn apply_non_fidelity_tuning(plan: &mut ModePlan, remote_candidates: &[(Stri
             }
         }
         plan.targets = direct_targets;
+    } else if matches!(plan.mode, 2 | 3) {
+        if plan.fallback.is_none() {
+            if let Some(fb) = build_non_fidelity_mode23_fallback(plan, remote_candidates) {
+                plan.fallback_mode = Some(fb.mode);
+                plan.fallback = Some(Box::new(fb));
+            }
+        }
+        if plan.fallback.is_some() {
+            plan.fallback_after_ms = Some(
+                plan.fallback_after_ms
+                    .map_or(FAST_MODE23_FALLBACK_MS, |ms| ms.min(FAST_MODE23_FALLBACK_MS)),
+            );
+        }
     }
 
     tune_plan_non_fidelity_recursive(plan);
+
+    // Mode 3's Mode 5 fallback activates after already waiting 1.5s in Mode 3, so bind
+    // all 150 extra sockets and send immediately without another pre-sleep delay.
+    if plan.mode == 3 {
+        if let Some(ref mut fb) = plan.fallback {
+            if fb.mode == 5 {
+                fb.socket_count = fb.socket_count.max(MODE_5_LOCAL_SOCKETS);
+                fb.rotate_ms = NON_FIDELITY_MODE5_ROTATE_MS;
+                fb.sleep_before_ms = 0;
+            }
+        }
+    }
 }
 
 fn is_public_ip_str(ip: &str) -> bool {
@@ -1016,9 +1128,11 @@ pub fn select_mode9_initiator_targets(remote_candidates: &[(String, u16)]) -> Ve
     selected
 }
 
-/// Builds a tiered hybrid set of Mode 9 responder targets
+/// Builds a tiered hybrid set of Mode 6/7/8/9 responder targets
 /// (`NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT`, deduplicated, capped at 352):
-/// - Tier 1: Direct observed STUN candidate ports from remote (public preferred first).
+/// - Tier 1: Optional up to `8` small-step linear predicted ports (`last_port + k * port_step`,
+///   `k = 1..=8`) prepended ONLY when `matches!(mode, 6 | 8)` and `(1..=8).contains(&port_step.abs())`,
+///   followed by direct observed STUN candidate ports from remote (public preferred first).
 /// - Tier 2: Centered symmetric clustered window around distinct remote port blocks
 ///   `(ip, min_port, max_port)` with `center = (min_port + max_port) / 2`, spiraling
 ///   outward symmetrically (`center, +1, -1, +2, -2, ...`) up to
@@ -1029,16 +1143,42 @@ pub fn select_mode9_initiator_targets(remote_candidates: &[(String, u16)]) -> Ve
 ///     across all blocks via round-robin centered outward spirals.
 /// - Tier 3: Remaining slots up to 352 (~160 ports) filled with uniform random ports
 ///   in `[1024..=65535]`.
-pub fn build_mode9_responder_targets_with_window(
+pub fn build_mode9_responder_targets_with_step(
     remote_candidates: &[(String, u16)],
     _dense_window: usize,
+    mode: i32,
+    port_step: i32,
     rng: &mut dyn PortRng,
 ) -> (Vec<(String, u16)>, Vec<u16>) {
     let mut targets = Vec::with_capacity(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
     let mut random_ports = Vec::with_capacity(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
     let mut seen = HashSet::with_capacity(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
 
-    // Tier 1: Direct observed STUN candidate ports (public candidates first).
+    let blocks =
+        extract_distinct_port_blocks(remote_candidates, NON_FIDELITY_MODE9_MAX_PORT_BLOCKS);
+
+    // Tier 1a: Preserve genuine small-step linear hits for Mode 6/8 without letting spurious
+    // large steps (17, 33, 61, ...) skew the centered symmetric cluster.
+    if matches!(mode, 6 | 8)
+        && (1..=NON_FIDELITY_MODE68_MAX_LINEAR_STEP).contains(&port_step.abs())
+    {
+        if let Some((anchor_ip, _, last_port)) = blocks.first() {
+            for k in 1..=(NON_FIDELITY_MODE68_LINEAR_PROBES as i32) {
+                if targets.len() >= NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT {
+                    break;
+                }
+                let pred = predict_port(*last_port as i32, port_step, k);
+                if pred != 0 {
+                    let key = (anchor_ip.clone(), pred);
+                    if seen.insert(key.clone()) {
+                        targets.push(key);
+                    }
+                }
+            }
+        }
+    }
+
+    // Tier 1b: Direct observed STUN candidate ports (public candidates first).
     let preferred = remote_candidates
         .iter()
         .filter(|(ip, port)| *port != 0 && is_public_ip_str(ip));
@@ -1056,8 +1196,6 @@ pub fn build_mode9_responder_targets_with_window(
     }
 
     // Tier 2: Centered symmetric clustered window around distinct remote port blocks.
-    let blocks =
-        extract_distinct_port_blocks(remote_candidates, NON_FIDELITY_MODE9_MAX_PORT_BLOCKS);
     let cluster_cap = NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS
         .min(NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
 
@@ -1172,6 +1310,15 @@ pub fn build_mode9_responder_targets_with_window(
     (targets, random_ports)
 }
 
+/// Builds a tiered hybrid set of Mode 9 responder targets using the centered clustered window.
+pub fn build_mode9_responder_targets_with_window(
+    remote_candidates: &[(String, u16)],
+    dense_window: usize,
+    rng: &mut dyn PortRng,
+) -> (Vec<(String, u16)>, Vec<u16>) {
+    build_mode9_responder_targets_with_step(remote_candidates, dense_window, 9, 0, rng)
+}
+
 /// Builds a tiered hybrid set of Mode 9 responder targets using the default clustered window.
 pub fn build_mode9_responder_targets(
     remote_candidates: &[(String, u16)],
@@ -1180,16 +1327,15 @@ pub fn build_mode9_responder_targets(
     build_mode9_responder_targets_with_window(remote_candidates, 0, rng)
 }
 
-/// Applies role-aware non-fidelity (`fidelity == false`) tuning for Modes 7, 8, and 9
-/// (`Linear<->Random`, `Random<->Linear`, `BothRandomSymmetric`):
-/// - Mode 7/8 Controller (`ice_role == 1`): 150 ephemeral sockets with focused advertised targets
-///   (`<= 5`), paired with 2000ms socket rotation in `PunchEngine`.
-/// - Mode 7/8 Controlled (`ice_role == 0`): 0 extra sockets with `500` unique ports built from a
-///   bidirectional clustered neighbor window (`base - 64 ..= base + 192`) around observed STUN
-///   ports plus random fill in `[1024..=65535]`.
-/// - Mode 9 Controller (`ice_role == 1`): 200 ephemeral sockets, top `2` public targets, `rotate_ms = 2000`.
-/// - Mode 9 Controlled (`ice_role == 0`): 0 extra sockets with `600` unique ports per cycle
-///   (observed STUN ports + random ports in `[1024..=65535]`), refreshed on each resend cycle.
+/// Applies unified role-aware non-fidelity (`fidelity == false`) tuning for Modes 6, 7, 8, and 9
+/// (`BothLinearSymmetric`, `Linear<->Random`, `Random<->Linear`, `BothRandomSymmetric`):
+/// - Controller (`ice_role == 1`): `200` ephemeral sockets, focused public port-block targets,
+///   `rotate_ms = 3000`.
+/// - Controlled (`ice_role == 0`): `8` persistent sockets (`rotate_ms = 0`) with `352` centered
+///   tiered targets (optional small-step linear Tier-1 probes for Mode 6/8 when `|port_step| in 1..=8`,
+///   observed STUN ports, centered symmetric cluster up to `192`, plus `160` random ports in
+///   `[1024..=65535]`), refreshed on each resend cycle.
+/// - Mode 6 clears `plan.fallback` and `plan.fallback_after_ms` so it does not churn sockets at `t = 2s`.
 /// - Both roles use a `3000ms` repost interval so the 16s punch budget gets multiple scans.
 ///
 /// Legacy `build_mode_plan` and `fidelity == true` behavior are never altered.
@@ -1199,7 +1345,12 @@ pub fn apply_non_fidelity_mode789_role_tuning(
     ice_role: i32,
     rng: &mut dyn PortRng,
 ) {
-    if plan.mode == 9 {
+    if matches!(plan.mode, 6 | 7 | 8 | 9) {
+        if plan.mode == 6 {
+            plan.fallback = None;
+            plan.fallback_mode = None;
+            plan.fallback_after_ms = None;
+        }
         if ice_role == crate::constants::ROLE_CONTROLLER {
             plan.socket_count = NON_FIDELITY_MODE9_INITIATOR_SOCKETS;
             plan.rotate_ms = NON_FIDELITY_MODE9_ROTATE_MS;
@@ -1217,127 +1368,19 @@ pub fn apply_non_fidelity_mode789_role_tuning(
             plan.socket_count = NON_FIDELITY_MODE9_RESPONDER_SOCKETS;
             plan.rotate_ms = 0;
             plan.predicted_ports.clear();
-            let (targets, random_ports) = build_mode9_responder_targets(remote_candidates, rng);
+            let (targets, random_ports) = build_mode9_responder_targets_with_step(
+                remote_candidates,
+                0,
+                plan.mode,
+                plan.port_step,
+                rng,
+            );
             plan.targets = targets;
             plan.random_ports = random_ports;
         }
         plan.repost_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
         if plan.retry_ms > 0 && plan.retry_ms < SAFE_SPRAY_MODE_457_REPOST_MS {
             plan.retry_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
-        }
-    } else if matches!(plan.mode, 7 | 8) {
-        if ice_role == crate::constants::ROLE_CONTROLLER {
-            plan.socket_count = NON_FIDELITY_MODE789_INITIATOR_SOCKETS;
-            plan.random_ports.clear();
-            plan.predicted_ports.clear();
-
-            let mut seen = HashSet::new();
-            let mut capped = Vec::with_capacity(NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS);
-            let preferred = remote_candidates
-                .iter()
-                .filter(|(ip, port)| *port != 0 && is_public_ip_str(ip));
-            let others = remote_candidates
-                .iter()
-                .filter(|(ip, port)| *port != 0 && !is_public_ip_str(ip));
-            for (ip, port) in preferred.chain(others) {
-                let key = (ip.clone(), *port);
-                if seen.insert(key.clone()) {
-                    capped.push(key);
-                    if capped.len() >= NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS {
-                        break;
-                    }
-                }
-            }
-            if !capped.is_empty() {
-                plan.targets = capped;
-            } else {
-                plan.targets
-                    .truncate(NON_FIDELITY_MODE789_MAX_INITIATOR_TARGETS);
-            }
-            // Keep periodic Mode 7/8/9 scans within the 16s punch budget.
-            plan.repost_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
-            if plan.retry_ms > 0 && plan.retry_ms < SAFE_SPRAY_MODE_457_REPOST_MS {
-                plan.retry_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
-            }
-        } else {
-            plan.socket_count = 0;
-            plan.predicted_ports.clear();
-            plan.random_ports.clear();
-
-            let mut targets = Vec::with_capacity(NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT);
-            let mut seen = HashSet::with_capacity(NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT);
-
-            // 1) Direct observed STUN candidates first.
-            for (ip, port) in remote_candidates {
-                if *port == 0 {
-                    continue;
-                }
-                let key = (ip.clone(), *port);
-                if seen.insert(key.clone()) {
-                    targets.push(key);
-                    if targets.len() >= NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT {
-                        break;
-                    }
-                }
-            }
-
-            // 2) Bidirectional clustered neighbor window (base - 64 ..= base + 192)
-            //    around preferred/public candidates (or all observed candidates if none public).
-            let has_public = remote_candidates
-                .iter()
-                .any(|(ip, port)| *port != 0 && is_public_ip_str(ip));
-            let bases: Vec<(String, u16)> = remote_candidates
-                .iter()
-                .filter(|(ip, port)| *port != 0 && (!has_public || is_public_ip_str(ip)))
-                .cloned()
-                .collect();
-
-            for (ip, base) in &bases {
-                if targets.len() >= NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT {
-                    break;
-                }
-                let start = base
-                    .saturating_sub(NON_FIDELITY_MODE789_CLUSTER_BACK)
-                    .max(1);
-                let end = base.saturating_add(NON_FIDELITY_MODE789_CLUSTER_FORWARD);
-                for port in start..=end {
-                    let key = (ip.clone(), port);
-                    if seen.insert(key.clone()) {
-                        targets.push(key);
-                        if targets.len() >= NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT {
-                            break;
-                        }
-                    }
-                }
-            }
-
-            // 3) Random fill in [1024..=65535] up to 500 unique ports.
-            if let Some((fill_ip, _)) = bases
-                .first()
-                .or_else(|| remote_candidates.iter().find(|(_, p)| *p != 0))
-            {
-                const RANDOM_MIN: u32 = 1024;
-                const RANDOM_SPAN: u32 = (u16::MAX as u32) - RANDOM_MIN + 1; // 64512
-                let mut attempts = 0usize;
-                while targets.len() < NON_FIDELITY_MODE789_RESPONDER_TARGET_COUNT
-                    && attempts < 10_000
-                {
-                    attempts += 1;
-                    let port = (RANDOM_MIN + (rng.next_u16() as u32 % RANDOM_SPAN)) as u16;
-                    let key = (fill_ip.clone(), port);
-                    if seen.insert(key.clone()) {
-                        plan.random_ports.push(port);
-                        targets.push(key);
-                    }
-                }
-            }
-
-            plan.targets = targets;
-            // Keep periodic Mode 7/8/9 scans within the 16s punch budget.
-            plan.repost_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
-            if plan.retry_ms > 0 && plan.retry_ms < SAFE_SPRAY_MODE_457_REPOST_MS {
-                plan.retry_ms = SAFE_SPRAY_MODE_457_REPOST_MS;
-            }
         }
     }
 
@@ -1450,10 +1493,65 @@ mod non_fidelity_tests {
         apply_non_fidelity_tuning(&mut m2, &[("198.51.100.2".to_string(), 40000)]);
         assert_eq!(m2.sleep_before_ms, 0);
         assert!(m2.repost_ms >= SAFE_SPRAY_MODE_236_REPOST_MS);
-        assert_eq!(m2.fallback_after_ms, Some(FAST_FALLBACK_AFTER_MAX_MS));
+        assert_eq!(m2.fallback_after_ms, Some(FAST_MODE23_FALLBACK_MS));
         let fb = m2.fallback.as_ref().unwrap();
+        assert_eq!(fb.mode, 4);
         assert_eq!(fb.sleep_before_ms, 0);
         assert!(fb.repost_ms >= SAFE_SPRAY_MODE_457_REPOST_MS);
+    }
+
+    #[test]
+    fn mode2_and_mode3_non_fidelity_fast_fallback_at_1500ms() {
+        let mut rng = StdPortRng::from_seed(28);
+        let remote = vec![
+            ("203.0.113.10".to_string(), 40000u16),
+            ("203.0.113.10".to_string(), 40004u16),
+        ];
+        let remote_i32: Vec<(String, i32)> =
+            remote.iter().map(|(ip, p)| (ip.clone(), *p as i32)).collect();
+        let opts = PlanOptions {
+            ice_role: Some(1),
+            ..PlanOptions::default()
+        };
+
+        // Mode 2 -> Mode 4 at 1500ms (both with existing fallback and when fallback starts None).
+        let mut m2 = build_mode_plan(2, "192.0.2.1", &remote_i32, 1, 2, 0, &mut rng, &opts);
+        apply_non_fidelity_tuning(&mut m2, &remote);
+        assert_eq!(m2.fallback_after_ms, Some(1_500));
+        assert_eq!(m2.fallback.as_ref().map(|f| f.mode), Some(4));
+
+        let mut m2_no_fb = build_mode_plan(2, "192.0.2.1", &remote_i32, 1, 2, 0, &mut rng, &opts);
+        m2_no_fb.fallback = None;
+        m2_no_fb.fallback_mode = None;
+        m2_no_fb.fallback_after_ms = None;
+        apply_non_fidelity_tuning(&mut m2_no_fb, &remote);
+        assert_eq!(m2_no_fb.fallback_after_ms, Some(1_500));
+        assert_eq!(m2_no_fb.fallback.as_ref().map(|f| f.mode), Some(4));
+
+        // Mode 3 -> Mode 5 (150 sockets, immediate send sleep_before_ms == 0) at 1500ms.
+        let mut m3 = build_mode_plan(3, "192.0.2.1", &remote_i32, 2, 1, 0, &mut rng, &opts);
+        assert_eq!(m3.sleep_before_ms, PRE_SLEEP_MS);
+        apply_non_fidelity_tuning(&mut m3, &remote);
+        assert_eq!(m3.sleep_before_ms, 0);
+        assert_eq!(m3.fallback_after_ms, Some(1_500));
+        let fb5 = m3.fallback.as_ref().expect("mode 3 fallback to mode 5");
+        assert_eq!(fb5.mode, 5);
+        assert_eq!(fb5.socket_count, MODE_5_LOCAL_SOCKETS);
+        assert_eq!(fb5.rotate_ms, NON_FIDELITY_MODE5_ROTATE_MS);
+        assert_eq!(fb5.sleep_before_ms, 0);
+        assert!(fb5.repost_ms >= SAFE_SPRAY_MODE_457_REPOST_MS);
+
+        // Also when Mode 3 starts with fallback == None.
+        let mut m3_no_fb = build_mode_plan(3, "192.0.2.1", &remote_i32, 2, 1, 0, &mut rng, &opts);
+        m3_no_fb.fallback = None;
+        m3_no_fb.fallback_mode = None;
+        m3_no_fb.fallback_after_ms = None;
+        apply_non_fidelity_tuning(&mut m3_no_fb, &remote);
+        assert_eq!(m3_no_fb.fallback_after_ms, Some(1_500));
+        let fb5_b = m3_no_fb.fallback.as_ref().expect("mode 3 synthesized fallback");
+        assert_eq!(fb5_b.mode, 5);
+        assert_eq!(fb5_b.socket_count, MODE_5_LOCAL_SOCKETS);
+        assert_eq!(fb5_b.sleep_before_ms, 0);
     }
 
     #[test]
@@ -1491,7 +1589,8 @@ mod non_fidelity_tests {
             }
         }
 
-        // Mode 6 falls back to Mode 7 and must inherit the same 3s cadence.
+        // Mode 6 in non-fidelity is unified onto the 200x8 centered engine with fallback cleared
+        // so it never churns sockets at t=2s, while legacy build_mode_plan keeps its Mode 7 fallback.
         let mut rng = StdPortRng::from_seed(99);
         let opts = PlanOptions {
             ice_role: Some(0),
@@ -1511,13 +1610,99 @@ mod non_fidelity_tests {
             &mut rng,
             &opts,
         );
-        let fb = m6.fallback.as_ref().expect("mode 6 fallback");
+        let fb = m6.fallback.as_ref().expect("legacy mode 6 fallback");
         assert_eq!(fb.mode, 7);
         assert_eq!(fb.repost_ms, RETRY_LONG_MS);
         apply_non_fidelity_tuning(&mut m6, &remote);
         apply_non_fidelity_mode789_role_tuning(&mut m6, &remote, 0, &mut rng);
-        let fb = m6.fallback.as_ref().expect("mode 6 fallback");
-        assert_eq!(fb.repost_ms, SAFE_SPRAY_MODE_457_REPOST_MS);
+        assert!(m6.fallback.is_none());
+        assert!(m6.fallback_after_ms.is_none());
+        assert_eq!(m6.repost_ms, SAFE_SPRAY_MODE_457_REPOST_MS);
+        assert_eq!(m6.socket_count, NON_FIDELITY_MODE9_RESPONDER_SOCKETS);
+        assert_eq!(m6.rotate_ms, 0);
+    }
+
+    #[test]
+    fn mode678_non_fidelity_unified_200x8_and_small_step_linear_probes() {
+        let remote = vec![
+            ("203.0.113.10".to_string(), 40000u16),
+            ("203.0.113.10".to_string(), 40004u16),
+            ("203.0.113.10".to_string(), 40008u16),
+        ];
+        let remote_i32: Vec<(String, i32)> =
+            remote.iter().map(|(ip, p)| (ip.clone(), *p as i32)).collect();
+
+        for mode in [6, 7, 8, 9] {
+            // Initiator (controller)
+            let mut rng = StdPortRng::from_seed(77);
+            let opts = PlanOptions {
+                ice_role: Some(1),
+                ..PlanOptions::default()
+            };
+            let mut init_plan =
+                build_mode_plan(mode, "192.0.2.1", &remote_i32, 2, 2, 0, &mut rng, &opts);
+            apply_non_fidelity_tuning(&mut init_plan, &remote);
+            apply_non_fidelity_mode789_role_tuning(&mut init_plan, &remote, 1, &mut rng);
+            assert_eq!(init_plan.socket_count, NON_FIDELITY_MODE9_INITIATOR_SOCKETS);
+            assert_eq!(init_plan.rotate_ms, 3_000);
+            assert_eq!(init_plan.repost_ms, SAFE_SPRAY_MODE_457_REPOST_MS);
+            if mode == 6 {
+                assert!(init_plan.fallback.is_none());
+                assert!(init_plan.fallback_after_ms.is_none());
+            }
+
+            // Responder (controlled)
+            let mut rng_r = StdPortRng::from_seed(88);
+            let opts_r = PlanOptions {
+                ice_role: Some(0),
+                ..PlanOptions::default()
+            };
+            let mut resp_plan =
+                build_mode_plan(mode, "192.0.2.1", &remote_i32, 2, 2, 0, &mut rng_r, &opts_r);
+            apply_non_fidelity_tuning(&mut resp_plan, &remote);
+            apply_non_fidelity_mode789_role_tuning(&mut resp_plan, &remote, 0, &mut rng_r);
+            assert_eq!(resp_plan.socket_count, NON_FIDELITY_MODE9_RESPONDER_SOCKETS);
+            assert_eq!(resp_plan.rotate_ms, 0);
+            assert_eq!(
+                resp_plan.targets.len(),
+                NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+            );
+            if mode == 6 {
+                assert!(resp_plan.fallback.is_none());
+                assert!(resp_plan.fallback_after_ms.is_none());
+            }
+        }
+
+        // Small port_step (1..=8) on Mode 6 and Mode 8 prepends 8 linear Tier-1 probes.
+        for mode in [6, 8] {
+            let mut rng = StdPortRng::from_seed(101);
+            let (targets, random_ports) =
+                build_mode9_responder_targets_with_step(&remote, 0, mode, 4, &mut rng);
+            assert_eq!(targets.len(), NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT);
+            assert_eq!(
+                random_ports.len(),
+                NON_FIDELITY_MODE9_RESPONDER_TARGET_COUNT
+                    - NON_FIDELITY_MODE9_RESPONDER_CLUSTER_PORTS
+            );
+            let expected_linear: Vec<(String, u16)> = (1..=8u16)
+                .map(|k| ("203.0.113.10".to_string(), 40008 + k * 4))
+                .collect();
+            assert_eq!(
+                &targets[..8],
+                expected_linear.as_slice(),
+                "mode={mode} small step=4 must prepend 8 linear probes at front of Tier 1"
+            );
+        }
+
+        // Spurious large port_step = 33 must NOT prepend linear probes or skew centered window.
+        let mut rng_spurious = StdPortRng::from_seed(202);
+        let mut rng_base = StdPortRng::from_seed(202);
+        let (spurious_targets, spurious_rand) =
+            build_mode9_responder_targets_with_step(&remote, 0, 6, 33, &mut rng_spurious);
+        let (base_targets, base_rand) =
+            build_mode9_responder_targets_with_step(&remote, 0, 9, 0, &mut rng_base);
+        assert_eq!(spurious_targets, base_targets);
+        assert_eq!(spurious_rand, base_rand);
     }
 
     #[test]

@@ -57,6 +57,10 @@ const IPV6_WARMUP_MAGIC: &[u8; 8] = b"P2PV6PN\0";
 const IPV6_WARMUP_INTERVALS_MS: &[u64] = &[60, 60, 60, 60, 60, 150, 150, 150, 150];
 const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(450);
 const LAN_OVER_IPV6_HEADSTART: Duration = Duration::from_millis(40);
+/// Minimum cooldown between manual coordinated force-repunch triggers on the same agent.
+const REPUNCH_DEBOUNCE: Duration = Duration::from_secs(3);
+/// Per-peer rate limit on forced session eviction via `force_repunch: true` offers (anti-thrash).
+const PEER_FORCE_EVICT_COOLDOWN: Duration = Duration::from_secs(5);
 
 fn ipv6_cooldown_for_failures(failures: u32) -> Duration {
     match failures {
@@ -719,6 +723,12 @@ pub struct SessionManager {
     peer_reconnected_at: Arc<RwLock<HashMap<String, Instant>>>,
     /// Consecutive severely-degraded health samples per IPv6 session `(session_gen, count)`.
     ipv6_degraded_samples: Arc<RwLock<HashMap<String, (u64, u32)>>>,
+    /// Single-flight mutex serializing manual coordinated force-repunch execution.
+    repunch_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Timestamp when the most recent manual coordinated force-repunch began (debounce & pre-repunch session check).
+    last_repunch_started: Arc<RwLock<Option<Instant>>>,
+    /// Per-peer last timestamp of an accepted `force_repunch: true` eviction (anti-thrash).
+    last_peer_force_evict: Arc<RwLock<HashMap<String, Instant>>>,
 }
 
 impl SessionManager {
@@ -770,6 +780,9 @@ impl SessionManager {
             known_peers_notify: Arc::new(Notify::new()),
             peer_reconnected_at: Arc::new(RwLock::new(HashMap::new())),
             ipv6_degraded_samples: Arc::new(RwLock::new(HashMap::new())),
+            repunch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            last_repunch_started: Arc::new(RwLock::new(None)),
+            last_peer_force_evict: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -1047,13 +1060,25 @@ impl SessionManager {
         self.heartbeat_notify.notify_one();
     }
 
-    /// Fast-reconnect path when the controller WebSocket is already freshly alive:
-    /// clears stale punch state and gracefully closes existing peer sessions while
-    /// keeping hot `warm_pool` sockets and the open WebSocket intact, then
-    /// immediately triggers `reconcile_peers()` over the existing signaling channel.
-    pub async fn force_repunch_peers(&self) {
+    /// Best-effort control message send that always re-reads `ws_out_tx` so WS reconnects
+    /// during slow discovery never leave us sending into a stale closed channel.
+    async fn send_ws_best_effort(&self, msg: AgentToController) {
+        let ws_tx = self.ws_out_tx.read().await.clone();
+        if let Some(ctrl) = ws_tx {
+            if let Err(e) = ctrl.try_send(msg) {
+                debug!(error = %e, "Failed to send control message during coordinated repunch");
+            }
+        }
+    }
+
+    /// Internal Phase-1 teardown shared by manual force-repunch paths:
+    /// clears stale punch/backoff state (including IPv6 cooldowns so IPv6 is retried immediately)
+    /// and closes all existing peer sessions in parallel while preserving `warm_pool`.
+    async fn teardown_for_force_repunch(&self) {
         self.in_flight_peers.write().await.clear();
         self.pending_offers.write().await.clear();
+        self.ipv6_failed_until.write().await.clear();
+        self.ipv6_failure_counts.write().await.clear();
         self.dual_sym_failed_until.write().await.clear();
         self.dual_sym_failure_counts.write().await.clear();
         self.peer_phases.write().await.clear();
@@ -1062,20 +1087,80 @@ impl SessionManager {
             let mut sessions = self.sessions.write().await;
             sessions.drain().map(|(_, entry)| entry).collect()
         };
-        for entry in old_sessions {
+        for entry in &old_sessions {
             info!(
                 peer = %entry.peer_device_id,
                 session_gen = entry.session_gen,
                 "Closing peer session for fast repunch"
             );
             entry.abort_tasks();
-            entry.session.close().await;
         }
+        let close_futs = old_sessions.iter().map(|entry| entry.session.close());
+        let _ = futures_util::future::join_all(close_futs).await;
 
         // Preserve hot warm_pool sockets; only nudge background refill if needed.
         self.warm_pool.trigger_refill();
         self.link_report_notify.notify_one();
-        self.reconcile_peers().await;
+    }
+
+    /// Fast-reconnect path when the controller WebSocket is already freshly alive:
+    /// clears stale punch state and gracefully closes existing peer sessions while
+    /// keeping hot `warm_pool` sockets and the open WebSocket intact, then
+    /// immediately triggers forced repunch reconciliation over the existing signaling channel.
+    pub async fn force_repunch_peers(&self) {
+        let _flight_guard = self.repunch_lock.lock().await;
+        self.teardown_for_force_repunch().await;
+        self.reconcile_peers_after_force_repunch().await;
+    }
+
+    /// Reconcile disconnected peers after a manual force-repunch:
+    /// skips peers that already re-established or entered `in_flight` during Phase-2 discovery,
+    /// bypasses initiator tie-breaking for remaining disconnected peers, and tags offers with
+    /// `force_repunch: true` so single-device reconnects work even for largest-ID / Cone hosts.
+    pub async fn reconcile_peers_after_force_repunch(&self) {
+        self.reconcile_ctx().reconcile_inner(true).await;
+    }
+
+    /// Coordinated 3-phase manual force-repunch shared by `ControllerToAgent::ReconcileNow`
+    /// and `POST /local-api/reconnect`:
+    /// - Single-flight + `REPUNCH_DEBOUNCE` coalescing prevents double-click / broadcast storms.
+    /// - Phase 1 tears down sessions & clears IPv6/symmetric cooldowns BEFORE discovery (<10ms)
+    ///   so faster peers' offers are never dropped by a slower peer still in STUN discovery.
+    /// - Phase 2 refreshes STUN/IPv6 candidates and pushes a fresh `Heartbeat`.
+    /// - Phase 3 reconciles remaining disconnected peers WITHOUT clearing sessions a second time.
+    /// Returns `true` if executed, or `false` if coalesced/debounced.
+    pub async fn execute_coordinated_repunch(&self) -> bool {
+        let Ok(_flight_guard) = self.repunch_lock.try_lock() else {
+            debug!("Coalescing concurrent manual repunch request");
+            return false;
+        };
+        {
+            let mut last = self.last_repunch_started.write().await;
+            let now = Instant::now();
+            if last.is_some_and(|prev| now.saturating_duration_since(prev) < REPUNCH_DEBOUNCE) {
+                debug!("Debouncing manual repunch within cooldown window");
+                return false;
+            }
+            *last = Some(now);
+        }
+
+        // Phase 1: Teardown first so our session table is already empty before slow discovery.
+        self.teardown_for_force_repunch().await;
+        let links_down = self.link_statuses().await;
+        self.send_ws_best_effort(AgentToController::LinkReport { links: links_down })
+            .await;
+
+        // Phase 2: Refresh STUN / IPv6 discovery and push fresh Heartbeat.
+        let dev = self.refresh_discovery_now().await;
+        self.send_ws_best_effort(AgentToController::Heartbeat { device: dev })
+            .await;
+
+        // Phase 3: Reconcile remaining disconnected peers without clearing Phase-2 handshakes.
+        self.reconcile_peers_after_force_repunch().await;
+        let links = self.link_statuses().await;
+        self.send_ws_best_effort(AgentToController::LinkReport { links })
+            .await;
+        true
     }
 
     /// Attach or detach the controller WebSocket outbound channel.
@@ -2181,6 +2266,33 @@ impl SessionManager {
         nat_type: String,
         port_step: i32,
     ) {
+        self.handle_peer_candidates_with_flags(
+            from_device_id,
+            session_id,
+            is_answer,
+            candidates,
+            ipv6_candidates,
+            nat_type,
+            port_step,
+            false,
+        )
+        .await;
+    }
+
+    /// Handle incoming `PeerCandidates` signaling, optionally honoring a peer's manual
+    /// `force_repunch` request (rate-limited per peer) to evict an existing session.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn handle_peer_candidates_with_flags(
+        &self,
+        from_device_id: String,
+        session_id: String,
+        is_answer: bool,
+        candidates: Vec<String>,
+        ipv6_candidates: Vec<String>,
+        nat_type: String,
+        port_step: i32,
+        force_repunch: bool,
+    ) {
         self.evict_dead_sessions().await;
 
         if is_answer {
@@ -2216,13 +2328,43 @@ impl SessionManager {
                         &candidates,
                         &ipv6_candidates,
                     );
-                    if should_evict_existing_session_on_offer(
+                    let now = Instant::now();
+                    let last_repunch = *self.last_repunch_started.read().await;
+                    let pre_repunch_session = last_repunch
+                        .is_some_and(|started| existing.established_at <= started);
+                    let normal_evict = should_evict_existing_session_on_offer(
                         stats.established,
                         session_age,
                         rx_elapsed,
                         peer_restarted,
                         peer_ip_changed,
-                    ) {
+                    ) || pre_repunch_session;
+
+                    // When both peers execute `all/reconnect` concurrently and one already
+                    // established a brand-new post-repunch session, break glare deterministically
+                    // by `from_device_id < self.config.device_id` to prevent mutual eviction.
+                    let post_repunch_glare_protected = last_repunch.is_some_and(|started| {
+                        existing.established_at > started
+                            && session_age < REPUNCH_DEBOUNCE
+                            && from_device_id >= self.config.device_id
+                    });
+
+                    let force_evict_allowed = if normal_evict {
+                        false
+                    } else if force_repunch && !post_repunch_glare_protected {
+                        let mut guard = self.last_peer_force_evict.write().await;
+                        guard.retain(|_, prev| {
+                            now.saturating_duration_since(*prev) < PEER_FORCE_EVICT_COOLDOWN
+                        });
+                        let allowed = !guard.contains_key(&from_device_id);
+                        if allowed {
+                            guard.insert(from_device_id.clone(), now);
+                        }
+                        allowed
+                    } else {
+                        false
+                    };
+                    if normal_evict || force_evict_allowed {
                         info!(
                             peer = %from_device_id,
                             session_id = %session_id,
@@ -2232,6 +2374,9 @@ impl SessionManager {
                             rx_elapsed_ms = rx_elapsed.as_millis() as u64,
                             peer_restarted,
                             peer_ip_changed,
+                            pre_repunch_session,
+                            force_repunch,
+                            force_evict_allowed,
                             "Evicting existing session on fresh PunchOffer"
                         );
                         let _ = self
@@ -4511,6 +4656,10 @@ struct ReconcileCtx {
 
 impl ReconcileCtx {
     async fn reconcile(self) {
+        self.reconcile_inner(false).await;
+    }
+
+    async fn reconcile_inner(self, force_repunch: bool) {
         let _ = evict_dead_sessions_inner(&self).await;
 
         let Some(tx) = self.ws_out_tx.read().await.clone() else {
@@ -4621,12 +4770,14 @@ impl ReconcileCtx {
                 &self.known_peer_nats,
             )
             .await;
-            if !should_initiate_punch(
-                &self.config.device_id,
-                &local_nat_label,
-                &peer_id,
-                &peer_nat_label,
-            ) {
+            if !force_repunch
+                && !should_initiate_punch(
+                    &self.config.device_id,
+                    &local_nat_label,
+                    &peer_id,
+                    &peer_nat_label,
+                )
+            {
                 continue;
             }
             // Never tear down or re-punch an already alive session (even when IPv6 cooldown expires).
@@ -4740,6 +4891,7 @@ impl ReconcileCtx {
                     ipv6_candidates,
                     nat_type,
                     port_step,
+                    force_repunch,
                 };
                 if tx.send(msg).await.is_err() {
                     ctx.pending_offers.write().await.remove(&session_id);
@@ -10892,6 +11044,294 @@ mod tests {
         assert!(!evicted);
         drop(_read_guard);
 
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave32_coordinated_repunch_clears_ipv6_cooldown_bypasses_tiebreaker_and_debounces() {
+        // Largest device_id ("win-home-host" > "android-peer") normally does NOT initiate offers.
+        let cfg = AgentConfig {
+            device_id: "win-home-host".to_string(),
+            master_token: "wave32-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        let (ws_tx, mut ws_rx) = mpsc::channel(32);
+        mgr.set_ws_sender(Some(ws_tx)).await;
+
+        let mut net = NetworkConfig::default();
+        net.members = vec![
+            p2p_proto::MemberConfig {
+                device_id: "win-home-host".to_string(),
+                name: "win-home-host".to_string(),
+                virtual_ip: Some("10.3.1.1".to_string()),
+                shared_routes: Vec::new(),
+                role_hint: Some("host".to_string()),
+            },
+            p2p_proto::MemberConfig {
+                device_id: "android-peer".to_string(),
+                name: "android-peer".to_string(),
+                virtual_ip: Some("10.3.1.4".to_string()),
+                shared_routes: Vec::new(),
+                role_hint: Some("guest".to_string()),
+            },
+        ];
+        mgr.apply_network_config(net).await.unwrap();
+
+        // Populate an active IPv6 cooldown for android-peer.
+        mgr.ipv6_failed_until
+            .write()
+            .await
+            .insert("android-peer".to_string(), Instant::now() + Duration::from_secs(120));
+        mgr.ipv6_failure_counts
+            .write()
+            .await
+            .insert("android-peer".to_string(), 2);
+        assert!(is_ipv6_in_cooldown(&mgr.ipv6_failed_until, "android-peer").await);
+
+        // Drain any initial messages from apply_network_config.
+        while ws_rx.try_recv().is_ok() {}
+
+        // First coordinated repunch must execute, clear IPv6 cooldown, emit LinkReport + Heartbeat
+        // + PunchOffer(force_repunch=true) even though "win-home-host" > "android-peer".
+        assert!(mgr.execute_coordinated_repunch().await);
+        assert!(!is_ipv6_in_cooldown(&mgr.ipv6_failed_until, "android-peer").await);
+        assert!(mgr.ipv6_failure_counts.read().await.is_empty());
+
+        let mut saw_heartbeat = false;
+        let mut saw_forced_offer = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while let Ok(Some(msg)) = tokio::time::timeout_at(deadline, ws_rx.recv()).await {
+            match msg {
+                AgentToController::Heartbeat { .. } => saw_heartbeat = true,
+                AgentToController::PunchOffer {
+                    to_device_id,
+                    force_repunch,
+                    ..
+                } if to_device_id == "android-peer" => {
+                    assert!(force_repunch, "manual repunch must set force_repunch=true");
+                    saw_forced_offer = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_heartbeat, "Phase 2 must send refreshed Heartbeat");
+        assert!(
+            saw_forced_offer,
+            "Phase 3 must bypass device_id tiebreaker and emit force_repunch PunchOffer"
+        );
+
+        // Immediate second trigger within REPUNCH_DEBOUNCE (3s) must coalesce/debounce.
+        assert!(
+            !mgr.execute_coordinated_repunch().await,
+            "second coordinated repunch within debounce window must return false"
+        );
+
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave32_force_repunch_offer_evicts_healthy_session_with_rate_limit() {
+        let cfg = AgentConfig {
+            device_id: "win-home-host".to_string(),
+            master_token: "wave32-evict-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let psk = cfg.derive_psk_bytes().unwrap();
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        // Insert a healthy established session for peer-a on unchanged IP.
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let t_a: Arc<dyn TunnelTransport> = Arc::new(UdpTransport::single(sock_a, addr_b));
+        let t_b: Arc<dyn TunnelTransport> = Arc::new(UdpTransport::single(sock_b, addr_a));
+        let tcfg = TunnelConfig {
+            psk,
+            ..TunnelConfig::default()
+        };
+        let (res_a, res_b) = tokio::join!(
+            TunnelSession::connect_initiator(t_a, tcfg.clone()),
+            TunnelSession::accept_responder(t_b, tcfg.clone()),
+        );
+        let (sess_a, rx_a) = res_a.unwrap();
+        let (sess_b, _rx_b) = res_b.unwrap();
+
+        mgr.register_session(
+            "peer-a".to_string(),
+            sess_a,
+            rx_a,
+            LinkPathKind::PunchIpv4,
+            addr_b.to_string(),
+        )
+        .await;
+        assert!(mgr.get_peer("peer-a").await.is_some());
+
+        // 1) Normal offer (force_repunch=false) on unchanged IP must NOT evict healthy session.
+        mgr.handle_peer_candidates_with_flags(
+            "peer-a".to_string(),
+            "sess-normal".to_string(),
+            false,
+            vec![addr_b.to_string()],
+            Vec::new(),
+            "Cone".to_string(),
+            0,
+            false,
+        )
+        .await;
+        assert!(
+            mgr.get_peer("peer-a").await.is_some(),
+            "normal offer on unchanged IP must preserve healthy session"
+        );
+
+        // 2) Forced offer (force_repunch=true) MUST evict the healthy session even on unchanged IP
+        // (empty candidates avoids 6s responder handshake timeout so the 5s cooldown is still active in step 3).
+        mgr.handle_peer_candidates_with_flags(
+            "peer-a".to_string(),
+            "sess-forced-1".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "Cone".to_string(),
+            0,
+            true,
+        )
+        .await;
+        assert!(
+            mgr.get_peer("peer-a").await.is_none(),
+            "force_repunch=true offer must evict existing session on first trigger"
+        );
+
+        // 3) Re-register a fresh session and immediately send another force_repunch=true offer
+        // within PEER_FORCE_EVICT_COOLDOWN (5s): anti-thrash guard must preserve it.
+        let sock_c = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_d = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_c = sock_c.local_addr().unwrap();
+        let addr_d = sock_d.local_addr().unwrap();
+        let t_c: Arc<dyn TunnelTransport> = Arc::new(UdpTransport::single(sock_c, addr_d));
+        let t_d: Arc<dyn TunnelTransport> = Arc::new(UdpTransport::single(sock_d, addr_c));
+        let (res_c, res_d) = tokio::join!(
+            TunnelSession::connect_initiator(t_c, tcfg.clone()),
+            TunnelSession::accept_responder(t_d, tcfg),
+        );
+        let (sess_c, rx_c) = res_c.unwrap();
+        let (sess_d, _rx_d) = res_d.unwrap();
+        mgr.register_session(
+            "peer-a".to_string(),
+            sess_c,
+            rx_c,
+            LinkPathKind::DirectIpv6,
+            addr_d.to_string(),
+        )
+        .await;
+
+        mgr.handle_peer_candidates_with_flags(
+            "peer-a".to_string(),
+            "sess-forced-2".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "Cone".to_string(),
+            0,
+            true,
+        )
+        .await;
+        assert!(
+            mgr.get_peer("peer-a").await.is_some(),
+            "second force_repunch=true within cooldown must be rate-limited"
+        );
+
+        sess_b.close().await;
+        sess_d.close().await;
+        mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wave32_post_repunch_session_protected_from_stale_offer_and_glare() {
+        let cfg = AgentConfig {
+            device_id: "node-aaa".to_string(),
+            master_token: "wave32-glare-secret".to_string(),
+            controller_url: "http://127.0.0.1:18080".to_string(),
+            ..AgentConfig::default()
+        };
+        let psk = cfg.derive_psk_bytes().unwrap();
+        let mgr = SessionManager::new(cfg).unwrap();
+        mgr.warm_pool().stop();
+
+        // Simulate a coordinated repunch that just started, followed by a brand-new
+        // post-repunch session established after `last_repunch_started`.
+        *mgr.last_repunch_started.write().await = Some(Instant::now());
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let sock_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sock_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = sock_a.local_addr().unwrap();
+        let addr_b = sock_b.local_addr().unwrap();
+        let t_a: Arc<dyn TunnelTransport> = Arc::new(UdpTransport::single(sock_a, addr_b));
+        let t_b: Arc<dyn TunnelTransport> = Arc::new(UdpTransport::single(sock_b, addr_a));
+        let tcfg = TunnelConfig {
+            psk,
+            ..TunnelConfig::default()
+        };
+        let (res_a, res_b) = tokio::join!(
+            TunnelSession::connect_initiator(t_a, tcfg.clone()),
+            TunnelSession::accept_responder(t_b, tcfg),
+        );
+        let (sess_a, rx_a) = res_a.unwrap();
+        let (sess_b, _rx_b) = res_b.unwrap();
+
+        mgr.register_session(
+            "node-zzz".to_string(),
+            sess_a,
+            rx_a,
+            LinkPathKind::DirectIpv6,
+            addr_b.to_string(),
+        )
+        .await;
+
+        // 1) A normal offer (force_repunch=false) must NOT evict the brand-new post-repunch session.
+        mgr.handle_peer_candidates_with_flags(
+            "node-zzz".to_string(),
+            "sess-stale-normal".to_string(),
+            false,
+            vec![addr_b.to_string()],
+            Vec::new(),
+            "Cone".to_string(),
+            0,
+            false,
+        )
+        .await;
+        assert!(
+            mgr.get_peer("node-zzz").await.is_some(),
+            "normal offer must not evict a brand-new post-repunch session"
+        );
+
+        // 2) Dual-side glare: a simultaneous force_repunch=true offer from a higher device_id
+        // ("node-zzz" > "node-aaa") within REPUNCH_DEBOUNCE must NOT evict the brand-new session.
+        mgr.handle_peer_candidates_with_flags(
+            "node-zzz".to_string(),
+            "sess-glare-forced".to_string(),
+            false,
+            Vec::new(),
+            Vec::new(),
+            "Cone".to_string(),
+            0,
+            true,
+        )
+        .await;
+        assert!(
+            mgr.get_peer("node-zzz").await.is_some(),
+            "post-repunch glare guard must protect fresh session from higher device_id force_repunch"
+        );
+
+        sess_b.close().await;
         mgr.shutdown().await;
     }
 }

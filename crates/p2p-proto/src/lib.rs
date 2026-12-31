@@ -390,6 +390,7 @@ mod tests {
                 ipv6_candidates: vec!["[2001:db8::1]:5000".to_string()],
                 nat_type: "cone".to_string(),
                 port_step: 1,
+                force_repunch: false,
             },
             AgentToController::PunchAnswer {
                 to_device_id: "dev-01".to_string(),
@@ -440,6 +441,26 @@ mod tests {
         let reg_json = serde_json::to_value(&a2c[0]).unwrap();
         assert_eq!(reg_json["type"], "register");
 
+        // Backward-compat: `force_repunch: false` must be omitted from wire JSON.
+        let offer_json = serde_json::to_value(&a2c[2]).unwrap();
+        assert!(
+            offer_json.get("force_repunch").is_none(),
+            "default force_repunch=false must be omitted on the wire"
+        );
+        let forced_offer = AgentToController::PunchOffer {
+            to_device_id: "dev-02".to_string(),
+            session_id: "sess-force".to_string(),
+            psk_hint: "hint-1".to_string(),
+            candidates: vec!["1.2.3.4:5000".to_string()],
+            ipv6_candidates: vec![],
+            nat_type: "cone".to_string(),
+            port_step: 1,
+            force_repunch: true,
+        };
+        let forced_json = serde_json::to_value(&forced_offer).unwrap();
+        assert_eq!(forced_json["force_repunch"], true);
+        roundtrip(&forced_offer);
+
         let c2a = vec![
             ControllerToAgent::Welcome {
                 protocol_version: PROTOCOL_VERSION,
@@ -468,6 +489,7 @@ mod tests {
                 ipv6_candidates: vec![],
                 nat_type: "symmetric".to_string(),
                 port_step: 2,
+                force_repunch: false,
             },
             ControllerToAgent::TriggerTransferTask {
                 task_id: "task-1".to_string(),

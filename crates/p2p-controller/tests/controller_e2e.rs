@@ -332,6 +332,7 @@ async fn signaling_offer_answer_routing() {
         ipv6_candidates: vec!["[2001:db8::1]:41000".to_string()],
         nat_type: "cone".to_string(),
         port_step: 1,
+        force_repunch: false,
     };
     ws_a.send(WsMessage::Text(serde_json::to_string(&offer).unwrap()))
         .await
@@ -347,6 +348,7 @@ async fn signaling_offer_answer_routing() {
             ipv6_candidates,
             nat_type,
             port_step,
+            ..
         } => {
             assert_eq!(from_device_id, "peer-a");
             assert_eq!(session_id, "sess-42");
@@ -382,6 +384,7 @@ async fn signaling_offer_answer_routing() {
             ipv6_candidates,
             nat_type,
             port_step,
+            ..
         } => {
             assert_eq!(from_device_id, "peer-b");
             assert_eq!(session_id, "sess-42");
@@ -404,6 +407,7 @@ async fn signaling_offer_answer_routing() {
         ipv6_candidates: vec![],
         nat_type: "cone".to_string(),
         port_step: 0,
+        force_repunch: false,
     };
     ws_a.send(WsMessage::Text(
         serde_json::to_string(&offline_offer).unwrap(),

@@ -691,13 +691,8 @@ async fn handle_server_message(
         ControllerToAgent::ReconcileNow => {
             info!("Received controller ReconcileNow");
             let mgr = Arc::clone(manager);
-            let ctrl = ctrl_tx.clone();
             tokio::spawn(async move {
-                let dev = mgr.refresh_discovery_now().await;
-                let _ = ctrl.try_send(AgentToController::Heartbeat { device: dev });
-                mgr.reconcile_peers().await;
-                let links = mgr.link_statuses().await;
-                let _ = ctrl.try_send(AgentToController::LinkReport { links });
+                let _ = mgr.execute_coordinated_repunch().await;
             });
         }
         ControllerToAgent::PeerCandidates {
@@ -709,10 +704,11 @@ async fn handle_server_message(
             ipv6_candidates,
             nat_type,
             port_step,
+            force_repunch,
         } => {
             let mgr = Arc::clone(manager);
             tokio::spawn(async move {
-                mgr.handle_peer_candidates(
+                mgr.handle_peer_candidates_with_flags(
                     from_device_id,
                     session_id,
                     is_answer,
@@ -720,6 +716,7 @@ async fn handle_server_message(
                     ipv6_candidates,
                     nat_type,
                     port_step,
+                    force_repunch,
                 )
                 .await;
             });

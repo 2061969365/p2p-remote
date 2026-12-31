@@ -31,6 +31,8 @@ pub enum AgentToController {
         ipv6_candidates: Vec<String>,
         nat_type: String,
         port_step: i32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force_repunch: bool,
     },
     PunchAnswer {
         to_device_id: String,
@@ -104,6 +106,8 @@ pub enum ControllerToAgent {
         ipv6_candidates: Vec<String>,
         nat_type: String,
         port_step: i32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        force_repunch: bool,
     },
     TriggerTransferTask {
         task_id: String,

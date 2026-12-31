@@ -1064,7 +1064,7 @@ async fn post_reconnect(State(state): State<LocalApiState>) -> Response {
         if ctrl.is_freshly_alive(Duration::from_secs(30)) {
             let manager = Arc::clone(&state.manager);
             tokio::spawn(async move {
-                manager.force_repunch_peers().await;
+                let _ = manager.execute_coordinated_repunch().await;
             });
             Json(serde_json::json!({
                 "ok": true,

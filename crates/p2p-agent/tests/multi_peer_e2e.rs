@@ -1569,6 +1569,7 @@ async fn dual_stack_offer_falls_back_to_ipv4_for_ipv4_only_peer() {
             ipv6_candidates: vec!["[2001:db8::1]:40000".to_string()],
             nat_type: "cone".to_string(),
             port_step: 1,
+            force_repunch: false,
         })
         .await;
     assert!(sent, "expected agent-a PunchOffer to be sent");

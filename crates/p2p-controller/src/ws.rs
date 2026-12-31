@@ -392,6 +392,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                 ipv6_candidates,
                 nat_type,
                 port_step,
+                force_repunch,
             } => {
                 let Some(from_id) = device_id.clone() else {
                     let _ = tx.try_send(ControllerToAgent::Error {
@@ -413,6 +414,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                             ipv6_candidates,
                             nat_type,
                             port_step,
+                            force_repunch,
                         },
                     )
                     .await;
@@ -455,6 +457,7 @@ async fn handle_agent_socket(socket: WebSocket, state: AppState) {
                             ipv6_candidates,
                             nat_type,
                             port_step,
+                            force_repunch: false,
                         },
                     )
                     .await;

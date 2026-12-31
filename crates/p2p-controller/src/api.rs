@@ -1399,6 +1399,43 @@ pub struct TriggerUpdateAllRequest {
     pub force: bool,
     #[serde(default)]
     pub target_filter: Option<String>,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+}
+
+fn matches_update_all_filter(req: &TriggerUpdateAllRequest, os: DeviceOs, arch: &str) -> bool {
+    let target_key = canonical_target_key(os, arch);
+    if let Some(filter) = req
+        .target_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if !target_key.is_some_and(|k| k.eq_ignore_ascii_case(filter)) {
+            return false;
+        }
+    }
+    let normalized_platforms: Vec<&str> = req
+        .platforms
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !normalized_platforms.is_empty() {
+        let os_str = match os {
+            DeviceOs::Windows => "windows",
+            DeviceOs::Linux => "linux",
+            DeviceOs::MacOS => "macos",
+            DeviceOs::Android => "android",
+        };
+        let matched = normalized_platforms.iter().any(|p| {
+            target_key.is_some_and(|k| k.eq_ignore_ascii_case(p)) || os_str.eq_ignore_ascii_case(p)
+        });
+        if !matched {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -1689,10 +1726,8 @@ pub async fn trigger_update_all(
         if !dev.online {
             continue;
         }
-        if let Some(filter) = req.target_filter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            if canonical_target_key(dev.os, &dev.arch) != Some(filter) {
-                continue;
-            }
+        if !matches_update_all_filter(&req, dev.os, &dev.arch) {
+            continue;
         }
         match dispatch_update_for_device(&state, &public_base, &dev, &manifest, req.force, None)
             .await
@@ -2610,5 +2645,21 @@ mod tests {
         enrich_devices_virtual_ips(&mut tun_devices, &pf_cfg);
         assert_eq!(tun_devices[0].virtual_ip, None);
         assert_eq!(tun_devices[1].virtual_ip, None);
+    }
+
+    #[test]
+    fn wave33_trigger_update_all_request_matches_platforms_filter() {
+        let req: TriggerUpdateAllRequest = serde_json::from_str(
+            r#"{"force":false,"platforms":["windows-x86_64","linux-armv7"]}"#,
+        )
+        .expect("deserialize TriggerUpdateAllRequest");
+        assert!(
+            matches_update_all_filter(&req, p2p_proto::DeviceOs::Windows, "x86_64"),
+            "windows-x86_64 must match platforms filter"
+        );
+        assert!(
+            !matches_update_all_filter(&req, p2p_proto::DeviceOs::Linux, "x86_64"),
+            "linux-x86_64 must NOT match windows-x86_64/linux-armv7 platforms filter"
+        );
     }
 }

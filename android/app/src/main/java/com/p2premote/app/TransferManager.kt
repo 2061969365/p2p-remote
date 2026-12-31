@@ -115,6 +115,8 @@ object TransferManager {
             val keptIds = next.map { it.id }.toSet()
             runners.keys.retainAll(keptIds)
             speedWindows.keys.retainAll(keptIds)
+            canceledIds.retainAll(keptIds)
+            pausedIds.retainAll(keptIds)
             next
         }
     }

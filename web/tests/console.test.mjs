@@ -2117,3 +2117,69 @@ test("Wave 29: HTML and app.js include OTA update triggers and live SSE progress
   assert.ok(app.includes('parsed?.kind === "update_progress"'));
   assert.ok(app.includes("preferController: state.localAgentReachable === false"));
 });
+
+test("Wave 33 Batch 1 TDD: bulk OTA response fields, promptModal retry recovery, and sandboxed PDF iframe", async () => {
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  // 1) triggerUpdateAllOnlineDevices must read backend's `queued` / `queued_count`
+  const bulkBlockMatch = app.match(/async function triggerUpdateAllOnlineDevices[\s\S]*?\n\}/);
+  assert.ok(bulkBlockMatch, "triggerUpdateAllOnlineDevices must exist");
+  assert.ok(
+    bulkBlockMatch[0].includes("res?.queued") && bulkBlockMatch[0].includes("res?.queued_count"),
+    "triggerUpdateAllOnlineDevices must read res?.queued and res?.queued_count from controller 202 response",
+  );
+
+  // 2) promptForm must track promptSeq and classList.contains("open") when restoring promptCallback
+  const promptBlockMatch = app.match(/\$\("promptForm"\)\.addEventListener\("submit"[\s\S]*?\n  \}\);/);
+  assert.ok(promptBlockMatch, "promptForm submit handler must exist");
+  assert.ok(
+    promptBlockMatch[0].includes("state.promptSeq") &&
+      promptBlockMatch[0].includes('classList.contains("open")') &&
+      promptBlockMatch[0].includes("state.promptCallback = cb"),
+    "promptForm must guard modal close and callback restoration with promptSeq and .open class",
+  );
+
+  // 3) renderPdfPreview iframe must NOT break Chromium PDF viewer with opaque sandbox
+  const pdfBlockMatch = app.match(/function renderPdfPreview\([\s\S]*?\n\}/);
+  assert.ok(pdfBlockMatch, "renderPdfPreview must exist");
+  assert.ok(
+    !pdfBlockMatch[0].includes("sandbox="),
+    "renderPdfPreview iframe must not use sandbox= (backend enforces nosniff and sandboxes SVG/HTML)",
+  );
+});
+
+test("Wave 33 Batch 2 TDD: saveNetwork does not double-submit POST on network error, tokenForm disconnects SSE first, and styles.css removes duplicate block", async () => {
+  const calls = [];
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url: String(url), method: init?.method || "GET", hasSignal: Boolean(init?.signal) });
+    throw new TypeError("Failed to fetch");
+  };
+  try {
+    const api = new ConsoleApi({ baseUrl: "https://ctrl.example.test" });
+    api.token = "test-tok";
+    await assert.rejects(
+      () => api.saveNetwork({ mode: "tun_mesh", virtual_cidr: "10.3.1.0/24", members: [], port_mappings: [] }),
+      TypeError,
+    );
+    assert.equal(calls.length, 1, "saveNetwork must NOT retry mutating PUT with POST on network error");
+    assert.equal(calls[0].method, "PUT");
+    assert.equal(calls[0].hasSignal, true, "ConsoleApi.request must attach a default timeout AbortSignal");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+  const tokenBlock = app.match(/\$\("tokenForm"\)\.addEventListener\("submit"[\s\S]*?\n  \}\);/);
+  assert.ok(tokenBlock, "tokenForm submit handler must exist");
+  const idxDisconnect = tokenBlock[0].indexOf("disconnectEventStream()");
+  const idxRefresh = tokenBlock[0].indexOf("await refreshAll()");
+  assert.ok(
+    idxDisconnect >= 0 && idxDisconnect < idxRefresh,
+    "tokenForm must call disconnectEventStream() before await refreshAll()",
+  );
+
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const natPillMatches = css.match(/\.nat-pill\s*\{/g) || [];
+  assert.equal(natPillMatches.length, 1, "styles.css must not duplicate .nat-pill block inside @media");
+});

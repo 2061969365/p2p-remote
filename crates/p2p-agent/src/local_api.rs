@@ -411,11 +411,13 @@ fn extract_local_api_token(
         }
     }
 
-    if let Some(val) = headers.get(&X_LOCAL_API_TOKEN) {
-        if let Ok(s) = val.to_str() {
-            let tok = s.trim();
-            if !tok.is_empty() {
-                return Some(tok.to_string());
+    for header_name in [&X_LOCAL_API_TOKEN, &X_MASTER_TOKEN] {
+        if let Some(val) = headers.get(header_name) {
+            if let Ok(s) = val.to_str() {
+                let tok = s.trim();
+                if !tok.is_empty() {
+                    return Some(tok.to_string());
+                }
             }
         }
     }
@@ -2697,6 +2699,13 @@ mod tests {
         assert_eq!(
             extract_local_api_token(&h2, &Method::POST, "/local-api/fs/mkdir", None).as_deref(),
             Some("hdr-tok")
+        );
+
+        let mut h3 = HeaderMap::new();
+        h3.insert(X_MASTER_TOKEN, "master-hdr-tok".parse().unwrap());
+        assert_eq!(
+            extract_local_api_token(&h3, &Method::GET, "/local-api/status", None).as_deref(),
+            Some("master-hdr-tok")
         );
 
         let empty = HeaderMap::new();

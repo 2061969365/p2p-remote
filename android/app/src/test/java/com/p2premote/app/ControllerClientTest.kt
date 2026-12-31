@@ -141,6 +141,80 @@ class ControllerClientTest {
         }
     }
 
+    @Test
+    fun wave33CheckAppUpdateRespectsControllerAvailableFalseWithoutGithubFallback() = runBlocking {
+        val controllerServer = TinyHttpServer { _, rawPath ->
+            if (rawPath == "/api/v1/app/version") {
+                200 to """{"available":false,"version_name":"0.2.23","version_code":43}"""
+            } else {
+                404 to """{"error":"not found"}"""
+            }
+        }
+        val githubFallbackServer = TinyHttpServer { _, _ ->
+            200 to """{"tag_name":"v9.9.9","assets":[{"name":"p2p-remote-android-arm64-v8a.apk","browser_download_url":"http://127.0.0.1/fake.apk"}]}"""
+        }
+        try {
+            val res = ControllerClient.checkAppUpdate(
+                controllerUrl = controllerServer.baseUrl,
+                token = "test-token",
+                githubFallbackUrl = githubFallbackServer.baseUrl
+            )
+            assertTrue("Expected success, got: ${res.exceptionOrNull()}", res.isSuccess)
+            val info = res.getOrThrow()
+            assertEquals(false, info.available)
+            assertEquals("controller", info.source)
+            assertTrue(
+                "Must NOT fall through to GitHub when controller explicitly returns available=false",
+                githubFallbackServer.requests.isEmpty()
+            )
+        } finally {
+            controllerServer.close()
+            githubFallbackServer.close()
+        }
+    }
+
+    @Test
+    fun wave33DownloadUpdateApkRequiresSha256AndCleansPartFileOnFailure() = runBlocking {
+        val payload = "fake-apk-bytes-for-tdd"
+        val server = TinyHttpServer { _, _ -> 200 to payload }
+        val tmpDir = java.nio.file.Files.createTempDirectory("ota-tdd-").toFile()
+        val destFile = java.io.File(tmpDir, "update.apk")
+        val partFile = java.io.File(tmpDir, "update.apk.part")
+        try {
+            // Blank expectedSha256 must fail closed and leave no .part file behind
+            val blankRes = ControllerClient.downloadUpdateApk(
+                downloadUrl = "${server.baseUrl}/app.apk",
+                destFile = destFile,
+                expectedSha256 = ""
+            )
+            assertTrue("Blank SHA-256 must be rejected", blankRes.isFailure)
+            assertTrue("destFile must not exist on rejected download", !destFile.exists())
+            assertTrue(".part file must be cleaned up on failure", !partFile.exists())
+        } finally {
+            tmpDir.deleteRecursively()
+            server.close()
+        }
+    }
+
+    @Test
+    fun wave33BuildConfigSignatureCoversPskForwardsAndTunFields() {
+        val base = """{"signaling_url":"http://127.0.0.1:18080","master_token":"tok","device_id":"and-1","peer_device_id":"win-1","psk_b64":"AAA=","enable_tun":true,"tun_mtu":1280,"tun_cidr":"10.3.1.4/24","forwards":["127.0.0.1:47989->10.3.1.1:47989"]}"""
+        val diffPeerDev = base.replace("\"peer_device_id\":\"win-1\"", "\"peer_device_id\":\"win-2\"")
+        val diffPsk = base.replace("AAA=", "BBB=")
+        val diffTun = base.replace("\"enable_tun\":true", "\"enable_tun\":false")
+        val diffMtu = base.replace("1280", "1300")
+        val diffCidr = base.replace("10.3.1.4/24", "10.3.1.9/24")
+        val diffForwards = base.replace("47989->10.3.1.1:47989", "47990->10.3.1.1:47990")
+
+        val baseSig = P2pForegroundService.buildConfigSignature(base)
+        assertTrue("peer_device_id change must change signature", baseSig != P2pForegroundService.buildConfigSignature(diffPeerDev))
+        assertTrue("PSK change must change signature", baseSig != P2pForegroundService.buildConfigSignature(diffPsk))
+        assertTrue("enable_tun change must change signature", baseSig != P2pForegroundService.buildConfigSignature(diffTun))
+        assertTrue("tun_mtu change must change signature", baseSig != P2pForegroundService.buildConfigSignature(diffMtu))
+        assertTrue("tun_cidr change must change signature", baseSig != P2pForegroundService.buildConfigSignature(diffCidr))
+        assertTrue("forwards change must change signature", baseSig != P2pForegroundService.buildConfigSignature(diffForwards))
+    }
+
     private class TinyHttpServer(
         private val respond: (method: String, rawPath: String) -> Pair<Int, String>
     ) : AutoCloseable {

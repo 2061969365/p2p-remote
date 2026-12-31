@@ -118,6 +118,9 @@ class P2pForegroundService : Service() {
 
         when (intent.action) {
             ACTION_STOP -> {
+                startForegroundCompat(
+                    KeepaliveNotificationContent("P2P Remote · 零中继保活", "直连隧道已停止")
+                )
                 explicitlyStopped = true
                 clearPersistedState(this)
                 lastConfigJson = null
@@ -916,7 +919,7 @@ class P2pForegroundService : Service() {
         const val EXTRA_CONFIG_JSON = "config_json"
         const val CHANNEL_ID = "p2p_remote_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val TRANSFER_NOTIFICATION_ID = 1002
+        internal const val TRANSFER_NOTIFICATION_ID = 1003
         private const val PREFS_SERVICE_STATE = "p2p_service_state"
         private const val KEY_PERSISTED_CONFIG = "active_config_json"
         private const val KEY_EXPLICITLY_STOPPED = "explicitly_stopped"
@@ -1022,6 +1025,28 @@ class P2pForegroundService : Service() {
                     obj.optInt("udp_fec_k", 0) > 0
                 }
                 val peerAddr = obj.optString("peer_addr").trim()
+                val peerDeviceId = obj.optString("peer_device_id").trim()
+                val pskRaw = obj.optString("psk_b64").trim()
+                val pskDigest = if (pskRaw.isEmpty()) {
+                    ""
+                } else {
+                    java.security.MessageDigest.getInstance("SHA-256")
+                        .digest(pskRaw.toByteArray(Charsets.UTF_8))
+                        .take(8)
+                        .joinToString("") { "%02x".format(it) }
+                }
+                val enableTun = obj.optBoolean("enable_tun", false)
+                val tunMtu = obj.optInt("tun_mtu", 1280)
+                val tunCidr = obj.optString("tun_cidr").trim()
+                val forwardsArr = obj.optJSONArray("forwards")
+                val forwards = buildList {
+                    if (forwardsArr != null) {
+                        for (i in 0 until forwardsArr.length()) {
+                            val item = forwardsArr.opt(i)?.toString()?.trim().orEmpty()
+                            if (item.isNotEmpty()) add(item)
+                        }
+                    }
+                }.sorted().joinToString(",")
                 listOf(
                     "sig=$signalingUrl",
                     "tok=$masterToken",
@@ -1030,7 +1055,13 @@ class P2pForegroundService : Service() {
                     "fs=$fsEnabled",
                     "roots=$fsAllowedRoots",
                     "fec=$enableFec",
-                    "peer=$peerAddr"
+                    "peer=$peerAddr",
+                    "peerDev=$peerDeviceId",
+                    "psk=$pskDigest",
+                    "tun=$enableTun",
+                    "mtu=$tunMtu",
+                    "cidr=$tunCidr",
+                    "fwd=$forwards"
                 ).joinToString("|")
             }.getOrElse {
                 configJson.trim()

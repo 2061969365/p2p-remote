@@ -125,4 +125,27 @@ class TransferManagerTest {
         assertFalse(TransferManager.reportProgress("m1", 100L, 1000L, nowMs = 2_000L))
         assertEquals(TransferStatus.PAUSED, TransferManager.transfers.value.single().status)
     }
+
+    @Test
+    fun wave33EvictingOldTransfersPrunesCanceledAndPausedFlags() {
+        TransferManager.add(record("old-canceled"))
+        assertTrue(TransferManager.cancel("old-canceled"))
+        TransferManager.add(record("old-paused"))
+        assertTrue(TransferManager.pause("old-paused"))
+        // Push 25 newer records to evict both old records (MAX_RECORDS = 20)
+        for (i in 1..25) {
+            TransferManager.add(record("rec-$i", TransferStatus.COMPLETED))
+        }
+        // Re-adding the same IDs after eviction should NOT be stuck in canceled or paused state
+        TransferManager.add(record("old-canceled", TransferStatus.RUNNING))
+        assertTrue(
+            "Evicted transfer ID must have its canceled flag pruned",
+            TransferManager.reportProgress("old-canceled", 128L, 1024L, nowMs = 3_000L)
+        )
+        TransferManager.add(record("old-paused", TransferStatus.RUNNING))
+        assertTrue(
+            "Evicted transfer ID must have its paused flag pruned",
+            TransferManager.reportProgress("old-paused", 128L, 1024L, nowMs = 3_000L)
+        )
+    }
 }

@@ -1271,32 +1271,63 @@ export class ConsoleApi {
   }
 
   async request(path, options = {}, { base = this.baseUrl, includeAuth = true } = {}) {
-    const headers = new Headers(options.headers || {});
+    const { timeoutMs = 30_000, signal: externalSignal, ...fetchOptions } = options;
+    const headers = new Headers(fetchOptions.headers || {});
     if (includeAuth && this.token && !headers.has("Authorization")) {
       headers.set("Authorization", `Bearer ${this.token}`);
     }
-    if (options.body && typeof options.body === "string" && !headers.has("Content-Type")) {
+    if (fetchOptions.body && typeof fetchOptions.body === "string" && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
 
-    const res = await fetch(`${base}${path}`, {
-      ...options,
-      headers,
-    });
-
-    if (res.status === 401 && includeAuth && base === this.baseUrl) {
-      if (typeof this.onUnauthorized === "function") {
-        this.onUnauthorized();
+    const controller = new AbortController();
+    let timerId = null;
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort(externalSignal.reason);
+      } else {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
       }
-      throw new ApiError("Master Token 未授权或已失效", 401);
     }
-    if (res.status === 401 && includeAuth) {
-      throw new ApiError("本地 Agent Master Token 未授权或已失效", 401);
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timerId = setTimeout(() => {
+        controller.abort(
+          Object.assign(new Error(`请求超时 (${Math.round(timeoutMs / 1000)}s)`), {
+            name: "TimeoutError",
+          }),
+        );
+      }, timeoutMs);
     }
 
-    const contentType = res.headers.get("content-type") || "";
-    const isJson = contentType.includes("application/json");
-    const payload = isJson ? await res.json().catch(() => null) : await res.text().catch(() => "");
+    let res;
+    let payload;
+    try {
+      res = await fetch(`${base}${path}`, {
+        ...fetchOptions,
+        headers,
+        signal: controller.signal,
+      });
+
+      if (res.status === 401 && includeAuth && base === this.baseUrl) {
+        if (typeof this.onUnauthorized === "function") {
+          this.onUnauthorized();
+        }
+        throw new ApiError("Master Token 未授权或已失效", 401);
+      }
+      if (res.status === 401 && includeAuth) {
+        throw new ApiError("本地 Agent Master Token 未授权或已失效", 401);
+      }
+
+      const contentType = res.headers.get("content-type") || "";
+      const isJson = contentType.includes("application/json");
+      payload = isJson ? await res.json().catch(() => null) : await res.text().catch(() => "");
+    } finally {
+      if (timerId !== null) clearTimeout(timerId);
+      if (externalSignal) {
+        externalSignal.removeEventListener("abort", onExternalAbort);
+      }
+    }
 
     if (!res.ok) {
       const msg =
@@ -1460,7 +1491,7 @@ export class ConsoleApi {
       });
     } catch (err) {
       const status = Number(err?.status);
-      if (status === 405 || status === 501 || isLocalAgentUnreachable(err)) {
+      if (status === 405 || status === 501) {
         return this.request("/api/v1/network", {
           method: "POST",
           body,
@@ -2098,7 +2129,10 @@ export async function parseZipEntries(arrayBuffer, options = {}) {
     if ((flags & 0x01) !== 0) {
       throw new Error("暂不支持预览加密的 Office 文档，请下载后查看");
     }
-    if (uncompressedSize > maxTotalBytes - totalDecompressed && uncompressedSize !== 0xffffffff) {
+    if (uncompressedSize === 0xffffffff || compressedSize === 0xffffffff) {
+      throw new Error("暂不支持超大型 ZIP64 Office 文档预览，请下载后在本地查看");
+    }
+    if (uncompressedSize > maxTotalBytes - totalDecompressed) {
       throw new Error("文档解压体积超过安全上限，请下载后在本地查看");
     }
     if (localHeaderOffset + 30 > len || view.getUint32(localHeaderOffset, true) !== 0x04034b50) {

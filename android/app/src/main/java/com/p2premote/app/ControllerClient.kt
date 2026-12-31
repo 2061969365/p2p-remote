@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -810,7 +811,17 @@ object ControllerClient {
                         val dl = target.downloadUrl
                         val vName = obj.optString("version_name", "").trim()
                         val vCode = obj.optInt("version_code", 0)
-                        if (available && dl.isNotEmpty() && (vName.isNotEmpty() || vCode > 0)) {
+                        if (!available) {
+                            AppUpdateInfo(
+                                available = false,
+                                versionCode = vCode,
+                                versionName = vName,
+                                downloadUrl = "",
+                                sha256 = "",
+                                changelog = obj.optString("changelog", "").trim(),
+                                source = "controller"
+                            )
+                        } else if (dl.isNotEmpty() && (vName.isNotEmpty() || vCode > 0)) {
                             AppUpdateInfo(
                                 available = true,
                                 versionCode = vCode,
@@ -888,6 +899,10 @@ object ControllerClient {
         onProgress: (Long, Long) -> Unit = { _, _ -> }
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
+            val expectedHash = expectedSha256.trim()
+            if (expectedHash.length != 64 || !expectedHash.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                error("安装包缺少有效 SHA-256 校验值，已拒绝安装")
+            }
             destFile.parentFile?.mkdirs()
             val partFile = File(destFile.parentFile, "${destFile.name}.part")
             val conn = (URL(downloadUrl).openConnection() as HttpURLConnection).apply {
@@ -896,6 +911,7 @@ object ControllerClient {
                 readTimeout = PROXY_READ_TIMEOUT_MS
                 instanceFollowRedirects = true
                 useCaches = false
+                setRequestProperty("Accept-Encoding", "identity")
             }
             try {
                 val code = conn.responseCode
@@ -908,6 +924,7 @@ object ControllerClient {
                 conn.inputStream.use { input ->
                     FileOutputStream(partFile).use { output ->
                         while (true) {
+                            kotlin.coroutines.coroutineContext.ensureActive()
                             val read = input.read(buffer)
                             if (read < 0) break
                             if (read == 0) continue
@@ -923,13 +940,16 @@ object ControllerClient {
                         output.flush()
                     }
                 }
+                val contentEncoding = conn.contentEncoding
+                val isIdentityEncoding = contentEncoding.isNullOrBlank() ||
+                    contentEncoding.equals("identity", ignoreCase = true)
+                if (isIdentityEncoding && total > 0L && done != total) {
+                    error("安装包下载不完整 ($done / $total 字节)")
+                }
                 onProgress(done, total.coerceAtLeast(done))
-                if (expectedSha256.isNotBlank()) {
-                    val actual = digest.digest().joinToString("") { "%02x".format(it) }
-                    if (!actual.equals(expectedSha256.trim(), ignoreCase = true)) {
-                        runCatching { partFile.delete() }
-                        error("安装包 SHA-256 校验失败")
-                    }
+                val actual = digest.digest().joinToString("") { "%02x".format(it) }
+                if (!actual.equals(expectedHash, ignoreCase = true)) {
+                    error("安装包 SHA-256 校验失败")
                 }
                 if (destFile.exists()) destFile.delete()
                 if (!partFile.renameTo(destFile)) {
@@ -937,6 +957,9 @@ object ControllerClient {
                     partFile.delete()
                 }
                 destFile
+            } catch (t: Throwable) {
+                runCatching { partFile.delete() }
+                throw t
             } finally {
                 conn.disconnect()
             }

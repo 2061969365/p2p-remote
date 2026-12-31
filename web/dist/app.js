@@ -1187,9 +1187,16 @@ async function triggerUpdateForDevice(dev, { force = false, buttonEl = null } = 
   const info = evaluateDeviceUpdate(dev, state.releaseManifest);
   if (info.isAndroid && info.downloadUrl) {
     // Open direct APK download for Android while also optionally notifying the device.
-    const url = info.downloadUrl.startsWith("http")
-      ? info.downloadUrl
-      : `${api.baseUrl}${info.downloadUrl}`;
+    const rawUrl = String(info.downloadUrl).trim();
+    const url = isSafeHttpUrl(rawUrl)
+      ? rawUrl
+      : rawUrl.startsWith("/") && !rawUrl.startsWith("//")
+        ? `${api.baseUrl}${rawUrl}`
+        : "";
+    if (!url) {
+      toast("更新下载地址无效或不安全，已取消打开", "warn");
+      return;
+    }
     window.open(url, "_blank", "noopener,noreferrer");
     toast(`已打开 Android 新版 APK 下载（v${info.targetVersion || "最新"}）`);
     return;
@@ -1222,10 +1229,21 @@ async function triggerUpdateAllOnlineDevices(buttonEl = null) {
   const run = async () => {
     try {
       const res = await api.triggerAllDevicesUpdate({ force: false });
-      if (Array.isArray(res?.jobs)) {
-        syncUpdateJobsList(res.jobs);
+      const jobsList = Array.isArray(res?.queued)
+        ? res.queued
+        : Array.isArray(res?.jobs)
+          ? res.jobs
+          : null;
+      if (jobsList) {
+        syncUpdateJobsList(jobsList);
       }
-      const triggered = Number(res?.triggered_count || (res?.jobs?.length ?? 0));
+      const rawCount = res?.queued_count ?? res?.triggered_count;
+      const parsedCount = Number(rawCount);
+      const triggered = Number.isFinite(parsedCount)
+        ? Math.max(0, parsedCount)
+        : jobsList
+          ? jobsList.length
+          : 0;
       const skipped = Array.isArray(res?.skipped) ? res.skipped.length : 0;
       if (triggered > 0) {
         toast(`已向 ${triggered} 台在线设备推送实时更新${skipped ? `（跳过 ${skipped} 台）` : ""}`);
@@ -4828,6 +4846,7 @@ function openPromptModal(title, label, initialValue, onConfirm, validator = null
   $("promptInput").value = initialValue || "";
   $("promptErrorText").hidden = true;
   $("promptErrorText").textContent = "";
+  state.promptSeq = (state.promptSeq || 0) + 1;
   state.promptCallback = onConfirm;
   state.promptValidator = validator;
   openModal("promptModal");
@@ -5162,6 +5181,7 @@ function bindEvents() {
     try {
       await api.verifyToken(token);
       api.setToken(token);
+      disconnectEventStream();
       state.unauthorizedHandled = false;
       closeModal("tokenModal");
       await refreshAll();
@@ -5904,15 +5924,23 @@ function bindEvents() {
       return;
     }
     errEl.hidden = true;
+    const seq = state.promptSeq || 0;
     const cb = state.promptCallback;
+    const validator = state.promptValidator;
     state.promptCallback = null;
     state.promptValidator = null;
     const submitBtn = e.currentTarget?.querySelector?.('button[type="submit"]') || null;
     await withButtonLoading(submitBtn, "提交中…", async () => {
       try {
         await cb(finalVal);
-        closeModal("promptModal");
+        if (seq === state.promptSeq && $("promptModal")?.classList.contains("open")) {
+          closeModal("promptModal");
+        }
       } catch (err) {
+        if (seq === state.promptSeq && $("promptModal")?.classList.contains("open")) {
+          state.promptCallback = cb;
+          state.promptValidator = validator;
+        }
         toast(humanizeError(err, "操作失败"), "error");
       }
     });

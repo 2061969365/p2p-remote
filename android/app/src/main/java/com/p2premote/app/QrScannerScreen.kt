@@ -121,13 +121,15 @@ fun QrScannerScreen(
     }
 
     val handlePaste: () -> Unit = {
-        val text = clipboard.getText()?.text.orEmpty()
-        val parsed = BindUriParser.parse(text)
-        if (parsed != null) {
-            scanError = null
-            onBindScanned(parsed)
-        } else {
-            scanError = "剪贴板中未检测到有效的 p2p-remote://bind 链接或 JSON"
+        if (!isVerifying) {
+            val text = clipboard.getText()?.text.orEmpty()
+            val parsed = BindUriParser.parse(text)
+            if (parsed != null) {
+                scanError = null
+                onBindScanned(parsed)
+            } else {
+                scanError = "剪贴板中未检测到有效的 p2p-remote://bind 链接或 JSON"
+            }
         }
     }
 
@@ -281,7 +283,7 @@ private fun CameraPreviewWithQrAnalyzer(
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
-    val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
+    val analyzerExecutor = remember(lifecycleOwner) { Executors.newSingleThreadExecutor() }
     val handled = remember { AtomicBoolean(false) }
     val busyRef = rememberUpdatedState(isBusy)
     val mainExecutor = remember { ContextCompat.getMainExecutor(context) }

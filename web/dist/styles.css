@@ -2284,76 +2284,7 @@ tbody tr:last-child td {
     padding: 8px 10px;
     background: var(--surface-subtle);
   }
-  .nat-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 1px 7px;
-  border-radius: var(--radius-pill);
-  font-size: 10.5px;
-  font-weight: 560;
-  line-height: 1.5;
-  white-space: nowrap;
-  flex-shrink: 0;
-}
-
-.nat-pill.is-online {
-  background: var(--live-soft);
-  color: var(--live-ink);
-}
-
-.nat-pill.is-info {
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-.nat-pill.is-warn {
-  background: var(--warn-soft);
-  color: var(--warn);
-}
-
-.nat-pill.is-offline {
-  background: var(--surface-inset);
-  color: var(--ink-secondary);
-}
-
-.link-phase-detail {
-  margin-top: 3px;
-  font-size: 11px;
-  color: var(--ink-muted);
-  font-family: var(--mono);
-  word-break: break-word;
-}
-
-.file-loading-state {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 9px;
-  color: var(--ink-secondary);
-  font-size: 13px;
-  font-weight: 540;
-}
-
-.hero-live-dot.is-warn {
-  background: #F59E0B;
-  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.28);
-}
-
-.hero-live-dot.is-danger {
-  background: #EF4444;
-  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.28);
-}
-
-.metric-dot.warn {
-  background: #F59E0B;
-}
-
-.metric-dot.danger {
-  background: var(--danger);
-}
-
-.rail-footer {
+  .rail-footer {
     display: none;
   }
   .host-stage {

@@ -97,6 +97,7 @@ class P2pVpnService : VpnService() {
         }
         when (intent.action) {
             ACTION_STOP_VPN -> {
+                startForegroundCompat("P2P Remote 虚拟网卡已停止")
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 scope.launch {
                     tunMutex.withLock {

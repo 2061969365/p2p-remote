@@ -409,10 +409,15 @@ fn build_download_response(plan: &DownloadPlan, body: Body) -> Response {
     let mut builder = Response::builder()
         .status(plan.status)
         .header(header::CONTENT_TYPE, plan.content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, plan.len.to_string())
         .header(header::ETAG, &plan.etag)
         .header(header::CONTENT_DISPOSITION, &plan.disposition);
+
+    if plan.content_type == "image/svg+xml" || plan.content_type.starts_with("text/html") {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+    }
 
     if plan.is_range {
         builder = builder.header(
@@ -1756,5 +1761,37 @@ mod tests {
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .starts_with("inline;"));
+    }
+
+    #[test]
+    fn wave33_download_response_sets_nosniff_and_sandboxes_inline_svg() {
+        let plan = DownloadPlan {
+            status: StatusCode::OK,
+            start: 0,
+            end: 15,
+            len: 16,
+            total_size: 16,
+            is_range: false,
+            etag: "\"16-1\"".to_string(),
+            content_type: infer_mime_type("/icons/logo.svg"),
+            disposition: build_content_disposition_with_mode("/icons/logo.svg", true),
+        };
+        let resp = build_download_response(&plan, Body::empty());
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff"),
+            "download responses must set X-Content-Type-Options: nosniff"
+        );
+        let csp = resp
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            csp.contains("sandbox"),
+            "inline active/SVG responses must set Content-Security-Policy: sandbox, got: {csp}"
+        );
     }
 }

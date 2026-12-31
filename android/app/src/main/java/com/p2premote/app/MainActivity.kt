@@ -194,6 +194,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -708,27 +709,34 @@ private fun P2pRemoteApp(
             action = P2pForegroundService.ACTION_START
             putExtra(P2pForegroundService.EXTRA_CONFIG_JSON, cfg.toJson())
         }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            !KeepaliveHelper.hasNotificationPermission(context) &&
-            !hasPromptedNotifications
-        ) {
-            hasPromptedNotifications = true
-            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (enableVpnMode || isTunModeRequested) {
-            val prepare = VpnService.prepare(context)
-            if (prepare == null) {
-                vpnPermissionNeeded = false
-                startVpnWithNetworkConfig(useFec)
-            } else if (enableVpnMode) {
-                vpnPrepareLauncher.launch(prepare)
+        val startServiceResult = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
             } else {
-                vpnPermissionNeeded = true
+                context.startService(intent)
+            }
+        }
+        if (startServiceResult.isFailure) {
+            val err = startServiceResult.exceptionOrNull()
+            bannerMessage = "后台启动隧道服务受限，请切回前台重试：${err?.message ?: "系统限制"}" to true
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !KeepaliveHelper.hasNotificationPermission(context) &&
+                !hasPromptedNotifications
+            ) {
+                hasPromptedNotifications = true
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+            if (enableVpnMode || isTunModeRequested) {
+                val prepare = VpnService.prepare(context)
+                if (prepare == null) {
+                    vpnPermissionNeeded = false
+                    startVpnWithNetworkConfig(useFec)
+                } else if (enableVpnMode) {
+                    vpnPrepareLauncher.launch(prepare)
+                } else {
+                    vpnPermissionNeeded = true
+                }
             }
         }
     }
@@ -1158,6 +1166,11 @@ private fun P2pRemoteApp(
         }
     }
 
+    BackHandler(enabled = showQrScanner) {
+        qrBindError = null
+        showQrScanner = false
+    }
+
     if (showQrScanner) {
         QrScannerScreen(
             onBindScanned = { payload -> applyBindPayload(payload) },
@@ -1310,6 +1323,10 @@ private fun P2pRemoteApp(
 
                 val detailHost = showHostDetailId?.let { id ->
                     hostDevices.firstOrNull { it.deviceId == id }
+                }
+
+                BackHandler(enabled = detailHost != null) {
+                    showHostDetailId = null
                 }
 
                 if (detailHost != null) {
@@ -4396,7 +4413,9 @@ private fun TransferTab(
     val uploadUri: (Uri) -> Unit = { uri ->
         val hostId = activeHost?.deviceId.orEmpty()
         val appContext = context.applicationContext
-        val fileName = queryDisplayName(appContext, uri) ?: "upload_${System.currentTimeMillis()}"
+        val rawFileName = queryDisplayName(appContext, uri) ?: "upload_${System.currentTimeMillis()}"
+        val cleanedName = rawFileName.replace('/', '_').replace('\\', '_').trim()
+        val fileName = if (cleanedName.isBlank() || cleanedName == "." || cleanedName == "..") "upload_${System.currentTimeMillis()}" else cleanedName
         val targetFolder = browsingPath ?: defaultUploadBasePath
         val pathUsesWindows = isPathWindows(targetFolder, isWindowsHost)
         val remoteSep = if (pathUsesWindows) "\\" else "/"
@@ -7518,6 +7537,20 @@ private fun AppUpdateDialog(
             Button(
                 onClick = {
                     if (isDownloading) return@Button
+                    if (info.sha256.trim().length != 64) {
+                        runCatching {
+                            val browserIntent = Intent(Intent.ACTION_VIEW, Uri.parse(info.downloadUrl)).apply {
+                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            }
+                            context.startActivity(browserIntent)
+                            onDismiss()
+                        }.onFailure { err ->
+                            val msg = "无法打开下载链接：${err.message ?: "请手动前往发布页下载"}"
+                            errorText = msg
+                            onNotify(msg, true)
+                        }
+                        return@Button
+                    }
                     errorText = null
                     isDownloading = true
                     progressPct = 0
@@ -7553,8 +7586,9 @@ private fun AppUpdateDialog(
                                 context.startActivity(installIntent)
                                 onDismiss()
                             }.onFailure { err ->
-                                errorText = "启动安装器失败：${err.message ?: "请授予安装未知应用权限"}"
-                                onNotify(errorText!!, true)
+                                val msg = "启动安装器失败：${err.message ?: "请授予安装未知应用权限"}"
+                                errorText = msg
+                                onNotify(msg, true)
                             }
                         }.onFailure { err ->
                             errorText = err.message ?: "下载安装包失败"
@@ -9084,14 +9118,45 @@ private fun ImagePreviewBody(
         bitmap = null
         val loaded = withContext(Dispatchers.IO) {
             val httpAttempt = if (!streamUrl.isNullOrBlank()) {
-                runCatching {
-                    val (bytes, _) = fetchBoundedHttpBytes(
-                        urlStr = streamUrl,
-                        authToken = authToken,
-                        maxBytes = 32 * 1024 * 1024,
-                        useRangeHeader = false
-                    )
-                    decodeSampledBitmap(bytes, 2048) ?: error("无法解码图片")
+                val tempHttpFile = File(context.cacheDir, "p2p_preview_http_${UUID.randomUUID()}.img")
+                try {
+                    runCatching {
+                        val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            connectTimeout = 10_000
+                            readTimeout = 30_000
+                            instanceFollowRedirects = true
+                            useCaches = false
+                            if (authToken.isNotBlank()) {
+                                setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
+                            }
+                        }
+                        try {
+                            val code = conn.responseCode
+                            if (code !in 200..299) error("HTTP $code")
+                            val maxBytes = 32L * 1024L * 1024L
+                            val buf = ByteArray(16 * 1024)
+                            var totalRead = 0L
+                            conn.inputStream.use { input ->
+                                java.io.FileOutputStream(tempHttpFile).use { out ->
+                                    while (totalRead < maxBytes) {
+                                        kotlin.coroutines.coroutineContext.ensureActive()
+                                        val toRead = minOf(buf.size.toLong(), maxBytes - totalRead).toInt()
+                                        val read = input.read(buf, 0, toRead)
+                                        if (read <= 0) break
+                                        out.write(buf, 0, read)
+                                        totalRead += read
+                                    }
+                                    out.flush()
+                                }
+                            }
+                        } finally {
+                            conn.disconnect()
+                        }
+                        decodeSampledBitmapFromFile(tempHttpFile, 2048) ?: error("无法解码图片")
+                    }
+                } finally {
+                    runCatching { tempHttpFile.delete() }
                 }
             } else {
                 Result.failure(IllegalStateException("无可用预览流地址"))
@@ -9171,7 +9236,8 @@ private fun ImagePreviewBody(
                 }
             }
             bitmap != null -> {
-                val bmp = bitmap!!
+                val bmp = bitmap ?: return@Box
+                val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
                 if (isZoomed) {
                     Box(
                         modifier = Modifier
@@ -9183,7 +9249,7 @@ private fun ImagePreviewBody(
                         contentAlignment = Alignment.Center
                     ) {
                         Image(
-                            bitmap = bmp.asImageBitmap(),
+                            bitmap = imageBitmap,
                             contentDescription = entry.name,
                             contentScale = ContentScale.None,
                             modifier = Modifier.padding(8.dp)
@@ -9191,7 +9257,7 @@ private fun ImagePreviewBody(
                     }
                 } else {
                     Image(
-                        bitmap = bmp.asImageBitmap(),
+                        bitmap = imageBitmap,
                         contentDescription = entry.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier

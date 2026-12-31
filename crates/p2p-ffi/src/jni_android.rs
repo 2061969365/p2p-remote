@@ -203,7 +203,7 @@ pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeFsList(
         if code == P2pErrorCode::Ok {
             c_out_to_jstring(env, out)
         } else {
-            error_json_jstring(env, code)
+            error_json_jstring_for_handle(env, handle, code)
         }
     })
 }
@@ -235,7 +235,7 @@ pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeFsUpload(
         if code == P2pErrorCode::Ok {
             c_out_to_jstring(env, out)
         } else {
-            error_json_jstring(env, code)
+            error_json_jstring_for_handle(env, handle, code)
         }
     })
 }
@@ -267,7 +267,7 @@ pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeFsDownload(
         if code == P2pErrorCode::Ok {
             c_out_to_jstring(env, out)
         } else {
-            error_json_jstring(env, code)
+            error_json_jstring_for_handle(env, handle, code)
         }
     })
 }
@@ -351,7 +351,7 @@ pub extern "system" fn Java_com_p2premote_app_P2pNative_nativePowerAction(
         if code == P2pErrorCode::Ok {
             c_out_to_jstring(env, out)
         } else {
-            error_json_jstring(env, code)
+            error_json_jstring_for_handle(env, handle, code)
         }
     })
 }
@@ -365,7 +365,7 @@ pub extern "system" fn Java_com_p2premote_app_P2pNative_nativeAttachTunFd(
     mtu: jint,
 ) -> jint {
     catch_jni_code(|| {
-        let mtu_u16 = if (576..=u16::MAX as i32).contains(&mtu) {
+        let mtu_u16 = if (576..=1500).contains(&mtu) {
             mtu as u16
         } else {
             return P2pErrorCode::InvalidArgument as jint;

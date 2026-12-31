@@ -14,6 +14,8 @@ import android.util.Xml
 import android.view.LayoutInflater
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -224,10 +226,15 @@ private fun formatPlaybackDurationMs(ms: Long): String {
     }
 }
 
-private fun safePreviewCacheFile(context: Context, remotePath: String, fileName: String): File {
+private fun safePreviewCacheFile(
+    context: Context,
+    remotePath: String,
+    fileName: String,
+    modifiedUnix: Long = 0L
+): File {
     val dir = File(context.cacheDir, "preview").apply { mkdirs() }
     val digest = MessageDigest.getInstance("SHA-256")
-        .digest(remotePath.toByteArray(Charsets.UTF_8))
+        .digest("$remotePath|$modifiedUnix".toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
         .take(12)
     val safeName = fileName
@@ -279,7 +286,7 @@ private fun openStreamWithExternalPlayer(
     }
 }
 
-private fun downloadFileForPreview(
+private suspend fun downloadFileForPreview(
     context: Context,
     entry: FileEntry,
     streamUrl: String?,
@@ -287,93 +294,110 @@ private fun downloadFileForPreview(
     activeChannel: String,
     hostId: String,
     onProgress: (done: Long, total: Long) -> Unit
-): Result<File> = runCatching {
-    val targetFile = safePreviewCacheFile(context, entry.path, entry.name)
+): Result<File> = try {
+    val targetFile = safePreviewCacheFile(context, entry.path, entry.name, entry.modifiedUnix)
     if (targetFile.exists() && entry.size > 0L && targetFile.length() == entry.size) {
         onProgress(entry.size, entry.size)
-        return@runCatching targetFile
-    }
-    if (targetFile.exists() && entry.size <= 0L && targetFile.length() > 0L) {
+        Result.success(targetFile)
+    } else if (targetFile.exists() && entry.size <= 0L && targetFile.length() > 0L) {
         onProgress(targetFile.length(), targetFile.length())
-        return@runCatching targetFile
-    }
-
-    val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
-    val httpAttempt = if (!streamUrl.isNullOrBlank()) {
-        runCatching {
-            val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 10_000
-                readTimeout = 60_000
-                useCaches = false
-                if (authToken.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
-                }
-            }
+        Result.success(targetFile)
+    } else {
+        val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
+        val httpAttempt = if (!streamUrl.isNullOrBlank()) {
             try {
-                val code = conn.responseCode
-                if (code !in 200..299) {
-                    error("HTTP $code")
-                }
-                val expected = conn.contentLengthLong.takeIf { it > 0L } ?: entry.size.coerceAtLeast(0L)
-                val buf = ByteArray(32 * 1024)
-                var done = 0L
-                var lastReport = 0L
-                conn.inputStream.use { input ->
-                    FileOutputStream(partFile).use { output ->
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read < 0) break
-                            if (read == 0) continue
-                            output.write(buf, 0, read)
-                            done += read
-                            val now = System.currentTimeMillis()
-                            if (now - lastReport >= 100L) {
-                                onProgress(done, expected)
-                                lastReport = now
-                            }
-                        }
-                        output.flush()
+                val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 10_000
+                    readTimeout = 60_000
+                    useCaches = false
+                    if (authToken.isNotBlank()) {
+                        setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
                     }
                 }
-                onProgress(done, expected.coerceAtLeast(done))
+                try {
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        error("HTTP $code")
+                    }
+                    val expected = conn.contentLengthLong.takeIf { it > 0L } ?: entry.size.coerceAtLeast(0L)
+                    val buf = ByteArray(32 * 1024)
+                    var done = 0L
+                    var lastReport = 0L
+                    conn.inputStream.use { input ->
+                        FileOutputStream(partFile).use { output ->
+                            while (true) {
+                                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                                val read = input.read(buf)
+                                if (read < 0) break
+                                if (read == 0) continue
+                                output.write(buf, 0, read)
+                                done += read
+                                val now = System.currentTimeMillis()
+                                if (now - lastReport >= 100L) {
+                                    onProgress(done, expected)
+                                    lastReport = now
+                                }
+                            }
+                            output.flush()
+                        }
+                    }
+                    onProgress(done, expected.coerceAtLeast(done))
+                    if (targetFile.exists()) targetFile.delete()
+                    if (!partFile.renameTo(targetFile)) {
+                        partFile.copyTo(targetFile, overwrite = true)
+                        partFile.delete()
+                    }
+                    Result.success(targetFile)
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                runCatching { partFile.delete() }
+                throw ce
+            } catch (t: Throwable) {
+                runCatching { partFile.delete() }
+                Result.failure(t)
+            }
+        } else {
+            Result.failure(IllegalStateException("无可用预览流地址"))
+        }
+
+        if (httpAttempt.isSuccess) {
+            httpAttempt
+        } else if (activeChannel == "direct" && hostId.isNotBlank() && P2pForegroundService.isEngineActive()) {
+            try {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val raw = P2pForegroundService.withActiveHandle { h ->
+                    P2pNative.nativeFsDownloadPeer(h, hostId, entry.path, partFile.absolutePath)
+                } ?: error("直连隧道已断开")
+                val tr = P2pJsonParser.parseTransfer(raw)
+                if (!tr.ok || !partFile.exists()) {
+                    error(UserFacingMessages.transferErrorToChinese(tr.error, tr.errorCode))
+                }
+                val size = partFile.length()
                 if (targetFile.exists()) targetFile.delete()
                 if (!partFile.renameTo(targetFile)) {
                     partFile.copyTo(targetFile, overwrite = true)
                     partFile.delete()
                 }
-                targetFile
-            } finally {
-                conn.disconnect()
+                onProgress(size, size)
+                Result.success(targetFile)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                runCatching { partFile.delete() }
+                throw ce
+            } catch (t: Throwable) {
+                runCatching { partFile.delete() }
+                Result.failure(t)
             }
+        } else {
+            Result.failure(httpAttempt.exceptionOrNull() ?: IllegalStateException("下载预览文件失败"))
         }
-    } else {
-        Result.failure(IllegalStateException("无可用预览流地址"))
     }
-
-    if (httpAttempt.isSuccess) {
-        return@runCatching httpAttempt.getOrThrow()
-    }
-
-    if (activeChannel == "direct" && hostId.isNotBlank() && P2pForegroundService.isEngineActive()) {
-        val raw = P2pForegroundService.withActiveHandle { h ->
-            P2pNative.nativeFsDownloadPeer(h, hostId, entry.path, partFile.absolutePath)
-        } ?: error("直连隧道已断开")
-        val tr = P2pJsonParser.parseTransfer(raw)
-        if (!tr.ok || !partFile.exists()) {
-            error(UserFacingMessages.transferErrorToChinese(tr.error, tr.errorCode))
-        }
-        val size = partFile.length()
-        if (targetFile.exists()) targetFile.delete()
-        if (!partFile.renameTo(targetFile)) {
-            partFile.copyTo(targetFile, overwrite = true)
-            partFile.delete()
-        }
-        onProgress(size, size)
-        return@runCatching targetFile
-    }
-
-    throw httpAttempt.exceptionOrNull() ?: IllegalStateException("下载预览文件失败")
+} catch (ce: kotlinx.coroutines.CancellationException) {
+    throw ce
+} catch (t: Throwable) {
+    Result.failure(t)
 }
 
 private fun formatPreviewSize(bytes: Long): String {
@@ -479,7 +503,7 @@ internal fun ExoVideoPreviewPlayer(
     val exoPlayer = remember(streamUrl, retryTick) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(20_000, 90_000, 1_500, 3_000)
-            .setTargetBufferBytes(96 * 1024 * 1024)
+            .setTargetBufferBytes(48 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -608,7 +632,7 @@ internal fun ExoVideoPreviewPlayer(
             } else if (videoWidth > 0) {
                 noVideoPlayingMs = 0L
             }
-            delay(250L)
+            delay(if (isPlaying || isBuffering) 250L else 1000L)
         }
     }
 
@@ -1301,7 +1325,7 @@ internal fun ExoAudioPreviewPlayer(
     val exoPlayer = remember(streamUrl, retryTick) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(15_000, 50_000, 2_500, 5_000)
-            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setTargetBufferBytes(16 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
@@ -1375,7 +1399,7 @@ internal fun ExoAudioPreviewPlayer(
             bufferedAheadSec = ((bufPos - pos).coerceAtLeast(0L)) / 1000f
             isPlaying = exoPlayer.isPlaying
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
-            delay(250L)
+            delay(if (isPlaying || isBuffering) 250L else 1000L)
         }
     }
 
@@ -1729,31 +1753,66 @@ internal fun PdfDocumentPreview(
             var pfd by remember(activeFile.absolutePath) { mutableStateOf<ParcelFileDescriptor?>(null) }
             var pageCount by remember(activeFile.absolutePath) { mutableIntStateOf(0) }
             var openError by remember(activeFile.absolutePath) { mutableStateOf<String?>(null) }
-            var closed by remember(activeFile.absolutePath) { mutableStateOf(false) }
+            val closed = remember(activeFile.absolutePath) { java.util.concurrent.atomic.AtomicBoolean(false) }
 
-            DisposableEffect(activeFile.absolutePath) {
-                var localPfd: ParcelFileDescriptor? = null
-                var localRenderer: PdfRenderer? = null
-                runCatching {
-                    localPfd = ParcelFileDescriptor.open(activeFile, ParcelFileDescriptor.MODE_READ_ONLY)
-                    localRenderer = PdfRenderer(localPfd!!)
-                    pfd = localPfd
-                    renderer = localRenderer
-                    pageCount = localRenderer!!.pageCount
-                }.onFailure { err ->
-                    openError = "无法解析 PDF：${err.message ?: "文件可能已损坏"}"
-                    runCatching { localRenderer?.close() }
-                    runCatching { localPfd?.close() }
-                }
-
-                onDispose {
-                    closed = true
-                    synchronized(renderLock) {
+            LaunchedEffect(activeFile.absolutePath) {
+                val opened = withContext(Dispatchers.IO) {
+                    var localPfd: ParcelFileDescriptor? = null
+                    var localRenderer: PdfRenderer? = null
+                    try {
+                        localPfd = ParcelFileDescriptor.open(activeFile, ParcelFileDescriptor.MODE_READ_ONLY)
+                        localRenderer = PdfRenderer(localPfd)
+                        val count = localRenderer.pageCount
+                        if (closed.get()) {
+                            synchronized(renderLock) {
+                                runCatching { localRenderer.close() }
+                                runCatching { localPfd.close() }
+                            }
+                            Result.failure(kotlinx.coroutines.CancellationException("PDF preview disposed"))
+                        } else {
+                            Result.success(Triple(localPfd, localRenderer, count))
+                        }
+                    } catch (t: Throwable) {
                         runCatching { localRenderer?.close() }
                         runCatching { localPfd?.close() }
+                        Result.failure(t)
                     }
+                }
+                opened.onSuccess { (openedPfd, openedRenderer, count) ->
+                    if (closed.get()) {
+                        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                            synchronized(renderLock) {
+                                runCatching { openedRenderer.close() }
+                                runCatching { openedPfd.close() }
+                            }
+                        }
+                    } else {
+                        pfd = openedPfd
+                        renderer = openedRenderer
+                        pageCount = count
+                    }
+                }.onFailure { err ->
+                    if (err !is kotlinx.coroutines.CancellationException) {
+                        openError = "无法解析 PDF：${err.message ?: "文件可能已损坏"}"
+                    }
+                }
+            }
+
+            DisposableEffect(activeFile.absolutePath) {
+                onDispose {
+                    closed.set(true)
+                    val rendererToClose = renderer
+                    val pfdToClose = pfd
                     renderer = null
                     pfd = null
+                    if (rendererToClose != null || pfdToClose != null) {
+                        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                            synchronized(renderLock) {
+                                runCatching { rendererToClose?.close() }
+                                runCatching { pfdToClose?.close() }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1851,7 +1910,7 @@ internal fun PdfDocumentPreview(
                                         renderer = activeRenderer,
                                         renderLock = renderLock,
                                         pageIndex = pageIdx,
-                                        isClosed = { closed },
+                                        isClosed = { closed.get() },
                                         renderWidthPx = (1080f * zoomScale).roundToInt().coerceIn(720, 2200),
                                         modifier = if (zoomScale > 1.0f) {
                                             Modifier.width(pageWidthDp)
@@ -1912,9 +1971,10 @@ private fun PdfPageItem(
     ) {
         val bmp = pageBitmap
         if (bmp != null) {
+            val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
             val ratio = (bmp.width.toFloat() / bmp.height.coerceAtLeast(1).toFloat()).coerceIn(0.3f, 3.0f)
             Image(
-                bitmap = bmp.asImageBitmap(),
+                bitmap = imageBitmap,
                 contentDescription = "PDF 第 ${pageIndex + 1} 页",
                 contentScale = ContentScale.Fit,
                 modifier = Modifier
@@ -1954,13 +2014,52 @@ private data class XlsxSheet(
     val truncated: Boolean
 )
 
+private const val MAX_DOCX_XML_BYTES = 16 * 1024 * 1024
+
+internal fun trimIncompleteTrailingUtf8(bytes: ByteArray): ByteArray {
+    if (bytes.isEmpty()) return bytes
+    var i = bytes.size - 1
+    var contCount = 0
+    while (i >= 0 && contCount < 3 && (bytes[i].toInt() and 0xC0) == 0x80) {
+        i--
+        contCount++
+    }
+    if (i < 0) return bytes
+    val lead = bytes[i].toInt() and 0xFF
+    val expectedLen = when {
+        (lead and 0x80) == 0x00 -> 1
+        (lead and 0xE0) == 0xC0 -> 2
+        (lead and 0xF0) == 0xE0 -> 3
+        (lead and 0xF8) == 0xF0 -> 4
+        else -> 1
+    }
+    val actualLen = bytes.size - i
+    return if (actualLen < expectedLen) bytes.copyOfRange(0, i) else bytes
+}
+
+private fun readZipEntryBounded(zis: ZipInputStream, maxBytes: Int): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(16 * 1024)
+    var total = 0
+    while (true) {
+        val read = zis.read(buf)
+        if (read <= 0) break
+        total += read
+        if (total > maxBytes) {
+            error("文档正文体积超过安全上限（${maxBytes / (1024 * 1024)} MB），请使用外部应用打开")
+        }
+        out.write(buf, 0, read)
+    }
+    return out.toByteArray()
+}
+
 private fun parseDocxBlocks(file: File): List<DocxBlock> {
     var docXmlBytes: ByteArray? = null
     ZipInputStream(file.inputStream().buffered()).use { zis ->
         var entry = zis.nextEntry
         while (entry != null) {
             if (!entry.isDirectory && entry.name.equals("word/document.xml", ignoreCase = true)) {
-                docXmlBytes = zis.readBytes()
+                docXmlBytes = readZipEntryBounded(zis, MAX_DOCX_XML_BYTES)
                 break
             }
             entry = zis.nextEntry
@@ -2274,17 +2373,27 @@ private fun parseXlsxWorkbook(file: File): List<XlsxSheet> {
     var relsBytes: ByteArray? = null
     val sheetEntries = HashMap<String, ByteArray>()
 
+    var totalXlsxBytes = 0
+    val maxTotalXlsxBytes = 32 * 1024 * 1024
+
+    fun readXlsxPart(zis: ZipInputStream): ByteArray {
+        val remaining = (maxTotalXlsxBytes - totalXlsxBytes).coerceAtLeast(0)
+        val bytes = readZipEntryBounded(zis, minOf(MAX_DOCX_XML_BYTES, remaining))
+        totalXlsxBytes += bytes.size
+        return bytes
+    }
+
     ZipInputStream(file.inputStream().buffered()).use { zis ->
         var entry = zis.nextEntry
         while (entry != null) {
             if (!entry.isDirectory) {
                 val lower = entry.name.lowercase(Locale.US)
                 when {
-                    lower == "xl/sharedstrings.xml" -> sharedStringsBytes = zis.readBytes()
-                    lower == "xl/workbook.xml" -> workbookBytes = zis.readBytes()
-                    lower == "xl/_rels/workbook.xml.rels" -> relsBytes = zis.readBytes()
+                    lower == "xl/sharedstrings.xml" -> sharedStringsBytes = readXlsxPart(zis)
+                    lower == "xl/workbook.xml" -> workbookBytes = readXlsxPart(zis)
+                    lower == "xl/_rels/workbook.xml.rels" -> relsBytes = readXlsxPart(zis)
                     lower.startsWith("xl/worksheets/") && lower.endsWith(".xml") -> {
-                        sheetEntries[entry.name] = zis.readBytes()
+                        sheetEntries[entry.name] = readXlsxPart(zis)
                     }
                 }
             }
@@ -2357,7 +2466,7 @@ internal fun OfficeDocumentPreview(
         selectedSheetIdx = 0
 
         val res = withContext(Dispatchers.IO) {
-            runCatching {
+            try {
                 val file = downloadFileForPreview(
                     context = context.applicationContext,
                     entry = entry,
@@ -2371,11 +2480,16 @@ internal fun OfficeDocumentPreview(
                     }
                 ).getOrThrow()
 
-                if (kind == "docx") {
+                val parsed = if (kind == "docx") {
                     Triple(file, parseDocxBlocks(file), emptyList<XlsxSheet>())
                 } else {
                     Triple(file, emptyList<DocxBlock>(), parseXlsxWorkbook(file))
                 }
+                Result.success(parsed)
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
             }
         }
         res.onSuccess { (file, blocks, sheets) ->
@@ -2762,7 +2876,9 @@ internal fun SelectableTextPreview(
                         }
                         val isCut = hitCap || (totalFromRange > maxPreviewBytes.toLong()) ||
                             (contentLen > maxPreviewBytes.toLong())
-                        out.toByteArray().toString(Charsets.UTF_8) to isCut
+                        val rawBytes = out.toByteArray()
+                        val safeBytes = if (isCut) trimIncompleteTrailingUtf8(rawBytes) else rawBytes
+                        safeBytes.toString(Charsets.UTF_8) to isCut
                     } finally {
                         conn.disconnect()
                     }
@@ -2794,15 +2910,18 @@ internal fun SelectableTextPreview(
                         val len = tempFile.length()
                         val toRead = minOf(len, maxPreviewBytes.toLong()).toInt()
                         val buf = ByteArray(toRead)
+                        var off = 0
                         tempFile.inputStream().use { input ->
-                            var off = 0
                             while (off < toRead) {
                                 val r = input.read(buf, off, toRead - off)
                                 if (r <= 0) break
                                 off += r
                             }
                         }
-                        buf.toString(Charsets.UTF_8) to (len > maxPreviewBytes.toLong())
+                        val isCut = len > maxPreviewBytes.toLong()
+                        val rawBytes = if (off < buf.size) buf.copyOfRange(0, off) else buf
+                        val safeBytes = if (isCut) trimIncompleteTrailingUtf8(rawBytes) else rawBytes
+                        safeBytes.toString(Charsets.UTF_8) to isCut
                     }
                 } finally {
                     runCatching { tempFile.delete() }

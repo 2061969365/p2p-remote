@@ -54,6 +54,23 @@ const MAX_CONSECUTIVE_FATAL_SEND_ERRORS: u8 = 2;
 const UDP_LOSS_WINDOW: Duration = Duration::from_secs(3);
 /// Remote-reported UDP RX loss decays back to 0% if no fresh report arrives within 2x window.
 const REMOTE_UDP_LOSS_TTL: Duration = Duration::from_secs(6);
+/// Upper loss cutoff (%) for adaptive XOR FEC: >=15% indicates queue/bandwidth congestion
+/// where adding +25% parity worsens bufferbloat instead of recovering bursts.
+const ADAPTIVE_FEC_CONGESTION_CUTOFF_PCT: f64 = 15.0;
+
+fn adaptive_fec_effective_k(base_k: u8, loss_pct: f64) -> Option<u8> {
+    if base_k < 2 || loss_pct < 1.0 || loss_pct >= ADAPTIVE_FEC_CONGESTION_CUTOFF_PCT {
+        None
+    } else if loss_pct < 5.0 {
+        Some(base_k.max(8))
+    } else {
+        Some(base_k)
+    }
+}
+
+fn adaptive_frag2_fec_enabled(loss_pct: f64) -> bool {
+    (2.0..ADAPTIVE_FEC_CONGESTION_CUTOFF_PCT).contains(&loss_pct)
+}
 const PATH_PROBE_IDLE_THRESHOLD: Duration = Duration::from_millis(1500);
 const PATH_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(400);
 
@@ -1409,7 +1426,9 @@ impl SessionWorker {
                                         && frag_count >= 2
                                     {
                                         if self.config.adaptive_udp_fec && frag_count == 2 {
-                                            self.effective_udp_loss_pct(Instant::now()) >= 2.0
+                                            adaptive_frag2_fec_enabled(
+                                                self.effective_udp_loss_pct(Instant::now()),
+                                            )
                                         } else {
                                             true
                                         }
@@ -1465,13 +1484,7 @@ impl SessionWorker {
                                     Some(self.config.udp_fec_k)
                                 } else {
                                     let loss = self.effective_udp_loss_pct(Instant::now());
-                                    if loss < 1.0 {
-                                        None
-                                    } else if loss < 5.0 {
-                                        Some(self.config.udp_fec_k.max(8))
-                                    } else {
-                                        Some(self.config.udp_fec_k)
-                                    }
+                                    adaptive_fec_effective_k(self.config.udp_fec_k, loss)
                                 };
                                 let fec_frame = if let Some(k) = effective_k {
                                     let k_u32 = k as u32;
@@ -3050,11 +3063,11 @@ mod tests {
     #[tokio::test]
     async fn adaptive_udp_fec_skips_2frag_parity_on_low_loss_and_enables_on_high_loss() {
         let psk = [0x55u8; 32];
-        // Clean client->server path, 25% loss on server->client path so client observes real loss.
+        // Clean client->server path, 8% loss on server->client path (random wireless loss band).
         let (a, b) = in_memory_pair(
             FaultConfig::default(),
             FaultConfig {
-                loss_rate: 0.25,
+                loss_rate: 0.08,
                 seed: 42,
                 ..FaultConfig::default()
             },
@@ -3103,8 +3116,8 @@ mod tests {
             "adaptive FEC must skip 2-frag and UdpData parity at 0% loss"
         );
 
-        // Phase 2: Server sends 40 small UDP packets over the 25%-loss path to client.
-        for i in 0..40u32 {
+        // Phase 2: Server sends 80 small UDP packets over the 8%-loss path to client.
+        for i in 0..80u32 {
             server.send_udp(20, &i.to_be_bytes()).await.unwrap();
         }
         // Drain some received packets on client so loss estimator observes real sequence gaps.
@@ -3135,6 +3148,22 @@ mod tests {
 
         client.close().await;
         server.close().await;
+    }
+
+    #[test]
+    fn adaptive_fec_congestion_circuit_breaker_disables_fec_at_15pct_and_above() {
+        assert_eq!(adaptive_fec_effective_k(4, 0.5), None);
+        assert_eq!(adaptive_fec_effective_k(4, 2.5), Some(8));
+        assert_eq!(adaptive_fec_effective_k(4, 8.0), Some(4));
+        assert_eq!(adaptive_fec_effective_k(4, 14.9), Some(4));
+        assert_eq!(adaptive_fec_effective_k(4, 15.0), None);
+        assert_eq!(adaptive_fec_effective_k(4, 43.0), None);
+
+        assert!(!adaptive_frag2_fec_enabled(1.9));
+        assert!(adaptive_frag2_fec_enabled(2.0));
+        assert!(adaptive_frag2_fec_enabled(14.9));
+        assert!(!adaptive_frag2_fec_enabled(15.0));
+        assert!(!adaptive_frag2_fec_enabled(43.0));
     }
 
     #[tokio::test]

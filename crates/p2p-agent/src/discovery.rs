@@ -20,7 +20,11 @@ use tracing::{debug, trace};
 
 use crate::warm_pool::{WarmUdpEntry, WarmUdpPool};
 
-const IPV6_PROBE_TARGETS: &[&str] = &["[2606:4700:4700::1111]:53", "[2400:3200::1]:53"];
+const IPV6_PROBE_TARGETS: &[&str] = &[
+    "[2400:3200::1]:53",
+    "[2402:4e00::]:53",
+    "[2606:4700:4700::1111]:53",
+];
 const IPV6_MULTI_PROBE_TARGETS: &[&str] = &[
     "[2400:3200::1]:53",
     "[2402:4e00::]:53",

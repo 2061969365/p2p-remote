@@ -93,7 +93,9 @@ pub fn tune_udp_socket_buffers(sock: &UdpSocket) {
             break;
         }
     }
-    for &size in &[2 * 1024 * 1024, 1024 * 1024, 512 * 1024] {
+    // Keep SO_SNDBUF bounded (512 KiB -> 256 KiB -> 128 KiB) to prevent
+    // multi-hundred-ms kernel TX bufferbloat during high-bitrate video bursts.
+    for &size in &[512 * 1024, 256 * 1024, 128 * 1024] {
         if sock_ref.set_send_buffer_size(size).is_ok() {
             break;
         }

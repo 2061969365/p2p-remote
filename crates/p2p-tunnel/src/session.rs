@@ -36,7 +36,14 @@ const STREAM_RECV_CHANNEL_CAP: usize = 256;
 const MAX_REORDER_CHUNKS: usize = 2048;
 const EVENT_CHANNEL_CAP: usize = 2048;
 const TCP_EVENT_RESERVE: usize = 64;
-const CMD_CHANNEL_CAP: usize = 2048;
+/// Maximum UDP payload length routed through the dedicated high-priority
+/// interactive queue (mouse/keyboard input, TCP ACKs, ICMP pings).
+const INTERACTIVE_UDP_MAX_LEN: usize = 200;
+const PRIO_CMD_CHANNEL_CAP: usize = 256;
+const CMD_CHANNEL_CAP: usize = 512;
+/// Maximum TCP stream/retransmit frames flushed per `SessionWorker` select turn
+/// so bulk TCP bursts never stall interactive UDP/TUN datagrams or heartbeats.
+const MAX_STREAM_FLUSH_PER_TURN: usize = 32;
 const UDP_FEC_MAX_GROUPS: usize = 32;
 const UDP_FEC_MAX_SEEN: usize = 1024;
 const UDP_FRAG_THRESHOLD: usize = 1280;
@@ -990,6 +997,7 @@ impl StreamState {
 /// Active encrypted multiplexed tunnel session.
 pub struct TunnelSession {
     cmd_tx: mpsc::Sender<SessionCmd>,
+    prio_cmd_tx: mpsc::Sender<SessionCmd>,
     stats_meta: Arc<RwLock<StatsMeta>>,
     counters: Arc<AtomicCounters>,
     closed: Arc<AtomicBool>,
@@ -1134,6 +1142,7 @@ impl TunnelSession {
         cached_init_resp: Option<(Vec<u8>, Vec<u8>)>,
     ) -> (Self, mpsc::Receiver<IncomingStreamEvent>) {
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_CHANNEL_CAP);
+        let (prio_cmd_tx, prio_cmd_rx) = mpsc::channel(PRIO_CMD_CHANNEL_CAP);
         let (event_tx, event_rx) = mpsc::channel(EVENT_CHANNEL_CAP);
         let rtt = RttEstimator::new(&config);
         let closed = Arc::new(AtomicBool::new(false));
@@ -1156,6 +1165,7 @@ impl TunnelSession {
             closed: closed.clone(),
             cmd_tx: cmd_tx.clone(),
             cmd_rx,
+            prio_cmd_rx,
             event_tx,
             pending_tcp_events: VecDeque::new(),
             next_stream_id: if is_initiator { 1 } else { 2 },
@@ -1169,6 +1179,7 @@ impl TunnelSession {
             udp_frag_completed_set: HashSet::new(),
             udp_frag_completed_order: VecDeque::new(),
             udp_loss: UdpLossEstimator::default(),
+            cached_effective_loss_pct: 0.0,
             remote_udp_loss_bps: 0,
             remote_udp_loss_at: None,
             last_reported_loss_bps: 0,
@@ -1185,6 +1196,7 @@ impl TunnelSession {
         (
             Self {
                 cmd_tx,
+                prio_cmd_tx,
                 stats_meta,
                 counters,
                 closed,
@@ -1223,15 +1235,27 @@ impl TunnelSession {
         reply_rx.await.map_err(|_| TunnelError::Closed)?
     }
 
-    /// Send an unordered zero-HoL UDP datagram on `channel_id`.
-    pub async fn send_udp(&self, channel_id: u16, data: &[u8]) -> Result<(), TunnelError> {
-        self.cmd_tx
-            .send(SessionCmd::SendUdp {
-                channel_id,
-                data: data.to_vec(),
-            })
+    /// Send an unordered zero-HoL UDP datagram on `channel_id`, taking ownership
+    /// of `data` to avoid an extra copy. Small interactive packets (`<= 200 B`)
+    /// are routed through the high-priority command queue ahead of bulk frames.
+    pub async fn send_udp_owned(
+        &self,
+        channel_id: u16,
+        data: Vec<u8>,
+    ) -> Result<(), TunnelError> {
+        let tx = if data.len() <= INTERACTIVE_UDP_MAX_LEN {
+            &self.prio_cmd_tx
+        } else {
+            &self.cmd_tx
+        };
+        tx.send(SessionCmd::SendUdp { channel_id, data })
             .await
             .map_err(|_| TunnelError::Closed)
+    }
+
+    /// Send an unordered zero-HoL UDP datagram on `channel_id`.
+    pub async fn send_udp(&self, channel_id: u16, data: &[u8]) -> Result<(), TunnelError> {
+        self.send_udp_owned(channel_id, data.to_vec()).await
     }
 
     /// Trigger an immediate authenticated heartbeat probe across all transport pairs
@@ -1292,6 +1316,7 @@ struct SessionWorker {
     closed: Arc<AtomicBool>,
     cmd_tx: mpsc::Sender<SessionCmd>,
     cmd_rx: mpsc::Receiver<SessionCmd>,
+    prio_cmd_rx: mpsc::Receiver<SessionCmd>,
     event_tx: mpsc::Sender<IncomingStreamEvent>,
     pending_tcp_events: VecDeque<IncomingStreamEvent>,
     next_stream_id: u32,
@@ -1305,6 +1330,7 @@ struct SessionWorker {
     udp_frag_completed_set: HashSet<(u16, u32)>,
     udp_frag_completed_order: VecDeque<(u16, u32)>,
     udp_loss: UdpLossEstimator,
+    cached_effective_loss_pct: f64,
     remote_udp_loss_bps: u16,
     remote_udp_loss_at: Option<Instant>,
     last_reported_loss_bps: u16,
@@ -1343,6 +1369,10 @@ impl SessionWorker {
 
         loop {
             tokio::select! {
+                biased;
+                Some(SessionCmd::SendUdp { channel_id, data }) = self.prio_cmd_rx.recv() => {
+                    self.handle_send_udp(channel_id, data).await;
+                }
                 recv_res = self.transport.recv_with_pair() => {
                     match recv_res {
                         Ok((pkt, addr, pair_idx)) => {
@@ -1355,6 +1385,10 @@ impl SessionWorker {
                             break;
                         }
                     }
+                }
+                _ = hb_tick.tick() => {
+                    let ts_us = self.start_instant.elapsed().as_micros() as u64;
+                    let _ = self.send_frame(&Frame::Heartbeat { ts_us }).await;
                 }
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
@@ -1407,141 +1441,7 @@ impl SessionWorker {
                             }
                         }
                         Some(SessionCmd::SendUdp { channel_id, data }) => {
-                            if data.len() > UDP_FRAG_THRESHOLD {
-                                let frag_count = data.len().div_ceil(UDP_FRAG_CHUNK_SIZE);
-                                if frag_count > UDP_FRAG_MAX_FRAGS {
-                                    debug!(
-                                        channel_id,
-                                        len = data.len(),
-                                        frag_count,
-                                        "Dropping oversized UDP datagram exceeding max fragment count"
-                                    );
-                                } else {
-                                    let msg_id =
-                                        self.udp_frag_next_msg_id & !UDP_FRAG_FEC_TAG;
-                                    self.udp_frag_next_msg_id =
-                                        msg_id.wrapping_add(1) & !UDP_FRAG_FEC_TAG;
-                                    let frag_count_u8 = frag_count as u8;
-                                    let emit_frag_fec = if self.config.udp_fec_k >= 2
-                                        && frag_count >= 2
-                                    {
-                                        if self.config.adaptive_udp_fec && frag_count == 2 {
-                                            adaptive_frag2_fec_enabled(
-                                                self.effective_udp_loss_pct(Instant::now()),
-                                            )
-                                        } else {
-                                            true
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    let mut frag_parity = emit_frag_fec.then(Vec::new);
-                                    for (idx, chunk) in
-                                        data.chunks(UDP_FRAG_CHUNK_SIZE).enumerate()
-                                    {
-                                        if let Some(parity) = frag_parity.as_mut() {
-                                            xor_into(parity, chunk);
-                                        }
-                                        let _ = self
-                                            .send_frame(&Frame::UdpFrag {
-                                                channel_id,
-                                                msg_id,
-                                                frag_idx: idx as u8,
-                                                frag_count: frag_count_u8,
-                                                payload: chunk.to_vec(),
-                                            })
-                                            .await;
-                                        if self.should_terminate_on_fatal_send_err() {
-                                            break;
-                                        }
-                                    }
-                                    if let Some(parity) = frag_parity {
-                                        if !self.should_terminate_on_fatal_send_err() {
-                                            let fec = Frame::UdpFec {
-                                                channel_id,
-                                                group_id: UDP_FRAG_FEC_TAG | msg_id,
-                                                k: frag_count_u8,
-                                                parity,
-                                            };
-                                            if self.send_frame(&fec).await {
-                                                self.counters
-                                                    .udp_fec_sent
-                                                    .fetch_add(1, Ordering::Relaxed);
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                let seq = {
-                                    let entry = self.udp_tx_seq.entry(channel_id).or_insert(0);
-                                    let s = *entry;
-                                    *entry = entry.wrapping_add(1);
-                                    s
-                                };
-                                let effective_k = if self.config.udp_fec_k < 2 {
-                                    None
-                                } else if !self.config.adaptive_udp_fec {
-                                    Some(self.config.udp_fec_k)
-                                } else {
-                                    let loss = self.effective_udp_loss_pct(Instant::now());
-                                    adaptive_fec_effective_k(self.config.udp_fec_k, loss)
-                                };
-                                let fec_frame = if let Some(k) = effective_k {
-                                    let k_u32 = k as u32;
-                                    let group_id = seq / k_u32;
-                                    let slot = seq % k_u32;
-                                    let grp = self
-                                        .udp_fec_tx
-                                        .entry(channel_id)
-                                        .or_insert_with(|| UdpFecTxGroup {
-                                            group_id,
-                                            k,
-                                            count: 0,
-                                            parity: Vec::new(),
-                                        });
-                                    if grp.group_id != group_id || grp.k != k {
-                                        grp.group_id = group_id;
-                                        grp.k = k;
-                                        grp.count = 0;
-                                        grp.parity.clear();
-                                    }
-                                    if slot == grp.count as u32 {
-                                        xor_into(&mut grp.parity, &data);
-                                        grp.count = grp.count.saturating_add(1);
-                                    }
-                                    if slot == k_u32 - 1 && grp.count == k {
-                                        let parity = std::mem::take(&mut grp.parity);
-                                        grp.group_id = group_id.wrapping_add(1);
-                                        grp.count = 0;
-                                        Some(Frame::UdpFec {
-                                            channel_id,
-                                            group_id,
-                                            k,
-                                            parity,
-                                        })
-                                    } else {
-                                        None
-                                    }
-                                } else {
-                                    None
-                                };
-                                let _ = self
-                                    .send_frame(&Frame::UdpData {
-                                        channel_id,
-                                        seq,
-                                        data,
-                                    })
-                                    .await;
-                                if let Some(fec) = fec_frame {
-                                    if !self.should_terminate_on_fatal_send_err()
-                                        && self.send_frame(&fec).await
-                                    {
-                                        self.counters
-                                            .udp_fec_sent
-                                            .fetch_add(1, Ordering::Relaxed);
-                                    }
-                                }
-                            }
+                            self.handle_send_udp(channel_id, data).await;
                         }
                         Some(SessionCmd::ProbePath) => {
                             self.last_path_probe_at = Instant::now();
@@ -1568,11 +1468,12 @@ impl SessionWorker {
                         break;
                     }
                     self.prune_expired_udp_frags();
-                    self.update_udp_loss_metric(Instant::now());
+                    let now = Instant::now();
+                    self.cached_effective_loss_pct = self.effective_udp_loss_pct(now);
                     if self.last_rx_at.elapsed() >= PATH_PROBE_IDLE_THRESHOLD
                         && self.last_path_probe_at.elapsed() >= PATH_PROBE_MIN_INTERVAL
                     {
-                        self.last_path_probe_at = Instant::now();
+                        self.last_path_probe_at = now;
                         let ts_us = self.start_instant.elapsed().as_micros() as u64;
                         let _ = self
                             .send_frame_all_pairs(&Frame::Heartbeat { ts_us })
@@ -1580,10 +1481,6 @@ impl SessionWorker {
                     }
                     self.flush_pending_tcp_events();
                     self.run_retransmits().await;
-                }
-                _ = hb_tick.tick() => {
-                    let ts_us = self.start_instant.elapsed().as_micros() as u64;
-                    let _ = self.send_frame(&Frame::Heartbeat { ts_us }).await;
                 }
             }
 
@@ -1605,6 +1502,131 @@ impl SessionWorker {
         }
         for (_, mut st) in self.streams.drain() {
             st.reset();
+        }
+    }
+
+    /// Handles an outbound UDP datagram (from either the high-priority interactive
+    /// queue or the bulk queue), using the `rto_tick`-cached loss estimate for adaptive FEC.
+    async fn handle_send_udp(&mut self, channel_id: u16, data: Vec<u8>) {
+        if data.len() > UDP_FRAG_THRESHOLD {
+            let frag_count = data.len().div_ceil(UDP_FRAG_CHUNK_SIZE);
+            if frag_count > UDP_FRAG_MAX_FRAGS {
+                debug!(
+                    channel_id,
+                    len = data.len(),
+                    frag_count,
+                    "Dropping oversized UDP datagram exceeding max fragment count"
+                );
+            } else {
+                let msg_id = self.udp_frag_next_msg_id & !UDP_FRAG_FEC_TAG;
+                self.udp_frag_next_msg_id = msg_id.wrapping_add(1) & !UDP_FRAG_FEC_TAG;
+                let frag_count_u8 = frag_count as u8;
+                let emit_frag_fec = if self.config.udp_fec_k >= 2 && frag_count >= 2 {
+                    if self.config.adaptive_udp_fec && frag_count == 2 {
+                        adaptive_frag2_fec_enabled(self.cached_effective_loss_pct)
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                let mut frag_parity = emit_frag_fec.then(Vec::new);
+                for (idx, chunk) in data.chunks(UDP_FRAG_CHUNK_SIZE).enumerate() {
+                    if let Some(parity) = frag_parity.as_mut() {
+                        xor_into(parity, chunk);
+                    }
+                    let _ = self
+                        .send_frame(&Frame::UdpFrag {
+                            channel_id,
+                            msg_id,
+                            frag_idx: idx as u8,
+                            frag_count: frag_count_u8,
+                            payload: chunk.to_vec(),
+                        })
+                        .await;
+                    if self.should_terminate_on_fatal_send_err() {
+                        break;
+                    }
+                }
+                if let Some(parity) = frag_parity {
+                    if !self.should_terminate_on_fatal_send_err() {
+                        let fec = Frame::UdpFec {
+                            channel_id,
+                            group_id: UDP_FRAG_FEC_TAG | msg_id,
+                            k: frag_count_u8,
+                            parity,
+                        };
+                        if self.send_frame(&fec).await {
+                            self.counters.udp_fec_sent.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                }
+            }
+        } else {
+            let seq = {
+                let entry = self.udp_tx_seq.entry(channel_id).or_insert(0);
+                let s = *entry;
+                *entry = entry.wrapping_add(1);
+                s
+            };
+            let effective_k = if self.config.udp_fec_k < 2 {
+                None
+            } else if !self.config.adaptive_udp_fec {
+                Some(self.config.udp_fec_k)
+            } else {
+                adaptive_fec_effective_k(self.config.udp_fec_k, self.cached_effective_loss_pct)
+            };
+            let fec_frame = if let Some(k) = effective_k {
+                let k_u32 = k as u32;
+                let group_id = seq / k_u32;
+                let slot = seq % k_u32;
+                let grp = self
+                    .udp_fec_tx
+                    .entry(channel_id)
+                    .or_insert_with(|| UdpFecTxGroup {
+                        group_id,
+                        k,
+                        count: 0,
+                        parity: Vec::new(),
+                    });
+                if grp.group_id != group_id || grp.k != k {
+                    grp.group_id = group_id;
+                    grp.k = k;
+                    grp.count = 0;
+                    grp.parity.clear();
+                }
+                if slot == grp.count as u32 {
+                    xor_into(&mut grp.parity, &data);
+                    grp.count = grp.count.saturating_add(1);
+                }
+                if slot == k_u32 - 1 && grp.count == k {
+                    let parity = std::mem::take(&mut grp.parity);
+                    grp.group_id = group_id.wrapping_add(1);
+                    grp.count = 0;
+                    Some(Frame::UdpFec {
+                        channel_id,
+                        group_id,
+                        k,
+                        parity,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let _ = self
+                .send_frame(&Frame::UdpData {
+                    channel_id,
+                    seq,
+                    data,
+                })
+                .await;
+            if let Some(fec) = fec_frame {
+                if !self.should_terminate_on_fatal_send_err() && self.send_frame(&fec).await {
+                    self.counters.udp_fec_sent.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -1639,11 +1661,20 @@ impl SessionWorker {
         }
     }
 
-    /// Emit a UDP datagram without starving `TcpOpen` events: always preserve
-    /// `TCP_EVENT_RESERVE` slots inside `event_tx` for control/TCP stream opens.
+    /// Emit a UDP datagram without starving `TcpOpen` events: preserve
+    /// `TCP_EVENT_RESERVE` slots for bulk datagrams, while allowing small
+    /// interactive packets (`<= 200 B`: mouse/keyboard/ACK/ICMP) through as
+    /// long as at least 2 slots remain.
     fn emit_udp_event(&mut self, channel_id: u16, data: Vec<u8>) {
         self.flush_pending_tcp_events();
-        if !self.pending_tcp_events.is_empty() || self.event_tx.capacity() <= TCP_EVENT_RESERVE {
+        let is_interactive = data.len() <= INTERACTIVE_UDP_MAX_LEN;
+        if is_interactive {
+            if self.event_tx.capacity() <= 1 {
+                return;
+            }
+        } else if !self.pending_tcp_events.is_empty()
+            || self.event_tx.capacity() <= TCP_EVENT_RESERVE
+        {
             return;
         }
         let _ = self
@@ -2269,7 +2300,10 @@ impl SessionWorker {
     async fn flush_stream_tx(&mut self, stream_id: u32) {
         let mut to_send = Vec::new();
         if let Some(st) = self.streams.get_mut(&stream_id) {
-            while let Some((chunk, queued_tx)) = st.pending_writes.pop_front() {
+            while to_send.len() < MAX_STREAM_FLUSH_PER_TURN {
+                let Some((chunk, queued_tx)) = st.pending_writes.pop_front() else {
+                    break;
+                };
                 let fits = st
                     .in_flight_bytes
                     .checked_add(chunk.len())
@@ -2345,6 +2379,9 @@ impl SessionWorker {
                 window_updates.push(update);
             }
             for (&seq, item) in &mut st.unacked {
+                if resend_frames.len() >= MAX_STREAM_FLUSH_PER_TURN {
+                    break;
+                }
                 let effective_rto = self.rtt.rto_for_retry(item.retransmit_count);
                 if now.duration_since(item.sent_at) >= effective_rto {
                     match &item.payload {
@@ -3369,6 +3406,121 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(135),
             "expected fast 50ms early retry recovery (<135ms), got {elapsed:?}"
+        );
+
+        init_sess.close().await;
+        resp_sess.close().await;
+    }
+
+    #[tokio::test]
+    async fn interactive_small_udp_packets_bypass_video_burst_queue() {
+        /// Wraps a transport with a realistic ~25 Mbps per-packet serialization delay
+        /// (~400 us for a 1280 B video frame, ~20 us for a 64 B mouse packet) so we can
+        /// observe real queueing latency under an I-frame burst.
+        struct PacedTransport {
+            inner: InMemoryTransport,
+        }
+        impl TunnelTransport for PacedTransport {
+            fn send<'a>(&'a self, data: &'a [u8]) -> crate::transport::BoxFuture<'a, IoResult<()>> {
+                Box::pin(async move {
+                    let wire_delay = if data.len() > INTERACTIVE_UDP_MAX_LEN + 64 {
+                        Duration::from_micros(400)
+                    } else {
+                        Duration::from_micros(20)
+                    };
+                    tokio::time::sleep(wire_delay).await;
+                    self.inner.send(data).await
+                })
+            }
+
+            fn recv<'a>(
+                &'a self,
+            ) -> crate::transport::BoxFuture<'a, IoResult<(Vec<u8>, Option<std::net::SocketAddr>)>>
+            {
+                self.inner.recv()
+            }
+
+            fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+                self.inner.peer_addr()
+            }
+
+            fn set_peer_addr(&self, addr: std::net::SocketAddr) {
+                self.inner.set_peer_addr(addr);
+            }
+        }
+
+        let (a, b) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+        let ta = Arc::new(PacedTransport { inner: a });
+        let tb = Arc::new(b);
+        let cfg = TunnelConfig {
+            psk: [0x88u8; 32],
+            handshake_timeout: Duration::from_secs(3),
+            ..TunnelConfig::default()
+        };
+
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(ta, cfg.clone()),
+            TunnelSession::accept_responder(tb, cfg),
+        );
+        let (init_sess, _init_rx) = init_res.expect("initiator handshake ok");
+        let (resp_sess, mut resp_rx) = resp_res.expect("responder handshake ok");
+
+        // Enqueue a 120-packet 1280 B video I-frame burst (~48 ms of paced wire backlog).
+        let video_count: usize = 120;
+        let mouse_count: usize = 5;
+        let video_pkt = vec![0xABu8; 1280];
+        for _ in 0..video_count {
+            init_sess
+                .send_udp_owned(1, video_pkt.clone())
+                .await
+                .expect("queue video pkt");
+        }
+
+        // Immediately inject 5 small 64 B interactive mouse packets AFTER the video burst.
+        let mouse_sent_at = Instant::now();
+        for idx in 0..mouse_count {
+            let mut pkt = vec![0x55u8; 64];
+            pkt[0] = idx as u8;
+            init_sess
+                .send_udp_owned(1, pkt)
+                .await
+                .expect("queue mouse pkt");
+        }
+
+        let mut video_before_last_mouse = 0usize;
+        let mut mouse_seen = 0usize;
+        let mut mouse_latencies_ms = Vec::new();
+        let mut total_received = 0usize;
+
+        let deadline = tokio::time::sleep(Duration::from_secs(5));
+        tokio::pin!(deadline);
+        while total_received < video_count + mouse_count {
+            tokio::select! {
+                _ = &mut deadline => panic!(
+                    "timed out waiting for packets: received={total_received}, mouse_seen={mouse_seen}"
+                ),
+                ev = resp_rx.recv() => {
+                    let Some(IncomingStreamEvent::UdpData { data, .. }) = ev else {
+                        continue;
+                    };
+                    total_received += 1;
+                    if data.len() == 64 {
+                        mouse_seen += 1;
+                        mouse_latencies_ms.push(mouse_sent_at.elapsed().as_secs_f64() * 1000.0);
+                    } else if mouse_seen < mouse_count {
+                        video_before_last_mouse += 1;
+                    }
+                }
+            }
+        }
+
+        eprintln!(
+            "SIM_RESULT mouse_seen={mouse_seen}/{mouse_count} video_before_last_mouse={video_before_last_mouse}/{video_count} mouse_latencies_ms={mouse_latencies_ms:?}"
+        );
+        assert_eq!(mouse_seen, mouse_count, "all interactive packets must arrive");
+        assert!(
+            video_before_last_mouse < video_count / 2,
+            "interactive packets should jump ahead of queued video burst (video_before_last_mouse={video_before_last_mouse}/{video_count})"
         );
 
         init_sess.close().await;

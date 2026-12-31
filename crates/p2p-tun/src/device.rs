@@ -149,6 +149,21 @@ impl TunDevice {
         }
     }
 
+    /// Reads the next raw IPv4 packet as an owned `Vec<u8>`, avoiding an extra
+    /// copy on backends (like Windows Wintun) that already own the packet buffer.
+    pub async fn read_packet_owned(&self) -> io::Result<Vec<u8>> {
+        match self {
+            #[cfg(windows)]
+            Self::Windows(dev) => dev.read_packet_owned().await,
+            _ => {
+                let mut buf = vec![0u8; (self.mtu() as usize).max(1500) + 128];
+                let n = self.read_packet(&mut buf).await?;
+                buf.truncate(n);
+                Ok(buf)
+            }
+        }
+    }
+
     /// Writes a raw IPv4 packet into the virtual interface.
     pub async fn write_packet(&self, pkt: &[u8]) -> io::Result<()> {
         match self {

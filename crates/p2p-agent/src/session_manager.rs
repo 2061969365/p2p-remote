@@ -53,7 +53,7 @@ const IPV6_ESTABLISHED_NO_BLACKLIST_MIN_AGE: Duration = Duration::from_secs(5);
 const IPV6_WARMUP_MAGIC: &[u8; 8] = b"P2PV6PN\0";
 const IPV6_WARMUP_COUNT: usize = 4;
 const IPV6_WARMUP_INTERVAL: Duration = Duration::from_millis(60);
-const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(50);
+const HAPPY_EYEBALLS_WAN_HEADSTART: Duration = Duration::from_millis(250);
 const LAN_OVER_IPV6_HEADSTART: Duration = Duration::from_millis(40);
 
 fn ipv6_cooldown_for_failures(failures: u32) -> Duration {
@@ -1464,26 +1464,41 @@ impl SessionManager {
         let sessions = Arc::clone(&self.sessions);
         let local_device_id = self.config.device_id.clone();
         tokio::spawn(async move {
-            let buf_len = (dev.mtu() as usize).max(1500) + 128;
-            let mut buf = vec![0u8; buf_len];
+            let mut cached_peer: Option<(String, Arc<PeerSessionEntry>)> = None;
             loop {
-                match dev.read_packet(&mut buf).await {
-                    Ok(0) => continue,
-                    Ok(n) => {
-                        let pkt = &buf[..n];
-                        let Some(peer_id) = mesh_router.resolve_peer(pkt) else {
+                match dev.read_packet_owned().await {
+                    Ok(pkt) if pkt.is_empty() => continue,
+                    Ok(pkt) => {
+                        let Some(peer_id) = mesh_router.resolve_peer(&pkt) else {
                             continue;
                         };
                         if peer_id == local_device_id {
                             continue;
                         }
-                        let entry_opt = sessions.read().await.get(&peer_id).cloned();
-                        if let Some(entry) = entry_opt {
-                            if entry.is_alive() {
-                                if let Err(e) = entry.session.send_udp(TUN_CHANNEL_ID, pkt).await {
-                                    debug!(peer = %peer_id, len = n, error = %e, "TUN UDP forward send failed");
-                                }
+                        let entry = match &cached_peer {
+                            Some((cached_id, cached_entry))
+                                if cached_id == &peer_id && cached_entry.is_alive() =>
+                            {
+                                Arc::clone(cached_entry)
                             }
+                            _ => {
+                                let Some(fresh) = sessions.read().await.get(&peer_id).cloned()
+                                else {
+                                    cached_peer = None;
+                                    continue;
+                                };
+                                if !fresh.is_alive() {
+                                    cached_peer = None;
+                                    continue;
+                                }
+                                cached_peer = Some((peer_id.clone(), Arc::clone(&fresh)));
+                                fresh
+                            }
+                        };
+                        let pkt_len = pkt.len();
+                        if let Err(e) = entry.session.send_udp_owned(TUN_CHANNEL_ID, pkt).await {
+                            cached_peer = None;
+                            debug!(peer = %peer_id, len = pkt_len, error = %e, "TUN UDP forward send failed");
                         }
                     }
                     Err(e) => {
@@ -7419,8 +7434,8 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(
-            elapsed < Duration::from_millis(200),
-            "3-way race took too long: {elapsed:?}"
+            elapsed < Duration::from_millis(500),
+            "3-way race took too long after 250ms IPv6 headstart: {elapsed:?}"
         );
         let entry = init_mgr
             .get_peer("host-3way")
@@ -8022,7 +8037,7 @@ mod tests {
         assert_eq!(TUNNEL_HEARTBEAT_INTERVAL, Duration::from_millis(1000));
         assert_eq!(TUNNEL_IDLE_TIMEOUT, Duration::from_secs(15));
         assert_eq!(ZOMBIE_SESSION_RX_STALE, Duration::from_millis(5000));
-        assert_eq!(HAPPY_EYEBALLS_WAN_HEADSTART, Duration::from_millis(50));
+        assert_eq!(HAPPY_EYEBALLS_WAN_HEADSTART, Duration::from_millis(250));
     }
 
     #[test]

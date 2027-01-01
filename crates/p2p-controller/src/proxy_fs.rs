@@ -30,7 +30,25 @@ pub const PROXY_CHUNK_SIZE: usize = 64 * 1024;
 
 /// Chunk size and bounded read-ahead depth for streaming downloads (`4 MiB` lookahead).
 const PROXY_STREAM_CHUNK_SIZE: usize = 512 * 1024;
+const PROXY_STREAM_FIRST_CHUNK_SIZE: usize = 64 * 1024;
+const PROXY_STREAM_SECOND_CHUNK_SIZE: usize = 256 * 1024;
 const PROXY_STREAM_READ_AHEAD_CHUNKS: usize = 8;
+
+fn progressive_proxy_chunk_size(chunk_index: usize) -> usize {
+    match chunk_index {
+        0 => PROXY_STREAM_FIRST_CHUNK_SIZE,
+        1 => PROXY_STREAM_SECOND_CHUNK_SIZE,
+        _ => PROXY_STREAM_CHUNK_SIZE,
+    }
+}
+
+fn progressive_proxy_pipeline_depth(completed_chunks: usize, max_depth: usize) -> usize {
+    match completed_chunks {
+        0 => 1,
+        1 => 2.min(max_depth),
+        _ => max_depth,
+    }
+}
 
 /// Maximum upload size accepted by `/api/v1/proxy-fs/upload` (128 MiB).
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
@@ -414,7 +432,9 @@ fn build_download_response(plan: &DownloadPlan, body: Body) -> Response {
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, plan.len.to_string())
         .header(header::ETAG, &plan.etag)
-        .header(header::CONTENT_DISPOSITION, &plan.disposition);
+        .header(header::CONTENT_DISPOSITION, &plan.disposition)
+        .header(header::CACHE_CONTROL, "no-transform")
+        .header("x-accel-buffering", "no");
 
     if plan.content_type == "image/svg+xml" || plan.content_type.starts_with("text/html") {
         builder = builder.header(header::CONTENT_SECURITY_POLICY, "sandbox");
@@ -953,6 +973,8 @@ fn build_virtual_download_response(plan: &DownloadPlan, body: Body) -> Response 
         .header(header::CONTENT_TYPE, plan.content_type)
         .header(header::ACCEPT_RANGES, "none")
         .header(header::CONTENT_DISPOSITION, &plan.disposition)
+        .header(header::CACHE_CONTROL, "no-transform")
+        .header("x-accel-buffering", "no")
         .body(body)
         .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
@@ -1099,24 +1121,30 @@ pub async fn proxy_fs_download(
     let remaining_init = plan.len;
 
     tokio::spawn(async move {
-        // Pipeline up to 4 concurrent ReadChunk RPCs (agent supports MAX_CONCURRENT_FILE_PROXY = 8)
-        // while preserving strict byte order, cutting WAN RTT bottlenecks by ~4x.
+        // Progressive pipeline: start with 1x 64 KiB ReadChunk for instant first-frame TTFB
+        // and cheap MP4 header probes, then ramp 1 -> 2 -> 4 concurrent 512 KiB RPCs.
         const PIPELINE_DEPTH: usize = 4;
         let mut next_offset = start;
         let mut scheduled_remaining = remaining_init;
+        let mut scheduled_chunks: usize = 0;
+        let mut completed_chunks: usize = 0;
         let mut inflight: std::collections::VecDeque<(
             u32,
             tokio::task::JoinHandle<Result<RpcData, crate::state::ProxyError>>,
         )> = std::collections::VecDeque::with_capacity(PIPELINE_DEPTH);
 
-        let spawn_next = |next_offset: &mut u64,
+        let spawn_next = |target_depth: usize,
+                          next_offset: &mut u64,
                           scheduled_remaining: &mut u64,
+                          scheduled_chunks: &mut usize,
                           inflight: &mut std::collections::VecDeque<(
             u32,
             tokio::task::JoinHandle<Result<RpcData, crate::state::ProxyError>>,
         )>| {
-            while inflight.len() < PIPELINE_DEPTH && *scheduled_remaining > 0 {
-                let want = (*scheduled_remaining).min(PROXY_STREAM_CHUNK_SIZE as u64) as u32;
+            while inflight.len() < target_depth && *scheduled_remaining > 0 {
+                let chunk_cap = progressive_proxy_chunk_size(*scheduled_chunks) as u64;
+                *scheduled_chunks = scheduled_chunks.saturating_add(1);
+                let want = (*scheduled_remaining).min(chunk_cap) as u32;
                 let req_offset = *next_offset;
                 *next_offset = next_offset.saturating_add(want as u64);
                 *scheduled_remaining = scheduled_remaining.saturating_sub(want as u64);
@@ -1140,11 +1168,25 @@ pub async fn proxy_fs_download(
             }
         };
 
-        spawn_next(&mut next_offset, &mut scheduled_remaining, &mut inflight);
+        spawn_next(
+            progressive_proxy_pipeline_depth(completed_chunks, PIPELINE_DEPTH),
+            &mut next_offset,
+            &mut scheduled_remaining,
+            &mut scheduled_chunks,
+            &mut inflight,
+        );
         let mut remaining = remaining_init;
 
         while let Some((expected_len, mut handle)) = inflight.pop_front() {
-            spawn_next(&mut next_offset, &mut scheduled_remaining, &mut inflight);
+            if completed_chunks > 0 {
+                spawn_next(
+                    progressive_proxy_pipeline_depth(completed_chunks, PIPELINE_DEPTH),
+                    &mut next_offset,
+                    &mut scheduled_remaining,
+                    &mut scheduled_chunks,
+                    &mut inflight,
+                );
+            }
             let join_res = tokio::select! {
                 _ = tx.closed() => {
                     handle.abort();
@@ -1206,6 +1248,14 @@ pub async fn proxy_fs_download(
                             .await;
                         break;
                     }
+                    completed_chunks = completed_chunks.saturating_add(1);
+                    spawn_next(
+                        progressive_proxy_pipeline_depth(completed_chunks, PIPELINE_DEPTH),
+                        &mut next_offset,
+                        &mut scheduled_remaining,
+                        &mut scheduled_chunks,
+                        &mut inflight,
+                    );
                 }
                 Ok(_) => {
                     let _ = tx

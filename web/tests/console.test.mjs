@@ -1396,7 +1396,9 @@ test("Wave 24a preserveView, batch select, sticky batch bar, and smooth video pr
 
   assert.ok(app.includes('id="previewVideo"'));
   assert.ok(app.includes('controls playsinline preload="auto"'));
-  assert.ok(app.includes("AUTO_BUFFER_RESUME_SECS = 2.5"));
+  assert.ok(app.includes("AUTO_BUFFER_RESUME_SECS = 1.2"));
+  assert.ok(app.includes("if (video.currentTime > 0)"));
+  assert.ok(app.includes("video.readyState >= 2"));
   assert.ok(app.includes("正在自动缓冲…"));
   assert.ok(app.includes("已缓冲 ${ahead.toFixed(1)}s"));
   assert.ok(app.includes("[0.5, 0.75, 1, 1.25, 1.5, 2, 3]"));
@@ -1841,7 +1843,7 @@ test("Wave 25 mpegts.js vendor bundle, .ts MSE wiring, and 4K HEVC compat=1 fall
   assert.ok(app.includes("window.mpegts.isSupported()"));
   assert.ok(app.includes("window.mpegts.createPlayer"));
   assert.ok(app.includes('type: "mpegts"'));
-  assert.ok(app.includes("stashInitialSize: 1024 * 1024"));
+  assert.ok(app.includes("stashInitialSize: 128 * 1024"));
   assert.ok(app.includes("tsPlayer.unload()"));
   assert.ok(app.includes("tsPlayer.detachMediaElement()"));
   assert.ok(app.includes("tsPlayer.destroy()"));

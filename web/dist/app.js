@@ -115,7 +115,7 @@ const SSE_BACKOFF_MS = [1000, 2000, 5000];
 const POLL_FAST_MS = 2000;
 const POLL_SAFE_MS = 10000;
 const LIVE_REFRESH_MIN_INTERVAL_MS = 1000;
-const AUTO_BUFFER_RESUME_SECS = 2.5;
+const AUTO_BUFFER_RESUME_SECS = 1.2;
 const TEXT_PREVIEW_MAX_BYTES = 512 * 1024;
 const VIDEO_PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const VIDEO_CODEC_FALLBACK_EXTS = new Set(["mkv", "ts", "m2ts", "mts", "flv"]);
@@ -3561,7 +3561,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     const explicitEmptyTracks = Boolean(
       video.videoTracks && typeof video.videoTracks.length === "number" && video.videoTracks.length === 0,
     );
-    if (video.videoWidth === 0 && (explicitEmptyTracks || video.readyState >= 1)) {
+    if (video.videoWidth === 0 && (explicitEmptyTracks || video.readyState >= 2)) {
       if (
         shouldAutoSwitchToCompat({
           channel: ctx.channel,
@@ -3638,7 +3638,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
         {
           enableWorker: false,
           enableStashBuffer: true,
-          stashInitialSize: 1024 * 1024,
+          stashInitialSize: 128 * 1024,
           autoCleanupSourceBuffer: true,
           autoCleanupMaxBackwardDuration: 30,
           autoCleanupMinBackwardDuration: 15,
@@ -3731,19 +3731,27 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
 
   const onWaiting = () => {
     if (video.ended) return;
-    isAutoBuffering = true;
-    canPlayThroughSeen = false;
-    if (!video.paused) {
-      shouldResume = true;
-      guardPaused = true;
-      try {
-        video.pause();
-      } catch {
-        guardPaused = false;
+    // Do not hard-pause before the first frame has started playing; let the browser
+    // render frame 0 immediately and keep buffering smoothly in the background.
+    if (video.currentTime > 0) {
+      isAutoBuffering = true;
+      canPlayThroughSeen = false;
+      if (!video.paused) {
+        shouldResume = true;
+        guardPaused = true;
+        try {
+          video.pause();
+        } catch {
+          guardPaused = false;
+        }
       }
+      if (overlay) overlay.hidden = false;
+      if (hint) hint.textContent = "等待连续缓冲达到安全阈值后自动恢复播放…";
+    } else if (video.readyState < 2) {
+      if (overlay) overlay.hidden = false;
+      if (overlayText) overlayText.textContent = "正在加载首帧…";
+      if (hint) hint.textContent = "正在加载首帧，首帧就绪后边播边缓冲…";
     }
-    if (overlay) overlay.hidden = false;
-    if (hint) hint.textContent = "等待连续缓冲达到安全阈值后自动恢复播放…";
     updateBufferHud();
   };
 
@@ -3778,12 +3786,24 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   };
 
   const onLoadedData = () => {
+    if (video.currentTime === 0 && video.readyState >= 2) {
+      isAutoBuffering = false;
+      if (overlay) overlay.hidden = true;
+    }
     updateBufferHud();
     if (video.videoWidth > 0 && video.videoHeight > 0) {
       hideCodecHint();
     } else if (video.videoWidth === 0) {
       checkVideoTrackPresence();
     }
+  };
+
+  const onCanPlay = () => {
+    if (video.currentTime === 0) {
+      isAutoBuffering = false;
+      if (overlay) overlay.hidden = true;
+    }
+    onLoadedMetadata();
   };
 
   const onResize = () => {
@@ -3865,7 +3885,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   video.addEventListener("timeupdate", updateBufferHud);
   video.addEventListener("loadedmetadata", onLoadedMetadata);
   video.addEventListener("loadeddata", onLoadedData);
-  video.addEventListener("canplay", onLoadedMetadata);
+  video.addEventListener("canplay", onCanPlay);
   video.addEventListener("resize", onResize);
   video.addEventListener("canplaythrough", onCanPlayThrough);
   video.addEventListener("error", onError);
@@ -3887,7 +3907,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     video.removeEventListener("timeupdate", updateBufferHud);
     video.removeEventListener("loadedmetadata", onLoadedMetadata);
     video.removeEventListener("loadeddata", onLoadedData);
-    video.removeEventListener("canplay", onLoadedMetadata);
+    video.removeEventListener("canplay", onCanPlay);
     video.removeEventListener("resize", onResize);
     video.removeEventListener("canplaythrough", onCanPlayThrough);
     video.removeEventListener("error", onError);

@@ -51,7 +51,19 @@ const SHA256_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
 
 /// Chunk size and bounded read-ahead depth for streaming downloads (`12 MiB` buffer).
 const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
+const STREAM_FIRST_CHUNK_SIZE: usize = 64 * 1024;
+const STREAM_SECOND_CHUNK_SIZE: usize = 256 * 1024;
 const STREAM_READ_AHEAD_CHUNKS: usize = 12;
+
+/// Progressive chunk sizing: small first chunk for fast video first-frame TTFB and cheap
+/// MP4 header probes, ramping smoothly to `STREAM_CHUNK_SIZE` for sustained throughput.
+fn progressive_stream_chunk_size(chunk_index: usize) -> usize {
+    match chunk_index {
+        0 => STREAM_FIRST_CHUNK_SIZE,
+        1 => STREAM_SECOND_CHUNK_SIZE,
+        _ => STREAM_CHUNK_SIZE,
+    }
+}
 
 /// Chunk size for raw binary streaming uploads (`512 KiB`, within `p2p_rpc::MAX_WRITE_CHUNK_LEN`).
 const UPLOAD_STREAM_CHUNK_SIZE: usize = 512 * 1024;
@@ -1245,6 +1257,8 @@ fn build_virtual_download_response(plan: &DownloadPlan, body: Body) -> Response 
         .header(header::CONTENT_TYPE, plan.content_type)
         .header(header::ACCEPT_RANGES, "none")
         .header(header::CONTENT_DISPOSITION, &plan.disposition)
+        .header(header::CACHE_CONTROL, "no-transform")
+        .header(X_ACCEL_BUFFERING, "no")
         .body(body)
         .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
@@ -1267,7 +1281,9 @@ fn build_download_response(plan: &DownloadPlan, sha256: Option<&str>, body: Body
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, content_len.to_string())
         .header(header::ETAG, &plan.etag)
-        .header(header::CONTENT_DISPOSITION, &plan.disposition);
+        .header(header::CONTENT_DISPOSITION, &plan.disposition)
+        .header(header::CACHE_CONTROL, "no-transform")
+        .header(X_ACCEL_BUFFERING, "no");
 
     if plan.is_range {
         builder = builder.header(
@@ -1838,9 +1854,9 @@ async fn fs_download_compat(
     let mut cmd = tokio::process::Command::new(&ffmpeg_path);
     cmd.arg("-hide_banner").arg("-loglevel").arg("error").args([
         "-analyzeduration",
-        "5M",
+        "2M",
         "-probesize",
-        "10M",
+        "2M",
     ]);
     if !state.master_token.is_empty() {
         cmd.arg("-headers")
@@ -1861,6 +1877,8 @@ async fn fs_download_compat(
                 "192k",
                 "-movflags",
                 "frag_keyframe+empty_moov+default_base_moof",
+                "-flush_packets",
+                "1",
                 "-f",
                 "mp4",
                 "pipe:1",
@@ -1894,6 +1912,8 @@ async fn fs_download_compat(
                 "192k",
                 "-movflags",
                 "frag_keyframe+empty_moov+default_base_moof",
+                "-flush_packets",
+                "1",
                 "-f",
                 "mp4",
                 "pipe:1",
@@ -1956,7 +1976,8 @@ async fn fs_download_compat(
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "video/mp4")
         .header(header::CONTENT_DISPOSITION, "inline")
-        .header(header::CACHE_CONTROL, "no-store")
+        .header(header::CACHE_CONTROL, "no-store, no-transform")
+        .header(X_ACCEL_BUFFERING, "no")
         .body(Body::from_stream(byte_stream))
         .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
@@ -2182,8 +2203,11 @@ async fn fs_download(
     tokio::spawn(async move {
         let mut offset = start;
         let mut remaining = remaining_init;
+        let mut chunk_index: usize = 0;
         while remaining > 0 {
-            let want = remaining.min(STREAM_CHUNK_SIZE as u64) as u32;
+            let chunk_cap = progressive_stream_chunk_size(chunk_index) as u64;
+            chunk_index = chunk_index.saturating_add(1);
+            let want = remaining.min(chunk_cap) as u32;
             let read_res = tokio::select! {
                 _ = tx.closed() => break,
                 res = tokio::time::timeout(

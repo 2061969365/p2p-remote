@@ -6986,8 +6986,6 @@ private fun TransferTab(
         val streamUrl = remember(
             hostId,
             entry.path,
-            activeChannel,
-            status.localApiUrl,
             controllerUrl,
             masterToken,
             networkConfig.allowFileProxy

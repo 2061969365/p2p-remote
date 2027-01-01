@@ -559,6 +559,7 @@ internal fun ExoVideoPreviewPlayer(
     var durationMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
     var isPlaying by remember(activeStreamUrl, retryTick) { mutableStateOf(true) }
     var isBuffering by remember(activeStreamUrl, retryTick) { mutableStateOf(true) }
+    var hasRenderedFirstFrame by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
     var playerError by remember(activeStreamUrl, retryTick) { mutableStateOf<String?>(null) }
     var videoWidth by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
     var noVideoPlayingMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
@@ -571,9 +572,10 @@ internal fun ExoVideoPreviewPlayer(
 
     val exoPlayer = remember(activeStreamUrl, retryTick) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 60_000, 1_000, 2_000)
+            .setBufferDurationsMs(15_000, 60_000, 250, 500)
             .setTargetBufferBytes(48 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
+            .setBackBuffer(5_000, true)
             .build()
 
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -658,6 +660,10 @@ internal fun ExoVideoPreviewPlayer(
                 if (!playing) {
                     controlsVisible = true
                 }
+            }
+
+            override fun onRenderedFirstFrame() {
+                hasRenderedFirstFrame = true
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -760,6 +766,7 @@ internal fun ExoVideoPreviewPlayer(
                         player = exoPlayer
                         useController = false
                         setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+                        setShutterBackgroundColor(AndroidColor.TRANSPARENT)
                         keepScreenOn = true
                     }
                 },
@@ -814,27 +821,56 @@ internal fun ExoVideoPreviewPlayer(
             }
 
             if (isBuffering) {
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xCC0F172A),
-                    border = BorderStroke(0.75.dp, Color(0x44FFFFFF))
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                if (!hasRenderedFirstFrame) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color(0xCC0F172A),
+                        border = BorderStroke(0.75.dp, Color(0x44FFFFFF))
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(22.dp),
-                            strokeWidth = 2.5.dp,
-                            color = Color(0xFF0071E3)
-                        )
-                        Text(
-                            text = "缓冲中 ${bufferedPct}% · +${bufferedAheadSec.roundToInt()}s",
-                            fontSize = 11.sp,
-                            color = Color.White,
-                            style = PreviewTnumStyle
-                        )
+                        Column(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(22.dp),
+                                strokeWidth = 2.5.dp,
+                                color = Color(0xFF0071E3)
+                            )
+                            Text(
+                                text = "加载首帧… ${bufferedPct}%",
+                                fontSize = 11.sp,
+                                color = Color.White,
+                                style = PreviewTnumStyle
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 56.dp),
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xB80F172A),
+                        border = BorderStroke(0.75.dp, Color(0x33FFFFFF))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 2.dp,
+                                color = Color(0xFF0071E3)
+                            )
+                            Text(
+                                text = "缓冲中 ${bufferedPct}% · +${bufferedAheadSec.roundToInt()}s",
+                                fontSize = 11.sp,
+                                color = Color.White,
+                                style = PreviewTnumStyle
+                            )
+                        }
                     }
                 }
             }
@@ -1406,7 +1442,7 @@ internal fun ExoAudioPreviewPlayer(
 
     val exoPlayer = remember(activeStreamUrl, retryTick) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 1_000, 2_000)
+            .setBufferDurationsMs(15_000, 50_000, 250, 500)
             .setTargetBufferBytes(16 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()

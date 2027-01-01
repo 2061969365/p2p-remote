@@ -325,6 +325,7 @@ fn infer_mime_type(path: &str) -> &'static str {
         "ogv" => "video/ogg",
         "ts" | "m2ts" | "mts" => "video/mp2t",
         "flv" => "video/x-flv",
+        "3gp" => "video/3gpp",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "aac" => "audio/aac",
@@ -1098,21 +1099,69 @@ pub async fn proxy_fs_download(
     let remaining_init = plan.len;
 
     tokio::spawn(async move {
-        let mut offset = start;
+        // Pipeline up to 4 concurrent ReadChunk RPCs (agent supports MAX_CONCURRENT_FILE_PROXY = 8)
+        // while preserving strict byte order, cutting WAN RTT bottlenecks by ~4x.
+        const PIPELINE_DEPTH: usize = 4;
+        let mut next_offset = start;
+        let mut scheduled_remaining = remaining_init;
+        let mut inflight: std::collections::VecDeque<(
+            u32,
+            tokio::task::JoinHandle<Result<RpcData, crate::state::ProxyError>>,
+        )> = std::collections::VecDeque::with_capacity(PIPELINE_DEPTH);
+
+        let spawn_next = |next_offset: &mut u64,
+                          scheduled_remaining: &mut u64,
+                          inflight: &mut std::collections::VecDeque<(
+            u32,
+            tokio::task::JoinHandle<Result<RpcData, crate::state::ProxyError>>,
+        )>| {
+            while inflight.len() < PIPELINE_DEPTH && *scheduled_remaining > 0 {
+                let want = (*scheduled_remaining).min(PROXY_STREAM_CHUNK_SIZE as u64) as u32;
+                let req_offset = *next_offset;
+                *next_offset = next_offset.saturating_add(want as u64);
+                *scheduled_remaining = scheduled_remaining.saturating_sub(want as u64);
+
+                let st = state.clone();
+                let dev = device.clone();
+                let p = path.clone();
+                let handle = tokio::spawn(async move {
+                    st.send_file_proxy_request(
+                        &dev,
+                        RpcOp::ReadChunk {
+                            path: p,
+                            offset: req_offset,
+                            len: want,
+                        },
+                        PROXY_OP_TIMEOUT,
+                    )
+                    .await
+                });
+                inflight.push_back((want, handle));
+            }
+        };
+
+        spawn_next(&mut next_offset, &mut scheduled_remaining, &mut inflight);
         let mut remaining = remaining_init;
-        while remaining > 0 {
-            let want = remaining.min(PROXY_STREAM_CHUNK_SIZE as u64) as u32;
-            let read_res = tokio::select! {
-                _ = tx.closed() => break,
-                res = state.send_file_proxy_request(
-                    &device,
-                    RpcOp::ReadChunk {
-                        path: path.clone(),
-                        offset,
-                        len: want,
-                    },
-                    PROXY_OP_TIMEOUT,
-                ) => res,
+
+        while let Some((expected_len, mut handle)) = inflight.pop_front() {
+            spawn_next(&mut next_offset, &mut scheduled_remaining, &mut inflight);
+            let join_res = tokio::select! {
+                _ = tx.closed() => {
+                    handle.abort();
+                    break;
+                }
+                res = &mut handle => res,
+            };
+            let read_res = match join_res {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::other(format!(
+                            "chunk task failed: {e}"
+                        ))))
+                        .await;
+                    break;
+                }
             };
             match read_res {
                 Ok(RpcData::ChunkData { data_b64, eof, .. }) => {
@@ -1138,7 +1187,7 @@ pub async fn proxy_fs_download(
                         break;
                     }
                     let take = (chunk.len() as u64).min(remaining) as usize;
-                    offset = offset.saturating_add(take as u64);
+                    let is_short_chunk = (take as u32) < expected_len && remaining > take as u64;
                     remaining = remaining.saturating_sub(take as u64);
                     let payload = if take == chunk.len() {
                         Bytes::from(chunk)
@@ -1148,7 +1197,7 @@ pub async fn proxy_fs_download(
                     if tx.send(Ok(payload)).await.is_err() {
                         break;
                     }
-                    if eof && remaining > 0 {
+                    if (eof || is_short_chunk) && remaining > 0 {
                         let _ = tx
                             .send(Err(std::io::Error::new(
                                 std::io::ErrorKind::UnexpectedEof,
@@ -1172,6 +1221,9 @@ pub async fn proxy_fs_download(
                     break;
                 }
             }
+        }
+        for (_, h) in inflight {
+            h.abort();
         }
     });
 

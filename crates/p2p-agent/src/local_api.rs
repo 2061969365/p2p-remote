@@ -382,7 +382,9 @@ fn percent_decode_query_value(raw: &str) -> String {
 fn extract_query_token(query: Option<&str>) -> Option<String> {
     let raw_query = query?;
     for pair in raw_query.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k == "token" {
             let decoded = percent_decode_query_value(v);
             let trimmed = decoded.trim();
@@ -781,6 +783,7 @@ fn infer_mime_type(path: &str) -> &'static str {
         "ogv" => "video/ogg",
         "ts" | "m2ts" | "mts" => "video/mp2t",
         "flv" => "video/x-flv",
+        "3gp" => "video/3gpp",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "aac" => "audio/aac",
@@ -1972,8 +1975,10 @@ async fn fs_download(
         Err(resp) => return resp,
     };
 
-    // Preserve `x-content-sha256` on small non-Range downloads (<= 2 MiB) for compatibility.
-    if !plan.is_range && plan.total_size <= SHA256_BUFFER_LIMIT {
+    // Preserve `x-content-sha256` on small non-Range attachment downloads (<= 2 MiB) for compatibility.
+    // Inline previews (`inline=1`) stream immediately without waiting to buffer the whole file.
+    let inline = is_inline_flag(q.inline.as_deref());
+    if !plan.is_range && !inline && plan.total_size <= SHA256_BUFFER_LIMIT {
         if plan.total_size == 0 {
             // Probe once so virtual files (`/proc/*`, `/sys/*`) reporting size 0 still stream.
             let probe = tokio::time::timeout(
@@ -2103,7 +2108,7 @@ async fn fs_download(
                 rpc.call(RpcOp::ReadChunk {
                     path: q.path.clone(),
                     offset,
-                    len: DEFAULT_CHUNK_SIZE as u32,
+                    len: STREAM_CHUNK_SIZE as u32,
                 }),
             )
             .await;

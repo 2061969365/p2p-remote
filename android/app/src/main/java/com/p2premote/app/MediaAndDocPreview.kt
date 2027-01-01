@@ -10,6 +10,7 @@ import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import android.util.Xml
 import android.view.LayoutInflater
 import androidx.activity.compose.BackHandler
@@ -131,10 +132,12 @@ import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -286,14 +289,73 @@ private fun openStreamWithExternalPlayer(
     }
 }
 
-private suspend fun downloadFileForPreview(
+internal fun isLoopbackUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    return url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost")
+}
+
+internal fun inferredPreviewMimeType(fileName: String): String? {
+    val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+    return when (ext) {
+        "mp4", "m4v" -> "video/mp4"
+        "webm" -> "video/webm"
+        "mov" -> "video/quicktime"
+        "mkv" -> "video/x-matroska"
+        "avi" -> "video/x-msvideo"
+        "ogv" -> "video/ogg"
+        "ts", "m2ts", "mts" -> "video/mp2t"
+        "flv" -> "video/x-flv"
+        "3gp" -> "video/3gpp"
+        "mp3" -> "audio/mpeg"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "ogg", "opus" -> "audio/ogg"
+        "wav" -> "audio/wav"
+        "flac" -> "audio/flac"
+        "wma" -> "audio/x-ms-wma"
+        "amr" -> "audio/amr"
+        "aiff", "aif" -> "audio/aiff"
+        "ape" -> "audio/x-ape"
+        else -> null
+    }
+}
+
+@OptIn(UnstableApi::class)
+internal fun describePlaybackError(error: PlaybackException, isAudio: Boolean): String {
+    val label = if (isAudio) "音频" else "视频"
+    val cause = error.cause
+    val httpCode = (cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+    Log.e(
+        "P2pPreview",
+        "Media3 playback failed: code=${error.errorCodeName} (${error.errorCode}) httpCode=${httpCode ?: -1} cause=${cause?.javaClass?.simpleName}"
+    )
+    return when {
+        httpCode == 401 -> "${label}流鉴权失败（HTTP 401），请重新绑定或检查访问令牌"
+        httpCode == 403 -> "${label}代理通道未开启（HTTP 403），请在网络设置开启文件代理或等待直连恢复"
+        httpCode == 404 -> "远端文件不存在或已被移动（HTTP 404）"
+        httpCode == 502 || httpCode == 504 -> "主机连接超时或暂不可达（HTTP $httpCode），请重试或下载后查看"
+        httpCode != null -> "${label}流加载失败（HTTP $httpCode），请重试或下载后查看"
+        error.errorCode == PlaybackException.ERROR_CODE_IO_CLEARTEXT_NOT_PERMITTED ->
+            "系统阻止了明文流连接，请检查应用网络权限或下载后查看"
+        error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE ->
+            "网络读取超时或连接中断（${error.errorCodeName}），请重试或下载后查看"
+        error.errorCode in PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED..PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED ->
+            "当前${label}封装格式暂不支持流式解析，可尝试「外部播放器打开」或下载后查看"
+        error.errorCode in PlaybackException.ERROR_CODE_DECODER_INIT_FAILED..PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED ->
+            "当前设备不支持该${label}编码硬解，建议点「外部播放器打开」或下载后播放"
+        else -> "${label}暂时无法播放（${error.errorCodeName}），可重试、用外部播放器打开或下载后查看"
+    }
+}
+
+internal suspend fun downloadFileForPreview(
     context: Context,
     entry: FileEntry,
     streamUrl: String?,
     authToken: String,
     activeChannel: String,
     hostId: String,
-    onProgress: (done: Long, total: Long) -> Unit
+    onProgress: (done: Long, total: Long) -> Unit,
+    fallbackStreamUrl: String? = null
 ): Result<File> = try {
     val targetFile = safePreviewCacheFile(context, entry.path, entry.name, entry.modifiedUnix)
     if (targetFile.exists() && entry.size > 0L && targetFile.length() == entry.size) {
@@ -304,12 +366,17 @@ private suspend fun downloadFileForPreview(
         Result.success(targetFile)
     } else {
         val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
-        val httpAttempt = if (!streamUrl.isNullOrBlank()) {
-            try {
-                val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+        val candidateUrls = listOfNotNull(
+            streamUrl?.takeIf { it.isNotBlank() },
+            fallbackStreamUrl?.takeIf { it.isNotBlank() && it != streamUrl }
+        )
+        var httpAttempt: Result<File> = Result.failure(IllegalStateException("无可用预览流地址"))
+        for (candidateUrl in candidateUrls) {
+            httpAttempt = try {
+                val conn = (URL(candidateUrl).openConnection() as HttpURLConnection).apply {
                     requestMethod = "GET"
-                    connectTimeout = 10_000
-                    readTimeout = 60_000
+                    connectTimeout = if (isLoopbackUrl(candidateUrl)) 2_500 else 10_000
+                    readTimeout = 45_000
                     useCaches = false
                     if (authToken.isNotBlank()) {
                         setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
@@ -321,7 +388,7 @@ private suspend fun downloadFileForPreview(
                         error("HTTP $code")
                     }
                     val expected = conn.contentLengthLong.takeIf { it > 0L } ?: entry.size.coerceAtLeast(0L)
-                    val buf = ByteArray(32 * 1024)
+                    val buf = ByteArray(128 * 1024)
                     var done = 0L
                     var lastReport = 0L
                     conn.inputStream.use { input ->
@@ -359,8 +426,7 @@ private suspend fun downloadFileForPreview(
                 runCatching { partFile.delete() }
                 Result.failure(t)
             }
-        } else {
-            Result.failure(IllegalStateException("无可用预览流地址"))
+            if (httpAttempt.isSuccess) break
         }
 
         if (httpAttempt.isSuccess) {
@@ -443,7 +509,8 @@ internal fun ExoVideoPreviewPlayer(
     onFullscreenModeChange: (String) -> Unit,
     onDownload: () -> Unit,
     onNotify: (String, Boolean) -> Unit,
-    onClose: (() -> Unit)? = null
+    onClose: (() -> Unit)? = null,
+    fallbackStreamUrl: String? = null
 ) {
     val context = LocalContext.current
     val view = LocalView.current
@@ -481,52 +548,58 @@ internal fun ExoVideoPreviewPlayer(
         return
     }
 
-    var retryTick by remember(streamUrl) { mutableIntStateOf(0) }
+    var useFallbackUrl by remember(streamUrl, fallbackStreamUrl) { mutableStateOf(false) }
+    val activeStreamUrl = if (useFallbackUrl && !fallbackStreamUrl.isNullOrBlank()) fallbackStreamUrl else streamUrl
+    var retryTick by remember(activeStreamUrl) { mutableIntStateOf(0) }
     var playbackSpeed by remember(streamUrl) { mutableFloatStateOf(1.0f) }
-    var bufferedPct by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
-    var bufferedAheadSec by remember(streamUrl, retryTick) { mutableFloatStateOf(0f) }
-    var currentPosMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
-    var bufferedPosMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
-    var durationMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
-    var isPlaying by remember(streamUrl, retryTick) { mutableStateOf(true) }
-    var isBuffering by remember(streamUrl, retryTick) { mutableStateOf(true) }
-    var playerError by remember(streamUrl, retryTick) { mutableStateOf<String?>(null) }
-    var videoWidth by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
-    var noVideoPlayingMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
+    var bufferedPct by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
+    var bufferedAheadSec by remember(activeStreamUrl, retryTick) { mutableFloatStateOf(0f) }
+    var currentPosMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
+    var bufferedPosMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
+    var durationMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
+    var isPlaying by remember(activeStreamUrl, retryTick) { mutableStateOf(true) }
+    var isBuffering by remember(activeStreamUrl, retryTick) { mutableStateOf(true) }
+    var playerError by remember(activeStreamUrl, retryTick) { mutableStateOf<String?>(null) }
+    var videoWidth by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
+    var noVideoPlayingMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
 
-    var controlsVisible by remember(streamUrl, retryTick) { mutableStateOf(true) }
-    var isScrubbing by remember(streamUrl, retryTick) { mutableStateOf(false) }
-    var scrubPositionMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
-    var showSpeedPicker by remember(streamUrl, retryTick) { mutableStateOf(false) }
-    var interactionTick by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
+    var controlsVisible by remember(activeStreamUrl, retryTick) { mutableStateOf(true) }
+    var isScrubbing by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
+    var scrubPositionMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
+    var showSpeedPicker by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
+    var interactionTick by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
 
-    val exoPlayer = remember(streamUrl, retryTick) {
+    val exoPlayer = remember(activeStreamUrl, retryTick) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(20_000, 90_000, 1_500, 3_000)
+            .setBufferDurationsMs(15_000, 60_000, 1_000, 2_000)
             .setTargetBufferBytes(48 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(30_000)
+            .setConnectTimeoutMs(if (isLoopbackUrl(activeStreamUrl)) 3_000 else 10_000)
+            .setReadTimeoutMs(45_000)
             .setAllowCrossProtocolRedirects(true)
         if (authToken.isNotBlank()) {
             httpFactory.setDefaultRequestProperties(
                 mapOf("Authorization" to "Bearer ${authToken.trim()}")
             )
         }
-        val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
+        val extractorsFactory = DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
+        val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory, extractorsFactory)
         val renderersFactory = DefaultRenderersFactory(context)
             .setEnableDecoderFallback(true)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+
+        val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(activeStreamUrl))
+        inferredPreviewMimeType(fileName)?.let { mediaItemBuilder.setMimeType(it) }
 
         ExoPlayer.Builder(context, renderersFactory)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
             .apply {
-                setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)))
+                setMediaItem(mediaItemBuilder.build())
                 playbackParameters = PlaybackParameters(playbackSpeed)
                 playWhenReady = true
                 prepare()
@@ -595,10 +668,16 @@ internal fun ExoVideoPreviewPlayer(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val isIoError = error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+                if (isIoError && !useFallbackUrl && !fallbackStreamUrl.isNullOrBlank() && fallbackStreamUrl != activeStreamUrl) {
+                    Log.w("P2pPreview", "Video primary stream failed (${error.errorCodeName}), switching to fallback stream")
+                    useFallbackUrl = true
+                    return
+                }
                 isBuffering = false
                 isPlaying = false
                 controlsVisible = true
-                playerError = "视频暂时无法播放，请检查网络或尝试下载后查看"
+                playerError = describePlaybackError(error, isAudio = isAudioOnly)
             }
         }
         exoPlayer.addListener(listener)
@@ -1268,7 +1347,8 @@ internal fun ExoAudioPreviewPlayer(
     streamUrl: String?,
     authToken: String,
     onDownload: () -> Unit,
-    onNotify: (String, Boolean) -> Unit
+    onNotify: (String, Boolean) -> Unit,
+    fallbackStreamUrl: String? = null
 ) {
     val context = LocalContext.current
     if (streamUrl.isNullOrBlank()) {
@@ -1310,42 +1390,47 @@ internal fun ExoAudioPreviewPlayer(
         return
     }
 
-    var retryTick by remember(streamUrl) { mutableIntStateOf(0) }
+    var useFallbackUrl by remember(streamUrl, fallbackStreamUrl) { mutableStateOf(false) }
+    val activeStreamUrl = if (useFallbackUrl && !fallbackStreamUrl.isNullOrBlank()) fallbackStreamUrl else streamUrl
+    var retryTick by remember(activeStreamUrl) { mutableIntStateOf(0) }
     var playbackSpeed by remember(streamUrl) { mutableFloatStateOf(1.0f) }
-    var isPlaying by remember(streamUrl, retryTick) { mutableStateOf(false) }
-    var isBuffering by remember(streamUrl, retryTick) { mutableStateOf(true) }
-    var bufferedPct by remember(streamUrl, retryTick) { mutableIntStateOf(0) }
-    var bufferedAheadSec by remember(streamUrl, retryTick) { mutableFloatStateOf(0f) }
-    var currentPosMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
-    var durationMs by remember(streamUrl, retryTick) { mutableStateOf(0L) }
-    var isDraggingSlider by remember(streamUrl, retryTick) { mutableStateOf(false) }
-    var dragFraction by remember(streamUrl, retryTick) { mutableFloatStateOf(0f) }
-    var playerError by remember(streamUrl, retryTick) { mutableStateOf<String?>(null) }
+    var isPlaying by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
+    var isBuffering by remember(activeStreamUrl, retryTick) { mutableStateOf(true) }
+    var bufferedPct by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
+    var bufferedAheadSec by remember(activeStreamUrl, retryTick) { mutableFloatStateOf(0f) }
+    var currentPosMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
+    var durationMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
+    var isDraggingSlider by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
+    var dragFraction by remember(activeStreamUrl, retryTick) { mutableFloatStateOf(0f) }
+    var playerError by remember(activeStreamUrl, retryTick) { mutableStateOf<String?>(null) }
 
-    val exoPlayer = remember(streamUrl, retryTick) {
+    val exoPlayer = remember(activeStreamUrl, retryTick) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 50_000, 2_500, 5_000)
+            .setBufferDurationsMs(15_000, 50_000, 1_000, 2_000)
             .setTargetBufferBytes(16 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setConnectTimeoutMs(10_000)
-            .setReadTimeoutMs(30_000)
+            .setConnectTimeoutMs(if (isLoopbackUrl(activeStreamUrl)) 3_000 else 10_000)
+            .setReadTimeoutMs(45_000)
             .setAllowCrossProtocolRedirects(true)
         if (authToken.isNotBlank()) {
             httpFactory.setDefaultRequestProperties(
                 mapOf("Authorization" to "Bearer ${authToken.trim()}")
             )
         }
-        val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory)
+        val extractorsFactory = DefaultExtractorsFactory().setConstantBitrateSeekingEnabled(true)
+        val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory, extractorsFactory)
+        val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(activeStreamUrl))
+        inferredPreviewMimeType(fileName)?.let { mediaItemBuilder.setMimeType(it) }
 
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
             .apply {
-                setMediaItem(MediaItem.fromUri(Uri.parse(streamUrl)))
+                setMediaItem(mediaItemBuilder.build())
                 playbackParameters = PlaybackParameters(playbackSpeed)
                 playWhenReady = true
                 prepare()
@@ -1374,9 +1459,15 @@ internal fun ExoAudioPreviewPlayer(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                val isIoError = error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
+                if (isIoError && !useFallbackUrl && !fallbackStreamUrl.isNullOrBlank() && fallbackStreamUrl != activeStreamUrl) {
+                    Log.w("P2pPreview", "Audio primary stream failed (${error.errorCodeName}), switching to fallback stream")
+                    useFallbackUrl = true
+                    return
+                }
                 isBuffering = false
                 isPlaying = false
-                playerError = "音频暂时无法播放，请检查网络或尝试下载后查看"
+                playerError = describePlaybackError(error, isAudio = true)
             }
         }
         exoPlayer.addListener(listener)
@@ -2832,11 +2923,20 @@ internal fun SelectableTextPreview(
         content = ""
         truncated = false
         val loaded = withContext(Dispatchers.IO) {
+            val cacheFile = safePreviewCacheFile(context, "${entry.path}#txt256k", entry.name, entry.modifiedUnix)
+            if (cacheFile.exists() && cacheFile.length() > 0L) {
+                val cached = runCatching {
+                    val raw = cacheFile.readBytes()
+                    val isCut = entry.size > maxPreviewBytes.toLong()
+                    raw.toString(Charsets.UTF_8) to isCut
+                }
+                if (cached.isSuccess) return@withContext cached
+            }
             val httpAttempt = if (!streamUrl.isNullOrBlank()) {
                 runCatching {
                     val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
-                        connectTimeout = 8_000
+                        connectTimeout = if (isLoopbackUrl(streamUrl)) 2_500 else 8_000
                         readTimeout = 30_000
                         useCaches = false
                         if (authToken.isNotBlank()) {
@@ -2851,7 +2951,7 @@ internal fun SelectableTextPreview(
                         val totalFromRange = contentRange.substringAfter('/', "").toLongOrNull() ?: -1L
                         val contentLen = conn.contentLengthLong
                         val out = java.io.ByteArrayOutputStream()
-                        val buf = ByteArray(16 * 1024)
+                        val buf = ByteArray(64 * 1024)
                         var totalRead = 0
                         var hitCap = false
                         conn.inputStream.use { input ->
@@ -2878,6 +2978,7 @@ internal fun SelectableTextPreview(
                             (contentLen > maxPreviewBytes.toLong())
                         val rawBytes = out.toByteArray()
                         val safeBytes = if (isCut) trimIncompleteTrailingUtf8(rawBytes) else rawBytes
+                        runCatching { cacheFile.writeBytes(safeBytes) }
                         safeBytes.toString(Charsets.UTF_8) to isCut
                     } finally {
                         conn.disconnect()

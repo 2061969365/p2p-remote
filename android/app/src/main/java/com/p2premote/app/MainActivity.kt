@@ -6983,14 +6983,40 @@ private fun TransferTab(
     previewEntry?.let { entry ->
         val hostId = activeHost?.deviceId.orEmpty()
         val previewKind = classifyAndroidPreviewKind(entry.name)
-        val streamUrl = remember(hostId, entry.path, activeChannel, status.localApiUrl, controllerUrl, masterToken) {
+        val streamUrl = remember(
+            hostId,
+            entry.path,
+            activeChannel,
+            status.localApiUrl,
+            controllerUrl,
+            masterToken,
+            networkConfig.allowFileProxy
+        ) {
             resolveMediaStreamUrl(
                 activeChannel = activeChannel,
                 status = status,
                 controllerUrl = controllerUrl,
                 masterToken = masterToken,
                 hostId = hostId,
-                remotePath = entry.path
+                remotePath = entry.path,
+                allowFileProxy = networkConfig.allowFileProxy
+            )
+        }
+        val fallbackStreamUrl = remember(
+            hostId,
+            entry.path,
+            streamUrl,
+            controllerUrl,
+            masterToken,
+            networkConfig.allowFileProxy
+        ) {
+            resolveFallbackStreamUrl(
+                primaryStreamUrl = streamUrl,
+                controllerUrl = controllerUrl,
+                masterToken = masterToken,
+                hostId = hostId,
+                remotePath = entry.path,
+                allowFileProxy = networkConfig.allowFileProxy
             )
         }
         val channelLabel = when {
@@ -7002,6 +7028,7 @@ private fun TransferTab(
             entry = entry,
             previewKind = previewKind,
             streamUrl = streamUrl,
+            fallbackStreamUrl = fallbackStreamUrl,
             channelLabel = channelLabel,
             authToken = masterToken,
             activeChannel = activeChannel,
@@ -9059,7 +9086,8 @@ private fun resolveMediaStreamUrl(
     controllerUrl: String,
     masterToken: String,
     hostId: String,
-    remotePath: String
+    remotePath: String,
+    allowFileProxy: Boolean = true
 ): String? {
     if (hostId.isBlank() || remotePath.isBlank()) return null
     val localApiUrl = status.localApiUrl?.trim()?.trimEnd('/')
@@ -9070,7 +9098,7 @@ private fun resolveMediaStreamUrl(
             "&token=${encodeUrlQueryValue(masterToken.trim())}" +
             "&inline=1"
     }
-    if (controllerUrl.isNotBlank() && masterToken.isNotBlank()) {
+    if (allowFileProxy && controllerUrl.isNotBlank() && masterToken.isNotBlank()) {
         return ControllerClient.buildProxyDownloadUrl(
             controllerUrl = controllerUrl,
             token = masterToken,
@@ -9080,6 +9108,39 @@ private fun resolveMediaStreamUrl(
         )
     }
     return null
+}
+
+private fun resolveFallbackStreamUrl(
+    primaryStreamUrl: String?,
+    controllerUrl: String,
+    masterToken: String,
+    hostId: String,
+    remotePath: String,
+    allowFileProxy: Boolean
+): String? {
+    if (!allowFileProxy || hostId.isBlank() || remotePath.isBlank()) return null
+    if (controllerUrl.isBlank() || masterToken.isBlank()) return null
+    val proxyUrl = ControllerClient.buildProxyDownloadUrl(
+        controllerUrl = controllerUrl,
+        token = masterToken,
+        deviceId = hostId,
+        remotePath = remotePath,
+        inline = true
+    )
+    return proxyUrl.takeIf { it != primaryStreamUrl }
+}
+
+private object PreviewBitmapCache {
+    private val cache = object : android.util.LruCache<String, Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+    fun put(key: String, bitmap: Bitmap) {
+        if (bitmap.byteCount in 1..(12 * 1024 * 1024)) {
+            cache.put(key, bitmap)
+        }
+    }
 }
 
 private fun computeInSampleSize(width: Int, height: Int, maxDim: Int): Int {
@@ -9180,6 +9241,7 @@ private fun FilePreviewDialog(
     entry: FileEntry,
     previewKind: String,
     streamUrl: String?,
+    fallbackStreamUrl: String?,
     channelLabel: String,
     authToken: String,
     activeChannel: String,
@@ -9291,14 +9353,16 @@ private fun FilePreviewDialog(
                         onFullscreenModeChange = { videoFullscreenMode = it },
                         onDownload = onDownload,
                         onNotify = onNotify,
-                        onClose = onDismiss
+                        onClose = onDismiss,
+                        fallbackStreamUrl = fallbackStreamUrl
                     )
                     "audio" -> ExoAudioPreviewPlayer(
                         fileName = entry.name,
                         streamUrl = streamUrl,
                         authToken = authToken,
                         onDownload = onDownload,
-                        onNotify = onNotify
+                        onNotify = onNotify,
+                        fallbackStreamUrl = fallbackStreamUrl
                     )
                     "pdf" -> PdfDocumentPreview(
                         entry = entry,
@@ -9322,6 +9386,7 @@ private fun FilePreviewDialog(
                     "image" -> ImagePreviewBody(
                         entry = entry,
                         streamUrl = streamUrl,
+                        fallbackStreamUrl = fallbackStreamUrl,
                         authToken = authToken,
                         activeChannel = activeChannel,
                         hostId = hostId,
@@ -9346,87 +9411,48 @@ private fun FilePreviewDialog(
 private fun ImagePreviewBody(
     entry: FileEntry,
     streamUrl: String?,
+    fallbackStreamUrl: String?,
     authToken: String,
     activeChannel: String,
     hostId: String,
     onDownload: () -> Unit
 ) {
     val context = LocalContext.current
-    var bitmap by remember(entry.path, streamUrl) { mutableStateOf<Bitmap?>(null) }
-    var isLoading by remember(entry.path, streamUrl) { mutableStateOf(true) }
+    val cacheKey = "$hostId|${entry.path}|${entry.modifiedUnix}"
+    var bitmap by remember(entry.path, streamUrl) { mutableStateOf<Bitmap?>(PreviewBitmapCache.get(cacheKey)) }
+    var isLoading by remember(entry.path, streamUrl) { mutableStateOf(bitmap == null) }
     var loadError by remember(entry.path, streamUrl) { mutableStateOf<String?>(null) }
     var isZoomed by remember(entry.path, streamUrl) { mutableStateOf(false) }
 
-    LaunchedEffect(entry.path, streamUrl) {
+    LaunchedEffect(entry.path, streamUrl, fallbackStreamUrl) {
+        val memHit = PreviewBitmapCache.get(cacheKey)
+        if (memHit != null) {
+            bitmap = memHit
+            isLoading = false
+            loadError = null
+            return@LaunchedEffect
+        }
         isLoading = true
         loadError = null
         bitmap = null
         val loaded = withContext(Dispatchers.IO) {
-            val httpAttempt = if (!streamUrl.isNullOrBlank()) {
-                val tempHttpFile = File(context.cacheDir, "p2p_preview_http_${UUID.randomUUID()}.img")
-                try {
-                    runCatching {
-                        val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
-                            requestMethod = "GET"
-                            connectTimeout = 10_000
-                            readTimeout = 30_000
-                            instanceFollowRedirects = true
-                            useCaches = false
-                            if (authToken.isNotBlank()) {
-                                setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
-                            }
-                        }
-                        try {
-                            val code = conn.responseCode
-                            if (code !in 200..299) error("HTTP $code")
-                            val maxBytes = 32L * 1024L * 1024L
-                            val buf = ByteArray(16 * 1024)
-                            var totalRead = 0L
-                            conn.inputStream.use { input ->
-                                java.io.FileOutputStream(tempHttpFile).use { out ->
-                                    while (totalRead < maxBytes) {
-                                        kotlin.coroutines.coroutineContext.ensureActive()
-                                        val toRead = minOf(buf.size.toLong(), maxBytes - totalRead).toInt()
-                                        val read = input.read(buf, 0, toRead)
-                                        if (read <= 0) break
-                                        out.write(buf, 0, read)
-                                        totalRead += read
-                                    }
-                                    out.flush()
-                                }
-                            }
-                        } finally {
-                            conn.disconnect()
-                        }
-                        decodeSampledBitmapFromFile(tempHttpFile, 2048) ?: error("无法解码图片")
-                    }
-                } finally {
-                    runCatching { tempHttpFile.delete() }
-                }
-            } else {
-                Result.failure(IllegalStateException("无可用预览流地址"))
+            if (entry.size > 32L * 1024L * 1024L) {
+                return@withContext Result.failure(IllegalStateException("图片体积超过 32 MB，请下载后查看"))
             }
-
-            if (httpAttempt.isSuccess) {
-                httpAttempt
-            } else if (activeChannel == "direct" && hostId.isNotBlank() && P2pForegroundService.isEngineActive()) {
-                val tempFile = File(context.cacheDir, "p2p_preview_${UUID.randomUUID()}.img")
-                try {
-                    runCatching {
-                        val raw = P2pForegroundService.withActiveHandle { h ->
-                            P2pNative.nativeFsDownloadPeer(h, hostId, entry.path, tempFile.absolutePath)
-                        } ?: error("直连隧道已断开")
-                        val tr = P2pJsonParser.parseTransfer(raw)
-                        if (!tr.ok || !tempFile.exists()) {
-                            error(UserFacingMessages.transferErrorToChinese(tr.error, tr.errorCode))
-                        }
-                        decodeSampledBitmapFromFile(tempFile, 2048) ?: error("无法解码图片")
-                    }
-                } finally {
-                    runCatching { tempFile.delete() }
-                }
-            } else {
-                httpAttempt
+            val fileRes = downloadFileForPreview(
+                context = context,
+                entry = entry,
+                streamUrl = streamUrl,
+                authToken = authToken,
+                activeChannel = activeChannel,
+                hostId = hostId,
+                onProgress = { _, _ -> },
+                fallbackStreamUrl = fallbackStreamUrl
+            )
+            fileRes.mapCatching { file ->
+                val bmp = decodeSampledBitmapFromFile(file, 2048) ?: error("无法解码图片")
+                PreviewBitmapCache.put(cacheKey, bmp)
+                bmp
             }
         }
         loaded.onSuccess { bmp ->

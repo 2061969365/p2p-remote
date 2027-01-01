@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -61,6 +62,8 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Forward10
+import androidx.compose.material.icons.rounded.AspectRatio
+import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.MusicNote
@@ -138,6 +141,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -170,7 +174,8 @@ private val PreviewSlateSoft = Color(0xFFF1F5F9)
 private val PreviewTnumStyle = TextStyle(fontFeatureSettings = "tnum")
 
 private val VIDEO_EXTENSIONS = setOf(
-    "mp4", "mkv", "ts", "m2ts", "mts", "webm", "mov", "flv", "m4v", "3gp", "avi"
+    "mp4", "mkv", "ts", "m2ts", "mts", "webm", "mov", "flv", "f4v", "m4v",
+    "3gp", "3g2", "avi", "wmv", "asf", "rmvb", "rm", "vob", "mpg", "mpeg", "ogv", "mxf"
 )
 private val AUDIO_EXTENSIONS = setOf(
     "mp3", "wav", "flac", "ogg", "aac", "m4a", "opus", "wma", "amr", "aiff", "aif", "ape"
@@ -304,8 +309,14 @@ internal fun inferredPreviewMimeType(fileName: String): String? {
         "avi" -> "video/x-msvideo"
         "ogv" -> "video/ogg"
         "ts", "m2ts", "mts" -> "video/mp2t"
-        "flv" -> "video/x-flv"
+        "flv", "f4v" -> "video/x-flv"
+        "wmv" -> "video/x-ms-wmv"
+        "asf" -> "video/x-ms-asf"
+        "rmvb", "rm" -> "application/vnd.rn-realmedia-vbr"
+        "vob", "mpg", "mpeg" -> "video/mpeg"
         "3gp" -> "video/3gpp"
+        "3g2" -> "video/3gpp2"
+        "mxf" -> "application/mxf"
         "mp3" -> "audio/mpeg"
         "m4a" -> "audio/mp4"
         "aac" -> "audio/aac"
@@ -475,12 +486,72 @@ private fun formatPreviewSize(bytes: Long): String {
     }
 }
 
+internal fun configurePreviewDialogWindow(
+    win: android.view.Window,
+    fullscreen: Boolean
+) {
+    WindowCompat.setDecorFitsSystemWindows(win, !fullscreen)
+    if (fullscreen) {
+        win.setLayout(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        win.setGravity(android.view.Gravity.FILL)
+        win.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(AndroidColor.BLACK))
+        win.setDimAmount(1f)
+        win.addFlags(android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+    } else {
+        win.clearFlags(android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+        win.setLayout(
+            android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+            android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        win.setGravity(android.view.Gravity.CENTER)
+        win.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(AndroidColor.TRANSPARENT))
+        win.setDimAmount(0.5f)
+    }
+    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+        val lp = win.attributes
+        lp.layoutInDisplayCutoutMode = if (fullscreen) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            } else {
+                android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        } else {
+            android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+        }
+        win.attributes = lp
+    }
+}
+
+private fun appendCompatTranscodeQuery(url: String): String {
+    if (url.contains("compat=")) return url
+    return if (url.contains("?")) "$url&compat=1" else "$url?compat=1"
+}
+
 private fun setSystemBarsHidden(
     activityWindow: android.view.Window?,
     dialogWindow: android.view.Window?,
     hidden: Boolean
 ) {
     listOfNotNull(activityWindow, dialogWindow).distinct().forEach { win ->
+        if (win === dialogWindow || hidden) {
+            WindowCompat.setDecorFitsSystemWindows(win, !hidden)
+        }
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            val lp = win.attributes
+            lp.layoutInDisplayCutoutMode = if (hidden) {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else {
+                    android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            } else {
+                android.view.WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+            }
+            win.attributes = lp
+        }
         val controller = WindowCompat.getInsetsController(win, win.decorView)
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -549,7 +620,14 @@ internal fun ExoVideoPreviewPlayer(
     }
 
     var useFallbackUrl by remember(streamUrl, fallbackStreamUrl) { mutableStateOf(false) }
-    val activeStreamUrl = if (useFallbackUrl && !fallbackStreamUrl.isNullOrBlank()) fallbackStreamUrl else streamUrl
+    var useCompatTranscode by remember(streamUrl, fallbackStreamUrl) { mutableStateOf(false) }
+    var fillScreenMode by remember(streamUrl) { mutableStateOf(false) }
+    val baseStreamUrl = if (useFallbackUrl && !fallbackStreamUrl.isNullOrBlank()) fallbackStreamUrl else streamUrl
+    val activeStreamUrl = if (useCompatTranscode && isLoopbackUrl(baseStreamUrl)) {
+        appendCompatTranscodeQuery(baseStreamUrl)
+    } else {
+        baseStreamUrl
+    }
     var retryTick by remember(activeStreamUrl) { mutableIntStateOf(0) }
     var playbackSpeed by remember(streamUrl) { mutableFloatStateOf(1.0f) }
     var bufferedPct by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
@@ -594,7 +672,12 @@ internal fun ExoVideoPreviewPlayer(
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
 
         val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(activeStreamUrl))
-        inferredPreviewMimeType(fileName)?.let { mediaItemBuilder.setMimeType(it) }
+        val effectiveMime = if (useCompatTranscode && isLoopbackUrl(baseStreamUrl)) {
+            "video/mp4"
+        } else {
+            inferredPreviewMimeType(fileName)
+        }
+        effectiveMime?.let { mediaItemBuilder.setMimeType(it) }
 
         ExoPlayer.Builder(context, renderersFactory)
             .setLoadControl(loadControl)
@@ -675,9 +758,14 @@ internal fun ExoVideoPreviewPlayer(
 
             override fun onPlayerError(error: PlaybackException) {
                 val isIoError = error.errorCode in PlaybackException.ERROR_CODE_IO_UNSPECIFIED..PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE
-                if (isIoError && !useFallbackUrl && !fallbackStreamUrl.isNullOrBlank() && fallbackStreamUrl != activeStreamUrl) {
+                if (isIoError && !useFallbackUrl && !fallbackStreamUrl.isNullOrBlank() && fallbackStreamUrl != baseStreamUrl) {
                     Log.w("P2pPreview", "Video primary stream failed (${error.errorCodeName}), switching to fallback stream")
                     useFallbackUrl = true
+                    return
+                }
+                if (!isIoError && !useCompatTranscode && isLoopbackUrl(baseStreamUrl)) {
+                    Log.w("P2pPreview", "Video decode/container failed (${error.errorCodeName}), auto-switching to compat=1")
+                    useCompatTranscode = true
                     return
                 }
                 isBuffering = false
@@ -691,6 +779,11 @@ internal fun ExoVideoPreviewPlayer(
         onDispose {
             exoPlayer.removeListener(listener)
             runCatching { exoPlayer.release() }
+        }
+    }
+
+    DisposableEffect(activity, dialogWindow) {
+        onDispose {
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             setSystemBarsHidden(activity?.window, dialogWindow, false)
         }
@@ -714,6 +807,9 @@ internal fun ExoVideoPreviewPlayer(
                 exoPlayer.isPlaying
             ) {
                 noVideoPlayingMs += 250L
+                if (noVideoPlayingMs >= 2_500L && !useCompatTranscode && isLoopbackUrl(baseStreamUrl)) {
+                    useCompatTranscode = true
+                }
             } else if (videoWidth > 0) {
                 noVideoPlayingMs = 0L
             }
@@ -767,6 +863,7 @@ internal fun ExoVideoPreviewPlayer(
                         useController = false
                         setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
                         setShutterBackgroundColor(AndroidColor.TRANSPARENT)
+                        resizeMode = if (fillScreenMode) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
                         keepScreenOn = true
                     }
                 },
@@ -776,6 +873,10 @@ internal fun ExoVideoPreviewPlayer(
                     }
                     if (playerView.useController) {
                         playerView.useController = false
+                    }
+                    val targetResize = if (fillScreenMode) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    if (playerView.resizeMode != targetResize) {
+                        playerView.resizeMode = targetResize
                     }
                 }
             )
@@ -849,6 +950,7 @@ internal fun ExoVideoPreviewPlayer(
                     Surface(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
+                            .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier)
                             .padding(top = 56.dp),
                         shape = RoundedCornerShape(999.dp),
                         color = Color(0xB80F172A),
@@ -893,6 +995,7 @@ internal fun ExoVideoPreviewPlayer(
                                     colors = listOf(Color(0xCC000000), Color(0x00000000))
                                 )
                             )
+                            .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier)
                             .padding(
                                 horizontal = if (isFullscreen) 18.dp else 10.dp,
                                 vertical = if (isFullscreen) 12.dp else 8.dp
@@ -909,19 +1012,6 @@ internal fun ExoVideoPreviewPlayer(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
-                        Surface(
-                            shape = RoundedCornerShape(999.dp),
-                            color = Color(0x66000000),
-                            border = BorderStroke(0.5.dp, Color(0x33FFFFFF))
-                        ) {
-                            Text(
-                                text = "缓冲 ${bufferedPct}% · +${bufferedAheadSec.roundToInt()}s",
-                                color = Color(0xFFE2E8F0),
-                                fontSize = 10.sp,
-                                style = PreviewTnumStyle,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                            )
-                        }
                         IconButton(
                             onClick = {
                                 bumpControls()
@@ -1049,6 +1139,7 @@ internal fun ExoVideoPreviewPlayer(
                                     colors = listOf(Color(0x00000000), Color(0xD9000000))
                                 )
                             )
+                            .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier)
                             .padding(
                                 horizontal = if (isFullscreen) 18.dp else 12.dp,
                                 vertical = if (isFullscreen) 12.dp else 8.dp
@@ -1144,39 +1235,55 @@ internal fun ExoVideoPreviewPlayer(
                                 )
                             }
                             if (!isAudioOnly) {
-                                if (fullscreenMode != "portrait") {
-                                    PlayerControlChip(
-                                        icon = Icons.Rounded.ScreenLockPortrait,
-                                        label = "竖屏全屏",
-                                        active = false,
-                                        onClick = {
-                                            showSpeedPicker = false
-                                            onFullscreenModeChange("portrait")
-                                            bumpControls()
-                                        }
-                                    )
-                                }
-                                if (fullscreenMode != "landscape") {
-                                    PlayerControlChip(
-                                        icon = Icons.Rounded.ScreenRotation,
-                                        label = "横屏全屏",
-                                        active = false,
-                                        onClick = {
-                                            showSpeedPicker = false
-                                            onFullscreenModeChange("landscape")
-                                            bumpControls()
-                                        }
-                                    )
-                                }
                                 if (isFullscreen) {
-                                    PlayerControlChip(
-                                        icon = Icons.Rounded.FullscreenExit,
-                                        label = "退出全屏",
-                                        active = false,
+                                    IconButton(
                                         onClick = {
-                                            showSpeedPicker = false
-                                            onFullscreenModeChange("none")
+                                            fillScreenMode = !fillScreenMode
+                                            bumpControls()
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (fillScreenMode) Icons.Rounded.FitScreen else Icons.Rounded.AspectRatio,
+                                            contentDescription = if (fillScreenMode) "适应屏幕" else "铺满屏幕",
+                                            tint = if (fillScreenMode) Color(0xFF60A5FA) else Color.White,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        showSpeedPicker = false
+                                        val nextMode = when (fullscreenMode) {
+                                            "landscape" -> "portrait"
+                                            "portrait" -> "landscape"
+                                            else -> "landscape"
                                         }
+                                        onFullscreenModeChange(nextMode)
+                                        bumpControls()
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ScreenRotation,
+                                        contentDescription = "横竖屏切换",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        showSpeedPicker = false
+                                        onFullscreenModeChange(if (isFullscreen) "none" else "portrait")
+                                        if (!isFullscreen) bumpControls()
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                                        contentDescription = if (isFullscreen) "退出全屏" else "全屏",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
                                     )
                                 }
                             }

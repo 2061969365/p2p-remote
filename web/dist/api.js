@@ -352,6 +352,10 @@ export function normalizePortAddrInput(raw) {
  * - .ts/.m2ts/.mts without local ffmpeg -> "mpegts" (when supported) or "native"
  * - All other formats -> "native"
  */
+const BROWSER_UNSUPPORTED_VIDEO_EXTS = new Set([
+  "avi", "wmv", "asf", "rmvb", "rm", "vob", "mpg", "mpeg", "flv", "f4v", "mxf",
+]);
+
 export function chooseVideoPlaybackStrategy({
   ext = "",
   channel = "direct",
@@ -368,6 +372,9 @@ export function chooseVideoPlaybackStrategy({
       return "mpegts";
     }
     return "native";
+  }
+  if (BROWSER_UNSUPPORTED_VIDEO_EXTS.has(cleanExt) && channel === "direct" && Boolean(localFfmpegAvailable)) {
+    return "compat_transcode";
   }
   return "native";
 }
@@ -1861,7 +1868,17 @@ const PREVIEW_VIDEO_EXTS = new Set([
   "m4v",
   "ogv",
   "flv",
+  "f4v",
   "wmv",
+  "asf",
+  "rmvb",
+  "rm",
+  "vob",
+  "mpg",
+  "mpeg",
+  "3gp",
+  "3g2",
+  "mxf",
   "ts",
   "m2ts",
   "mts",

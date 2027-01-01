@@ -8,8 +8,9 @@
     *;
 }
 
-# Keep Media3 PlayerView and custom View XML inflation constructors.
+# Keep Media3 PlayerView, FFmpeg software decoder (instantiated via reflection), and custom View XML constructors.
 -keep class androidx.media3.ui.PlayerView { *; }
+-keep class androidx.media3.decoder.ffmpeg.** { *; }
 -keepclassmembers class * extends android.view.View {
     public <init>(android.content.Context);
     public <init>(android.content.Context, android.util.AttributeSet);

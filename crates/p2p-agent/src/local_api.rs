@@ -794,8 +794,14 @@ fn infer_mime_type(path: &str) -> &'static str {
         "avi" => "video/x-msvideo",
         "ogv" => "video/ogg",
         "ts" | "m2ts" | "mts" => "video/mp2t",
-        "flv" => "video/x-flv",
+        "flv" | "f4v" => "video/x-flv",
+        "wmv" => "video/x-ms-wmv",
+        "asf" => "video/x-ms-asf",
+        "rmvb" | "rm" => "application/vnd.rn-realmedia-vbr",
+        "vob" | "mpg" | "mpeg" => "video/mpeg",
         "3gp" => "video/3gpp",
+        "3g2" => "video/3gpp2",
+        "mxf" => "application/mxf",
         "mp3" => "audio/mpeg",
         "m4a" => "audio/mp4",
         "aac" => "audio/aac",
@@ -812,6 +818,7 @@ fn infer_mime_type(path: &str) -> &'static str {
         "webp" => "image/webp",
         "svg" => "image/svg+xml",
         "bmp" => "image/bmp",
+        "heic" | "heif" => "image/heic",
         "pdf" => "application/pdf",
         "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
         "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1853,6 +1860,10 @@ async fn fs_download_compat(
 
     let mut cmd = tokio::process::Command::new(&ffmpeg_path);
     cmd.arg("-hide_banner").arg("-loglevel").arg("error").args([
+        "-fflags",
+        "+genpts+discardcorrupt",
+        "-err_detect",
+        "ignore_err",
         "-analyzeduration",
         "2M",
         "-probesize",
@@ -1869,10 +1880,18 @@ async fn fs_download_compat(
     match mode {
         CompatMode::Remux => {
             cmd.args([
+                "-map",
+                "0:v:0?",
+                "-map",
+                "0:a:0?",
+                "-sn",
+                "-dn",
                 "-c:v",
                 "copy",
                 "-c:a",
                 "aac",
+                "-ac",
+                "2",
                 "-b:a",
                 "192k",
                 "-movflags",
@@ -1886,6 +1905,12 @@ async fn fs_download_compat(
         }
         CompatMode::Transcode => {
             cmd.args([
+                "-map",
+                "0:v:0?",
+                "-map",
+                "0:a:0?",
+                "-sn",
+                "-dn",
                 "-threads",
                 "0",
                 "-c:v",
@@ -1908,6 +1933,8 @@ async fn fs_download_compat(
                 "scale='min(1920,iw)':-2",
                 "-c:a",
                 "aac",
+                "-ac",
+                "2",
                 "-b:a",
                 "192k",
                 "-movflags",

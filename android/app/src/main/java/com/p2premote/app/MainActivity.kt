@@ -9266,6 +9266,12 @@ private fun FilePreviewDialog(
             decorFitsSystemWindows = !isVideoFullscreen
         )
     ) {
+        val dialogView = androidx.compose.ui.platform.LocalView.current
+        val dialogWin = remember(dialogView) { (dialogView.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window }
+        LaunchedEffect(isVideoFullscreen, dialogWin) {
+            val win = dialogWin ?: return@LaunchedEffect
+            configurePreviewDialogWindow(win, isVideoFullscreen)
+        }
         Surface(
             modifier = if (isVideoFullscreen) {
                 Modifier.fillMaxSize()

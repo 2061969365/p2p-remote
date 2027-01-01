@@ -118,7 +118,7 @@ const LIVE_REFRESH_MIN_INTERVAL_MS = 1000;
 const AUTO_BUFFER_RESUME_SECS = 1.2;
 const TEXT_PREVIEW_MAX_BYTES = 512 * 1024;
 const VIDEO_PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
-const VIDEO_CODEC_FALLBACK_EXTS = new Set(["mkv", "ts", "m2ts", "mts", "flv"]);
+const VIDEO_CODEC_FALLBACK_EXTS = new Set(["mkv", "ts", "m2ts", "mts", "flv", "f4v", "avi", "wmv", "asf", "rmvb", "rm", "vob", "mpg", "mpeg", "3gp", "3g2", "mxf"]);
 const MPEGTS_EXTS = new Set(["ts", "m2ts", "mts"]);
 
 const state = {
@@ -3444,40 +3444,69 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   const rawUrl = ctx.rawUrl || buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false });
   const remuxUrl = inlineUrl.includes("?") ? `${inlineUrl}&compat=remux` : `${inlineUrl}?compat=remux`;
   const compatUrl = inlineUrl.includes("?") ? `${inlineUrl}&compat=1` : `${inlineUrl}?compat=1`;
-  const initialVideoSrc = strategy === "compat_remux" ? remuxUrl : inlineUrl;
-  const initialHintText =
+  const initialVideoSrc =
     strategy === "compat_remux"
-      ? "本机无损封装直出（compat=remux · 硬件解码零掉帧）"
-      : canUseMpegts
-        ? "MPEG-TS MSE 软解封装 · 自动平滑缓冲保护"
-        : `自动平滑缓冲保护（目标 ≥ ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s）`;
+      ? remuxUrl
+      : strategy === "compat_transcode"
+        ? compatUrl
+        : inlineUrl;
   const ratesHtml = VIDEO_PLAYBACK_RATES.map(
-    (r) => `<button type="button" class="preview-rate-chip${r === 1 ? " active" : ""}" data-playback-rate="${r}">${r}x</button>`,
+    (r) => `<button type="button" class="vp-speed-item${r === 1 ? " active" : ""}" data-playback-rate="${r}">${r}x</button>`,
   ).join("");
+
+  const formatVideoTime = (secs) => {
+    if (!Number.isFinite(secs) || secs < 0) return "00:00";
+    const total = Math.floor(secs);
+    const h = Math.floor(total / 3600);
+    const m = Math.floor((total % 3600) / 60);
+    const s = total % 60;
+    const pad = (n) => String(n).padStart(2, "0");
+    return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+  };
 
   body.innerHTML = `
     <div class="preview-video-wrap">
-      <div class="preview-video-stage">
-        <video id="previewVideo" class="preview-video-el" controls playsinline preload="auto"${canUseMpegts ? "" : ` src="${escapeHtml(initialVideoSrc)}"`}></video>
+      <div class="preview-video-stage is-controls-visible" id="previewVideoStage">
+        <video id="previewVideo" class="preview-video-el" playsinline preload="auto"${canUseMpegts ? "" : ` src="${escapeHtml(initialVideoSrc)}"`}></video>
         <div class="preview-buffer-overlay" id="previewBufferOverlay" hidden>
           <div class="preview-buffer-pill">
             <span class="btn-spinner" aria-hidden="true"></span>
             <span id="previewBufferOverlayText">正在自动缓冲…</span>
           </div>
         </div>
-      </div>
-      <div class="preview-video-hud">
-        <div class="preview-hud-row">
-          <div class="preview-hud-status">
-            <span class="preview-buffer-badge tabular" id="previewBufferBadge">已缓冲 0.0s (0%)</span>
-            <span class="muted tabular" id="previewVideoHint">${initialHintText}</span>
+        <div class="vp-controls" id="vpControls">
+          <div class="vp-progress-wrap" id="vpProgressWrap" role="slider" aria-label="播放进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" tabindex="0">
+            <div class="vp-progress-track">
+              <div class="vp-progress-buffered" id="vpProgressBuffered"></div>
+              <div class="vp-progress-played" id="vpProgressPlayed" style="width:0%;"></div>
+              <div class="vp-progress-thumb" id="vpProgressThumb" style="left:0%;"></div>
+            </div>
           </div>
-          <div class="preview-rate-chips" role="group" aria-label="倍速">
-            ${ratesHtml}
+          <div class="vp-controls-row">
+            <div class="vp-controls-left">
+              <button type="button" class="vp-btn" id="vpPlayBtn" aria-label="播放/暂停" title="播放/暂停 (Space)">
+                <svg class="vp-icon" id="vpPlayIcon" viewBox="0 0 24 24"><path d="M8 5v14l11-7z" fill="currentColor" stroke="none"/></svg>
+              </button>
+              <span class="vp-time tabular" id="vpTimeLabel">00:00 / 00:00</span>
+              <div class="vp-vol-group">
+                <button type="button" class="vp-btn" id="vpMuteBtn" aria-label="静音" title="静音 (M)">
+                  <svg class="vp-icon" id="vpVolIcon" viewBox="0 0 24 24"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+                </button>
+                <input type="range" class="vp-volume" id="vpVolume" min="0" max="1" step="0.05" value="1" aria-label="音量" />
+              </div>
+            </div>
+            <div class="vp-controls-right">
+              <div class="vp-speed-wrap">
+                <button type="button" class="vp-speed-btn tabular" id="vpSpeedBtn" aria-label="播放倍速" aria-expanded="false">1x</button>
+                <div class="vp-speed-menu" id="vpSpeedMenu" role="menu" hidden>
+                  ${ratesHtml}
+                </div>
+              </div>
+              <button type="button" class="vp-btn" id="vpFullscreenBtn" aria-label="全屏" title="全屏 (F)">
+                <svg class="vp-icon" id="vpFsIcon" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
+              </button>
+            </div>
           </div>
-        </div>
-        <div class="preview-buffer-bar" id="previewBufferBar" aria-hidden="true">
-          <div class="preview-buffer-playhead" id="previewBufferPlayhead" style="width:0%;"></div>
         </div>
       </div>
       <div class="preview-codec-hint" id="previewCodecHint" hidden>
@@ -3496,12 +3525,24 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     </div>
   `;
 
+  const stage = $("previewVideoStage");
   const video = $("previewVideo");
   const overlay = $("previewBufferOverlay");
   const overlayText = $("previewBufferOverlayText");
-  const badge = $("previewBufferBadge");
-  const hint = $("previewVideoHint");
-  const bar = $("previewBufferBar");
+  const progressWrap = $("vpProgressWrap");
+  const progressBuffered = $("vpProgressBuffered");
+  const progressPlayed = $("vpProgressPlayed");
+  const progressThumb = $("vpProgressThumb");
+  const playBtn = $("vpPlayBtn");
+  const playIcon = $("vpPlayIcon");
+  const timeLabel = $("vpTimeLabel");
+  const muteBtn = $("vpMuteBtn");
+  const volIcon = $("vpVolIcon");
+  const volumeSlider = $("vpVolume");
+  const speedBtn = $("vpSpeedBtn");
+  const speedMenu = $("vpSpeedMenu");
+  const fullscreenBtn = $("vpFullscreenBtn");
+  const fsIcon = $("vpFsIcon");
   const codecHint = $("previewCodecHint");
   const codecHintTitle = $("previewCodecHintTitle");
   const codecHintDesc = $("previewCodecHintDesc");
@@ -3514,8 +3555,85 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   let shouldResume = false;
   let canPlayThroughSeen = false;
   let trackCheckTimer = null;
-  let compatMode = false;
+  let hideControlsTimer = null;
+  let isScrubbing = false;
+  let lastPointerType = "";
+  let compatMode = strategy === "compat_transcode";
   let tsPlayer = null;
+
+  const setControlsVisible = (visible) => {
+    if (!stage) return;
+    stage.classList.toggle("is-controls-visible", visible);
+  };
+
+  const bumpControls = () => {
+    setControlsVisible(true);
+    if (hideControlsTimer) {
+      clearTimeout(hideControlsTimer);
+      hideControlsTimer = null;
+    }
+    if (!video.paused && (!speedMenu || speedMenu.hidden) && !isScrubbing) {
+      hideControlsTimer = setTimeout(() => {
+        if (!video.paused && (!speedMenu || speedMenu.hidden) && !isScrubbing) {
+          setControlsVisible(false);
+        }
+      }, 3000);
+    }
+  };
+
+  const syncPlayIcon = () => {
+    if (!playIcon) return;
+    playIcon.innerHTML = video.paused || video.ended
+      ? '<path d="M8 5v14l11-7z" fill="currentColor" stroke="none"/>'
+      : '<rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor" stroke="none"/>';
+  };
+
+  const syncVolumeUi = () => {
+    const muted = video.muted || video.volume === 0;
+    if (volumeSlider) volumeSlider.value = muted ? "0" : String(video.volume);
+    if (volIcon) {
+      volIcon.innerHTML = muted
+        ? '<path d="M11 5L6 9H2v6h4l5 4V5z"/><line x1="23" y1="9" x2="17" y2="15"/><line x1="17" y1="9" x2="23" y2="15"/>'
+        : '<path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/>';
+    }
+  };
+
+  const syncFullscreenIcon = () => {
+    if (!fsIcon) return;
+    const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    fsIcon.innerHTML = isFs
+      ? '<path d="M8 3v3a2 2 0 0 1-2 2H3m18 0h-3a2 2 0 0 1-2-2V3m0 18v-3a2 2 0 0 1 2-2h3M3 16h3a2 2 0 0 1 2 2v3"/>'
+      : '<path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/>';
+  };
+
+  const togglePlayPause = () => {
+    if (video.ended) {
+      video.currentTime = 0;
+      video.play()?.catch(() => {});
+    } else if (video.paused) {
+      video.play()?.catch(() => {});
+    } else {
+      video.pause();
+    }
+    syncPlayIcon();
+    bumpControls();
+  };
+
+  const toggleFullscreen = () => {
+    const fsTarget = stage || video;
+    if (document.fullscreenElement || document.webkitFullscreenElement) {
+      (document.exitFullscreen || document.webkitExitFullscreen)?.call(document)?.catch?.(() => {});
+    } else if (fsTarget.requestFullscreen) {
+      fsTarget.requestFullscreen().catch(() => {
+        video.webkitEnterFullscreen?.();
+      });
+    } else if (fsTarget.webkitRequestFullscreen) {
+      fsTarget.webkitRequestFullscreen();
+    } else if (video.webkitEnterFullscreen) {
+      video.webkitEnterFullscreen();
+    }
+    bumpControls();
+  };
 
   const destroyMpegtsPlayer = () => {
     if (!tsPlayer) return;
@@ -3607,14 +3725,8 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       compatPlayBtn.disabled = true;
       compatPlayBtn.textContent = auto ? "已自动启用兼容解码" : "已开启兼容转码";
     }
-    if (hint) {
-      hint.textContent = auto
-        ? "已自动启用本机兼容解码（4K/HEVC → H.264）"
-        : "已切换兼容转码流（compat=1），正在加载画面…";
-    }
-    if (badge) {
-      badge.textContent = auto ? "已自动启用本机兼容解码（4K/HEVC → H.264）" : "兼容转码中…";
-      badge.className = "preview-buffer-badge is-buffering tabular";
+    if (auto) {
+      toast("已自动启用本机兼容解码（4K/HEVC → H.264）", "info");
     }
     try {
       video.pause();
@@ -3678,40 +3790,32 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     const duration = Number(video.duration);
     const total = Number.isFinite(duration) && duration > 0 ? duration : 0;
     const ahead = computeBufferedAhead(video.buffered, current);
-    let maxBufferedEnd = 0;
-    if (total > 0 && video.buffered) {
-      for (let i = 0; i < video.buffered.length; i += 1) {
-        const end = video.buffered.end(i);
-        if (end > maxBufferedEnd) maxBufferedEnd = end;
-      }
-    }
-    const bufferedPct = total > 0 ? Math.min(100, Math.round((maxBufferedEnd / total) * 100)) : 0;
 
-    if (badge) {
-      badge.textContent = total > 0
-        ? `已缓冲 ${ahead.toFixed(1)}s (${bufferedPct}%)`
-        : `已缓冲 ${ahead.toFixed(1)}s`;
-      badge.className = isAutoBuffering
-        ? "preview-buffer-badge is-buffering tabular"
-        : ahead >= AUTO_BUFFER_RESUME_SECS || canPlayThroughSeen
-          ? "preview-buffer-badge is-healthy tabular"
-          : "preview-buffer-badge tabular";
-    }
     if (overlayText && isAutoBuffering) {
       overlayText.textContent = `正在自动缓冲… (${ahead.toFixed(1)}s / ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s)`;
     }
 
-    if (bar) {
-      const playheadPct = total > 0 ? Math.min(100, (current / total) * 100) : 0;
+    if (timeLabel) {
+      timeLabel.textContent = `${formatVideoTime(current)} / ${total > 0 ? formatVideoTime(total) : "--:--"}`;
+    }
+
+    const playheadPct = total > 0 ? Math.min(100, Math.max(0, (current / total) * 100)) : 0;
+    if (!isScrubbing) {
+      if (progressPlayed) progressPlayed.style.width = `${playheadPct.toFixed(2)}%`;
+      if (progressThumb) progressThumb.style.left = `${playheadPct.toFixed(2)}%`;
+      if (progressWrap) progressWrap.setAttribute("aria-valuenow", String(Math.round(playheadPct)));
+    }
+
+    if (progressBuffered) {
       let rangeHtml = "";
       if (total > 0 && video.buffered) {
         for (let i = 0; i < video.buffered.length; i += 1) {
           const s = (video.buffered.start(i) / total) * 100;
           const e = (video.buffered.end(i) / total) * 100;
-          rangeHtml += `<div class="preview-buffer-range" style="left:${Math.max(0, s).toFixed(2)}%;width:${Math.max(0, e - s).toFixed(2)}%;"></div>`;
+          rangeHtml += `<div class="vp-progress-range" style="left:${Math.max(0, s).toFixed(2)}%;width:${Math.max(0, e - s).toFixed(2)}%;"></div>`;
         }
       }
-      bar.innerHTML = `${rangeHtml}<div class="preview-buffer-playhead" style="width:${playheadPct.toFixed(2)}%;"></div>`;
+      progressBuffered.innerHTML = rangeHtml;
     }
 
     if (isAutoBuffering) {
@@ -3719,7 +3823,6 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       if (ahead >= AUTO_BUFFER_RESUME_SECS || canPlayThroughSeen || nearEnd) {
         isAutoBuffering = false;
         if (overlay) overlay.hidden = true;
-        if (hint) hint.textContent = `缓冲充足 · 自动平滑缓冲保护（≥ ${AUTO_BUFFER_RESUME_SECS.toFixed(1)}s）`;
         if (shouldResume && video.paused) {
           shouldResume = false;
           guardPaused = false;
@@ -3727,6 +3830,67 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
         }
       }
     }
+  };
+
+  const seekFromClientX = (clientX) => {
+    if (!progressWrap) return;
+    const duration = Number(video.duration);
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    const rect = progressWrap.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const frac = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    const pct = (frac * 100).toFixed(2);
+    if (progressPlayed) progressPlayed.style.width = `${pct}%`;
+    if (progressThumb) progressThumb.style.left = `${pct}%`;
+    progressWrap.setAttribute("aria-valuenow", String(Math.round(frac * 100)));
+    video.currentTime = frac * duration;
+    if (timeLabel) timeLabel.textContent = `${formatVideoTime(frac * duration)} / ${formatVideoTime(duration)}`;
+  };
+
+  const onProgressPointerDown = (e) => {
+    if (e.pointerType === "mouse" && e.button !== 0) return;
+    e.preventDefault();
+    isScrubbing = true;
+    try {
+      progressWrap?.setPointerCapture?.(e.pointerId);
+    } catch {
+      // Ignore synthetic or unsupported pointer capture errors.
+    }
+    seekFromClientX(e.clientX);
+    bumpControls();
+  };
+
+  const onProgressPointerMove = (e) => {
+    if (!isScrubbing) return;
+    seekFromClientX(e.clientX);
+  };
+
+  const onProgressPointerUp = (e) => {
+    if (!isScrubbing) return;
+    isScrubbing = false;
+    try {
+      if (progressWrap?.hasPointerCapture?.(e.pointerId)) {
+        progressWrap.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors.
+    }
+    seekFromClientX(e.clientX);
+    bumpControls();
+  };
+
+  const onProgressPointerCancel = (e) => {
+    if (!isScrubbing) return;
+    isScrubbing = false;
+    try {
+      if (progressWrap?.hasPointerCapture?.(e.pointerId)) {
+        progressWrap.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // Ignore pointer capture release errors.
+    }
+    updateBufferHud();
+    bumpControls();
   };
 
   const onWaiting = () => {
@@ -3746,16 +3910,16 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
         }
       }
       if (overlay) overlay.hidden = false;
-      if (hint) hint.textContent = "等待连续缓冲达到安全阈值后自动恢复播放…";
     } else if (video.readyState < 2) {
       if (overlay) overlay.hidden = false;
       if (overlayText) overlayText.textContent = "正在加载首帧…";
-      if (hint) hint.textContent = "正在加载首帧，首帧就绪后边播边缓冲…";
     }
     updateBufferHud();
   };
 
   const onPause = () => {
+    syncPlayIcon();
+    setControlsVisible(true);
     if (guardPaused) {
       guardPaused = false;
       return;
@@ -3767,6 +3931,8 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     isAutoBuffering = false;
     guardPaused = false;
     if (overlay) overlay.hidden = true;
+    syncPlayIcon();
+    bumpControls();
     if (video.videoWidth > 0 && video.videoHeight > 0) {
       hideCodecHint();
     } else if (video.videoWidth === 0) {
@@ -3838,11 +4004,6 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       ctx.bufferTimer = null;
     }
     if (overlay) overlay.hidden = true;
-    if (hint) hint.textContent = "浏览器原生解码失败，可开启兼容转码或用外部播放器观看";
-    if (badge) {
-      badge.textContent = "解码受限";
-      badge.className = "preview-buffer-badge is-buffering tabular";
-    }
     showCodecHint(
       isFallbackCandidate
         ? `当前浏览器不支持在线解码 .${ext} 封装或编码格式`
@@ -3867,20 +4028,141 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     }
   };
 
+  const onSpeedToggle = (e) => {
+    e.stopPropagation();
+    if (!speedMenu) return;
+    const willShow = speedMenu.hidden;
+    speedMenu.hidden = !willShow;
+    speedBtn?.setAttribute("aria-expanded", String(willShow));
+    bumpControls();
+  };
+
   const onRateClick = (e) => {
     const chip = e.target.closest("[data-playback-rate]");
     if (!chip) return;
+    e.stopPropagation();
     const rate = Number(chip.dataset.playbackRate);
     if (!Number.isFinite(rate) || rate <= 0) return;
     video.playbackRate = rate;
+    if (speedBtn) speedBtn.textContent = `${rate}x`;
     body.querySelectorAll("[data-playback-rate]").forEach((el) => {
       el.classList.toggle("active", el === chip);
     });
+    if (speedMenu) speedMenu.hidden = true;
+    speedBtn?.setAttribute("aria-expanded", "false");
+    bumpControls();
+  };
+
+  const onMuteClick = () => {
+    video.muted = !video.muted;
+    if (!video.muted && video.volume === 0) video.volume = 0.8;
+    syncVolumeUi();
+    bumpControls();
+  };
+
+  const onVolumeInput = () => {
+    if (!volumeSlider) return;
+    const v = Number(volumeSlider.value);
+    if (!Number.isFinite(v)) return;
+    video.volume = Math.min(1, Math.max(0, v));
+    video.muted = video.volume === 0;
+    syncVolumeUi();
+    bumpControls();
+  };
+
+  const onVideoPointerDown = (e) => {
+    lastPointerType = e.pointerType || "";
+  };
+
+  const onVideoClick = (e) => {
+    if (speedMenu && !speedMenu.hidden) {
+      speedMenu.hidden = true;
+      speedBtn?.setAttribute("aria-expanded", "false");
+      return;
+    }
+    const ptrType = e.pointerType || lastPointerType;
+    const isTouch = ptrType === "touch" || (!ptrType && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches));
+    if (isTouch) {
+      const visible = stage?.classList.contains("is-controls-visible");
+      if (visible && !video.paused) {
+        setControlsVisible(false);
+      } else {
+        bumpControls();
+      }
+      return;
+    }
+    togglePlayPause();
+  };
+
+  const onBodyOutsideClick = (e) => {
+    if (speedMenu && !speedMenu.hidden && !e.target?.closest?.(".vp-speed-wrap")) {
+      speedMenu.hidden = true;
+      speedBtn?.setAttribute("aria-expanded", "false");
+    }
+  };
+
+  const onCompatPlayClick = () => switchToCompatPlayback();
+
+  const onStageMouseMove = () => bumpControls();
+  const onStageMouseLeave = () => {
+    if (!video.paused && (!speedMenu || speedMenu.hidden) && !isScrubbing) {
+      setControlsVisible(false);
+    }
+  };
+
+  const onVideoKeyDown = (e) => {
+    if (state.previewCtx !== ctx) return;
+    const tag = e.target?.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "Escape" && speedMenu && !speedMenu.hidden) {
+      e.preventDefault();
+      e.stopPropagation();
+      speedMenu.hidden = true;
+      speedBtn?.setAttribute("aria-expanded", "false");
+      return;
+    }
+    const inStage = Boolean(stage && e.target instanceof Node && stage.contains(e.target));
+    const isFs = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+    if (e.key === " " || e.key === "k" || e.key === "K") {
+      if (e.key === " " && (tag === "BUTTON" || tag === "A") && !inStage) return;
+      e.preventDefault();
+      togglePlayPause();
+    } else if (e.key === "f" || e.key === "F") {
+      e.preventDefault();
+      toggleFullscreen();
+    } else if (e.key === "m" || e.key === "M") {
+      e.preventDefault();
+      onMuteClick();
+    } else if (e.key === "ArrowLeft" && (isFs || e.target === progressWrap)) {
+      e.preventDefault();
+      e.stopPropagation();
+      video.currentTime = Math.max(0, (video.currentTime || 0) - 5);
+      bumpControls();
+    } else if (e.key === "ArrowRight" && (isFs || e.target === progressWrap)) {
+      e.preventDefault();
+      e.stopPropagation();
+      const dur = Number.isFinite(video.duration) ? video.duration : Infinity;
+      video.currentTime = Math.min(dur, (video.currentTime || 0) + 5);
+      bumpControls();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      video.muted = false;
+      video.volume = Math.min(1, Number((video.volume + 0.1).toFixed(2)));
+      syncVolumeUi();
+      bumpControls();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      video.volume = Math.max(0, Number((video.volume - 0.1).toFixed(2)));
+      video.muted = video.volume === 0;
+      syncVolumeUi();
+      bumpControls();
+    }
   };
 
   video.addEventListener("waiting", onWaiting);
   video.addEventListener("pause", onPause);
   video.addEventListener("playing", onPlaying);
+  video.addEventListener("ended", onPause);
   video.addEventListener("progress", updateBufferHud);
   video.addEventListener("timeupdate", updateBufferHud);
   video.addEventListener("loadedmetadata", onLoadedMetadata);
@@ -3889,8 +4171,26 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   video.addEventListener("resize", onResize);
   video.addEventListener("canplaythrough", onCanPlayThrough);
   video.addEventListener("error", onError);
+  video.addEventListener("pointerdown", onVideoPointerDown);
+  video.addEventListener("click", onVideoClick);
+  video.addEventListener("dblclick", toggleFullscreen);
+  stage?.addEventListener("mousemove", onStageMouseMove);
+  stage?.addEventListener("mouseleave", onStageMouseLeave);
+  playBtn?.addEventListener("click", togglePlayPause);
+  muteBtn?.addEventListener("click", onMuteClick);
+  volumeSlider?.addEventListener("input", onVolumeInput);
+  speedBtn?.addEventListener("click", onSpeedToggle);
+  fullscreenBtn?.addEventListener("click", toggleFullscreen);
+  progressWrap?.addEventListener("pointerdown", onProgressPointerDown);
+  progressWrap?.addEventListener("pointermove", onProgressPointerMove);
+  progressWrap?.addEventListener("pointerup", onProgressPointerUp);
+  progressWrap?.addEventListener("pointercancel", onProgressPointerCancel);
+  document.addEventListener("fullscreenchange", syncFullscreenIcon);
+  document.addEventListener("webkitfullscreenchange", syncFullscreenIcon);
+  document.addEventListener("keydown", onVideoKeyDown);
   body.addEventListener("click", onRateClick);
-  compatPlayBtn?.addEventListener("click", switchToCompatPlayback);
+  body.addEventListener("click", onBodyOutsideClick);
+  compatPlayBtn?.addEventListener("click", onCompatPlayClick);
   copyStreamBtn?.addEventListener("click", onCopyStreamUrl);
 
   ctx.bufferTimer = setInterval(updateBufferHud, 250);
@@ -3899,10 +4199,15 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       clearTimeout(trackCheckTimer);
       trackCheckTimer = null;
     }
+    if (hideControlsTimer) {
+      clearTimeout(hideControlsTimer);
+      hideControlsTimer = null;
+    }
     destroyMpegtsPlayer();
     video.removeEventListener("waiting", onWaiting);
     video.removeEventListener("pause", onPause);
     video.removeEventListener("playing", onPlaying);
+    video.removeEventListener("ended", onPause);
     video.removeEventListener("progress", updateBufferHud);
     video.removeEventListener("timeupdate", updateBufferHud);
     video.removeEventListener("loadedmetadata", onLoadedMetadata);
@@ -3911,10 +4216,31 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     video.removeEventListener("resize", onResize);
     video.removeEventListener("canplaythrough", onCanPlayThrough);
     video.removeEventListener("error", onError);
+    video.removeEventListener("pointerdown", onVideoPointerDown);
+    video.removeEventListener("click", onVideoClick);
+    video.removeEventListener("dblclick", toggleFullscreen);
+    stage?.removeEventListener("mousemove", onStageMouseMove);
+    stage?.removeEventListener("mouseleave", onStageMouseLeave);
+    playBtn?.removeEventListener("click", togglePlayPause);
+    muteBtn?.removeEventListener("click", onMuteClick);
+    volumeSlider?.removeEventListener("input", onVolumeInput);
+    speedBtn?.removeEventListener("click", onSpeedToggle);
+    fullscreenBtn?.removeEventListener("click", toggleFullscreen);
+    progressWrap?.removeEventListener("pointerdown", onProgressPointerDown);
+    progressWrap?.removeEventListener("pointermove", onProgressPointerMove);
+    progressWrap?.removeEventListener("pointerup", onProgressPointerUp);
+    progressWrap?.removeEventListener("pointercancel", onProgressPointerCancel);
+    document.removeEventListener("fullscreenchange", syncFullscreenIcon);
+    document.removeEventListener("webkitfullscreenchange", syncFullscreenIcon);
+    document.removeEventListener("keydown", onVideoKeyDown);
     body.removeEventListener("click", onRateClick);
-    compatPlayBtn?.removeEventListener("click", switchToCompatPlayback);
+    body.removeEventListener("click", onBodyOutsideClick);
+    compatPlayBtn?.removeEventListener("click", onCompatPlayClick);
     copyStreamBtn?.removeEventListener("click", onCopyStreamUrl);
   };
+  syncPlayIcon();
+  syncVolumeUi();
+  syncFullscreenIcon();
   updateBufferHud();
 }
 

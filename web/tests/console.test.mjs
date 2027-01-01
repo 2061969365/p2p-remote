@@ -220,6 +220,14 @@ test("D1 top bar capsule nav, CSS tokens, zero-relay banners, and zero secrets",
   assert.ok(app.includes("download=\"${escapeHtml(entry.name)}\""), "app.js must use native <a download>");
   assert.ok(app.includes("data-fs-copy-link"), "app.js must provide copy direct link action");
 
+  // Unified in-video player & mobile viewport adaptation
+  assert.equal(app.includes("preview-video-hud"), false, "External preview-video-hud must be removed");
+  assert.equal(app.includes("缓冲充足"), false, "Redundant external buffer status text must be removed");
+  assert.ok(html.includes("viewport-fit=cover"), "index.html must include viewport-fit=cover");
+  assert.ok(css.includes("100dvh"), "styles.css must use dynamic viewport height 100dvh");
+  assert.ok(css.includes("env(safe-area-inset-top)"), "styles.css must respect safe-area insets");
+  assert.ok(css.includes("font-size: 16px;"), "styles.css must keep mobile inputs at 16px to prevent iOS zoom");
+
   // No emojis in D1 UI files
   const emojiRe = /[\u{1F300}-\u{1FAFF}]/u;
   assert.equal(emojiRe.test(html), false, "index.html must not contain emoji");
@@ -1395,12 +1403,14 @@ test("Wave 24a preserveView, batch select, sticky batch bar, and smooth video pr
   assert.ok(html.includes('id="btnPreviewClose"'));
 
   assert.ok(app.includes('id="previewVideo"'));
-  assert.ok(app.includes('controls playsinline preload="auto"'));
+  assert.ok(app.includes('class="preview-video-el" playsinline preload="auto"'));
+  assert.equal(app.includes('id="previewVideo" class="preview-video-el" controls'), false);
+  assert.ok(app.includes("vp-progress-wrap"));
+  assert.ok(app.includes("vp-speed-menu"));
   assert.ok(app.includes("AUTO_BUFFER_RESUME_SECS = 1.2"));
   assert.ok(app.includes("if (video.currentTime > 0)"));
   assert.ok(app.includes("video.readyState >= 2"));
   assert.ok(app.includes("正在自动缓冲…"));
-  assert.ok(app.includes("已缓冲 ${ahead.toFixed(1)}s"));
   assert.ok(app.includes("[0.5, 0.75, 1, 1.25, 1.5, 2, 3]"));
   assert.ok(app.includes("canplaythrough"));
   assert.ok(app.includes('media.removeAttribute("src")'));
@@ -1925,6 +1935,14 @@ test("Wave 27 normalizePortAddrInput, 0.5x/3x playback rates, compat=remux .ts p
   assert.equal(
     chooseVideoPlaybackStrategy({ ext: "mp4", channel: "direct", localFfmpegAvailable: true, mpegtsSupported: true }),
     "native",
+  );
+  assert.equal(
+    chooseVideoPlaybackStrategy({ ext: "rmvb", channel: "direct", localFfmpegAvailable: true, mpegtsSupported: true }),
+    "compat_transcode",
+  );
+  assert.equal(
+    chooseVideoPlaybackStrategy({ ext: "avi", channel: "direct", localFfmpegAvailable: true, mpegtsSupported: false }),
+    "compat_transcode",
   );
 
   // Auto-compat fallback only fires on direct channel with local ffmpeg when not already in compatMode

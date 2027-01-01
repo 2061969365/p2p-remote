@@ -1853,7 +1853,7 @@ test("Wave 25 mpegts.js vendor bundle, .ts MSE wiring, and 4K HEVC compat=1 fall
   assert.ok(app.includes("window.mpegts.isSupported()"));
   assert.ok(app.includes("window.mpegts.createPlayer"));
   assert.ok(app.includes('type: "mpegts"'));
-  assert.ok(app.includes("stashInitialSize: 128 * 1024"));
+  assert.ok(app.includes("stashInitialSize: 64 * 1024"));
   assert.ok(app.includes("tsPlayer.unload()"));
   assert.ok(app.includes("tsPlayer.detachMediaElement()"));
   assert.ok(app.includes("tsPlayer.destroy()"));
@@ -2243,4 +2243,25 @@ test("UI/UX v2 Beta: dual-mode theme tokens, Home de-clutter, honest streaming g
   assert.ok(!html.includes("GET /api/v1/releases"));
   assert.ok(!html.includes("latest.json"));
   assert.ok(!html.includes("VPS"));
+});
+
+test("TDD v0.2.29: Web video startup avoids premature compat double-fetch and minimizes mpegts stash", async () => {
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+  const start = app.indexOf("const onLoadedData = () => {");
+  assert.ok(start > 0, "onLoadedData handler must exist");
+  const end = app.indexOf("const onCanPlay = () => {", start);
+  const block = app.slice(start, end);
+  assert.equal(
+    block.includes("checkVideoTrackPresence();"),
+    false,
+    "onLoadedData must not synchronously call checkVideoTrackPresence() (causes false-positive compat=1 double-fetch before frame 0 renders)",
+  );
+  assert.ok(
+    block.includes("scheduleTrackCheck("),
+    "onLoadedData should defer track check via scheduleTrackCheck() grace window",
+  );
+  assert.ok(
+    app.includes("stashInitialSize: 64 * 1024"),
+    "mpegts.js stashInitialSize should be 64 KiB for faster first-frame append",
+  );
 });

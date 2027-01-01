@@ -44,9 +44,56 @@ fn progressive_proxy_chunk_size(chunk_index: usize) -> usize {
 
 fn progressive_proxy_pipeline_depth(completed_chunks: usize, max_depth: usize) -> usize {
     match completed_chunks {
-        0 => 1,
-        1 => 2.min(max_depth),
+        0 => 2.min(max_depth),
+        1 => 3.min(max_depth),
         _ => max_depth,
+    }
+}
+
+const PROXY_STAT_CACHE_TTL: Duration = Duration::from_secs(5);
+const PROXY_STAT_CACHE_MAX: usize = 256;
+
+fn proxy_stat_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<(String, String), (std::time::Instant, FileEntry)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<(String, String), (std::time::Instant, FileEntry)>,
+        >,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn proxy_stat_cache_get(device: &str, path: &str) -> Option<FileEntry> {
+    let key = (device.to_string(), path.to_string());
+    let guard = proxy_stat_cache().lock().ok()?;
+    let (ts, entry) = guard.get(&key)?;
+    if ts.elapsed() <= PROXY_STAT_CACHE_TTL {
+        Some(entry.clone())
+    } else {
+        None
+    }
+}
+
+fn proxy_stat_cache_put(device: &str, path: &str, entry: &FileEntry) {
+    if let Ok(mut guard) = proxy_stat_cache().lock() {
+        if guard.len() >= PROXY_STAT_CACHE_MAX {
+            let now = std::time::Instant::now();
+            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= PROXY_STAT_CACHE_TTL);
+            if guard.len() >= PROXY_STAT_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            (device.to_string(), path.to_string()),
+            (std::time::Instant::now(), entry.clone()),
+        );
+    }
+}
+
+fn proxy_stat_cache_invalidate(device: &str, path: &str) {
+    if let Ok(mut guard) = proxy_stat_cache().lock() {
+        guard.remove(&(device.to_string(), path.to_string()));
     }
 }
 
@@ -587,33 +634,41 @@ async fn prepare_download(
     headers: &HeaderMap,
     is_head: bool,
 ) -> Result<DownloadPlan, Response> {
-    let entry = match state
-        .send_file_proxy_request(
-            &q.device,
-            RpcOp::Stat {
-                path: q.path.clone(),
-            },
-            PROXY_OP_TIMEOUT,
-        )
-        .await
-    {
-        Ok(RpcData::FileStat { entry }) => entry,
-        Ok(_) => {
-            let resp = api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
-            return Err(if is_head {
-                head_error_response(resp)
-            } else {
-                resp
-            });
+    let entry = if let Some(cached) = proxy_stat_cache_get(&q.device, &q.path) {
+        cached
+    } else {
+        let entry = match state
+            .send_file_proxy_request(
+                &q.device,
+                RpcOp::Stat {
+                    path: q.path.clone(),
+                },
+                PROXY_OP_TIMEOUT,
+            )
+            .await
+        {
+            Ok(RpcData::FileStat { entry }) => entry,
+            Ok(_) => {
+                let resp = api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
+                return Err(if is_head {
+                    head_error_response(resp)
+                } else {
+                    resp
+                });
+            }
+            Err(err) => {
+                let resp = proxy_err_response(err);
+                return Err(if is_head {
+                    head_error_response(resp)
+                } else {
+                    resp
+                });
+            }
+        };
+        if !entry.is_dir && entry.size > 0 {
+            proxy_stat_cache_put(&q.device, &q.path, &entry);
         }
-        Err(err) => {
-            let resp = proxy_err_response(err);
-            return Err(if is_head {
-                head_error_response(resp)
-            } else {
-                resp
-            });
-        }
+        entry
     };
 
     if entry.is_dir {
@@ -1372,6 +1427,7 @@ pub async fn proxy_fs_upload(
         }
     }
 
+    proxy_stat_cache_invalidate(&q.device, &q.path);
     let temp_path = match build_upload_temp_path(&q.path) {
         Ok(p) => p,
         Err((status, msg)) => return api_err(status, msg),
@@ -1594,6 +1650,7 @@ pub async fn proxy_fs_mkdir(
         return resp;
     }
 
+    proxy_stat_cache_invalidate(&req.device, &req.path);
     match state
         .send_file_proxy_request(
             &req.device,
@@ -1622,6 +1679,8 @@ pub async fn proxy_fs_rename(
         return resp;
     }
 
+    proxy_stat_cache_invalidate(&req.device, &req.from);
+    proxy_stat_cache_invalidate(&req.device, &req.to);
     match state
         .send_file_proxy_request(
             &req.device,
@@ -1653,6 +1712,7 @@ pub async fn proxy_fs_delete(
         return resp;
     }
 
+    proxy_stat_cache_invalidate(&req.device, &req.path);
     match state
         .send_file_proxy_request(
             &req.device,
@@ -1903,4 +1963,12 @@ mod tests {
             "inline active/SVG responses must set Content-Security-Policy: sandbox, got: {csp}"
         );
     }
+    #[test]
+    fn tdd_v0229_proxy_pipeline_starts_with_two_chunks_for_large_range() {
+        assert!(
+            progressive_proxy_pipeline_depth(0, 4) >= 2,
+            "Chunk 0 must overlap with Chunk 1 (depth >= 2) to eliminate a full RTT stall before playback buffer fills"
+        );
+    }
+
 }

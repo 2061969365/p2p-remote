@@ -71,8 +71,9 @@ where
     }
     // Grow incrementally so an untrusted length header cannot force an immediate
     // multi-megabyte allocation before bytes actually arrive on the stream.
+    const WIRE_READ_BUF_SIZE: usize = 64 * 1024;
     let mut payload = Vec::with_capacity(len.min(FRAME_READ_CHUNK));
-    let mut chunk_buf = [0u8; 8192];
+    let mut chunk_buf = vec![0u8; WIRE_READ_BUF_SIZE];
     let mut remaining = len;
     while remaining > 0 {
         let want = remaining.min(chunk_buf.len());

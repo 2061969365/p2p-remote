@@ -3750,7 +3750,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
         {
           enableWorker: false,
           enableStashBuffer: true,
-          stashInitialSize: 128 * 1024,
+          stashInitialSize: 64 * 1024,
           autoCleanupSourceBuffer: true,
           autoCleanupMaxBackwardDuration: 30,
           autoCleanupMinBackwardDuration: 15,
@@ -3960,7 +3960,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     if (video.videoWidth > 0 && video.videoHeight > 0) {
       hideCodecHint();
     } else if (video.videoWidth === 0) {
-      checkVideoTrackPresence();
+      scheduleTrackCheck(isFallbackCandidate ? 650 : 1200);
     }
   };
 

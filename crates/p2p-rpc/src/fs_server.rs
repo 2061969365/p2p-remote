@@ -464,13 +464,64 @@ async fn handle_stat(policy: &FsPolicy, raw_path: &str) -> Result<RpcData, Strin
     })
 }
 
+fn read_path_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<(String, String), (std::time::Instant, PathBuf)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<(String, String), (std::time::Instant, PathBuf)>,
+        >,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn policy_roots_fingerprint(policy: &FsPolicy) -> String {
+    if policy.allowed_roots.is_empty() {
+        return String::new();
+    }
+    policy
+        .allowed_roots
+        .iter()
+        .map(|p| p.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+async fn validate_path_cached_for_read(
+    policy: &FsPolicy,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    const READ_PATH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+    const READ_PATH_CACHE_MAX: usize = 256;
+    let key = (policy_roots_fingerprint(policy), raw_path.to_string());
+    if let Ok(guard) = read_path_cache().lock() {
+        if let Some((ts, cached)) = guard.get(&key) {
+            if ts.elapsed() <= READ_PATH_CACHE_TTL {
+                return Ok(cached.clone());
+            }
+        }
+    }
+    let validated = validate_path(policy, raw_path, false).await?;
+    if let Ok(mut guard) = read_path_cache().lock() {
+        if guard.len() >= READ_PATH_CACHE_MAX {
+            let now = std::time::Instant::now();
+            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= READ_PATH_CACHE_TTL);
+            if guard.len() >= READ_PATH_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(key, (std::time::Instant::now(), validated.clone()));
+    }
+    Ok(validated)
+}
+
 async fn handle_read_chunk(
     policy: &FsPolicy,
     raw_path: &str,
     offset: u64,
     len: u32,
 ) -> Result<RpcData, String> {
-    let path = validate_path(policy, raw_path, false).await?;
+    let path = validate_path_cached_for_read(policy, raw_path).await?;
     let meta = tokio::fs::metadata(&path)
         .await
         .map_err(|e| format!("stat '{}' failed: {e}", raw_path))?;

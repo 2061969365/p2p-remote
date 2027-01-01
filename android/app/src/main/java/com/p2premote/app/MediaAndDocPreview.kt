@@ -669,7 +669,7 @@ internal fun ExoVideoPreviewPlayer(
         val mediaSourceFactory = DefaultMediaSourceFactory(httpFactory, extractorsFactory)
         val renderersFactory = DefaultRenderersFactory(context)
             .setEnableDecoderFallback(true)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
 
         val mediaItemBuilder = MediaItem.Builder().setUri(Uri.parse(activeStreamUrl))
         val effectiveMime = if (useCompatTranscode && isLoopbackUrl(baseStreamUrl)) {

@@ -65,6 +65,67 @@ fn progressive_stream_chunk_size(chunk_index: usize) -> usize {
     }
 }
 
+/// Concurrent RPC pipeline depth for direct P2P video/file streaming (`1` for tiny single-chunk
+/// probes, `2` immediately on chunk 0 for multi-chunk ranges, ramping to `3`).
+const DIRECT_STREAM_PIPELINE_DEPTH: usize = 3;
+
+fn direct_stream_pipeline_depth(completed_chunks: usize, remaining_bytes: u64) -> usize {
+    if remaining_bytes <= STREAM_FIRST_CHUNK_SIZE as u64 {
+        return 1;
+    }
+    match completed_chunks {
+        0 => 2.min(DIRECT_STREAM_PIPELINE_DEPTH),
+        _ => DIRECT_STREAM_PIPELINE_DEPTH,
+    }
+}
+
+const DIRECT_STAT_CACHE_TTL: Duration = Duration::from_secs(5);
+const DIRECT_STAT_CACHE_MAX: usize = 256;
+
+fn direct_stat_cache() -> &'static std::sync::Mutex<
+    std::collections::HashMap<(String, String), (std::time::Instant, FileEntry)>,
+> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<(String, String), (std::time::Instant, FileEntry)>,
+        >,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn direct_stat_cache_get(peer: &str, path: &str) -> Option<FileEntry> {
+    let key = (peer.to_string(), path.to_string());
+    let guard = direct_stat_cache().lock().ok()?;
+    let (ts, entry) = guard.get(&key)?;
+    if ts.elapsed() <= DIRECT_STAT_CACHE_TTL {
+        Some(entry.clone())
+    } else {
+        None
+    }
+}
+
+fn direct_stat_cache_put(peer: &str, path: &str, entry: &FileEntry) {
+    if let Ok(mut guard) = direct_stat_cache().lock() {
+        if guard.len() >= DIRECT_STAT_CACHE_MAX {
+            let now = std::time::Instant::now();
+            guard.retain(|_, (ts, _)| now.saturating_duration_since(*ts) <= DIRECT_STAT_CACHE_TTL);
+            if guard.len() >= DIRECT_STAT_CACHE_MAX {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            (peer.to_string(), path.to_string()),
+            (std::time::Instant::now(), entry.clone()),
+        );
+    }
+}
+
+fn direct_stat_cache_invalidate(peer: &str, path: &str) {
+    if let Ok(mut guard) = direct_stat_cache().lock() {
+        guard.remove(&(peer.to_string(), path.to_string()));
+    }
+}
+
 /// Chunk size for raw binary streaming uploads (`512 KiB`, within `p2p_rpc::MAX_WRITE_CHUNK_LEN`).
 const UPLOAD_STREAM_CHUNK_SIZE: usize = 512 * 1024;
 
@@ -1341,47 +1402,57 @@ async fn prepare_download(
     q: &PeerPathQuery,
     headers: &HeaderMap,
     is_head: bool,
-) -> Result<(RpcTarget, DownloadPlan), Response> {
-    let mut rpc = match open_rpc_target(state, &q.peer).await {
-        Ok(c) => c,
-        Err(resp) => {
-            return Err(if is_head {
-                head_error_response(resp)
-            } else {
-                resp
-            })
-        }
-    };
+) -> Result<(Option<RpcTarget>, DownloadPlan), Response> {
+    let (rpc_opt, entry) = if let Some(cached) = direct_stat_cache_get(&q.peer, &q.path) {
+        (None, cached)
+    } else {
+        let mut rpc = match open_rpc_target(state, &q.peer).await {
+            Ok(c) => c,
+            Err(resp) => {
+                return Err(if is_head {
+                    head_error_response(resp)
+                } else {
+                    resp
+                })
+            }
+        };
 
-    let entry = match rpc
-        .call(RpcOp::Stat {
-            path: q.path.clone(),
-        })
-        .await
-    {
-        Ok(RpcData::FileStat { entry }) => entry,
-        Ok(_) => {
-            rpc.close().await;
-            let resp = api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
-            return Err(if is_head {
-                head_error_response(resp)
-            } else {
-                resp
-            });
+        let entry = match rpc
+            .call(RpcOp::Stat {
+                path: q.path.clone(),
+            })
+            .await
+        {
+            Ok(RpcData::FileStat { entry }) => entry,
+            Ok(_) => {
+                rpc.close().await;
+                let resp = api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
+                return Err(if is_head {
+                    head_error_response(resp)
+                } else {
+                    resp
+                });
+            }
+            Err(e) => {
+                rpc.close().await;
+                let resp = rpc_err_response(e);
+                return Err(if is_head {
+                    head_error_response(resp)
+                } else {
+                    resp
+                });
+            }
+        };
+        if !entry.is_dir && entry.size > 0 {
+            direct_stat_cache_put(&q.peer, &q.path, &entry);
         }
-        Err(e) => {
-            rpc.close().await;
-            let resp = rpc_err_response(e);
-            return Err(if is_head {
-                head_error_response(resp)
-            } else {
-                resp
-            });
-        }
+        (Some(rpc), entry)
     };
 
     if entry.is_dir {
-        rpc.close().await;
+        if let Some(rpc) = rpc_opt {
+            rpc.close().await;
+        }
         let resp = api_err(
             StatusCode::BAD_REQUEST,
             format!("'{}' is a directory", q.path),
@@ -1430,7 +1501,9 @@ async fn prepare_download(
                     disposition,
                 },
                 RangeParse::Unsatisfiable => {
-                    rpc.close().await;
+                    if let Some(rpc) = rpc_opt {
+                        rpc.close().await;
+                    }
                     return Err(range_not_satisfiable_response(total_size, &etag, is_head));
                 }
                 RangeParse::Ignore => DownloadPlan {
@@ -1475,7 +1548,7 @@ async fn prepare_download(
         }
     };
 
-    Ok((rpc, plan))
+    Ok((rpc_opt, plan))
 }
 
 async fn probe_dir_shortcut(
@@ -1830,11 +1903,13 @@ async fn fs_download_head(
             .body(Body::empty())
             .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()));
     }
-    let (rpc, plan) = match prepare_download(&state, &q, &headers, true).await {
+    let (rpc_opt, plan) = match prepare_download(&state, &q, &headers, true).await {
         Ok(res) => res,
         Err(resp) => return resp,
     };
-    rpc.close().await;
+    if let Some(rpc) = rpc_opt {
+        rpc.close().await;
+    }
     build_download_response(&plan, None, Body::empty())
 }
 
@@ -2018,9 +2093,16 @@ async fn fs_download(
         return fs_download_compat(&state, &q, &headers, mode).await;
     }
 
-    let (mut rpc, mut plan) = match prepare_download(&state, &q, &headers, false).await {
+    let (rpc_opt, mut plan) = match prepare_download(&state, &q, &headers, false).await {
         Ok(res) => res,
         Err(resp) => return resp,
+    };
+    let mut rpc = match rpc_opt {
+        Some(c) => c,
+        None => match open_rpc_target(&state, &q.peer).await {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        },
     };
 
     // Preserve `x-content-sha256` on small non-Range attachment downloads (<= 2 MiB) for compatibility.
@@ -2220,34 +2302,140 @@ async fn fs_download(
         return build_download_response(&plan, Some(&sha), Body::from(content));
     }
 
-    // Stream Range requests and files > 2 MiB chunk-by-chunk with 4 MiB read-ahead buffer.
+    // Stream Range requests and files > 2 MiB with concurrent pipelined RPC workers
+    // so video first-frame probes and sustained reads never stall on serial 1-RTT-per-chunk I/O.
     let (tx, rx) =
         tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(STREAM_READ_AHEAD_CHUNKS);
+    let state_bg = state.clone();
+    let peer = q.peer.clone();
     let path = q.path.clone();
     let start = plan.start;
     let remaining_init = plan.len;
 
     tokio::spawn(async move {
-        let mut offset = start;
+        let rpc_pool: Arc<tokio::sync::Mutex<Vec<RpcTarget>>> =
+            Arc::new(tokio::sync::Mutex::new(vec![rpc]));
+        let mut next_offset = start;
+        let mut scheduled_remaining = remaining_init;
+        let mut scheduled_chunks: usize = 0;
+        let mut completed_chunks: usize = 0;
+        let mut inflight: std::collections::VecDeque<(
+            u32,
+            tokio::task::JoinHandle<Result<RpcData, std::io::Error>>,
+        )> = std::collections::VecDeque::with_capacity(DIRECT_STREAM_PIPELINE_DEPTH);
+
+        let spawn_next = |target_depth: usize,
+                          next_offset: &mut u64,
+                          scheduled_remaining: &mut u64,
+                          scheduled_chunks: &mut usize,
+                          inflight: &mut std::collections::VecDeque<(
+            u32,
+            tokio::task::JoinHandle<Result<RpcData, std::io::Error>>,
+        )>| {
+            while inflight.len() < target_depth && *scheduled_remaining > 0 {
+                let chunk_cap = progressive_stream_chunk_size(*scheduled_chunks) as u64;
+                *scheduled_chunks = scheduled_chunks.saturating_add(1);
+                let want = (*scheduled_remaining).min(chunk_cap) as u32;
+                let req_offset = *next_offset;
+                *next_offset = next_offset.saturating_add(want as u64);
+                *scheduled_remaining = scheduled_remaining.saturating_sub(want as u64);
+
+                let pool = Arc::clone(&rpc_pool);
+                let st = state_bg.clone();
+                let pr = peer.clone();
+                let p = path.clone();
+                let handle = tokio::spawn(async move {
+                    let mut worker_rpc = {
+                        let mut guard = pool.lock().await;
+                        guard.pop()
+                    };
+                    if worker_rpc.is_none() {
+                        match open_rpc_target(&st, &pr).await {
+                            Ok(c) => worker_rpc = Some(c),
+                            Err(_) => {
+                                return Err(std::io::Error::other(
+                                    "failed to open peer RPC stream for chunk",
+                                ));
+                            }
+                        }
+                    }
+                    let mut conn = worker_rpc.unwrap();
+                    let res = tokio::time::timeout(
+                        RPC_OP_TIMEOUT,
+                        conn.call(RpcOp::ReadChunk {
+                            path: p,
+                            offset: req_offset,
+                            len: want,
+                        }),
+                    )
+                    .await;
+                    match res {
+                        Ok(Ok(data)) => {
+                            let mut guard = pool.lock().await;
+                            if guard.len() < DIRECT_STREAM_PIPELINE_DEPTH {
+                                guard.push(conn);
+                            } else {
+                                drop(guard);
+                                conn.close().await;
+                            }
+                            Ok(data)
+                        }
+                        Ok(Err(e)) => {
+                            conn.close().await;
+                            Err(std::io::Error::other(e.to_string()))
+                        }
+                        Err(_) => {
+                            conn.close().await;
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "read chunk timed out",
+                            ))
+                        }
+                    }
+                });
+                inflight.push_back((want, handle));
+            }
+        };
+
+        spawn_next(
+            direct_stream_pipeline_depth(completed_chunks, remaining_init),
+            &mut next_offset,
+            &mut scheduled_remaining,
+            &mut scheduled_chunks,
+            &mut inflight,
+        );
         let mut remaining = remaining_init;
-        let mut chunk_index: usize = 0;
-        while remaining > 0 {
-            let chunk_cap = progressive_stream_chunk_size(chunk_index) as u64;
-            chunk_index = chunk_index.saturating_add(1);
-            let want = remaining.min(chunk_cap) as u32;
-            let read_res = tokio::select! {
-                _ = tx.closed() => break,
-                res = tokio::time::timeout(
-                    RPC_OP_TIMEOUT,
-                    rpc.call(RpcOp::ReadChunk {
-                        path: path.clone(),
-                        offset,
-                        len: want,
-                    }),
-                ) => res,
+
+        while let Some((expected_len, mut handle)) = inflight.pop_front() {
+            if completed_chunks > 0 {
+                spawn_next(
+                    direct_stream_pipeline_depth(completed_chunks, remaining),
+                    &mut next_offset,
+                    &mut scheduled_remaining,
+                    &mut scheduled_chunks,
+                    &mut inflight,
+                );
+            }
+            let join_res = tokio::select! {
+                _ = tx.closed() => {
+                    handle.abort();
+                    break;
+                }
+                res = &mut handle => res,
+            };
+            let read_res = match join_res {
+                Ok(res) => res,
+                Err(e) => {
+                    let _ = tx
+                        .send(Err(std::io::Error::other(format!(
+                            "direct stream chunk task failed: {e}"
+                        ))))
+                        .await;
+                    break;
+                }
             };
             match read_res {
-                Ok(Ok(RpcData::ChunkData { data_b64, eof, .. })) => {
+                Ok(RpcData::ChunkData { data_b64, eof, .. }) => {
                     let chunk = match BASE64.decode(&data_b64) {
                         Ok(bytes) => bytes,
                         Err(e) => {
@@ -2270,8 +2458,8 @@ async fn fs_download(
                         break;
                     }
                     let take = (chunk.len() as u64).min(remaining) as usize;
-                    offset = offset.saturating_add(take as u64);
                     remaining = remaining.saturating_sub(take as u64);
+                    completed_chunks = completed_chunks.saturating_add(1);
                     let payload = if take == chunk.len() {
                         Bytes::from(chunk)
                     } else {
@@ -2280,7 +2468,7 @@ async fn fs_download(
                     if tx.send(Ok(payload)).await.is_err() {
                         break;
                     }
-                    if eof && remaining > 0 {
+                    if (eof || (take as u32) < expected_len) && remaining > 0 {
                         let _ = tx
                             .send(Err(std::io::Error::new(
                                 std::io::ErrorKind::UnexpectedEof,
@@ -2289,8 +2477,15 @@ async fn fs_download(
                             .await;
                         break;
                     }
+                    spawn_next(
+                        direct_stream_pipeline_depth(completed_chunks, remaining),
+                        &mut next_offset,
+                        &mut scheduled_remaining,
+                        &mut scheduled_chunks,
+                        &mut inflight,
+                    );
                 }
-                Ok(Ok(_)) => {
+                Ok(_) => {
                     let _ = tx
                         .send(Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidData,
@@ -2299,22 +2494,22 @@ async fn fs_download(
                         .await;
                     break;
                 }
-                Ok(Err(e)) => {
-                    let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
-                    break;
-                }
-                Err(_) => {
-                    let _ = tx
-                        .send(Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "read chunk timed out",
-                        )))
-                        .await;
+                Err(e) => {
+                    let _ = tx.send(Err(e)).await;
                     break;
                 }
             }
         }
-        rpc.close().await;
+        while let Some((_, h)) = inflight.pop_front() {
+            h.abort();
+        }
+        let leftover = {
+            let mut guard = rpc_pool.lock().await;
+            std::mem::take(&mut *guard)
+        };
+        for conn in leftover {
+            conn.close().await;
+        }
     });
 
     let body_stream = stream::unfold(rx, |mut rx| async move {
@@ -2387,6 +2582,7 @@ async fn fs_upload(
         }
     }
 
+    direct_stat_cache_invalidate(&q.peer, &q.path);
     let temp_path = match build_upload_temp_path(&q.path) {
         Ok(p) => p,
         Err((status, msg)) => return api_err(status, msg),
@@ -2591,6 +2787,7 @@ async fn fs_mkdir(State(state): State<LocalApiState>, Json(req): Json<MkdirReque
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    direct_stat_cache_invalidate(&req.peer, &req.path);
     let res = rpc.call(RpcOp::Mkdir { path: req.path }).await;
     rpc.close().await;
     match res {
@@ -2605,6 +2802,8 @@ async fn fs_rename(State(state): State<LocalApiState>, Json(req): Json<RenameReq
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    direct_stat_cache_invalidate(&req.peer, &req.from);
+    direct_stat_cache_invalidate(&req.peer, &req.to);
     let res = rpc
         .call(RpcOp::Rename {
             from: req.from,
@@ -2624,6 +2823,7 @@ async fn fs_delete(State(state): State<LocalApiState>, Json(req): Json<DeleteReq
         Ok(c) => c,
         Err(resp) => return resp,
     };
+    direct_stat_cache_invalidate(&req.peer, &req.path);
     let res = rpc
         .call(RpcOp::Delete {
             path: req.path,
@@ -3167,5 +3367,36 @@ mod tests {
             .await
             .expect("stale WS should trigger reconnect_notify");
         handle_stale.abort();
+    }
+
+    #[test]
+    fn tdd_v0229_direct_stat_cache_hits_and_invalidates() {
+        let entry = FileEntry {
+            name: "sample.mp4".to_string(),
+            path: "/videos/sample.mp4".to_string(),
+            is_dir: false,
+            size: 123_456_789,
+            modified_unix: 1_700_000_000,
+            readonly: false,
+        };
+        direct_stat_cache_put("peer-tdd-1", "/videos/sample.mp4", &entry);
+        let hit = direct_stat_cache_get("peer-tdd-1", "/videos/sample.mp4");
+        assert!(hit.is_some(), "stat cache should hit immediately after put");
+        assert_eq!(hit.unwrap().size, 123_456_789);
+        direct_stat_cache_invalidate("peer-tdd-1", "/videos/sample.mp4");
+        assert!(
+            direct_stat_cache_get("peer-tdd-1", "/videos/sample.mp4").is_none(),
+            "stat cache should miss after invalidation"
+        );
+    }
+
+    #[test]
+    fn tdd_v0229_direct_pipeline_depth_overlaps_first_two_chunks() {
+        assert_eq!(direct_stream_pipeline_depth(0, 32 * 1024), 1);
+        assert!(
+            direct_stream_pipeline_depth(0, 10 * 1024 * 1024) >= 2,
+            "large direct video range must pipeline chunk 0 and chunk 1 concurrently"
+        );
+        assert_eq!(direct_stream_pipeline_depth(1, 10 * 1024 * 1024), 3);
     }
 }

@@ -181,23 +181,41 @@ object UserFacingMessages {
         return lastErrorToChinese(text) ?: "操作失败，请检查网络后重试。"
     }
 
-    fun transferErrorToChinese(raw: String?, errorCode: Int? = null): String {
+    fun transferErrorToChinese(
+        raw: String?,
+        errorCode: Int? = null,
+        isDownload: Boolean = false
+    ): String {
         val text = raw?.trim().orEmpty()
         val lower = text.lowercase()
         if (text.any { it.code >= 0x4E00 }) {
             return text
         }
         val byRaw = when {
+            lower.contains("os error 32") ||
+                lower.contains("being used by another process") ||
+                lower.contains("sharing violation") ->
+                "文件正被系统或其他程序占用，无法读取。下一步：关闭占用该文件的程序后重试，系统日志类文件通常无法直接下载。"
             lower.contains("not connected") || lower.contains("peer") ->
                 "与目标主机的直连已断开，传输失败。下一步：等待直连恢复后重试。"
             lower.contains("no space") || lower.contains("enospc") ->
                 "手机存储空间不足。下一步：清理缓存或存储空间后重试。"
-            lower.contains("permission denied") || lower.contains("permission") ->
+            lower.contains("permission denied") ||
+                lower.contains("access is denied") ||
+                lower.contains("access denied") ||
+                lower.contains("os error 5") ||
+                lower.contains("permission") ->
                 "没有访问权限。下一步：检查远端目录权限或手机文件访问权限后重试。"
             lower.contains("no such file") || lower.contains("not found") ->
                 "文件或目录不存在。下一步：刷新文件列表后重试。"
             lower.contains("timeout") || lower.contains("timed out") ->
                 "传输超时。下一步：检查两端网络后重试。"
+            lower.contains("protocol") ||
+                lower.contains("content-length") ||
+                lower.contains("fixed-length") ||
+                lower.contains("exceeded") ||
+                lower.contains("unexpected end") ->
+                "文件流长度异常或读取中断。下一步：重新选择文件后重试。"
             lower.contains("cannot read") || (lower.contains("read") && lower.contains("file")) ->
                 "无法读取所选文件。下一步：确认文件仍可访问后重新选择。"
             else -> null
@@ -212,6 +230,12 @@ object UserFacingMessages {
             else -> null
         }
         if (byCode != null) return byCode
-        return "传输失败。下一步：确认直连正常、远端路径可写后重试。"
+        val base = if (isDownload) {
+            "传输失败。下一步：确认直连正常、远端文件可读后重试。"
+        } else {
+            "传输失败。下一步：确认直连正常、远端路径可写后重试。"
+        }
+        val brief = text.replace('\r', ' ').replace('\n', ' ').trim().take(90)
+        return if (brief.isNotEmpty()) "$base（$brief）" else base
     }
 }

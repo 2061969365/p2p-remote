@@ -4948,7 +4948,7 @@ private fun TransferTab(
                             }
                         }
                     }.onFailure { err ->
-                        val msg = UserFacingMessages.transferErrorToChinese(err.message, null)
+                        val msg = UserFacingMessages.transferErrorToChinese(err.message, null, isDownload = true)
                         val existingBytes = if (partFile.exists()) partFile.length() else 0L
                         val accepted = TransferManager.update(
                             id = recId,
@@ -5033,7 +5033,7 @@ private fun TransferTab(
                                 }
                             }
                         }.onFailure { err ->
-                            val msg = UserFacingMessages.transferErrorToChinese(err.message, null)
+                            val msg = UserFacingMessages.transferErrorToChinese(err.message, null, isDownload = true)
                             val existingBytes = if (partFile.exists()) partFile.length() else 0L
                             val accepted = TransferManager.update(
                                 id = recId,
@@ -8899,7 +8899,8 @@ private fun discoverDirectShortcuts(
         val usersEntries = listEntries("$drivePrefix\\Users")
             .filter {
                 it.isDir && it.name.lowercase(Locale.US) !in setOf(
-                    "public", "default", "default user", "all users", "desktop.ini"
+                    "public", "default", "default user", "all users", "desktop.ini",
+                    "appdata", "programdata", "temp", "tmp", "windows"
                 )
             }
             .sortedBy { it.name.equals("administrator", ignoreCase = true) }
@@ -8910,18 +8911,28 @@ private fun discoverDirectShortcuts(
             "Documents" to ("文档" to "documents"),
             "Pictures" to ("图片" to "pictures")
         )
-        for (user in usersEntries.take(4)) {
+        var fallbackUser: Pair<String, String>? = null
+        var matchedUser = false
+        for (user in usersEntries.take(6)) {
             val subEntries = listEntries(user.path).filter { it.isDir }
-            if (subEntries.isNotEmpty()) {
-                addUnique("用户主目录 (${user.name})", user.path, "home")
-                for ((dirName, meta) in targetDirs) {
-                    val match = subEntries.firstOrNull { it.name.equals(dirName, ignoreCase = true) }
-                    if (match != null) {
-                        addUnique(meta.first, match.path, meta.second)
-                    }
-                }
-                break
+            if (subEntries.isEmpty()) continue
+            val matchedTargets = targetDirs.mapNotNull { (dirName, meta) ->
+                subEntries.firstOrNull { it.name.equals(dirName, ignoreCase = true) }?.let { meta to it }
             }
+            if (matchedTargets.isNotEmpty()) {
+                addUnique("用户主目录 (${user.name})", user.path, "home")
+                for ((meta, match) in matchedTargets) {
+                    addUnique(meta.first, match.path, meta.second)
+                }
+                matchedUser = true
+                break
+            } else if (fallbackUser == null) {
+                fallbackUser = user.name to user.path
+            }
+        }
+        if (!matchedUser && fallbackUser != null) {
+            val (userName, userPath) = fallbackUser
+            addUnique("用户主目录 ($userName)", userPath, "home")
         }
     }
 

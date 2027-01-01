@@ -1034,6 +1034,8 @@ fn classify_rpc_message(msg: &str) -> StatusCode {
     {
         StatusCode::NOT_FOUND
     } else if lower.contains("access denied")
+        || lower.contains("access is denied")
+        || lower.contains("os error 5")
         || lower.contains("outside allowed roots")
         || lower.contains("path traversal")
         || lower.contains("read-only")
@@ -1042,6 +1044,11 @@ fn classify_rpc_message(msg: &str) -> StatusCode {
         || lower.contains("refusing to delete filesystem root")
     {
         StatusCode::FORBIDDEN
+    } else if lower.contains("os error 32")
+        || lower.contains("being used by another process")
+        || lower.contains("sharing violation")
+    {
+        StatusCode::CONFLICT
     } else {
         StatusCode::BAD_GATEWAY
     }

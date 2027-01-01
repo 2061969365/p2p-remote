@@ -517,11 +517,11 @@ object ControllerClient {
                 setRequestProperty("Accept", "application/json")
                 setRequestProperty("Content-Type", "application/octet-stream")
                 setRequestProperty("Authorization", "Bearer ${token.trim()}")
-                if (totalBytes >= 0L) {
-                    setFixedLengthStreamingMode(totalBytes)
-                } else {
-                    setChunkedStreamingMode(STREAM_BUFFER_SIZE)
-                }
+                // Always stream with chunked encoding: Android Photo Picker / DocumentProvider
+                // frequently reports SIZE=0 or a slightly stale size (e.g. EXIF redaction /
+                // transcoding), which causes HttpURLConnection.setFixedLengthStreamingMode to
+                // abort with ProtocolException before or mid-stream.
+                setChunkedStreamingMode(STREAM_BUFFER_SIZE)
             }
             try {
                 val buffer = ByteArray(STREAM_BUFFER_SIZE)
@@ -734,11 +734,9 @@ object ControllerClient {
                 if (token.isNotBlank()) {
                     setRequestProperty("Authorization", "Bearer ${token.trim()}")
                 }
-                if (totalBytes >= 0L) {
-                    setFixedLengthStreamingMode(totalBytes)
-                } else {
-                    setChunkedStreamingMode(STREAM_BUFFER_SIZE)
-                }
+                // Always stream with chunked encoding so Photo Picker / DocumentProvider
+                // streams with missing or slightly mismatched SIZE never trigger ProtocolException.
+                setChunkedStreamingMode(STREAM_BUFFER_SIZE)
             }
             try {
                 val buffer = ByteArray(STREAM_BUFFER_SIZE)

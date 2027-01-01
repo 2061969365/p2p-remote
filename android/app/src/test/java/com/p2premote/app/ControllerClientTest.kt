@@ -142,6 +142,64 @@ class ControllerClientTest {
     }
 
     @Test
+    fun tddV0230UploadSucceedsWhenPhotoPickerReportedSizeMismatchesActualStream() = runBlocking {
+        val server = TinyHttpServer { method, rawPath ->
+            if (method == "POST" && (rawPath == "/local-api/fs/upload" || rawPath == "/api/v1/proxy-fs/upload")) {
+                200 to """{"ok":true,"sha256":"feedface12345678"}"""
+            } else {
+                404 to """{"error":"not found"}"""
+            }
+        }
+        try {
+            val payload = "simulated-photo-picker-jpeg-bytes".toByteArray(Charsets.UTF_8)
+            // Case 1: Photo Picker reports size = 0 while stream has real bytes
+            val directZeroRes = ControllerClient.localApiUploadFile(
+                localApiUrl = server.baseUrl,
+                peerDeviceId = "win-home-host",
+                remotePath = "C:\\Users\\Administrator\\Downloads\\1000028084.jpg",
+                inputStream = java.io.ByteArrayInputStream(payload),
+                totalBytes = 0L,
+                token = "tok"
+            )
+            assertTrue(
+                "Direct upload must succeed even when OpenableColumns.SIZE reports 0, got: ${directZeroRes.exceptionOrNull()}",
+                directZeroRes.isSuccess
+            )
+
+            // Case 2: Photo Picker EXIF redaction makes actual stream shorter than reported size
+            val proxyMismatchRes = ControllerClient.proxyFsUploadFile(
+                controllerUrl = server.baseUrl,
+                token = "tok",
+                deviceId = "win-home-host",
+                remotePath = "C:\\Users\\Administrator\\Downloads\\1000028085.jpg",
+                inputStream = java.io.ByteArrayInputStream(payload),
+                totalBytes = payload.size.toLong() + 64L
+            )
+            assertTrue(
+                "Proxy upload must succeed even when actual stream is shorter than reported size, got: ${proxyMismatchRes.exceptionOrNull()}",
+                proxyMismatchRes.isSuccess
+            )
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun tddV0230TransferErrorToChineseMapsWindowsLockAndAccessDeniedClearly() {
+        val lockedMsg = UserFacingMessages.transferErrorToChinese(
+            "HTTP 502: open 'D:\\DumpStack.log' failed: The process cannot access the file because it is being used by another process. (os error 32)",
+            null
+        )
+        assertTrue("Expected locked-file Chinese message, got: $lockedMsg", lockedMsg.contains("占用"))
+
+        val deniedMsg = UserFacingMessages.transferErrorToChinese(
+            "HTTP 502: open 'D:\\DumpStack.log' failed: Access is denied. (os error 5)",
+            null
+        )
+        assertTrue("Expected access-denied Chinese message, got: $deniedMsg", deniedMsg.contains("权限"))
+    }
+
+    @Test
     fun wave33CheckAppUpdateRespectsControllerAvailableFalseWithoutGithubFallback() = runBlocking {
         val controllerServer = TinyHttpServer { _, rawPath ->
             if (rawPath == "/api/v1/app/version") {
@@ -261,9 +319,23 @@ class ControllerClientTest {
                         line.substring(separator + 1).trim()
                 }
             }
-            val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
-            if (contentLength > 0) {
-                repeat(contentLength) { input.read() }
+            val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+            if (isChunked) {
+                while (true) {
+                    val sizeLine = readLine(input)?.trim()?.substringBefore(';') ?: break
+                    val chunkSize = sizeLine.toIntOrNull(16) ?: break
+                    if (chunkSize == 0) {
+                        readLine(input) // trailing CRLF
+                        break
+                    }
+                    repeat(chunkSize) { input.read() }
+                    readLine(input) // chunk CRLF
+                }
+            } else {
+                val contentLength = headers["content-length"]?.toIntOrNull() ?: 0
+                if (contentLength > 0) {
+                    repeat(contentLength) { input.read() }
+                }
             }
             val path = URLDecoder.decode(rawPath, "UTF-8")
             recorded.add(

@@ -1,5 +1,6 @@
 package com.p2premote.app
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -57,5 +58,13 @@ class VideoPreviewStartupTest {
             "streamUrl remember keys must include status.localApiUrl to track ephemeral loopback port",
             keysBlock.contains("status.localApiUrl")
         )
+    }
+
+    @Test
+    fun preferredFullscreenOrientationMatchesVideoAspectRatio() {
+        assertEquals("landscape", preferredFullscreenOrientation(1920, 1080))
+        assertEquals("landscape", preferredFullscreenOrientation(1080, 1080))
+        assertEquals("landscape", preferredFullscreenOrientation(0, 0))
+        assertEquals("portrait", preferredFullscreenOrientation(1080, 1920))
     }
 }

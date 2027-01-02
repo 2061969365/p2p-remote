@@ -5,7 +5,7 @@
 //! controller disk writes. Power actions are unconditionally forbidden.
 
 use std::collections::HashSet;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::{to_bytes, Body, Bytes};
 use axum::extract::{Query, State};
@@ -23,7 +23,9 @@ use sha2::{Digest, Sha256};
 
 use crate::api::{unauthorized, TokenQuery};
 use crate::auth::is_authorized;
-use crate::state::{AppState, ProxyError};
+use crate::state::{
+    AppState, ChunkedUploadSession, ProxyError, CHUNKED_PROXY_UPLOAD_IDLE_TTL,
+};
 
 /// Chunk size used for in-memory streaming uploads/default ops over the emergency file proxy (64 KiB).
 pub const PROXY_CHUNK_SIZE: usize = 64 * 1024;
@@ -185,6 +187,19 @@ pub const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum JSON/base64 upload body size (16 MiB) to avoid large base64 RAM spikes.
 pub const MAX_JSON_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum total size accepted by multi-request chunked `/api/v1/proxy-fs/upload-*` (512 MiB).
+pub const CHUNKED_PROXY_UPLOAD_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Recommended chunk size advertised by `/api/v1/proxy-fs/upload-init` (4 MiB).
+pub const CHUNKED_PROXY_UPLOAD_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum raw body size accepted per `/api/v1/proxy-fs/upload-chunk` request (8 MiB).
+pub const CHUNKED_PROXY_UPLOAD_MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Axum `DefaultBodyLimit` for `/api/v1/proxy-fs/upload-chunk` (`8 MiB + 64 KiB`).
+pub const CHUNKED_PROXY_UPLOAD_ROUTE_BODY_LIMIT: usize =
+    CHUNKED_PROXY_UPLOAD_MAX_CHUNK_BYTES + 64 * 1024;
+
 const PROXY_OP_TIMEOUT: Duration = Duration::from_secs(30);
 
 const USER_SHORTCUT_FOLDERS: &[(&str, &str, &str)] = &[
@@ -255,6 +270,40 @@ pub struct ProxyDeleteRequest {
 #[derive(Debug, Deserialize)]
 struct UploadJsonBody {
     data_b64: String,
+}
+
+fn default_upload_overwrite() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProxyUploadInitRequest {
+    pub device: String,
+    pub path: String,
+    #[serde(default)]
+    pub total_size: Option<u64>,
+    #[serde(default = "default_upload_overwrite")]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UploadChunkQuery {
+    pub device: String,
+    pub upload_id: String,
+    pub offset: u64,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProxyUploadFinishRequest {
+    pub device: String,
+    pub upload_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProxyUploadAbortRequest {
+    pub device: String,
+    pub upload_id: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -466,7 +515,16 @@ fn parse_content_length_header(headers: &HeaderMap) -> Option<u64> {
         .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
-fn build_upload_temp_path(target_path: &str) -> Result<String, (StatusCode, String)> {
+fn generate_upload_id() -> String {
+    let mut rnd = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut rnd);
+    hex::encode(rnd)
+}
+
+fn build_upload_temp_path_with_id(
+    target_path: &str,
+    upload_id: &str,
+) -> Result<String, (StatusCode, String)> {
     let trimmed = target_path.trim_end_matches(['/', '\\']);
     if trimmed.is_empty() || trimmed.len() != target_path.len() {
         return Err((
@@ -482,13 +540,35 @@ fn build_upload_temp_path(target_path: &str) -> Result<String, (StatusCode, Stri
     };
     let sep = &target_path[sep_idx..=sep_idx];
     let dir = &target_path[..sep_idx];
+    if dir.is_empty() {
+        Ok(format!("{sep}.p2p-upload-{upload_id}.tmp"))
+    } else {
+        Ok(format!("{dir}{sep}.p2p-upload-{upload_id}.tmp"))
+    }
+}
+
+fn build_upload_temp_path(target_path: &str) -> Result<String, (StatusCode, String)> {
     let mut rnd = [0u8; 8];
     rand::thread_rng().fill_bytes(&mut rnd);
     let suffix = hex::encode(rnd);
-    if dir.is_empty() {
-        Ok(format!("{sep}.p2p-upload-{suffix}.tmp"))
+    build_upload_temp_path_with_id(target_path, &suffix)
+}
+
+fn parent_path_for_cache(target_path: &str) -> Option<&str> {
+    let trimmed = target_path.trim_end_matches(['/', '\\']);
+    let sep_idx = trimmed.rfind(['/', '\\'])?;
+    if sep_idx == 0 {
+        Some(&trimmed[..=0])
     } else {
-        Ok(format!("{dir}{sep}.p2p-upload-{suffix}.tmp"))
+        let dir = &trimmed[..sep_idx];
+        if dir.len() == 2
+            && dir.as_bytes()[0].is_ascii_alphabetic()
+            && dir.as_bytes()[1] == b':'
+        {
+            Some(&trimmed[..=sep_idx])
+        } else {
+            Some(dir)
+        }
     }
 }
 
@@ -1197,7 +1277,7 @@ pub async fn proxy_fs_thumb(
 
     // Critical backward-compat gate: never send RpcOp::Thumbnail over WebSocket to older agents
     // that do not advertise `capabilities.thumbnails == true` (prevents 30s WS timeouts).
-    match state.store.get_device(&q.device) {
+    match state.get_device(&q.device).await {
         Ok(Some(dev)) => {
             if !dev.capabilities.thumbnails {
                 return api_err(
@@ -1310,6 +1390,7 @@ pub async fn proxy_fs_thumb(
             RpcOp::Thumbnail {
                 path: q.path.clone(),
                 max_dim,
+                binary: false,
             },
             PROXY_OP_TIMEOUT,
         )
@@ -1431,6 +1512,7 @@ pub async fn proxy_fs_download(
                     path: q.path.clone(),
                     offset: 0,
                     len: PROXY_CHUNK_SIZE as u32,
+                    binary: false,
                 },
                 PROXY_OP_TIMEOUT,
             )
@@ -1470,6 +1552,7 @@ pub async fn proxy_fs_download(
                             path: path.clone(),
                             offset,
                             len: PROXY_CHUNK_SIZE as u32,
+                            binary: false,
                         },
                         PROXY_OP_TIMEOUT,
                     ) => res,
@@ -1568,6 +1651,7 @@ pub async fn proxy_fs_download(
                             path: p,
                             offset: req_offset,
                             len: want,
+                            binary: false,
                         },
                         PROXY_OP_TIMEOUT,
                     )
@@ -1981,6 +2065,504 @@ pub async fn proxy_fs_upload(
             proxy_err_response(err)
         }
     }
+}
+
+/// `POST /api/v1/proxy-fs/upload-init`
+pub async fn proxy_fs_upload_init(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    Json(req): Json<ProxyUploadInitRequest>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+    if let Err(resp) = ensure_file_proxy_enabled(&state) {
+        return resp;
+    }
+
+    if req.device.trim().is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "device must not be empty");
+    }
+    if req.path.trim().is_empty() {
+        return api_err(StatusCode::BAD_REQUEST, "path must not be empty");
+    }
+    if let Some(total_size) = req.total_size {
+        if total_size > CHUNKED_PROXY_UPLOAD_MAX_BYTES {
+            return api_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "upload total_size ({total_size}) exceeds maximum allowed size ({CHUNKED_PROXY_UPLOAD_MAX_BYTES} bytes)"
+                ),
+            );
+        }
+    }
+
+    state.reap_expired_proxy_uploads().await;
+
+    if !state.has_live_ws(&req.device).await {
+        return proxy_err_response(ProxyError::AgentOffline(req.device));
+    }
+
+    let upload_id = generate_upload_id();
+    let temp_path = match build_upload_temp_path_with_id(&req.path, &upload_id) {
+        Ok(p) => p,
+        Err((status, msg)) => return api_err(status, msg),
+    };
+
+    if !req.overwrite {
+        match state
+            .send_file_proxy_request(
+                &req.device,
+                RpcOp::Stat {
+                    path: req.path.clone(),
+                },
+                PROXY_OP_TIMEOUT,
+            )
+            .await
+        {
+            Ok(RpcData::FileStat { .. }) => {
+                return api_err(StatusCode::CONFLICT, "target path already exists");
+            }
+            Ok(_) => return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
+            Err(ProxyError::Remote(msg)) if classify_rpc_message(&msg) == StatusCode::NOT_FOUND => {
+            }
+            Err(err) => return proxy_err_response(err),
+        }
+    }
+
+    let session = ChunkedUploadSession {
+        upload_id: upload_id.clone(),
+        device: req.device,
+        target_path: req.path,
+        temp_path,
+        total_size: req.total_size,
+        overwrite: req.overwrite,
+        received_bytes: 0,
+        wrote_any: false,
+        hasher: Sha256::new(),
+        last_activity: Instant::now(),
+        closed: false,
+    };
+
+    if let Err(max_sessions) = state.insert_proxy_upload_session(session) {
+        return api_err(
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("too many active upload sessions (max {max_sessions})"),
+        );
+    }
+
+    Json(json!({
+        "ok": true,
+        "upload_id": upload_id,
+        "chunk_size": CHUNKED_PROXY_UPLOAD_CHUNK_BYTES,
+        "max_bytes": CHUNKED_PROXY_UPLOAD_MAX_BYTES,
+    }))
+    .into_response()
+}
+
+/// `POST /api/v1/proxy-fs/upload-chunk?device=<id>&upload_id=<uid>&offset=<u64>`
+pub async fn proxy_fs_upload_chunk(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UploadChunkQuery>,
+    body: Body,
+) -> Response {
+    if !is_authorized(&state, &headers, q.token.as_deref()) {
+        return unauthorized();
+    }
+    if let Err(resp) = ensure_file_proxy_enabled(&state) {
+        return resp;
+    }
+
+    if let Some(cl) = parse_content_length_header(&headers) {
+        if cl > CHUNKED_PROXY_UPLOAD_MAX_CHUNK_BYTES as u64 {
+            return api_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "chunk Content-Length ({cl}) exceeds maximum allowed chunk size ({CHUNKED_PROXY_UPLOAD_MAX_CHUNK_BYTES} bytes)"
+                ),
+            );
+        }
+    }
+
+    let Some(session_arc) = state.get_proxy_upload_session(&q.upload_id) else {
+        return api_err(StatusCode::NOT_FOUND, "upload session not found");
+    };
+
+    let mut session = session_arc.lock().await;
+    if session.closed || session.device != q.device {
+        return api_err(StatusCode::NOT_FOUND, "upload session not found");
+    }
+
+    if session.last_activity.elapsed() >= CHUNKED_PROXY_UPLOAD_IDLE_TTL {
+        session.closed = true;
+        let device = session.device.clone();
+        let temp_path = session.temp_path.clone();
+        let wrote_any = session.wrote_any;
+        drop(session);
+        state.remove_proxy_upload_session(&q.upload_id);
+        if wrote_any {
+            cleanup_temp_file(&state, &device, &temp_path).await;
+        }
+        return api_err(StatusCode::NOT_FOUND, "upload session expired");
+    }
+
+    if q.offset != session.received_bytes {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "offset mismatch",
+                "expected_offset": session.received_bytes,
+            })),
+        )
+            .into_response();
+    }
+
+    if let Some(cl) = parse_content_length_header(&headers) {
+        let projected = session.received_bytes.saturating_add(cl);
+        if projected > CHUNKED_PROXY_UPLOAD_MAX_BYTES {
+            return api_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "upload exceeds maximum allowed size ({CHUNKED_PROXY_UPLOAD_MAX_BYTES} bytes)"
+                ),
+            );
+        }
+        if let Some(expected_total) = session.total_size {
+            if projected > expected_total {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("chunk exceeds declared total_size ({expected_total} bytes)"),
+                );
+            }
+        }
+    }
+
+    session.last_activity = Instant::now();
+
+    let mut data_stream = body.into_data_stream();
+    let mut pending = Vec::with_capacity(PROXY_CHUNK_SIZE);
+    let mut chunk_bytes = 0usize;
+
+    while let Some(frame_res) = data_stream.next().await {
+        let frame = match frame_res {
+            Ok(f) => f,
+            Err(e) => {
+                return api_err(StatusCode::BAD_REQUEST, format!("stream read error: {e}"));
+            }
+        };
+        if chunk_bytes.saturating_add(frame.len()) > CHUNKED_PROXY_UPLOAD_MAX_CHUNK_BYTES {
+            return api_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "chunk exceeds maximum allowed size ({CHUNKED_PROXY_UPLOAD_MAX_CHUNK_BYTES} bytes)"
+                ),
+            );
+        }
+        let projected_total = session
+            .received_bytes
+            .saturating_add(pending.len() as u64)
+            .saturating_add(frame.len() as u64);
+        if projected_total > CHUNKED_PROXY_UPLOAD_MAX_BYTES {
+            return api_err(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                format!(
+                    "upload exceeds maximum allowed size ({CHUNKED_PROXY_UPLOAD_MAX_BYTES} bytes)"
+                ),
+            );
+        }
+        if let Some(expected_total) = session.total_size {
+            if projected_total > expected_total {
+                return api_err(
+                    StatusCode::BAD_REQUEST,
+                    format!("chunk exceeds declared total_size ({expected_total} bytes)"),
+                );
+            }
+        }
+        chunk_bytes += frame.len();
+
+        let mut slice = &frame[..];
+        while !slice.is_empty() {
+            let space = PROXY_CHUNK_SIZE.saturating_sub(pending.len());
+            let take = space.min(slice.len());
+            pending.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+
+            if pending.len() == PROXY_CHUNK_SIZE {
+                if let Err((status, msg)) = write_single_chunk(
+                    &state,
+                    &session.device,
+                    &session.temp_path,
+                    session.received_bytes,
+                    &pending,
+                    !session.wrote_any,
+                    None,
+                )
+                .await
+                {
+                    return api_err(status, msg);
+                }
+                session.wrote_any = true;
+                session.hasher.update(&pending);
+                session.received_bytes =
+                    session.received_bytes.saturating_add(pending.len() as u64);
+                session.last_activity = Instant::now();
+                pending.clear();
+            }
+        }
+    }
+
+    if !pending.is_empty() {
+        if let Err((status, msg)) = write_single_chunk(
+            &state,
+            &session.device,
+            &session.temp_path,
+            session.received_bytes,
+            &pending,
+            !session.wrote_any,
+            None,
+        )
+        .await
+        {
+            return api_err(status, msg);
+        }
+        session.wrote_any = true;
+        session.hasher.update(&pending);
+        session.received_bytes = session.received_bytes.saturating_add(pending.len() as u64);
+        session.last_activity = Instant::now();
+    }
+
+    Json(json!({
+        "ok": true,
+        "upload_id": q.upload_id,
+        "received_bytes": session.received_bytes,
+    }))
+    .into_response()
+}
+
+/// `POST /api/v1/proxy-fs/upload-finish`
+pub async fn proxy_fs_upload_finish(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    Json(req): Json<ProxyUploadFinishRequest>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+    if let Err(resp) = ensure_file_proxy_enabled(&state) {
+        return resp;
+    }
+
+    let Some(session_arc) = state.get_proxy_upload_session(&req.upload_id) else {
+        return api_err(StatusCode::NOT_FOUND, "upload session not found");
+    };
+
+    let (
+        device,
+        target_path,
+        temp_path,
+        total_size,
+        overwrite,
+        received_bytes,
+        wrote_any,
+        expired,
+        hasher,
+    ) = {
+        let mut session = session_arc.lock().await;
+        if session.closed || session.device != req.device {
+            return api_err(StatusCode::NOT_FOUND, "upload session not found");
+        }
+        session.closed = true;
+        let expired = session.last_activity.elapsed() >= CHUNKED_PROXY_UPLOAD_IDLE_TTL;
+        let hasher = std::mem::replace(&mut session.hasher, Sha256::new());
+        (
+            session.device.clone(),
+            session.target_path.clone(),
+            session.temp_path.clone(),
+            session.total_size,
+            session.overwrite,
+            session.received_bytes,
+            session.wrote_any,
+            expired,
+            hasher,
+        )
+    };
+    state.remove_proxy_upload_session(&req.upload_id);
+
+    if expired {
+        if wrote_any {
+            cleanup_temp_file(&state, &device, &temp_path).await;
+        }
+        return api_err(StatusCode::NOT_FOUND, "upload session expired");
+    }
+
+    if let Some(expected_total) = total_size {
+        if received_bytes != expected_total {
+            if wrote_any {
+                cleanup_temp_file(&state, &device, &temp_path).await;
+            }
+            return api_err(
+                StatusCode::BAD_REQUEST,
+                format!(
+                    "upload size mismatch: expected {expected_total} bytes, received {received_bytes} bytes"
+                ),
+            );
+        }
+    }
+
+    let sha256_hex = hex::encode(hasher.finalize());
+
+    if received_bytes == 0 {
+        if let Err((status, msg)) = write_single_chunk(
+            &state,
+            &device,
+            &temp_path,
+            0,
+            &[],
+            true,
+            Some(sha256_hex.clone()),
+        )
+        .await
+        {
+            cleanup_temp_file(&state, &device, &temp_path).await;
+            return api_err(status, msg);
+        }
+    }
+
+    match state
+        .send_file_proxy_request(
+            &device,
+            RpcOp::Stat {
+                path: temp_path.clone(),
+            },
+            PROXY_OP_TIMEOUT,
+        )
+        .await
+    {
+        Ok(RpcData::FileStat { entry }) => {
+            if entry.is_dir || entry.size != received_bytes {
+                cleanup_temp_file(&state, &device, &temp_path).await;
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!(
+                        "uploaded temp file size mismatch: expected {received_bytes} bytes, found {} bytes",
+                        entry.size
+                    ),
+                );
+            }
+        }
+        Ok(_) => {
+            cleanup_temp_file(&state, &device, &temp_path).await;
+            return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
+        }
+        Err(err) => {
+            cleanup_temp_file(&state, &device, &temp_path).await;
+            return proxy_err_response(err);
+        }
+    }
+
+    if !overwrite {
+        match state
+            .send_file_proxy_request(
+                &device,
+                RpcOp::Stat {
+                    path: target_path.clone(),
+                },
+                PROXY_OP_TIMEOUT,
+            )
+            .await
+        {
+            Ok(RpcData::FileStat { .. }) => {
+                cleanup_temp_file(&state, &device, &temp_path).await;
+                return api_err(StatusCode::CONFLICT, "target path already exists");
+            }
+            Ok(_) => {
+                cleanup_temp_file(&state, &device, &temp_path).await;
+                return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
+            }
+            Err(ProxyError::Remote(msg)) if classify_rpc_message(&msg) == StatusCode::NOT_FOUND => {
+            }
+            Err(err) => {
+                cleanup_temp_file(&state, &device, &temp_path).await;
+                return proxy_err_response(err);
+            }
+        }
+    }
+
+    match state
+        .send_file_proxy_request(
+            &device,
+            RpcOp::Rename {
+                from: temp_path.clone(),
+                to: target_path.clone(),
+            },
+            PROXY_OP_TIMEOUT,
+        )
+        .await
+    {
+        Ok(RpcData::Unit) => {
+            proxy_stat_cache_invalidate(&device, &target_path);
+            if let Some(parent) = parent_path_for_cache(&target_path) {
+                proxy_stat_cache_invalidate(&device, parent);
+            }
+            Json(json!({
+                "ok": true,
+                "path": target_path,
+                "bytes_written": received_bytes,
+                "sha256": sha256_hex,
+            }))
+            .into_response()
+        }
+        Ok(_) => {
+            cleanup_temp_file(&state, &device, &temp_path).await;
+            api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response")
+        }
+        Err(err) => {
+            cleanup_temp_file(&state, &device, &temp_path).await;
+            proxy_err_response(err)
+        }
+    }
+}
+
+/// `POST /api/v1/proxy-fs/upload-abort`
+pub async fn proxy_fs_upload_abort(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<TokenQuery>,
+    Json(req): Json<ProxyUploadAbortRequest>,
+) -> Response {
+    if !is_authorized(&state, &headers, query.token.as_deref()) {
+        return unauthorized();
+    }
+    if let Err(resp) = ensure_file_proxy_enabled(&state) {
+        return resp;
+    }
+
+    let cleanup_target = if let Some(session_arc) = state.get_proxy_upload_session(&req.upload_id) {
+        let mut session = session_arc.lock().await;
+        if session.closed {
+            None
+        } else if session.device != req.device {
+            return api_err(StatusCode::NOT_FOUND, "upload session not found");
+        } else {
+            session.closed = true;
+            let pair = (session.device.clone(), session.temp_path.clone());
+            drop(session);
+            state.remove_proxy_upload_session(&req.upload_id);
+            Some(pair)
+        }
+    } else {
+        None
+    };
+
+    if let Some((device, temp_path)) = cleanup_target {
+        cleanup_temp_file(&state, &device, &temp_path).await;
+    }
+
+    Json(json!({ "ok": true })).into_response()
 }
 
 /// `POST /api/v1/proxy-fs/mkdir`
@@ -2412,6 +2994,7 @@ mod tests {
                 tun_supported: true,
                 ota_update: true,
                 thumbnails: false,
+                ..DeviceCapabilities::default()
             },
         };
         let (legacy_tx, _ctrl_rx, mut legacy_proxy_rx) = AgentSender::channel_pair();
@@ -2551,6 +3134,712 @@ mod tests {
         assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
 
         responder.abort();
+    }
+
+    struct MockFsAgent {
+        files: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        deleted_paths: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        renames: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+        responder: tokio::task::JoinHandle<()>,
+    }
+
+    async fn setup_chunked_upload_env(device_id: &str, token: &str) -> (AppState, MockFsAgent) {
+        use crate::state::{AgentSender, FileProxyReply};
+        use p2p_proto::{
+            ControllerToAgent, DeviceCapabilities, DeviceInfo, DeviceOs, NetworkConfig,
+        };
+
+        let store = crate::Store::open_in_memory().unwrap();
+        let mut net_cfg = NetworkConfig::default();
+        net_cfg.allow_file_proxy = true;
+        store.set_network_config(&net_cfg).unwrap();
+        let state = AppState::new(
+            store,
+            crate::MasterToken::new(token.to_string()),
+            "http://127.0.0.1".to_string(),
+            std::path::PathBuf::from("web/dist"),
+        );
+
+        let dev = DeviceInfo {
+            device_id: device_id.to_string(),
+            name: "Upload Target".to_string(),
+            os: DeviceOs::Linux,
+            arch: "x86_64".to_string(),
+            version: "0.2.31".to_string(),
+            online: true,
+            nat_type: "cone".to_string(),
+            port_step: 1,
+            ipv4_candidates: Vec::new(),
+            ipv6_candidates: Vec::new(),
+            virtual_ip: None,
+            last_seen_unix: 1_700_000_000,
+            capabilities: DeviceCapabilities {
+                file_manager: true,
+                power_control: false,
+                tun_supported: true,
+                ota_update: true,
+                thumbnails: true,
+                ..DeviceCapabilities::default()
+            },
+        };
+        let (tx, _ctrl_rx, mut proxy_rx) = AgentSender::channel_pair();
+        state
+            .register_agent_with_device(&dev, 1, tx)
+            .await
+            .unwrap();
+
+        let files = std::sync::Arc::new(std::sync::Mutex::new(
+            std::collections::HashMap::<String, Vec<u8>>::new(),
+        ));
+        let deleted_paths = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let renames = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+
+        let files_bg = std::sync::Arc::clone(&files);
+        let deleted_bg = std::sync::Arc::clone(&deleted_paths);
+        let renames_bg = std::sync::Arc::clone(&renames);
+        let state_bg = state.clone();
+
+        let responder = tokio::spawn(async move {
+            while let Some(ControllerToAgent::FileProxyRequest { request_id, op }) =
+                proxy_rx.recv().await
+            {
+                let reply = match op {
+                    RpcOp::WriteChunk {
+                        path,
+                        offset,
+                        data_b64,
+                        truncate,
+                        sha256_final,
+                    } => {
+                        if truncate && offset > 0 {
+                            FileProxyReply {
+                                ok: false,
+                                error: Some(
+                                    "cannot combine truncate=true with offset > 0".to_string(),
+                                ),
+                                data: None,
+                            }
+                        } else {
+                            let bytes = BASE64.decode(&data_b64).unwrap();
+                            let mut map = files_bg.lock().unwrap();
+                            let entry = map.entry(path).or_default();
+                            if truncate {
+                                entry.clear();
+                            }
+                            let start = offset as usize;
+                            let end = start + bytes.len();
+                            if entry.len() < end {
+                                entry.resize(end, 0);
+                            }
+                            entry[start..end].copy_from_slice(&bytes);
+                            let sha256_verified = sha256_final.map(|expected| {
+                                let actual = hex::encode(Sha256::digest(&*entry));
+                                actual.eq_ignore_ascii_case(expected.trim())
+                            });
+                            FileProxyReply {
+                                ok: true,
+                                error: None,
+                                data: Some(RpcData::WriteAck {
+                                    offset,
+                                    bytes_written: bytes.len() as u64,
+                                    sha256_verified,
+                                }),
+                            }
+                        }
+                    }
+                    RpcOp::Stat { path } => {
+                        let map = files_bg.lock().unwrap();
+                        if let Some(data) = map.get(&path) {
+                            let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+                            FileProxyReply {
+                                ok: true,
+                                error: None,
+                                data: Some(RpcData::FileStat {
+                                    entry: FileEntry {
+                                        name,
+                                        path,
+                                        is_dir: false,
+                                        size: data.len() as u64,
+                                        modified_unix: 1_700_000_000,
+                                        readonly: false,
+                                    },
+                                }),
+                            }
+                        } else {
+                            FileProxyReply {
+                                ok: false,
+                                error: Some(format!("stat '{path}' failed: not found")),
+                                data: None,
+                            }
+                        }
+                    }
+                    RpcOp::Rename { from, to } => {
+                        let mut map = files_bg.lock().unwrap();
+                        if let Some(data) = map.remove(&from) {
+                            map.insert(to.clone(), data);
+                            renames_bg.lock().unwrap().push((from, to));
+                            FileProxyReply {
+                                ok: true,
+                                error: None,
+                                data: Some(RpcData::Unit),
+                            }
+                        } else {
+                            FileProxyReply {
+                                ok: false,
+                                error: Some(format!("rename '{from}' -> '{to}' failed: not found")),
+                                data: None,
+                            }
+                        }
+                    }
+                    RpcOp::Delete { path, .. } => {
+                        let mut map = files_bg.lock().unwrap();
+                        map.remove(&path);
+                        deleted_bg.lock().unwrap().push(path);
+                        FileProxyReply {
+                            ok: true,
+                            error: None,
+                            data: Some(RpcData::Unit),
+                        }
+                    }
+                    _ => FileProxyReply {
+                        ok: false,
+                        error: Some("unexpected rpc".to_string()),
+                        data: None,
+                    },
+                };
+                state_bg.resolve_file_proxy_response(&request_id, reply);
+            }
+        });
+
+        (
+            state,
+            MockFsAgent {
+                files,
+                deleted_paths,
+                renames,
+                responder,
+            },
+        )
+    }
+
+    async fn decode_json_response(resp: Response) -> serde_json::Value {
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_full_lifecycle_verifies_sha256_and_atomic_rename() {
+        let tok = "chunked-lifecycle-tok";
+        let dev = "chunked-dev-1";
+        let (state, agent) = setup_chunked_upload_env(dev, tok).await;
+
+        let target_path = "/uploads/archive.bin";
+        let parent_path = "/uploads";
+        proxy_stat_cache_put(
+            dev,
+            target_path,
+            &FileEntry {
+                name: "archive.bin".to_string(),
+                path: target_path.to_string(),
+                is_dir: false,
+                size: 1,
+                modified_unix: 1,
+                readonly: false,
+            },
+        );
+        proxy_stat_cache_put(
+            dev,
+            parent_path,
+            &FileEntry {
+                name: "uploads".to_string(),
+                path: parent_path.to_string(),
+                is_dir: true,
+                size: 0,
+                modified_unix: 1,
+                readonly: false,
+            },
+        );
+
+        let chunk1: Vec<u8> = (0..70_000usize).map(|i| (i % 251) as u8).collect();
+        let chunk2: Vec<u8> = (0..80_000usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        let mut expected_bytes = Vec::with_capacity(chunk1.len() + chunk2.len());
+        expected_bytes.extend_from_slice(&chunk1);
+        expected_bytes.extend_from_slice(&chunk2);
+        let expected_sha256 = hex::encode(Sha256::digest(&expected_bytes));
+
+        let init_resp = proxy_fs_upload_init(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some(tok.to_string()),
+            }),
+            Json(ProxyUploadInitRequest {
+                device: dev.to_string(),
+                path: target_path.to_string(),
+                total_size: Some(expected_bytes.len() as u64),
+                overwrite: true,
+            }),
+        )
+        .await;
+        assert_eq!(init_resp.status(), StatusCode::OK);
+        let init_json = decode_json_response(init_resp).await;
+        assert_eq!(init_json["ok"], true);
+        assert_eq!(init_json["chunk_size"], 4_194_304);
+        assert_eq!(init_json["max_bytes"], 536_870_912);
+        let upload_id = init_json["upload_id"].as_str().unwrap().to_string();
+        assert!(!upload_id.is_empty());
+        let expected_temp_path = format!("/uploads/.p2p-upload-{upload_id}.tmp");
+
+        let chunk1_resp = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+                offset: 0,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(chunk1),
+        )
+        .await;
+        assert_eq!(chunk1_resp.status(), StatusCode::OK);
+        let chunk1_json = decode_json_response(chunk1_resp).await;
+        assert_eq!(chunk1_json["ok"], true);
+        assert_eq!(chunk1_json["upload_id"], upload_id);
+        assert_eq!(chunk1_json["received_bytes"], 70_000);
+
+        let chunk2_resp = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+                offset: 70_000,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(chunk2),
+        )
+        .await;
+        assert_eq!(chunk2_resp.status(), StatusCode::OK);
+        let chunk2_json = decode_json_response(chunk2_resp).await;
+        assert_eq!(chunk2_json["ok"], true);
+        assert_eq!(chunk2_json["received_bytes"], 150_000);
+
+        // Before finish, only temp file exists on agent.
+        {
+            let files = agent.files.lock().unwrap();
+            assert!(files.contains_key(&expected_temp_path));
+            assert!(!files.contains_key(target_path));
+        }
+
+        let finish_resp = proxy_fs_upload_finish(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some(tok.to_string()),
+            }),
+            Json(ProxyUploadFinishRequest {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(finish_resp.status(), StatusCode::OK);
+        let finish_json = decode_json_response(finish_resp).await;
+        assert_eq!(finish_json["ok"], true);
+        assert_eq!(finish_json["path"], target_path);
+        assert_eq!(finish_json["bytes_written"], 150_000);
+        assert_eq!(finish_json["sha256"], expected_sha256);
+
+        {
+            let files = agent.files.lock().unwrap();
+            assert!(!files.contains_key(&expected_temp_path));
+            assert_eq!(files.get(target_path), Some(&expected_bytes));
+        }
+        assert_eq!(
+            *agent.renames.lock().unwrap(),
+            vec![(expected_temp_path, target_path.to_string())]
+        );
+        assert!(proxy_stat_cache_get(dev, target_path).is_none());
+        assert!(proxy_stat_cache_get(dev, parent_path).is_none());
+        assert_eq!(state.active_proxy_upload_session_count(), 0);
+
+        // Verify zero-byte file creation on upload-finish without chunks.
+        let empty_init = proxy_fs_upload_init(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some(tok.to_string()),
+            }),
+            Json(ProxyUploadInitRequest {
+                device: dev.to_string(),
+                path: "/uploads/empty.txt".to_string(),
+                total_size: Some(0),
+                overwrite: true,
+            }),
+        )
+        .await;
+        assert_eq!(empty_init.status(), StatusCode::OK);
+        let empty_uid = decode_json_response(empty_init).await["upload_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let empty_finish = proxy_fs_upload_finish(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some(tok.to_string()),
+            }),
+            Json(ProxyUploadFinishRequest {
+                device: dev.to_string(),
+                upload_id: empty_uid,
+            }),
+        )
+        .await;
+        assert_eq!(empty_finish.status(), StatusCode::OK);
+        let empty_json = decode_json_response(empty_finish).await;
+        assert_eq!(empty_json["bytes_written"], 0);
+        assert_eq!(
+            empty_json["sha256"],
+            hex::encode(Sha256::digest([]))
+        );
+        assert_eq!(
+            agent.files.lock().unwrap().get("/uploads/empty.txt"),
+            Some(&Vec::new())
+        );
+
+        agent.responder.abort();
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_out_of_order_offset_returns_409_with_expected_offset() {
+        let tok = "chunked-offset-tok";
+        let dev = "chunked-dev-2";
+        let (state, agent) = setup_chunked_upload_env(dev, tok).await;
+
+        let init_resp = proxy_fs_upload_init(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some(tok.to_string()),
+            }),
+            Json(ProxyUploadInitRequest {
+                device: dev.to_string(),
+                path: "/uploads/ordered.bin".to_string(),
+                total_size: None,
+                overwrite: true,
+            }),
+        )
+        .await;
+        let upload_id = decode_json_response(init_resp).await["upload_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let first = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+                offset: 0,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(vec![0x11u8; 1024]),
+        )
+        .await;
+        assert_eq!(first.status(), StatusCode::OK);
+
+        // Stale offset (0 instead of 1024) -> 409 Conflict
+        let stale = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+                offset: 0,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(vec![0x22u8; 512]),
+        )
+        .await;
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        let stale_json = decode_json_response(stale).await;
+        assert_eq!(stale_json["error"], "offset mismatch");
+        assert_eq!(stale_json["expected_offset"], 1024);
+
+        // Future gap offset (4096 instead of 1024) -> 409 Conflict
+        let gap = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+                offset: 4096,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(vec![0x33u8; 512]),
+        )
+        .await;
+        assert_eq!(gap.status(), StatusCode::CONFLICT);
+        let gap_json = decode_json_response(gap).await;
+        assert_eq!(gap_json["error"], "offset mismatch");
+        assert_eq!(gap_json["expected_offset"], 1024);
+
+        // Exact expected offset still succeeds cleanly.
+        let next = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+                offset: 1024,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(vec![0x44u8; 512]),
+        )
+        .await;
+        assert_eq!(next.status(), StatusCode::OK);
+        assert_eq!(decode_json_response(next).await["received_bytes"], 1536);
+
+        agent.responder.abort();
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_abort_deletes_temp_file_and_removes_session() {
+        let tok = "chunked-abort-tok";
+        let dev = "chunked-dev-3";
+        let (state, agent) = setup_chunked_upload_env(dev, tok).await;
+
+        let init_resp = proxy_fs_upload_init(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some(tok.to_string()),
+            }),
+            Json(ProxyUploadInitRequest {
+                device: dev.to_string(),
+                path: "/uploads/canceled.bin".to_string(),
+                total_size: Some(8192),
+                overwrite: true,
+            }),
+        )
+        .await;
+        let upload_id = decode_json_response(init_resp).await["upload_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_temp_path = format!("/uploads/.p2p-upload-{upload_id}.tmp");
+
+        let chunk_resp = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+                offset: 0,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(vec![0x5Au8; 2048]),
+        )
+        .await;
+        assert_eq!(chunk_resp.status(), StatusCode::OK);
+        assert!(agent.files.lock().unwrap().contains_key(&expected_temp_path));
+        assert_eq!(state.active_proxy_upload_session_count(), 1);
+
+        let abort_resp = proxy_fs_upload_abort(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some(tok.to_string()),
+            }),
+            Json(ProxyUploadAbortRequest {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+            }),
+        )
+        .await;
+        assert_eq!(abort_resp.status(), StatusCode::OK);
+        assert_eq!(decode_json_response(abort_resp).await["ok"], true);
+        assert_eq!(state.active_proxy_upload_session_count(), 0);
+        assert!(!agent.files.lock().unwrap().contains_key(&expected_temp_path));
+        assert!(agent
+            .deleted_paths
+            .lock()
+            .unwrap()
+            .contains(&expected_temp_path));
+
+        // Subsequent chunk & finish must reject with 404.
+        let after_chunk = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+                offset: 2048,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(vec![0u8; 64]),
+        )
+        .await;
+        assert_eq!(after_chunk.status(), StatusCode::NOT_FOUND);
+
+        let after_finish = proxy_fs_upload_finish(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some(tok.to_string()),
+            }),
+            Json(ProxyUploadFinishRequest {
+                device: dev.to_string(),
+                upload_id,
+            }),
+        )
+        .await;
+        assert_eq!(after_finish.status(), StatusCode::NOT_FOUND);
+
+        agent.responder.abort();
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_rejects_oversized_chunk_with_413() {
+        let tok = "chunked-413-tok";
+        let dev = "chunked-dev-4";
+        let (state, agent) = setup_chunked_upload_env(dev, tok).await;
+
+        let init_resp = proxy_fs_upload_init(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some(tok.to_string()),
+            }),
+            Json(ProxyUploadInitRequest {
+                device: dev.to_string(),
+                path: "/uploads/too-big-chunk.bin".to_string(),
+                total_size: None,
+                overwrite: true,
+            }),
+        )
+        .await;
+        let upload_id = decode_json_response(init_resp).await["upload_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1. Rejected upfront via Content-Length > 8 MiB.
+        let mut big_headers = HeaderMap::new();
+        big_headers.insert(
+            header::CONTENT_LENGTH,
+            (CHUNKED_PROXY_UPLOAD_MAX_CHUNK_BYTES + 1)
+                .to_string()
+                .parse()
+                .unwrap(),
+        );
+        let resp_cl = proxy_fs_upload_chunk(
+            State(state.clone()),
+            big_headers,
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+                offset: 0,
+                token: Some(tok.to_string()),
+            }),
+            Body::empty(),
+        )
+        .await;
+        assert_eq!(resp_cl.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 2. Rejected via streaming body size > 8 MiB even when Content-Length is omitted.
+        let oversized_body = vec![0xABu8; CHUNKED_PROXY_UPLOAD_MAX_CHUNK_BYTES + 1];
+        let resp_stream = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id: upload_id.clone(),
+                offset: 0,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(oversized_body),
+        )
+        .await;
+        assert_eq!(resp_stream.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(agent.files.lock().unwrap().is_empty());
+
+        // Session remains intact at offset 0.
+        let ok_chunk = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id,
+                offset: 0,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(vec![0xCDu8; 256]),
+        )
+        .await;
+        assert_eq!(ok_chunk.status(), StatusCode::OK);
+        assert_eq!(decode_json_response(ok_chunk).await["received_bytes"], 256);
+
+        agent.responder.abort();
+    }
+
+    #[tokio::test]
+    async fn chunked_upload_expired_session_cleanup_deletes_abandoned_temp_file() {
+        let tok = "chunked-ttl-tok";
+        let dev = "chunked-dev-5";
+        let (state, agent) = setup_chunked_upload_env(dev, tok).await;
+
+        let init_resp = proxy_fs_upload_init(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(TokenQuery {
+                token: Some(tok.to_string()),
+            }),
+            Json(ProxyUploadInitRequest {
+                device: dev.to_string(),
+                path: "/uploads/abandoned.bin".to_string(),
+                total_size: None,
+                overwrite: true,
+            }),
+        )
+        .await;
+        let upload_id = decode_json_response(init_resp).await["upload_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let expected_temp_path = format!("/uploads/.p2p-upload-{upload_id}.tmp");
+
+        let chunk_resp = proxy_fs_upload_chunk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(UploadChunkQuery {
+                device: dev.to_string(),
+                upload_id,
+                offset: 0,
+                token: Some(tok.to_string()),
+            }),
+            Body::from(vec![0x77u8; 512]),
+        )
+        .await;
+        assert_eq!(chunk_resp.status(), StatusCode::OK);
+        assert!(agent.files.lock().unwrap().contains_key(&expected_temp_path));
+
+        let reaped = state
+            .reap_expired_proxy_uploads_with_ttl(Duration::ZERO)
+            .await;
+        assert_eq!(reaped, 1);
+        assert_eq!(state.active_proxy_upload_session_count(), 0);
+        assert!(!agent.files.lock().unwrap().contains_key(&expected_temp_path));
+        assert!(agent
+            .deleted_paths
+            .lock()
+            .unwrap()
+            .contains(&expected_temp_path));
+
+        agent.responder.abort();
     }
 
 }

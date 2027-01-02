@@ -30,7 +30,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
-reqwest.workspace = true
+socket2.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 base64.workspace = true
 sha2.workspace = true
 hex.workspace = true

@@ -68,6 +68,7 @@ mod tests {
                 tun_supported: true,
                 ota_update: true,
                 thumbnails: true,
+                binary_rpc: true,
             },
         }
     }
@@ -561,6 +562,7 @@ mod tests {
                     path: "C:\\test.bin".to_string(),
                     offset: 0,
                     len: 65536,
+                    binary: false,
                 },
             },
             RpcRequest {
@@ -729,12 +731,60 @@ mod tests {
         .expect("legacy DeviceCapabilities");
         assert!(!legacy_caps.ota_update);
         assert!(!legacy_caps.thumbnails);
+        assert!(!legacy_caps.binary_rpc);
+
+        // Legacy ReadChunk / Thumbnail without `binary` field deserialize with binary=false,
+        // and binary=false omits the field on the wire for strict v0.2.31 compatibility.
+        let legacy_read: RpcRequest = serde_json::from_value(serde_json::json!({
+            "id": 97,
+            "op": { "op": "read_chunk", "path": "/data.bin", "offset": 0, "len": 4096 }
+        }))
+        .expect("legacy ReadChunk");
+        assert_eq!(
+            legacy_read.op,
+            RpcOp::ReadChunk {
+                path: "/data.bin".to_string(),
+                offset: 0,
+                len: 4096,
+                binary: false,
+            }
+        );
+        let legacy_read_json = serde_json::to_value(&legacy_read.op).unwrap();
+        assert!(legacy_read_json.get("binary").is_none());
+
+        let binary_read = RpcRequest {
+            id: 98,
+            op: RpcOp::ReadChunk {
+                path: "/data.bin".to_string(),
+                offset: 128,
+                len: 65536,
+                binary: true,
+            },
+        };
+        let binary_read_json = serde_json::to_value(&binary_read.op).unwrap();
+        assert_eq!(binary_read_json["binary"], true);
+        roundtrip(&binary_read);
+
+        let legacy_thumb: RpcRequest = serde_json::from_value(serde_json::json!({
+            "id": 99,
+            "op": { "op": "thumbnail", "path": "/photos/pic.jpg", "max_dim": 160 }
+        }))
+        .expect("legacy Thumbnail");
+        assert_eq!(
+            legacy_thumb.op,
+            RpcOp::Thumbnail {
+                path: "/photos/pic.jpg".to_string(),
+                max_dim: 160,
+                binary: false,
+            }
+        );
 
         roundtrip(&RpcRequest {
             id: 99,
             op: RpcOp::Thumbnail {
                 path: "/photos/pic.jpg".to_string(),
                 max_dim: 160,
+                binary: true,
             },
         });
         roundtrip(&RpcResponse {

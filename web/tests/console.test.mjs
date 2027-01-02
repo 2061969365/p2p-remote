@@ -9,21 +9,31 @@ import {
   ConsoleApi,
   DEFAULT_VIRTUAL_CIDR,
   DEFAULT_UDP_FEC_K,
+  FILE_VIEW_MODE_STORAGE_KEY,
   OFFICE_PREVIEW_MAX_BYTES,
   OFFICE_XLSX_MAX_ROWS,
   HOST_CUSTOM_SHORTCUTS_STORAGE_KEY,
   HOST_HOME_DIRS_STORAGE_KEY,
+  PROXY_CHUNKED_THRESHOLD_BYTES,
+  PROXY_CHUNK_SIZE_BYTES,
+  SHORTCUT_PREFS_STORAGE_KEY,
   UDP_FEC_MAX,
   UDP_FEC_MIN,
+  VIDEO_RESUME_MAX_ENTRIES,
+  VIDEO_RESUME_STORAGE_KEY,
   addHostCustomShortcut,
+  applyHostShortcutPrefs,
   buildBindUri,
+  buildPlainConnectionDiagnosis,
   buildSunshinePreset,
   buildSshPreset,
   buildRdpPreset,
   buildNetworkPayload,
+  buildVideoResumeKey,
   chooseVideoPlaybackStrategy,
   classifyFileFilterKind,
   classifyPreviewKind,
+  clearVideoResumePosition,
   columnRefToIndex,
   compareSemver,
   computeBufferedAhead,
@@ -31,6 +41,7 @@ import {
   evaluateDeviceUpdate,
   evaluateSunshineTarget,
   explainError,
+  extractTokenFromInput,
   filterFileEntries,
   findActiveRoot,
   findMappingRuleConflicts,
@@ -46,6 +57,8 @@ import {
   formatUpdateStage,
   getHostCustomShortcuts,
   getHostHomeDir,
+  getHostShortcutPrefs,
+  getVideoResumePosition,
   humanizeError,
   normalizePlatformKey,
   isLocalAgentUnreachable,
@@ -54,9 +67,11 @@ import {
   joinRemotePath,
   loadHostCustomShortcuts,
   loadHostHomeDirs,
+  loadVideoResumeStore,
   mappingRuleDedupeKey,
   normalizeMappingAddr,
   normalizePortAddrInput,
+  normalizeShortcutPrefPath,
   normalizeUdpFecK,
   parseDocxXml,
   parseMappingAddr,
@@ -66,6 +81,10 @@ import {
   peerDeviceIdForLink,
   reconcileMemberVirtualIps,
   removeHostCustomShortcut,
+  resetHostShortcutPrefs,
+  resolveUniqueFileName,
+  saveHostShortcutPrefs,
+  saveVideoResumePosition,
   setHostHomeDir,
   shouldAutoFallbackToProxy,
   shouldAutoSwitchToCompat,
@@ -2402,4 +2421,552 @@ test("Preview RAM cache, clean iframe/img teardown, lazy thumbnails, and strict 
   assert.ok(css.includes(".file-thumb-slot"));
   assert.ok(css.includes(".file-thumb-img"));
   assert.ok(css.includes(".file-thumb-play"));
+});
+
+test("Wave A: multi-file upload, drag-and-drop overlay/handlers, failed upload retry, and styled D1 confirm modal", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  // 1) Multi-file upload input & queue pipeline
+  assert.match(html, /<input[^>]*id="fileUploadInput"[^>]*\bmultiple\b[^>]*>/);
+  assert.ok(app.includes("function enqueueFilesUpload("), "app.js must implement multi-file enqueueFilesUpload");
+  assert.ok(app.includes("async function drainUploadQueue("), "app.js must implement drainUploadQueue");
+  assert.ok(app.includes("const files = Array.from(e.target.files || []);"), "fileUploadInput change handler must read all selected files");
+
+  // 2) Drag-and-drop on #filesTableWrap with depth counter and overlay hint
+  assert.ok(html.includes('id="filesDropOverlay"'), "index.html must include drag-and-drop overlay");
+  assert.ok(html.includes("松开鼠标上传到当前目录"), "Drop hint text missing");
+  assert.ok(app.includes('const filesDropZone = $("filesTableWrap");'), "app.js must bind drag-and-drop on #filesTableWrap");
+  assert.ok(app.includes('filesDropZone.addEventListener("dragenter"'));
+  assert.ok(app.includes('filesDropZone.addEventListener("dragover"'));
+  assert.ok(app.includes('filesDropZone.addEventListener("dragleave"'));
+  assert.ok(app.includes('filesDropZone.addEventListener("drop"'));
+  assert.ok(app.includes("state.fileDragDepth"), "Drag-and-drop must use a drag depth counter to avoid flicker");
+  assert.ok(app.includes('"is-drop-active"'), "Drag-and-drop must toggle .is-drop-active");
+  assert.ok(css.includes(".files-table-wrap.is-drop-active"), "styles.css must style .files-table-wrap.is-drop-active");
+  assert.ok(css.includes(".files-drop-overlay"), "styles.css must style .files-drop-overlay");
+
+  // 3) One-click retry on failed uploads with bounded File reference retention
+  assert.ok(app.includes("MAX_RETAINED_FAILED_UPLOADS"), "Failed upload retry payload retention must be bounded");
+  assert.ok(app.includes("transfer.retryPayload = { file, deviceId, dirPath, channel }"), "Failed transfer must retain { file, deviceId, dirPath, channel }");
+  assert.ok(app.includes("function retryTransferItem("), "app.js must define retryTransferItem");
+  assert.ok(app.includes("data-transfer-retry="), "Failed transfer row must render retry button attribute");
+  assert.ok(app.includes(">重试</button>"), "Failed transfer row must render crisp 重试 button");
+  assert.ok(app.includes("data-transfer-dismiss="), "Failed transfer row must allow dismissing and releasing File ref");
+
+  // 4) Styled D1 confirm modal replaces ALL raw window.confirm calls
+  assert.ok(html.includes('id="confirmModal"'), "index.html must include #confirmModal");
+  assert.ok(html.includes('id="btnConfirmOk"'), "index.html must include #btnConfirmOk");
+  assert.ok(html.includes('id="btnConfirmCancel"'), "index.html must include #btnConfirmCancel");
+  assert.ok(css.includes(".modal-confirm"), "styles.css must style .modal-confirm");
+  assert.ok(app.includes("function openConfirmModal("), "app.js must define openConfirmModal");
+  assert.ok(app.includes("function settleConfirmModal("), "app.js must define settleConfirmModal");
+  assert.equal(app.includes("window.confirm"), false, "app.js must have zero raw window.confirm calls");
+  assert.equal(/\bconfirm\s*\(/.test(app), false, "app.js must have zero raw confirm() calls");
+});
+
+test("Wave B: Cloudflare 413 100 MB error mapping, extractTokenFromInput, token eye toggle, and fallback_controller_url", async () => {
+  // 1) extractTokenFromInput parses p2p-remote://bind?... URIs and plain tokens cleanly
+  const uri = "p2p-remote://bind?controller=https%3A%2F%2Fp2p.example.com&token=my%2Bsecret%3Dtok&fallback=https%3A%2F%2Fdirect.example.com";
+  const parsed = extractTokenFromInput(uri);
+  assert.equal(parsed.extractedFromUri, true);
+  assert.equal(parsed.token, "my+secret=tok");
+  assert.equal(parsed.controllerUrl, "https://p2p.example.com");
+  assert.equal(parsed.fallbackControllerUrl, "https://direct.example.com");
+
+  const quoted = extractTokenFromInput(`  "${uri}"  `);
+  assert.equal(quoted.extractedFromUri, true);
+  assert.equal(quoted.token, "my+secret=tok");
+
+  const plain = extractTokenFromInput("  plain-master-token  ");
+  assert.equal(plain.extractedFromUri, false);
+  assert.equal(plain.token, "plain-master-token");
+
+  const empty = extractTokenFromInput("   ");
+  assert.equal(empty.token, "");
+  assert.equal(empty.extractedFromUri, false);
+
+  // buildBindUri supports optional fallback controller URL
+  const withFallback = buildBindUri("https://p2p.example.com/", "tok123", "https://direct.example.com/");
+  assert.equal(
+    withFallback,
+    "p2p-remote://bind?controller=https%3A%2F%2Fp2p.example.com&token=tok123&fallback=https%3A%2F%2Fdirect.example.com",
+  );
+
+  // 2) HTTP 413 error mapping covers Cloudflare Free 100 MB limit + Direct P2P / direct.* guidance
+  const proxy413 = humanizeError({ status: 413 }, { fallback: "上传失败", context: "proxy-fs-upload" });
+  assert.ok(proxy413.includes("Cloudflare Free"), `Expected Cloudflare Free hint, got: ${proxy413}`);
+  assert.ok(proxy413.includes("100 MB"), `Expected 100 MB limit hint, got: ${proxy413}`);
+  assert.ok(proxy413.includes("P2P"), `Expected Direct P2P hint, got: ${proxy413}`);
+  assert.ok(proxy413.includes("direct.*"), `Expected direct.* hint, got: ${proxy413}`);
+
+  const general413 = explainError({ status: 413, payload: { error: "payload_too_large" } });
+  assert.ok(general413.text.includes("Cloudflare Free"));
+  assert.ok(general413.text.includes("100 MB"));
+  assert.ok(general413.text.includes("128 MiB"));
+  assert.ok(general413.text.includes("direct.*"));
+
+  // ConsoleApi.proxyFsUploadWithProgress maps HTTP 413 to Cloudflare 100 MB ApiError
+  const origXhr = globalThis.XMLHttpRequest;
+  class Mock413XHR {
+    constructor() {
+      this.upload = {};
+      this.status = 413;
+      this.responseText = "<html>413 Request Entity Too Large</html>";
+    }
+    open() {}
+    setRequestHeader() {}
+    getResponseHeader() {
+      return "text/html";
+    }
+    send() {
+      if (typeof this.onload === "function") this.onload();
+    }
+    abort() {}
+  }
+  globalThis.XMLHttpRequest = Mock413XHR;
+  try {
+    const api = new ConsoleApi({ baseUrl: "https://p2p.example.com" });
+    api.setToken("tok-413");
+    const file = new Blob([new Uint8Array(16)], { type: "application/octet-stream" });
+    await assert.rejects(
+      () => api.proxyFsUploadWithProgress("dev-1", "/tmp/big.iso", file),
+      (err) =>
+        err?.status === 413 &&
+        err.message.includes("Cloudflare Free") &&
+        err.message.includes("100 MB") &&
+        err.message.includes("direct.*"),
+    );
+  } finally {
+    globalThis.XMLHttpRequest = origXhr;
+  }
+
+  // 3) Token modal show/hide toggle + p2p-remote://bind paste wiring + fallback_controller_url UI
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  assert.ok(html.includes('id="btnToggleTokenVisibility"'), "index.html must include token password visibility toggle");
+  assert.ok(html.includes('id="installFallbackHint"'), "index.html must include fallback_controller_url hint slot");
+  assert.ok(css.includes(".input-password-wrap"), "styles.css must style .input-password-wrap");
+  assert.ok(css.includes(".input-eye-btn"), "styles.css must style .input-eye-btn");
+  assert.ok(app.includes("function setTokenInputVisible("), "app.js must implement setTokenInputVisible");
+  assert.ok(app.includes("function applyTokenPasteExtraction("), "app.js must implement applyTokenPasteExtraction");
+  assert.ok(app.includes("extractTokenFromInput"), "app.js must use extractTokenFromInput");
+  assert.ok(app.includes("info?.fallback_controller_url"), "app.js loadInstallInfo must handle fallback_controller_url");
+});
+
+test("Wave D: resolveUniqueFileName handles collisions, multi-collisions, case-insensitivity, extensionless files, and dotfiles", () => {
+  assert.equal(resolveUniqueFileName(["a.txt"], "b.txt"), "b.txt");
+  assert.equal(resolveUniqueFileName(["foo.jpg"], "foo.jpg"), "foo (1).jpg");
+  assert.equal(resolveUniqueFileName(["foo.jpg", "foo (1).jpg"], "foo.jpg"), "foo (2).jpg");
+  assert.equal(resolveUniqueFileName(["FOO.JPG", "foo (1).jpg", "foo (2).JPG"], "foo.jpg"), "foo (3).jpg");
+  assert.equal(resolveUniqueFileName(["README"], "README"), "README (1)");
+  assert.equal(resolveUniqueFileName(["README", "README (1)"], "README"), "README (2)");
+  assert.equal(resolveUniqueFileName([".gitignore"], ".gitignore"), ".gitignore (1)");
+  assert.equal(resolveUniqueFileName(new Set(["archive.tar.gz"]), "archive.tar.gz"), "archive.tar (1).gz");
+});
+
+test("Wave D: ConsoleApi.proxyFsUploadWithProgress uses chunked upload for >16 MiB files, aborts cleanly, and falls back only on 404", async () => {
+  const origFetch = globalThis.fetch;
+  const origXhr = globalThis.XMLHttpRequest;
+
+  const makeVirtualFile = (size) => ({
+    size,
+    slice(start, end) {
+      return { size: Math.max(0, end - start), start, end };
+    },
+  });
+
+  // 1) Happy path: 18 MiB file -> upload-init -> 5 chunks (4,4,4,4,2 MiB) -> upload-finish
+  const fetchCalls = [];
+  const xhrCalls = [];
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    fetchCalls.push({ url: u, method: init.method, auth: new Headers(init.headers).get("Authorization"), body: init.body });
+    if (u.endsWith("/api/v1/proxy-fs/upload-init")) {
+      return new Response(
+        JSON.stringify({ ok: true, upload_id: "up-123", chunk_size: PROXY_CHUNK_SIZE_BYTES, max_bytes: 512 * 1024 * 1024 }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (u.endsWith("/api/v1/proxy-fs/upload-finish")) {
+      return new Response(
+        JSON.stringify({ ok: true, path: "/data/big.mp4", bytes_written: 18 * 1024 * 1024, sha256: "abc123" }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+  };
+
+  class ChunkMockXHR {
+    constructor() {
+      this.headers = {};
+      this.upload = {};
+      this.status = 200;
+      this.responseText = JSON.stringify({ ok: true, upload_id: "up-123", received_bytes: 0 });
+    }
+    open(method, url) {
+      this.method = method;
+      this.url = url;
+    }
+    setRequestHeader(k, v) {
+      this.headers[k] = v;
+    }
+    getResponseHeader(k) {
+      return k.toLowerCase() === "content-type" ? "application/json" : null;
+    }
+    send(body) {
+      xhrCalls.push({ method: this.method, url: this.url, headers: { ...this.headers }, body });
+      if (typeof this.upload.onprogress === "function") {
+        this.upload.onprogress({ lengthComputable: true, loaded: body.size, total: body.size });
+      }
+      if (typeof this.onload === "function") this.onload();
+    }
+    abort() {
+      if (typeof this.onabort === "function") this.onabort();
+    }
+  }
+  globalThis.XMLHttpRequest = ChunkMockXHR;
+
+  try {
+    const api = new ConsoleApi({ baseUrl: "https://ctrl.example" });
+    api.setToken("chunk-tok");
+    const totalSize = 18 * 1024 * 1024;
+    assert.ok(totalSize > PROXY_CHUNKED_THRESHOLD_BYTES);
+
+    const progressEvents = [];
+    const res = await api.proxyFsUploadWithProgress(
+      "win-01",
+      "/data/big.mp4",
+      makeVirtualFile(totalSize),
+      (p) => progressEvents.push(p),
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.bytes_written, totalSize);
+    assert.equal(fetchCalls.length, 2);
+    assert.equal(fetchCalls[0].url, "https://ctrl.example/api/v1/proxy-fs/upload-init");
+    assert.equal(fetchCalls[0].auth, "Bearer chunk-tok");
+    assert.deepEqual(JSON.parse(fetchCalls[0].body), { device: "win-01", path: "/data/big.mp4", total_size: totalSize });
+
+    assert.equal(xhrCalls.length, 5);
+    assert.equal(
+      xhrCalls[0].url,
+      "https://ctrl.example/api/v1/proxy-fs/upload-chunk?device=win-01&upload_id=up-123&offset=0",
+    );
+    assert.equal(xhrCalls[0].headers["Authorization"], "Bearer chunk-tok");
+    assert.equal(xhrCalls[0].headers["Content-Type"], "application/octet-stream");
+    assert.equal(xhrCalls[0].body.size, 4 * 1024 * 1024);
+    assert.equal(
+      xhrCalls[4].url,
+      `https://ctrl.example/api/v1/proxy-fs/upload-chunk?device=win-01&upload_id=up-123&offset=${16 * 1024 * 1024}`,
+    );
+    assert.equal(xhrCalls[4].body.size, 2 * 1024 * 1024);
+
+    assert.equal(fetchCalls[1].url, "https://ctrl.example/api/v1/proxy-fs/upload-finish");
+    assert.deepEqual(JSON.parse(fetchCalls[1].body), { device: "win-01", upload_id: "up-123" });
+    assert.equal(progressEvents[progressEvents.length - 1].percent, 100);
+
+    // 2) Cancel mid-upload triggers upload-abort with Bearer auth and rejects with AbortError
+    const abortCalls = [];
+    const ac = new AbortController();
+    let chunkCount = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.endsWith("/api/v1/proxy-fs/upload-init")) {
+        return new Response(
+          JSON.stringify({ ok: true, upload_id: "up-abort-9", chunk_size: 4 * 1024 * 1024 }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (u.endsWith("/api/v1/proxy-fs/upload-abort")) {
+        abortCalls.push({ url: u, auth: new Headers(init.headers).get("Authorization"), body: JSON.parse(init.body) });
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "content-type": "application/json" } });
+    };
+    globalThis.XMLHttpRequest = class AbortOnSecondChunkXHR extends ChunkMockXHR {
+      send(body) {
+        chunkCount += 1;
+        if (chunkCount === 2) {
+          ac.abort();
+          return;
+        }
+        super.send(body);
+      }
+    };
+
+    await assert.rejects(
+      () => api.proxyFsUploadWithProgress("win-01", "/data/cancel.bin", makeVirtualFile(totalSize), null, { signal: ac.signal }),
+      (err) => err?.name === "AbortError",
+    );
+    assert.equal(abortCalls.length, 1);
+    assert.equal(abortCalls[0].auth, "Bearer chunk-tok");
+    assert.deepEqual(abortCalls[0].body, { device: "win-01", upload_id: "up-abort-9" });
+
+    // 3) HTTP 404 on upload-init falls back gracefully to legacy single-POST /api/v1/proxy-fs/upload
+    const legacyHits = [];
+    globalThis.fetch = async (url) => {
+      if (String(url).endsWith("/api/v1/proxy-fs/upload-init")) {
+        return new Response(JSON.stringify({ error: "not_found" }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    };
+    globalThis.XMLHttpRequest = class LegacyFallbackXHR extends ChunkMockXHR {
+      send(body) {
+        legacyHits.push({ url: this.url, body });
+        this.responseText = JSON.stringify({ ok: true, bytes_written: body.size });
+        if (typeof this.onload === "function") this.onload();
+      }
+    };
+
+    const legacyRes = await api.proxyFsUploadWithProgress("win-01", "/data/old-server.bin", makeVirtualFile(totalSize));
+    assert.equal(legacyRes.ok, true);
+    assert.equal(legacyHits.length, 1);
+    assert.equal(legacyHits[0].url, "https://ctrl.example/api/v1/proxy-fs/upload?device=win-01&path=%2Fdata%2Fold-server.bin");
+
+    // 4) Non-404 error (e.g. 403) does NOT fall back to legacy upload
+    const forbiddenHits = [];
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: "file_proxy_disabled" }), {
+        status: 403,
+        headers: { "content-type": "application/json" },
+      });
+    globalThis.XMLHttpRequest = class ShouldNotRunXHR extends ChunkMockXHR {
+      send() {
+        forbiddenHits.push(this.url);
+      }
+    };
+    await assert.rejects(
+      () => api.proxyFsUploadWithProgress("win-01", "/data/no-fallback.bin", makeVirtualFile(totalSize)),
+      (err) => err?.status === 403,
+    );
+    assert.equal(forbiddenHits.length, 0);
+  } finally {
+    globalThis.fetch = origFetch;
+    globalThis.XMLHttpRequest = origXhr;
+  }
+});
+
+test("Wave D: Video resume store persists positions, clears near end, and bounds to 60 entries", () => {
+  const origStorage = globalThis.localStorage;
+  const mem = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+
+  try {
+    const entry = { path: "/movies/demo.mp4", size: 102400, modified_unix: 1700000100 };
+    assert.equal(buildVideoResumeKey("dev-1", entry), "dev-1|/movies/demo.mp4|102400|1700000100");
+    assert.equal(VIDEO_RESUME_STORAGE_KEY, "p2p_video_resume_v1");
+    assert.equal(VIDEO_RESUME_MAX_ENTRIES, 60);
+
+    // Ignores positions <= 5s
+    assert.equal(saveVideoResumePosition("dev-1", entry, 4.5, 300, 1000), false);
+    assert.equal(getVideoResumePosition("dev-1", entry), 0);
+
+    // Saves valid mid-video position
+    assert.equal(saveVideoResumePosition("dev-1", entry, 83.9, 300, 2000), true);
+    assert.equal(getVideoResumePosition("dev-1", entry), 83);
+
+    // Clears entry once within 10s of end
+    assert.equal(saveVideoResumePosition("dev-1", entry, 291, 300, 3000), false);
+    assert.equal(getVideoResumePosition("dev-1", entry), 0);
+
+    // Explicit clear works
+    saveVideoResumePosition("dev-1", entry, 50, 300, 4000);
+    assert.equal(getVideoResumePosition("dev-1", entry), 50);
+    clearVideoResumePosition("dev-1", entry);
+    assert.equal(getVideoResumePosition("dev-1", entry), 0);
+
+    // Bounds store to 60 entries evicting oldest updatedAt
+    for (let i = 0; i < 65; i += 1) {
+      saveVideoResumePosition("dev-1", { path: `/v/${i}.mp4`, size: 1000, modified_unix: i }, 40, 200, 10_000 + i);
+    }
+    const store = loadVideoResumeStore();
+    assert.equal(Object.keys(store).length, 60);
+    assert.equal(getVideoResumePosition("dev-1", { path: "/v/0.mp4", size: 1000, modified_unix: 0 }), 0);
+    assert.equal(getVideoResumePosition("dev-1", { path: "/v/64.mp4", size: 1000, modified_unix: 64 }), 40);
+  } finally {
+    globalThis.localStorage = origStorage;
+  }
+});
+
+test("Wave D: Editable shortcut preferences persist hide, rename, reorder, restore, and reset per host", () => {
+  const origStorage = globalThis.localStorage;
+  const mem = new Map();
+  globalThis.localStorage = {
+    getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+    setItem: (k, v) => mem.set(k, String(v)),
+    removeItem: (k) => mem.delete(k),
+  };
+
+  try {
+    assert.equal(SHORTCUT_PREFS_STORAGE_KEY, "p2p_shortcut_prefs_v1");
+    assert.equal(normalizeShortcutPrefPath("C:/Users/Alice/"), "c:\\users\\alice");
+    assert.equal(normalizeShortcutPrefPath("/home/alice/"), "/home/alice");
+
+    const discovered = [
+      { label: "桌面", path: "C:\\Users\\Alice\\Desktop", kind: "folder", isCustom: false },
+      { label: "下载", path: "C:\\Users\\Alice\\Downloads", kind: "folder", isCustom: false },
+      { label: "文档", path: "C:\\Users\\Alice\\Documents", kind: "folder", isCustom: false },
+    ];
+
+    saveHostShortcutPrefs("win-host", {
+      hiddenPaths: ["C:\\Users\\Alice\\Desktop"],
+      labelOverrides: { "C:\\Users\\Alice\\Documents": "工作文档" },
+      orderedPaths: ["C:\\Users\\Alice\\Documents", "C:\\Users\\Alice\\Downloads"],
+    });
+
+    const prefs = getHostShortcutPrefs("win-host");
+    const applied = applyHostShortcutPrefs(discovered, prefs);
+    assert.deepEqual(
+      applied.visible.map((s) => s.label),
+      ["工作文档", "下载"],
+    );
+    assert.deepEqual(
+      applied.hidden.map((s) => s.label),
+      ["桌面"],
+    );
+
+    resetHostShortcutPrefs("win-host");
+    const afterReset = applyHostShortcutPrefs(discovered, getHostShortcutPrefs("win-host"));
+    assert.deepEqual(
+      afterReset.visible.map((s) => s.label),
+      ["桌面", "下载", "文档"],
+    );
+    assert.equal(afterReset.hidden.length, 0);
+  } finally {
+    globalThis.localStorage = origStorage;
+  }
+});
+
+test("Wave D: buildPlainConnectionDiagnosis generates jargon-free 3-step guidance only when needed", () => {
+  const onlineHost = { device_id: "win-1", name: "客厅电脑", online: true, is_self: false, nat_type: "LinearSymmeric" };
+
+  // Healthy direct link -> no card needed
+  assert.equal(
+    buildPlainConnectionDiagnosis({
+      device: onlineHost,
+      link: { state: "connected", path_kind: "direct_lan", rtt_ms: 2.1, loss_pct: 0 },
+      localAgentReachable: true,
+    }),
+    null,
+  );
+
+  // Offline or self host -> no card
+  assert.equal(buildPlainConnectionDiagnosis({ device: { ...onlineHost, online: false } }), null);
+  assert.equal(buildPlainConnectionDiagnosis({ device: { ...onlineHost, is_self: true } }), null);
+
+  // Failed symmetric NAT link -> 3-step plain-language diagnosis
+  const failedDiag = buildPlainConnectionDiagnosis({
+    device: onlineHost,
+    link: { state: "failed", phase_detail: "punch timeout" },
+    localAgentReachable: true,
+    allowFileProxy: true,
+    fileActiveChannel: "direct",
+  });
+  assert.ok(failedDiag?.visible);
+  assert.equal(failedDiag.tone, "danger");
+  assert.equal(failedDiag.step1Title, "① 控制中心已连通");
+  assert.ok(failedDiag.step2Title.startsWith("② "));
+  assert.ok(failedDiag.step2Detail.includes("防火墙"));
+  assert.equal(failedDiag.step3Title, "③ 可用操作");
+  assert.ok(failedDiag.step3Detail.includes("切换应急文件通道"));
+
+  // Degraded connected link (high loss) -> warn diagnosis
+  const degradedDiag = buildPlainConnectionDiagnosis({
+    device: onlineHost,
+    link: { state: "connected", path_kind: "punch_ipv4", rtt_ms: 320, loss_pct: 8.5 },
+    localAgentReachable: true,
+    allowFileProxy: false,
+  });
+  assert.ok(degradedDiag?.visible);
+  assert.equal(degradedDiag.tone, "warn");
+  assert.ok(degradedDiag.step2Title.includes("波动"));
+});
+
+test("Wave D: UI wiring and strict Web safety invariants (Grid view, Video Resume/PiP/Double-tap, Editable Shortcuts, popstate Back nav, Conflict Modal, Plain Diagnostics)", async () => {
+  const html = await readFile(resolve(DIST_DIR, "index.html"), "utf8");
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+
+  // 1) Grid / Gallery View Toggle
+  assert.equal(FILE_VIEW_MODE_STORAGE_KEY, "p2p_file_view_mode");
+  assert.ok(html.includes('id="fileViewToggle"'));
+  assert.ok(html.includes('data-file-view="list"'));
+  assert.ok(html.includes('data-file-view="grid"'));
+  assert.ok(html.includes('id="filesGrid"'));
+  assert.ok(css.includes(".files-grid"));
+  assert.ok(css.includes(".file-grid-card"));
+  assert.ok(css.includes("aspect-ratio: 4 / 3"));
+  assert.ok(css.includes("-webkit-line-clamp: 2"));
+  assert.ok(app.includes("FILE_VIEW_MODE_STORAGE_KEY"));
+  assert.ok(app.includes('state.fileViewMode === "grid" ? $("filesGrid") : $("filesTableBody")'));
+
+  // 2) Video Resume Memory + PiP + Touch Double-Tap Seek
+  assert.ok(app.includes("getVideoResumePosition"));
+  assert.ok(app.includes("saveVideoResumePosition"));
+  assert.ok(app.includes("clearVideoResumePosition"));
+  assert.ok(app.includes("已续播至 "));
+  assert.ok(app.includes("从头播放"));
+  assert.ok(app.includes("document.pictureInPictureEnabled"));
+  assert.ok(app.includes("video.requestPictureInPicture"));
+  assert.ok(app.includes("画中画"));
+  assert.ok(app.includes('relX <= 0.35 ? "left" : relX >= 0.65 ? "right" : "center"'));
+  assert.ok(app.includes('"-10 秒"') && app.includes('"+10 秒"'));
+  assert.ok(css.includes(".vp-resume-pill"));
+  assert.ok(css.includes(".vp-seek-hud"));
+  assert.ok(css.includes(".vp-pip-btn"));
+
+  // 3) Editable Common Shortcuts + Browser Back-Button Folder Navigation
+  assert.ok(app.includes("getHostShortcutPrefs"));
+  assert.ok(app.includes("saveHostShortcutPrefs"));
+  assert.ok(app.includes("resetHostShortcutPrefs"));
+  assert.ok(app.includes("applyHostShortcutPrefs"));
+  assert.ok(app.includes("data-toggle-shortcut-edit"));
+  assert.ok(app.includes("data-shortcut-reset"));
+  assert.ok(app.includes("恢复默认"));
+  assert.ok(app.includes('window.history.pushState(nextState, "")'));
+  assert.ok(app.includes('p2pView: "files"'));
+  assert.ok(app.includes('window.addEventListener("popstate"'));
+  assert.ok(css.includes(".shortcuts-bar.is-editing"));
+  assert.ok(css.includes(".shortcut-edit-chip"));
+
+  // 4) Upload Overwrite Conflict 3-Button Modal
+  assert.ok(html.includes('id="uploadConflictModal"'));
+  assert.ok(html.includes("覆盖原文件"));
+  assert.ok(html.includes("保留两者（自动编号）"));
+  assert.ok(app.includes("openUploadConflictModal"));
+  assert.ok(app.includes("resolveUniqueFileName"));
+
+  // 5) Plain-Language Connection Diagnostics Card
+  assert.ok(html.includes('id="hostConnDiagCard"'));
+  assert.ok(html.includes('id="filesConnDiagCard"'));
+  assert.ok(app.includes("buildPlainConnectionDiagnosis"));
+  assert.ok(app.includes("立即重连"));
+  assert.ok(app.includes("切换应急文件通道"));
+  assert.ok(css.includes(".conn-diag-card"));
+  assert.ok(css.includes(".conn-diag-steps"));
+
+  // 6) Strict Safety Invariants
+  assert.equal(app.includes("URL.createObjectURL"), false, "Zero URL.createObjectURL allowed in app.js");
+  assert.equal(app.includes("window.confirm"), false, "Zero window.confirm allowed in app.js");
+  assert.equal(/\bconfirm\s*\(/.test(app), false, "Zero raw confirm() calls allowed in app.js");
+  const pdfBlock = app.match(/function renderPdfPreview\([\s\S]*?\n\}/);
+  assert.ok(pdfBlock && !pdfBlock[0].includes("sandbox="), "PDF iframe must not use sandbox=");
+
+  // DOCX/XLSX DOM renderers must remain 100% XSS-safe (zero innerHTML)
+  for (const fnName of ["mountDocxBlocks", "mountXlsxSheets", "buildXlsxTableElement"]) {
+    const fnMatch = app.match(new RegExp(`function ${fnName}\\([\\s\\S]*?\\n\\}`));
+    assert.ok(fnMatch, `${fnName} must exist`);
+    assert.equal(fnMatch[0].includes("innerHTML"), false, `${fnName} must not use innerHTML`);
+  }
 });

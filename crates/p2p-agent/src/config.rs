@@ -20,7 +20,15 @@ fn default_true() -> bool {
 #[serde(default)]
 pub struct AgentConfig {
     pub controller_url: String,
+    /// Optional ordered standby controller URLs for active-standby failover
+    /// (e.g., direct VPS fallback behind a Cloudflare primary URL).
+    #[serde(default)]
+    pub fallback_controller_urls: Vec<String>,
     pub master_token: String,
+    /// Explicit device ID. Defaults to `""` during TOML deserialization so callers
+    /// can detect omission and reuse/persist `<config_dir>/device_id`; `AgentConfig::default()`
+    /// still populates a valid generated `node-<12hex>` ID for tests and direct mode.
+    #[serde(default)]
     pub device_id: String,
     pub device_name: String,
     /// `auto` | `host` | `guest`
@@ -56,6 +64,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             controller_url: "http://127.0.0.1:18080".to_string(),
+            fallback_controller_urls: Vec::new(),
             master_token: String::new(),
             device_id: generate_device_id(),
             device_name: default_hostname(),
@@ -191,13 +200,31 @@ impl AgentConfig {
                 tun_supported: cfg!(any(target_os = "linux", windows, target_os = "android")),
                 ota_update: self.self_update_enabled,
                 thumbnails: true,
+                binary_rpc: true,
             },
         }
     }
 
-    /// Convert `controller_url` (`http://` or `https://`) to the WebSocket agent endpoint.
-    pub fn controller_ws_url(&self) -> String {
-        let base = self.controller_url.trim().trim_end_matches('/');
+    /// Return the deduplicated, ordered list of candidate controller URLs:
+    /// `[controller_url, ...fallback_controller_urls]`.
+    pub fn controller_urls(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for raw in std::iter::once(&self.controller_url).chain(self.fallback_controller_urls.iter())
+        {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// Convert a controller HTTP/HTTPS/WS base URL to the WebSocket agent endpoint.
+    pub fn controller_ws_url_for(&self, base_url: &str) -> String {
+        let base = base_url.trim().trim_end_matches('/');
         let ws_base = if let Some(rest) = base.strip_prefix("https://") {
             format!("wss://{rest}")
         } else if let Some(rest) = base.strip_prefix("http://") {
@@ -208,6 +235,11 @@ impl AgentConfig {
             format!("ws://{base}")
         };
         format!("{ws_base}/ws/agent?token={}", self.master_token)
+    }
+
+    /// Convert `controller_url` (`http://` or `https://`) to the WebSocket agent endpoint.
+    pub fn controller_ws_url(&self) -> String {
+        self.controller_ws_url_for(&self.controller_url)
     }
 }
 
@@ -238,6 +270,75 @@ pub fn generate_device_id() -> String {
     let mut bytes = [0u8; 6];
     rand::thread_rng().fill_bytes(&mut bytes);
     format!("node-{}", hex::encode(bytes))
+}
+
+fn companion_device_id_path(config_path: &Path) -> PathBuf {
+    if config_path.is_dir() {
+        return config_path.join("device_id");
+    }
+    match config_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("device_id"),
+        _ => PathBuf::from("device_id"),
+    }
+}
+
+fn persist_device_id_atomic(path: &Path, device_id: &str) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let tmp_name = format!(
+        ".device_id.tmp.{}.{}",
+        std::process::id(),
+        now_unix()
+    );
+    let tmp_path = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    };
+    let payload = format!("{device_id}\n");
+    if std::fs::write(&tmp_path, &payload).is_ok() {
+        if std::fs::rename(&tmp_path, path).is_ok() {
+            return;
+        }
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    if let Err(err) = std::fs::write(path, payload) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "Failed to persist generated device_id companion file"
+        );
+    }
+}
+
+/// Resolve a stable `device_id`, keeping any explicitly configured value or
+/// loading/atomically persisting a companion `<config_dir>/device_id` file so
+/// OTA updates, crash restarts, and reboots preserve the exact device identity.
+pub fn load_or_persist_device_id(config_path: Option<&Path>, configured_id: &str) -> String {
+    let trimmed = configured_id.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+
+    if let Some(cfg_path) = config_path {
+        let id_path = companion_device_id_path(cfg_path);
+        if let Ok(raw) = std::fs::read_to_string(&id_path) {
+            if let Some(existing) = raw
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty() && !line.bytes().any(|b| b.is_ascii_control()))
+            {
+                return existing.to_string();
+            }
+        }
+        let generated = generate_device_id();
+        persist_device_id_atomic(&id_path, &generated);
+        return generated;
+    }
+
+    generate_device_id()
 }
 
 /// Current Unix timestamp in seconds.
@@ -273,5 +374,86 @@ mod tests {
             None,
         );
         assert_eq!(info.os, DeviceOs::Android);
+    }
+
+    #[test]
+    fn device_id_omitted_in_toml_is_empty_while_default_is_non_empty() {
+        let default_cfg = AgentConfig::default();
+        assert!(default_cfg.device_id.starts_with("node-"));
+        assert_eq!(default_cfg.device_id.len(), 17);
+
+        let parsed_empty: AgentConfig = toml::from_str("").expect("empty toml");
+        assert!(
+            parsed_empty.device_id.is_empty(),
+            "omitted device_id in TOML must deserialize empty so caller can persist stable ID"
+        );
+
+        let parsed_explicit: AgentConfig =
+            toml::from_str(r#"device_id = "node-fixed123456""#).expect("explicit toml");
+        assert_eq!(parsed_explicit.device_id, "node-fixed123456");
+    }
+
+    #[test]
+    fn load_or_persist_device_id_preserves_explicit_and_persists_companion() {
+        let dir = std::env::temp_dir().join(format!(
+            "p2p-agent-devid-test-{}-{}",
+            std::process::id(),
+            now_unix()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cfg_path = dir.join("agent.toml");
+        let companion = dir.join("device_id");
+
+        // Explicit configured ID is returned verbatim and does not create companion file.
+        let explicit = load_or_persist_device_id(Some(&cfg_path), "  my-node-01  ");
+        assert_eq!(explicit, "my-node-01");
+        assert!(!companion.exists());
+
+        // Omitted ID generates, atomically persists, and stays identical across restarts.
+        let first = load_or_persist_device_id(Some(&cfg_path), "");
+        assert!(first.starts_with("node-"));
+        assert_eq!(first.len(), 17);
+        assert!(companion.is_file());
+
+        let second = load_or_persist_device_id(Some(&cfg_path), "");
+        assert_eq!(second, first);
+
+        // Pre-existing companion file is reused directly.
+        std::fs::write(&companion, "node-abcdef012345\n").expect("write companion");
+        let reused = load_or_persist_device_id(Some(&cfg_path), "");
+        assert_eq!(reused, "node-abcdef012345");
+
+        // Without config path and without explicit ID, returns a fresh valid ID.
+        let ephemeral = load_or_persist_device_id(None, "");
+        assert!(ephemeral.starts_with("node-"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn controller_urls_deduplicates_preserving_order() {
+        let cfg = AgentConfig {
+            controller_url: "https://panel.example.com/".to_string(),
+            fallback_controller_urls: vec![
+                "https://panel.example.com".to_string(),
+                "  https://direct.example.com:18080/ ".to_string(),
+                "".to_string(),
+                "https://direct.example.com:18080".to_string(),
+            ],
+            master_token: "tok".to_string(),
+            ..AgentConfig::default()
+        };
+        assert_eq!(
+            cfg.controller_urls(),
+            vec![
+                "https://panel.example.com".to_string(),
+                "https://direct.example.com:18080".to_string(),
+            ]
+        );
+        assert_eq!(
+            cfg.controller_ws_url_for("https://direct.example.com:18080/"),
+            "wss://direct.example.com:18080/ws/agent?token=tok"
+        );
     }
 }

@@ -133,12 +133,19 @@ object UserFacingMessages {
         }
     }
 
+    const val CLOUDFLARE_UPLOAD_TOO_LARGE_MESSAGE =
+        "应急通道单次上传超限（Cloudflare 免费版上限 100 MB），建议切换直连通道或直连域名上传"
+
     fun lastErrorToChinese(raw: String?): String? {
         val text = raw?.trim().orEmpty()
         if (text.isEmpty()) return null
         if (text.any { it.code >= 0x4E00 }) return text
         val lower = text.lowercase()
         return when {
+            lower.contains("413") ||
+                lower.contains("payload too large") ||
+                lower.contains("request entity too large") ->
+                CLOUDFLARE_UPLOAD_TOO_LARGE_MESSAGE
             lower.contains("401") || lower.contains("unauthorized") ->
                 "控制中心 Token 无效或已过期。下一步：重新扫码绑定或手动更新 Token。"
             lower.contains("403") ->
@@ -192,6 +199,10 @@ object UserFacingMessages {
             return text
         }
         val byRaw = when {
+            lower.contains("413") ||
+                lower.contains("payload too large") ||
+                lower.contains("request entity too large") ->
+                CLOUDFLARE_UPLOAD_TOO_LARGE_MESSAGE
             lower.contains("os error 32") ||
                 lower.contains("being used by another process") ||
                 lower.contains("sharing violation") ->
@@ -237,5 +248,35 @@ object UserFacingMessages {
         }
         val brief = text.replace('\r', ' ').replace('\n', ' ').trim().take(90)
         return if (brief.isNotEmpty()) "$base（$brief）" else base
+    }
+
+    /**
+     * Produces a short, jargon-free explanation of why direct P2P is blocked
+     * while the host is online on the controller.
+     */
+    fun plainDirectBlockedReason(
+        phaseDetail: String?,
+        natType: String?,
+        isThirdPartyVpnActive: Boolean,
+        isPunching: Boolean
+    ): String {
+        if (isThirdPartyVpnActive) {
+            return "手机正开启其他 VPN / 代理软件，可能会挡住直连通道"
+        }
+        val detail = phaseDetail.orEmpty().lowercase()
+        val nat = natType.orEmpty().lowercase()
+        return when {
+            detail.contains("对称") || detail.contains("symmetric") ||
+                nat.contains("symmetric") || nat.contains("random") || nat.contains("linear") ->
+                "当前路由器或运营商网络限制较严（常见于公司/校园网或部分 4G/5G），暂时无法直接打通"
+            detail.contains("防火墙") || detail.contains("firewall") || detail.contains("handshake") ->
+                "电脑防火墙或安全软件可能拦截了直连数据包"
+            detail.contains("没有可用") || detail.contains("no usable") ->
+                "暂未获取到电脑可直连的网络地址，可能刚切换网络或被路由器拦截"
+            isPunching ->
+                "正在自动尝试不同线路打通直连，若等待超过 10 秒可手动重连或切应急通道"
+            else ->
+                "当前网络环境暂时未能建立直连，可先点「立即重连」或切到应急通道传文件"
+        }
     }
 }

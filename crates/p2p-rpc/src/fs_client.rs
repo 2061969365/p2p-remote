@@ -5,13 +5,17 @@ use std::time::Duration;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
-use p2p_proto::{FileEntry, PowerActionKind, PowerResult, RpcData, RpcOp, RpcRequest};
+use p2p_proto::{
+    FileEntry, PowerActionKind, PowerResult, RpcData, RpcOp, RpcRequest, RpcResponse,
+};
 use p2p_tunnel::TunnelTcpStream;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::error::RpcError;
-use crate::wire::TunnelFrameStream;
+use crate::wire::{
+    decode_frame, BinaryReadChunkMeta, BinaryThumbnailMeta, RawFrame, TunnelFrameStream,
+};
 
 /// Default streaming chunk size (64 KiB) for file uploads and downloads.
 pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
@@ -21,6 +25,15 @@ pub const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Callback invoked during chunked transfers as `(bytes_transferred, total_bytes)`.
 pub type ProgressCallback<'a> = &'a mut (dyn FnMut(u64, u64) + Send);
+
+/// Decoded file chunk payload returned by [`RpcClient::read_chunk`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadChunkPayload {
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    pub eof: bool,
+    pub total_size: u64,
+}
 
 /// Decoded thumbnail payload returned by [`RpcClient::thumbnail`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,34 +131,167 @@ impl RpcClient {
         }
     }
 
+    async fn call_raw(&mut self, op: RpcOp) -> Result<(u64, RawFrame), RpcError> {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        let req = RpcRequest { id, op };
+        let frame = tokio::time::timeout(RPC_CALL_TIMEOUT, async {
+            self.stream.send_request(&req).await?;
+            self.stream
+                .recv_frame_raw()
+                .await?
+                .ok_or(RpcError::UnexpectedEof)
+        })
+        .await
+        .map_err(|_| {
+            RpcError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "rpc call timed out",
+            ))
+        })??;
+        Ok((id, frame))
+    }
+
+    /// Read a file chunk from `path` at `offset` (up to `len` bytes).
+    ///
+    /// Requests Binary RPC v2 (`binary: true`) for zero-Base64 transfer on modern peers
+    /// while seamlessly falling back to legacy JSON `ChunkData` (`data_b64`) when talking
+    /// to older v0.2.31 peers.
+    pub async fn read_chunk(
+        &mut self,
+        path: &str,
+        offset: u64,
+        len: u32,
+    ) -> Result<ReadChunkPayload, RpcError> {
+        let (id, frame) = self
+            .call_raw(RpcOp::ReadChunk {
+                path: path.to_string(),
+                offset,
+                len,
+                binary: true,
+            })
+            .await?;
+
+        match frame {
+            RawFrame::Binary { meta_json, payload } => {
+                let meta: BinaryReadChunkMeta = serde_json::from_slice(&meta_json)?;
+                if meta.id != id {
+                    return Err(RpcError::ResponseIdMismatch {
+                        expected: id,
+                        got: meta.id,
+                    });
+                }
+                if !meta.ok {
+                    return Err(RpcError::UnexpectedResponse);
+                }
+                Ok(ReadChunkPayload {
+                    offset: meta.offset,
+                    bytes: payload,
+                    eof: meta.eof,
+                    total_size: meta.total_size,
+                })
+            }
+            RawFrame::Json(json_bytes) => {
+                let resp: RpcResponse = decode_frame(&json_bytes)?;
+                if resp.id != id {
+                    return Err(RpcError::ResponseIdMismatch {
+                        expected: id,
+                        got: resp.id,
+                    });
+                }
+                if !resp.ok {
+                    return Err(RpcError::Remote(
+                        resp.error.unwrap_or_else(|| "unknown error".to_string()),
+                    ));
+                }
+                match resp.data {
+                    Some(RpcData::ChunkData {
+                        offset: resp_offset,
+                        data_b64,
+                        eof,
+                        total_size,
+                    }) => {
+                        let bytes = BASE64.decode(&data_b64)?;
+                        Ok(ReadChunkPayload {
+                            offset: resp_offset,
+                            bytes,
+                            eof,
+                            total_size,
+                        })
+                    }
+                    _ => Err(RpcError::UnexpectedResponse),
+                }
+            }
+        }
+    }
+
     /// Generate and fetch a JPEG thumbnail for `path` on the remote peer.
+    ///
+    /// Requests Binary RPC v2 (`binary: true`) for zero-Base64 transfer on modern peers
+    /// while seamlessly falling back to legacy JSON `Thumbnail` (`data_b64`) on v0.2.31 peers.
     pub async fn thumbnail(
         &mut self,
         path: &str,
         max_dim: u32,
     ) -> Result<ThumbnailPayload, RpcError> {
-        match self
-            .call(RpcOp::Thumbnail {
+        let (id, frame) = self
+            .call_raw(RpcOp::Thumbnail {
                 path: path.to_string(),
                 max_dim,
+                binary: true,
             })
-            .await?
-        {
-            RpcData::Thumbnail {
-                mime,
-                data_b64,
-                width,
-                height,
-            } => {
-                let bytes = BASE64.decode(&data_b64)?;
+            .await?;
+
+        match frame {
+            RawFrame::Binary { meta_json, payload } => {
+                let meta: BinaryThumbnailMeta = serde_json::from_slice(&meta_json)?;
+                if meta.id != id {
+                    return Err(RpcError::ResponseIdMismatch {
+                        expected: id,
+                        got: meta.id,
+                    });
+                }
+                if !meta.ok {
+                    return Err(RpcError::UnexpectedResponse);
+                }
                 Ok(ThumbnailPayload {
-                    mime,
-                    bytes,
-                    width,
-                    height,
+                    mime: meta.mime,
+                    bytes: payload,
+                    width: meta.width,
+                    height: meta.height,
                 })
             }
-            _ => Err(RpcError::UnexpectedResponse),
+            RawFrame::Json(json_bytes) => {
+                let resp: RpcResponse = decode_frame(&json_bytes)?;
+                if resp.id != id {
+                    return Err(RpcError::ResponseIdMismatch {
+                        expected: id,
+                        got: resp.id,
+                    });
+                }
+                if !resp.ok {
+                    return Err(RpcError::Remote(
+                        resp.error.unwrap_or_else(|| "unknown error".to_string()),
+                    ));
+                }
+                match resp.data {
+                    Some(RpcData::Thumbnail {
+                        mime,
+                        data_b64,
+                        width,
+                        height,
+                    }) => {
+                        let bytes = BASE64.decode(&data_b64)?;
+                        Ok(ThumbnailPayload {
+                            mime,
+                            bytes,
+                            width,
+                            height,
+                        })
+                    }
+                    _ => Err(RpcError::UnexpectedResponse),
+                }
+            }
         }
     }
 
@@ -328,36 +474,21 @@ impl RpcClient {
         let mut offset = 0u64;
 
         loop {
-            let resp = self
-                .call(RpcOp::ReadChunk {
-                    path: remote_path.to_string(),
-                    offset,
-                    len: DEFAULT_CHUNK_SIZE as u32,
-                })
+            let chunk = self
+                .read_chunk(remote_path, offset, DEFAULT_CHUNK_SIZE as u32)
                 .await?;
 
-            let (data_b64, eof, total_size) = match resp {
-                RpcData::ChunkData {
-                    data_b64,
-                    eof,
-                    total_size,
-                    ..
-                } => (data_b64, eof, total_size),
-                _ => return Err(RpcError::UnexpectedResponse),
-            };
-
-            let bytes = BASE64.decode(&data_b64)?;
-            if !bytes.is_empty() {
-                file.write_all(&bytes).await?;
-                hasher.update(&bytes);
-                offset = offset.saturating_add(bytes.len() as u64);
+            if !chunk.bytes.is_empty() {
+                file.write_all(&chunk.bytes).await?;
+                hasher.update(&chunk.bytes);
+                offset = offset.saturating_add(chunk.bytes.len() as u64);
             }
 
             if let Some(cb) = on_progress.as_mut() {
-                cb(offset, total_size);
+                cb(offset, chunk.total_size);
             }
 
-            if eof {
+            if chunk.eof {
                 break;
             }
         }

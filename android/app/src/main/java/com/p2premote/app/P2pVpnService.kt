@@ -2,11 +2,13 @@ package com.p2premote.app
 
 import android.app.Notification
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import kotlinx.coroutines.CoroutineScope
@@ -20,6 +22,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.json.JSONArray
 import java.lang.ref.WeakReference
 
 /**
@@ -85,6 +88,25 @@ class P2pVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
+            val saved = loadPersistedVpnParams(this)
+            if (saved != null && prepare(this) == null) {
+                lastFecEnabled = saved.enableFec
+                startForegroundCompat("正在恢复虚拟网卡 (${saved.virtualIp}/${saved.virtualPrefix})")
+                scope.launch {
+                    establishAndAttach(
+                        virtualIp = saved.virtualIp,
+                        virtualPrefix = saved.virtualPrefix,
+                        virtualSubnet = saved.virtualSubnet,
+                        sharedRoutes = saved.sharedRoutes,
+                        mtu = saved.mtu
+                    )
+                }
+                return START_STICKY
+            }
+            if (saved != null) {
+                // VPN permission was revoked while the process was dead.
+                clearPersistedVpnState(this)
+            }
             startForegroundCompat("P2P Remote 虚拟网卡已停止")
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             scope.launch {
@@ -97,6 +119,7 @@ class P2pVpnService : VpnService() {
         }
         when (intent.action) {
             ACTION_STOP_VPN -> {
+                clearPersistedVpnState(this)
                 startForegroundCompat("P2P Remote 虚拟网卡已停止")
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 scope.launch {
@@ -122,6 +145,17 @@ class P2pVpnService : VpnService() {
                 val sharedRoutes = intent.getStringArrayListExtra(EXTRA_SHARED_ROUTES) ?: arrayListOf()
                 val enableFec = intent.getBooleanExtra(EXTRA_ENABLE_FEC, true)
                 lastFecEnabled = enableFec
+                persistVpnParams(
+                    context = this,
+                    params = PersistedVpnParams(
+                        virtualIp = virtualIp,
+                        virtualPrefix = virtualPrefix,
+                        virtualSubnet = virtualSubnet,
+                        sharedRoutes = sharedRoutes,
+                        mtu = mtu,
+                        enableFec = enableFec
+                    )
+                )
                 startForegroundCompat("虚拟网卡 VPN 模式运行中 ($virtualIp/$virtualPrefix)")
                 scope.launch {
                     establishAndAttach(
@@ -141,6 +175,7 @@ class P2pVpnService : VpnService() {
     }
 
     override fun onRevoke() {
+        clearPersistedVpnState(this)
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         scope.launch {
             tunMutex.withLock {
@@ -156,6 +191,9 @@ class P2pVpnService : VpnService() {
     }
 
     override fun onTimeout(startId: Int) {
+        Log.w(TAG, "VPN foreground service timeout reached (startId=$startId); stopping gracefully")
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
         super.onTimeout(startId)
     }
 
@@ -326,7 +364,26 @@ class P2pVpnService : VpnService() {
         }
     }
 
+    internal data class PersistedVpnParams(
+        val virtualIp: String,
+        val virtualPrefix: Int,
+        val virtualSubnet: String,
+        val sharedRoutes: List<String>,
+        val mtu: Int,
+        val enableFec: Boolean
+    )
+
     companion object {
+        private const val TAG = "P2pVpnService"
+        private const val PREFS_VPN_STATE = "p2p_vpn_state"
+        private const val KEY_VPN_WAS_ACTIVE = "vpn_was_active"
+        private const val KEY_VPN_VIRTUAL_IP = "vpn_virtual_ip"
+        private const val KEY_VPN_VIRTUAL_PREFIX = "vpn_virtual_prefix"
+        private const val KEY_VPN_VIRTUAL_SUBNET = "vpn_virtual_subnet"
+        private const val KEY_VPN_SHARED_ROUTES = "vpn_shared_routes"
+        private const val KEY_VPN_MTU = "vpn_mtu"
+        private const val KEY_VPN_ENABLE_FEC = "vpn_enable_fec"
+
         const val ACTION_START_VPN = "com.p2premote.app.ACTION_START_VPN"
         const val ACTION_STOP_VPN = "com.p2premote.app.ACTION_STOP_VPN"
         const val EXTRA_MTU = "tun_mtu"
@@ -341,6 +398,59 @@ class P2pVpnService : VpnService() {
         const val DEFAULT_ADDRESS = "10.88.0.2"
         const val DEFAULT_PREFIX = 24
         private const val VPN_NOTIFICATION_ID = 1002
+
+        private fun vpnPrefs(context: Context) =
+            context.applicationContext.getSharedPreferences(PREFS_VPN_STATE, Context.MODE_PRIVATE)
+
+        internal fun persistVpnParams(context: Context, params: PersistedVpnParams) {
+            val routesArr = JSONArray()
+            params.sharedRoutes.forEach { if (it.isNotBlank()) routesArr.put(it.trim()) }
+            vpnPrefs(context).edit()
+                .putBoolean(KEY_VPN_WAS_ACTIVE, true)
+                .putString(KEY_VPN_VIRTUAL_IP, params.virtualIp)
+                .putInt(KEY_VPN_VIRTUAL_PREFIX, params.virtualPrefix)
+                .putString(KEY_VPN_VIRTUAL_SUBNET, params.virtualSubnet)
+                .putString(KEY_VPN_SHARED_ROUTES, routesArr.toString())
+                .putInt(KEY_VPN_MTU, params.mtu)
+                .putBoolean(KEY_VPN_ENABLE_FEC, params.enableFec)
+                .apply()
+        }
+
+        internal fun loadPersistedVpnParams(context: Context): PersistedVpnParams? {
+            val prefs = vpnPrefs(context)
+            if (!prefs.getBoolean(KEY_VPN_WAS_ACTIVE, false)) return null
+            val ip = prefs.getString(KEY_VPN_VIRTUAL_IP, null)?.takeIf { it.isNotBlank() }
+                ?: DEFAULT_ADDRESS
+            val prefix = prefs.getInt(KEY_VPN_VIRTUAL_PREFIX, DEFAULT_PREFIX).coerceIn(1, 32)
+            val subnet = prefs.getString(KEY_VPN_VIRTUAL_SUBNET, null)?.takeIf { it.isNotBlank() }
+                ?: "$ip/$prefix"
+            val routesRaw = prefs.getString(KEY_VPN_SHARED_ROUTES, "[]").orEmpty()
+            val routes = runCatching {
+                val arr = JSONArray(routesRaw)
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        val r = arr.optString(i, "").trim()
+                        if (r.isNotEmpty()) add(r)
+                    }
+                }
+            }.getOrDefault(emptyList())
+            val mtu = prefs.getInt(KEY_VPN_MTU, DEFAULT_MTU).coerceIn(576, 1500)
+            val enableFec = prefs.getBoolean(KEY_VPN_ENABLE_FEC, true)
+            return PersistedVpnParams(
+                virtualIp = ip,
+                virtualPrefix = prefix,
+                virtualSubnet = subnet,
+                sharedRoutes = routes,
+                mtu = mtu,
+                enableFec = enableFec
+            )
+        }
+
+        internal fun clearPersistedVpnState(context: Context) {
+            vpnPrefs(context).edit()
+                .putBoolean(KEY_VPN_WAS_ACTIVE, false)
+                .apply()
+        }
 
         @Volatile
         private var activeServiceRef: WeakReference<P2pVpnService>? = null

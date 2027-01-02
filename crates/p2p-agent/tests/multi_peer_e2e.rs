@@ -35,6 +35,7 @@ fn make_config(
 ) -> AgentConfig {
     AgentConfig {
         controller_url: controller_url.to_string(),
+        fallback_controller_urls: Vec::new(),
         master_token: master_token.to_string(),
         device_id: device_id.to_string(),
         device_name: device_id.to_string(),

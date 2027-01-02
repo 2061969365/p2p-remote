@@ -254,6 +254,9 @@
               </div>
             </div>
 
+            <!-- Plain-Language Connection Diagnostics Card (Home / Host Stage) -->
+            <div class="conn-diag-card" id="hostConnDiagCard" hidden></div>
+
             <!-- Collapsible Host Details Panel (preserves NAT / candidates / virtual IP / device_id) -->
             <div class="host-details-card" id="hostDetailsCard" hidden></div>
 
@@ -553,6 +556,9 @@
           </details>
         </div>
 
+        <!-- Plain-Language Connection Diagnostics Card (Files view) -->
+        <div class="conn-diag-card" id="filesConnDiagCard" hidden></div>
+
         <!-- Live Upload / Transfer Queue on Files page -->
         <section class="card" id="filesTransferCard" hidden>
           <div class="card-head-row" style="margin-bottom:10px;">
@@ -580,7 +586,7 @@
               </button>
             </div>
             <div class="btn-group">
-              <input type="file" id="fileUploadInput" hidden />
+              <input type="file" id="fileUploadInput" hidden multiple />
               <button type="button" class="btn btn-primary btn-sm" id="btnFileUpload">
                 <svg class="icon icon-xs" viewBox="0 0 24 24">
                   <path d="M12 16V4m0 0l-4 4m4-4l4 4" />
@@ -624,6 +630,10 @@
               <button type="button" class="filter-pill" data-file-filter="other">其他</button>
             </div>
             <div class="file-toolbar-right">
+              <div class="seg-tabs seg-tabs-compact file-view-toggle" id="fileViewToggle" role="group" aria-label="视图模式">
+                <button type="button" class="seg-tab active" data-file-view="list" aria-pressed="true" title="列表视图">列表</button>
+                <button type="button" class="seg-tab" data-file-view="grid" aria-pressed="false" title="网格视图">网格</button>
+              </div>
               <div class="file-sort-group">
                 <select class="select select-compact" id="fileSortSelect" aria-label="排序方式">
                   <option value="name">按名称</option>
@@ -666,6 +676,15 @@
           </div>
 
           <div class="table-wrap files-table-wrap" id="filesTableWrap">
+            <div class="files-drop-overlay" id="filesDropOverlay" aria-hidden="true">
+              <div class="files-drop-pill">
+                <svg class="icon icon-sm" viewBox="0 0 24 24">
+                  <path d="M12 16V4m0 0l-4 4m4-4l4 4" />
+                  <path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" />
+                </svg>
+                <span>松开鼠标上传到当前目录</span>
+              </div>
+            </div>
             <table class="files-table">
               <thead>
                 <tr>
@@ -681,6 +700,7 @@
                 <tr><td colspan="6" class="empty-state">选择目标设备后加载远端文件列表</td></tr>
               </tbody>
             </table>
+            <div class="files-grid" id="filesGrid" hidden></div>
           </div>
         </div>
       </section>
@@ -713,6 +733,7 @@
               <p class="muted" id="installNote" style="margin-top:10px;font-size:12.5px;">
                 命令与二维码含 Master Token，仅在受信任设备上使用。
               </p>
+              <div class="install-fallback-hint" id="installFallbackHint" hidden></div>
             </div>
 
             <div class="qr-card">
@@ -789,7 +810,22 @@
           </p>
           <div class="field">
             <label for="masterTokenInput">Master Token</label>
-            <input class="input mono" id="masterTokenInput" type="password" autocomplete="off" placeholder="粘贴 Master Token..." required />
+            <div class="input-password-wrap">
+              <input class="input mono" id="masterTokenInput" type="password" autocomplete="off" placeholder="粘贴 Master Token 或 p2p-remote://bind?... 链接" required />
+              <button type="button" class="input-eye-btn" id="btnToggleTokenVisibility" title="显示 Master Token" aria-label="显示 Master Token" aria-pressed="false">
+                <svg class="icon icon-sm eye-icon-show" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+                <svg class="icon icon-sm eye-icon-hide" viewBox="0 0 24 24" aria-hidden="true" hidden>
+                  <path d="M3 3l18 18" />
+                  <path d="M10.6 10.6a3 3 0 0 0 4.2 4.2" />
+                  <path d="M9.9 5.1A10.9 10.9 0 0 1 12 5c6.5 0 10 7 10 7a17.5 17.5 0 0 1-3.9 4.9" />
+                  <path d="M6.6 6.6A17.7 17.7 0 0 0 2 12s3.5 7 10 7a10.6 10.6 0 0 0 4.2-.8" />
+                </svg>
+              </button>
+            </div>
+            <span class="muted token-paste-hint" id="tokenPasteHint">支持直接粘贴 <code>p2p-remote://bind?...</code> 绑定链接自动提取 Token</span>
           </div>
           <p class="error-text" id="tokenErrorText" hidden></p>
         </div>
@@ -951,6 +987,39 @@
       <div class="modal-footer">
         <button type="button" class="btn" data-close-modal="presetModal">取消</button>
         <button type="button" class="btn btn-primary" id="presetConfirmBtn">确认添加</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Reusable Styled D1 Confirmation Modal -->
+  <div class="modal-overlay" id="confirmModal" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle" aria-describedby="confirmModalMessage">
+    <div class="modal modal-confirm">
+      <div class="modal-header">
+        <h3 id="confirmModalTitle">确认操作</h3>
+      </div>
+      <div class="modal-body">
+        <p class="confirm-modal-message" id="confirmModalMessage"></p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn" id="btnConfirmCancel">取消</button>
+        <button type="button" class="btn btn-primary" id="btnConfirmOk">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Upload Overwrite Conflict 3-Button D1 Modal -->
+  <div class="modal-overlay" id="uploadConflictModal" role="dialog" aria-modal="true" aria-labelledby="uploadConflictTitle" aria-describedby="uploadConflictMessage">
+    <div class="modal modal-conflict">
+      <div class="modal-header">
+        <h3 id="uploadConflictTitle">文件已存在</h3>
+      </div>
+      <div class="modal-body">
+        <p class="confirm-modal-message" id="uploadConflictMessage"></p>
+      </div>
+      <div class="modal-footer modal-conflict-actions">
+        <button type="button" class="btn" id="btnConflictCancel">取消</button>
+        <button type="button" class="btn btn-primary" id="btnConflictKeepBoth">保留两者（自动编号）</button>
+        <button type="button" class="btn btn-danger-solid" id="btnConflictOverwrite">覆盖原文件</button>
       </div>
     </div>
   </div>

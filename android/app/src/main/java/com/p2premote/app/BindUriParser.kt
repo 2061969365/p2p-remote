@@ -52,6 +52,7 @@ object BindUriParser {
 
         var controller: String? = null
         var token: String? = null
+        var fallback: String? = null
         for (pair in rawQuery.split('&')) {
             if (pair.isEmpty()) continue
             val eq = pair.indexOf('=')
@@ -61,36 +62,57 @@ object BindUriParser {
             when (key) {
                 "controller", "controller_url" -> controller = value
                 "token" -> token = value
+                "fallback", "fallback_url", "fallback_controller_url" -> fallback = value
             }
         }
 
-        return validatePayload(controller, token)
+        return validatePayload(controller, token, fallback)
     }
 
     fun parseJson(raw: String): BindPayload? {
         val obj = runCatching { JSONObject(raw.trim()) }.getOrNull() ?: return null
         val controller = if (obj.isNull("controller_url")) null else obj.optString("controller_url", "")
         val token = if (obj.isNull("token")) null else obj.optString("token", "")
-        return validatePayload(controller, token)
+        val fallback = when {
+            !obj.isNull("fallback_controller_url") -> obj.optString("fallback_controller_url", "")
+            !obj.isNull("fallback_url") -> obj.optString("fallback_url", "")
+            !obj.isNull("fallback") -> obj.optString("fallback", "")
+            else -> null
+        }
+        return validatePayload(controller, token, fallback)
     }
 
-    private fun validatePayload(controllerRaw: String?, tokenRaw: String?): BindPayload? {
-        val controller = controllerRaw?.trim()?.trimEnd('/') ?: return null
-        val token = tokenRaw?.trim() ?: return null
-        if (controller.isEmpty() || token.isEmpty()) return null
-        if (controller.any { it.isWhitespace() } || token.any { it.isWhitespace() }) return null
-
-        val lower = controller.lowercase()
+    private fun normalizeHttpControllerUrl(raw: String?): String? {
+        val url = raw?.trim()?.trimEnd('/') ?: return null
+        if (url.isEmpty() || url.any { it.isWhitespace() }) return null
+        val lower = url.lowercase()
         val afterScheme = when {
-            lower.startsWith("https://") -> controller.substring(8)
-            lower.startsWith("http://") -> controller.substring(7)
+            lower.startsWith("https://") -> url.substring(8)
+            lower.startsWith("http://") -> url.substring(7)
             else -> return null
         }
-
         val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
         if (authority.isBlank()) return null
+        return url
+    }
 
-        return BindPayload(controllerUrl = controller, token = token)
+    private fun validatePayload(
+        controllerRaw: String?,
+        tokenRaw: String?,
+        fallbackRaw: String? = null
+    ): BindPayload? {
+        val controller = normalizeHttpControllerUrl(controllerRaw) ?: return null
+        val token = tokenRaw?.trim() ?: return null
+        if (token.isEmpty() || token.any { it.isWhitespace() }) return null
+
+        val fallback = normalizeHttpControllerUrl(fallbackRaw)
+            ?.takeIf { !it.equals(controller, ignoreCase = true) }
+
+        return BindPayload(
+            controllerUrl = controller,
+            token = token,
+            fallbackControllerUrl = fallback
+        )
     }
 
     /**

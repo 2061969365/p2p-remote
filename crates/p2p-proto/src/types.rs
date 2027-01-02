@@ -28,6 +28,8 @@ pub struct DeviceCapabilities {
     pub ota_update: bool,
     #[serde(default)]
     pub thumbnails: bool,
+    #[serde(default)]
+    pub binary_rpc: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -4,9 +4,10 @@
 //! (`0x0020`) in response to valid STUN Binding Requests (`0x0001`). All non-STUN
 //! packets are silently dropped.
 
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::{Duration, Instant};
 
+use socket2::{Domain, Protocol, Socket, Type};
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
 use tracing::{debug, warn};
@@ -111,6 +112,17 @@ pub fn build_binding_response(req: &[u8], peer: SocketAddr, out: &mut [u8; 44]) 
             Some(44)
         }
     }
+}
+
+/// Binds an IPv6-only (`IPV6_V6ONLY = true`) UDP socket so an IPv6 STUN listener
+/// can coexist cleanly alongside an IPv4 STUN listener on the same port.
+pub fn bind_ipv6_only_udp(addr: SocketAddrV6) -> std::io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP))?;
+    socket.set_only_v6(true)?;
+    socket.set_nonblocking(true)?;
+    socket.bind(&SocketAddr::V6(addr).into())?;
+    let std_sock: std::net::UdpSocket = socket.into();
+    UdpSocket::from_std(std_sock)
 }
 
 /// Runs the zero-relay UDP STUN Binding responder until `shutdown` fires.
@@ -295,6 +307,41 @@ mod tests {
                 .expect("recv_from");
         assert_eq!(from, server_addr);
         assert!(decode_xor_mapped_response(&buf[..n], &txid).is_some());
+
+        let _ = shutdown_tx.send(());
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn ipv6_only_udp_bind_serves_stun_binding_response() {
+        let bind_addr: SocketAddrV6 = "[::1]:0".parse().unwrap();
+        let Ok(server_sock) = bind_ipv6_only_udp(bind_addr) else {
+            // Skip cleanly on hosts without IPv6 loopback enabled.
+            return;
+        };
+        let server_addr = server_sock.local_addr().unwrap();
+        assert!(server_addr.is_ipv6());
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_task = tokio::spawn(serve_stun(server_sock, shutdown_rx));
+
+        let client_sock = bind_ipv6_only_udp(bind_addr).expect("bind ipv6 client");
+        let client_addr = client_sock.local_addr().unwrap();
+        let txid = [0x42u8; 12];
+        let req = build_binding_request(&txid);
+        client_sock.send_to(&req, server_addr).await.unwrap();
+
+        let mut buf = [0u8; 128];
+        let (n, from) =
+            tokio::time::timeout(Duration::from_secs(2), client_sock.recv_from(&mut buf))
+                .await
+                .expect("ipv6 stun timeout")
+                .expect("recv_from");
+        assert_eq!(from, server_addr);
+        assert_eq!(
+            decode_xor_mapped_response(&buf[..n], &txid),
+            Some(client_addr)
+        );
 
         let _ = shutdown_tx.send(());
         let _ = server_task.await;

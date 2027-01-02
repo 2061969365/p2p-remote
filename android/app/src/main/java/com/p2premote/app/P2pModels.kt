@@ -26,6 +26,7 @@ data class P2pConfig(
     val peerAddr: String = "",
     val role: String = "initiator",
     val signalingUrl: String = "",
+    val fallbackControllerUrls: List<String> = emptyList(),
     val deviceId: String = "android-client",
     val peerDeviceId: String = "",
     val masterToken: String = "",
@@ -46,6 +47,13 @@ data class P2pConfig(
         if (peerAddr.isNotBlank()) obj.put("peer_addr", peerAddr)
         obj.put("role", role)
         if (signalingUrl.isNotBlank()) obj.put("signaling_url", signalingUrl)
+        val fallbackArray = JSONArray()
+        fallbackControllerUrls
+            .map { it.trim().trimEnd('/') }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .forEach { fallbackArray.put(it) }
+        obj.put("fallback_controller_urls", fallbackArray)
         if (deviceId.isNotBlank()) obj.put("device_id", deviceId)
         if (peerDeviceId.isNotBlank()) obj.put("peer_device_id", peerDeviceId)
         if (masterToken.isNotBlank()) obj.put("master_token", masterToken)
@@ -176,7 +184,8 @@ data class PowerResult(
 
 data class BindPayload(
     val controllerUrl: String,
-    val token: String
+    val token: String,
+    val fallbackControllerUrl: String? = null
 )
 
 data class DeviceCapabilities(

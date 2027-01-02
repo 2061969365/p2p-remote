@@ -321,6 +321,7 @@ async fn assert_bidirectional_ping(
 fn test_config(device_id: &str, controller_url: &str) -> AgentConfig {
     AgentConfig {
         controller_url: controller_url.to_string(),
+        fallback_controller_urls: Vec::new(),
         master_token: "wave20-local-test".to_string(),
         device_id: device_id.to_string(),
         device_name: device_id.to_string(),

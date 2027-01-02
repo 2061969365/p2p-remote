@@ -41,6 +41,8 @@ pub async fn build_router(state: AppState) -> Router {
 
     let proxy_upload_route =
         post(proxy_fs::proxy_fs_upload).layer(DefaultBodyLimit::max(proxy_fs::MAX_UPLOAD_BYTES));
+    let proxy_upload_chunk_route = post(proxy_fs::proxy_fs_upload_chunk)
+        .layer(DefaultBodyLimit::max(proxy_fs::CHUNKED_PROXY_UPLOAD_ROUTE_BODY_LIMIT));
 
     Router::new()
         .route("/api/v1/health", get(api::health))
@@ -97,6 +99,19 @@ pub async fn build_router(state: AppState) -> Router {
             get(proxy_fs::proxy_fs_download).head(proxy_fs::proxy_fs_download_head),
         )
         .route("/api/v1/proxy-fs/upload", proxy_upload_route)
+        .route(
+            "/api/v1/proxy-fs/upload-init",
+            post(proxy_fs::proxy_fs_upload_init),
+        )
+        .route("/api/v1/proxy-fs/upload-chunk", proxy_upload_chunk_route)
+        .route(
+            "/api/v1/proxy-fs/upload-finish",
+            post(proxy_fs::proxy_fs_upload_finish),
+        )
+        .route(
+            "/api/v1/proxy-fs/upload-abort",
+            post(proxy_fs::proxy_fs_upload_abort),
+        )
         .route("/api/v1/proxy-fs/mkdir", post(proxy_fs::proxy_fs_mkdir))
         .route("/api/v1/proxy-fs/rename", post(proxy_fs::proxy_fs_rename))
         .route("/api/v1/proxy-fs/delete", post(proxy_fs::proxy_fs_delete))

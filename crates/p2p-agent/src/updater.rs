@@ -237,7 +237,11 @@ pub fn is_running_under_systemd() -> bool {
 }
 
 #[cfg(windows)]
-fn spawn_windows_restart_watchdog(exe_path: &Path, old_path: &Path) -> Result<(), String> {
+fn spawn_windows_restart_watchdog(
+    exe_path: &Path,
+    old_path: &Path,
+    updated_tray_path: Option<&Path>,
+) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
@@ -247,8 +251,16 @@ fn spawn_windows_restart_watchdog(exe_path: &Path, old_path: &Path) -> Result<()
     let args: Vec<String> = std::env::args().skip(1).collect();
     let exe_escaped = exe_path.display().to_string().replace('\'', "''");
     let old_escaped = old_path.display().to_string().replace('\'', "''");
-    let workdir_escaped = exe_path
-        .parent()
+    let workdir_escaped = std::env::current_dir()
+        .ok()
+        .or_else(|| exe_path.parent().map(Path::to_path_buf))
+        .map(|p| p.display().to_string().replace('\'', "''"))
+        .unwrap_or_default();
+    let tray_escaped = updated_tray_path
+        .map(|p| p.display().to_string().replace('\'', "''"))
+        .unwrap_or_default();
+    let tray_dir_escaped = updated_tray_path
+        .and_then(|p| p.parent())
         .map(|p| p.display().to_string().replace('\'', "''"))
         .unwrap_or_default();
     let args_ps = if args.is_empty() {
@@ -262,8 +274,10 @@ fn spawn_windows_restart_watchdog(exe_path: &Path, old_path: &Path) -> Result<()
     };
 
     // Wait for current PID to exit cleanly (releasing Wintun & local API port),
-    // start the new binary (avoiding empty -ArgumentList which fails in PowerShell),
-    // then verify it stays alive for 8s; if it crashes, automatically roll back to `.old`.
+    // start the new binary (preserving current working directory and avoiding empty
+    // -ArgumentList which fails in PowerShell), optionally gently restart companion
+    // p2p-tray in the same interactive session (best-effort, non-fatal), then verify
+    // the new agent stays alive for 8s; if it crashes, automatically roll back to `.old`.
     let script = format!(
         "$oldPid={pid}; \
          for ($i=0; $i -lt 40; $i++) {{ if (-not (Get-Process -Id $oldPid -ErrorAction SilentlyContinue)) {{ break }}; Start-Sleep -Milliseconds 250 }}; \
@@ -273,6 +287,22 @@ fn spawn_windows_restart_watchdog(exe_path: &Path, old_path: &Path) -> Result<()
          if ($wd -ne '') {{ $sp['WorkingDirectory'] = $wd }}; \
          if ($argList.Count -gt 0) {{ $sp['ArgumentList'] = $argList }}; \
          $p = Start-Process @sp; \
+         $trayExe='{tray_escaped}'; $trayDir='{tray_dir_escaped}'; \
+         if ($trayExe -ne '' -and (Test-Path $trayExe)) {{ \
+           try {{ \
+             $mySid = (Get-Process -Id $PID -ErrorAction SilentlyContinue).SessionId; \
+             $runningTrays = @(Get-Process -Name 'p2p-tray','p2p-tray-windows-x86_64' -ErrorAction SilentlyContinue | Where-Object {{ $_.SessionId -eq $mySid }}); \
+             if ($runningTrays.Count -gt 0) {{ \
+               foreach ($tp in $runningTrays) {{ $null = $tp.CloseMainWindow() }}; \
+               Start-Sleep -Milliseconds 500; \
+               foreach ($tp in $runningTrays) {{ if (-not $tp.HasExited) {{ Stop-Process -Id $tp.Id -Force -ErrorAction SilentlyContinue }} }}; \
+               Start-Sleep -Milliseconds 250; \
+               $tsp = @{{ FilePath = $trayExe; WindowStyle = 'Hidden' }}; \
+               if ($trayDir -ne '') {{ $tsp['WorkingDirectory'] = $trayDir }}; \
+               Start-Process @tsp | Out-Null; \
+             }} \
+           }} catch {{}} \
+         }}; \
          Start-Sleep -Seconds 8; \
          if (-not $p -or -not (Get-Process -Id $p.Id -ErrorAction SilentlyContinue)) {{ \
            if (Test-Path $old) {{ \
@@ -439,7 +469,8 @@ pub async fn handle_update_command(
         return;
     };
 
-    let resolved_url = resolve_download_url(&manager.config().controller_url, &download_url);
+    let active_controller_url = manager.active_controller_url();
+    let resolved_url = resolve_download_url(&active_controller_url, &download_url);
     let tmp_path = parent_dir.join(format!(".p2p-agent.update.tmp.{}", std::process::id()));
 
     send_progress(
@@ -592,12 +623,14 @@ pub async fn handle_update_command(
 
     // Best-effort companion tray update on Windows when present alongside agent.
     #[cfg(windows)]
+    let mut updated_tray_path: Option<PathBuf> = None;
+    #[cfg(windows)]
     if let (Some(t_url), Some(t_sha)) = (tray_download_url.as_deref(), tray_sha256.as_deref()) {
         for tray_name in ["p2p-tray.exe", "p2p-tray-windows-x86_64.exe"] {
             let tray_path = parent_dir.join(tray_name);
             if tray_path.is_file() {
                 let tray_tmp = parent_dir.join(format!(".p2p-tray.update.tmp.{}", std::process::id()));
-                let resolved_tray = resolve_download_url(&manager.config().controller_url, t_url);
+                let resolved_tray = resolve_download_url(&active_controller_url, t_url);
                 match stream_download_and_hash(&client, &resolved_tray, &tray_tmp, 0, |_, _, _| {}).await {
                     Ok((_, sha)) if sha == t_sha.trim().to_ascii_lowercase() => {
                         if let Err(e) = atomic_replace_binary(&tray_path, &tray_tmp) {
@@ -605,6 +638,7 @@ pub async fn handle_update_command(
                             let _ = std::fs::remove_file(&tray_tmp);
                         } else {
                             info!(tray = %tray_path.display(), "Companion tray binary updated");
+                            updated_tray_path = Some(tray_path);
                         }
                     }
                     Ok(_) | Err(_) => {
@@ -656,7 +690,11 @@ pub async fn handle_update_command(
 
     #[cfg(windows)]
     {
-        if let Err(err) = spawn_windows_restart_watchdog(&current_exe, &backup_path) {
+        if let Err(err) = spawn_windows_restart_watchdog(
+            &current_exe,
+            &backup_path,
+            updated_tray_path.as_deref(),
+        ) {
             warn!(error = %err, "Failed to spawn Windows restart helper");
             send_progress(
                 &ctrl_tx,

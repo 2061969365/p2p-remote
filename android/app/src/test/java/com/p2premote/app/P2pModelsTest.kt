@@ -128,6 +128,49 @@ class P2pModelsTest {
         assertNotNull(parsedJson)
         assertEquals("http://192.168.1.10:8080", parsedJson!!.controllerUrl)
         assertEquals("tok_abc123", parsedJson.token)
+        assertNull(parsedJson.fallbackControllerUrl)
+    }
+
+    @Test
+    fun bindUriParserParsesOptionalFallbackControllerUrlSafely() {
+        val uriWithFallback =
+            "p2p-remote://bind?controller=https%3A%2F%2Fdirect.example.com%2F&token=tok123&fallback=https%3A%2F%2Fcf.example.com%2F"
+        val parsed = BindUriParser.parse(uriWithFallback)
+        assertNotNull(parsed)
+        assertEquals("https://direct.example.com", parsed!!.controllerUrl)
+        assertEquals("tok123", parsed.token)
+        assertEquals("https://cf.example.com", parsed.fallbackControllerUrl)
+
+        val jsonWithFallback =
+            """{"controller_url":"https://direct.example.com/","token":"tok123","fallback_controller_url":"https://cf.example.com/"}"""
+        val parsedJson = BindUriParser.parse(jsonWithFallback)
+        assertNotNull(parsedJson)
+        assertEquals("https://cf.example.com", parsedJson!!.fallbackControllerUrl)
+
+        // Unsafe or identical fallback is dropped cleanly without breaking primary bind.
+        val uriUnsafeFallback =
+            "p2p-remote://bind?controller=https%3A%2F%2Fdirect.example.com&token=tok123&fallback=javascript:alert(1)"
+        val parsedUnsafe = BindUriParser.parse(uriUnsafeFallback)
+        assertNotNull(parsedUnsafe)
+        assertNull(parsedUnsafe!!.fallbackControllerUrl)
+
+        val uriDuplicateFallback =
+            "p2p-remote://bind?controller=https%3A%2F%2Fdirect.example.com&token=tok123&fallback=https%3A%2F%2Fdirect.example.com%2F"
+        val parsedDup = BindUriParser.parse(uriDuplicateFallback)
+        assertNotNull(parsedDup)
+        assertNull(parsedDup!!.fallbackControllerUrl)
+
+        // P2pConfig serializes fallback_controller_urls into FfiConfig JSON
+        val cfg = P2pConfig(
+            pskB64 = "",
+            signalingUrl = "https://direct.example.com",
+            fallbackControllerUrls = listOf("https://cf.example.com/", "https://cf.example.com"),
+            masterToken = "tok123"
+        )
+        val cfgObj = JSONObject(cfg.toJson())
+        val fbArr = cfgObj.getJSONArray("fallback_controller_urls")
+        assertEquals(1, fbArr.length())
+        assertEquals("https://cf.example.com", fbArr.getString(0))
     }
 
     @Test

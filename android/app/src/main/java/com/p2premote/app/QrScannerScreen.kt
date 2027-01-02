@@ -1,9 +1,14 @@
 package com.p2premote.app
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -12,6 +17,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -31,6 +37,9 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -70,7 +79,12 @@ import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.NotFoundException
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -93,6 +107,7 @@ fun QrScannerScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
 
     var hasCameraPermission by remember {
         mutableStateOf(
@@ -103,14 +118,43 @@ fun QrScannerScreen(
         )
     }
     var scanError by remember { mutableStateOf<String?>(null) }
+    var boundCamera by remember { mutableStateOf<Camera?>(null) }
+    var torchEnabled by remember { mutableStateOf(false) }
+    var isDecodingGallery by remember { mutableStateOf(false) }
     val displayError = externalError ?: scanError
+    val hasFlashUnit = boundCamera?.cameraInfo?.hasFlashUnit() == true
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasCameraPermission = granted
         if (!granted) {
-            scanError = "未授予相机权限，可使用粘贴链接或手动输入"
+            scanError = "未授予相机权限，可使用从相册识别、粘贴链接或手动输入"
+        }
+    }
+
+    val galleryPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? ->
+        if (uri == null || isVerifying) return@rememberLauncherForActivityResult
+        scope.launch {
+            isDecodingGallery = true
+            scanError = null
+            val decoded = withContext(Dispatchers.IO) {
+                decodeQrFromGalleryUri(context, uri)
+            }
+            isDecodingGallery = false
+            if (decoded.isNullOrBlank()) {
+                scanError = "未在所选图片中识别到二维码，请换一张清晰的截图"
+            } else {
+                val parsed = BindUriParser.parse(decoded)
+                if (parsed != null) {
+                    scanError = null
+                    onBindScanned(parsed)
+                } else {
+                    scanError = "图片中的二维码不是有效的控制台绑定链接"
+                }
+            }
         }
     }
 
@@ -141,8 +185,15 @@ fun QrScannerScreen(
         if (hasCameraPermission) {
             CameraPreviewWithQrAnalyzer(
                 lifecycleOwner = lifecycleOwner,
-                isBusy = isVerifying,
+                isBusy = isVerifying || isDecodingGallery,
                 resetKey = verifyAttemptSeq,
+                torchEnabled = torchEnabled,
+                onCameraBound = { cam ->
+                    boundCamera = cam
+                    if (cam == null) {
+                        torchEnabled = false
+                    }
+                },
                 onRawDecoded = { raw ->
                     val parsed = BindUriParser.parse(raw)
                     if (parsed != null) {
@@ -165,7 +216,7 @@ fun QrScannerScreen(
             )
         }
 
-        // Top Bar
+        // Top Bar: Back + Title + Gallery QR picker + Flashlight toggle
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -190,8 +241,56 @@ fun QrScannerScreen(
                 text = "扫码绑定",
                 color = Color.White,
                 fontSize = 18.sp,
-                fontWeight = FontWeight.SemiBold
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f)
             )
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0x80111318),
+                modifier = Modifier.clickable(enabled = !isVerifying && !isDecodingGallery) {
+                    galleryPickerLauncher.launch("image/*")
+                }
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoLibrary,
+                        contentDescription = "从相册识别",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (isDecodingGallery) "识别中…" else "从相册识别",
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+            if (hasCameraPermission && hasFlashUnit) {
+                Spacer(Modifier.width(8.dp))
+                Surface(
+                    shape = CircleShape,
+                    color = if (torchEnabled) ScannerCobalt else Color(0x80111318)
+                ) {
+                    IconButton(
+                        onClick = {
+                            val next = !torchEnabled
+                            torchEnabled = next
+                            runCatching { boundCamera?.cameraControl?.enableTorch(next) }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = if (torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                            contentDescription = if (torchEnabled) "关闭手电筒" else "开启手电筒",
+                            tint = Color.White
+                        )
+                    }
+                }
+            }
         }
 
         // Hint + Error + Fallback actions
@@ -274,6 +373,8 @@ private fun CameraPreviewWithQrAnalyzer(
     lifecycleOwner: androidx.lifecycle.LifecycleOwner,
     isBusy: Boolean,
     resetKey: Int,
+    torchEnabled: Boolean,
+    onCameraBound: (Camera?) -> Unit,
     onRawDecoded: (String) -> Boolean,
     onCameraError: (String) -> Unit
 ) {
@@ -286,6 +387,7 @@ private fun CameraPreviewWithQrAnalyzer(
     val analyzerExecutor = remember(lifecycleOwner) { Executors.newSingleThreadExecutor() }
     val handled = remember { AtomicBoolean(false) }
     val busyRef = rememberUpdatedState(isBusy)
+    val torchRef = rememberUpdatedState(torchEnabled)
     val mainExecutor = remember { ContextCompat.getMainExecutor(context) }
 
     LaunchedEffect(resetKey, isBusy) {
@@ -297,6 +399,7 @@ private fun CameraPreviewWithQrAnalyzer(
     DisposableEffect(lifecycleOwner) {
         val providerFuture = ProcessCameraProvider.getInstance(context)
         var cameraProvider: ProcessCameraProvider? = null
+        var boundCam: Camera? = null
         var disposed = false
 
         val listener = Runnable {
@@ -330,12 +433,17 @@ private fun CameraPreviewWithQrAnalyzer(
                     }
 
                 provider.unbindAll()
-                provider.bindToLifecycle(
+                val cam = provider.bindToLifecycle(
                     lifecycleOwner,
                     CameraSelector.DEFAULT_BACK_CAMERA,
                     preview,
                     analysis
                 )
+                boundCam = cam
+                onCameraBound(cam)
+                if (torchRef.value && cam.cameraInfo.hasFlashUnit()) {
+                    runCatching { cam.cameraControl.enableTorch(true) }
+                }
             }.onFailure { err ->
                 if (!disposed) {
                     onCameraError("相机启动失败: ${err.message ?: "未知错误"}")
@@ -347,6 +455,8 @@ private fun CameraPreviewWithQrAnalyzer(
 
         onDispose {
             disposed = true
+            runCatching { boundCam?.cameraControl?.enableTorch(false) }
+            onCameraBound(null)
             runCatching { cameraProvider?.unbindAll() }
             analyzerExecutor.shutdownNow()
         }
@@ -356,6 +466,54 @@ private fun CameraPreviewWithQrAnalyzer(
         factory = { previewView },
         modifier = Modifier.fillMaxSize()
     )
+}
+
+private fun decodeQrFromGalleryUri(context: Context, uri: Uri): String? {
+    val bitmap = loadDownsampledArgbBitmap(context, uri, maxDim = 1600) ?: return null
+    try {
+        val width = bitmap.width
+        val height = bitmap.height
+        if (width <= 0 || height <= 0) return null
+        val pixels = IntArray(width * height)
+        bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+        val source = RGBLuminanceSource(width, height, pixels)
+        val reader = MultiFormatReader().apply {
+            setHints(
+                mapOf(
+                    DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                    DecodeHintType.TRY_HARDER to true,
+                    DecodeHintType.CHARACTER_SET to "UTF-8"
+                )
+            )
+        }
+        return runCatching {
+            reader.decodeWithState(BinaryBitmap(HybridBinarizer(source)))?.text
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: runCatching {
+            reader.reset()
+            reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source)))?.text
+        }.getOrNull()?.takeIf { it.isNotBlank() }
+    } finally {
+        bitmap.recycle()
+    }
+}
+
+private fun loadDownsampledArgbBitmap(context: Context, uri: Uri, maxDim: Int): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    context.contentResolver.openInputStream(uri)?.use { input ->
+        BitmapFactory.decodeStream(input, null, bounds)
+    } ?: return null
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sampleSize = 1
+    while ((bounds.outWidth / sampleSize) > maxDim || (bounds.outHeight / sampleSize) > maxDim) {
+        sampleSize *= 2
+    }
+    val decodeOpts = BitmapFactory.Options().apply {
+        inSampleSize = sampleSize
+        inPreferredConfig = Bitmap.Config.ARGB_8888
+    }
+    return context.contentResolver.openInputStream(uri)?.use { input ->
+        BitmapFactory.decodeStream(input, null, decodeOpts)
+    }
 }
 
 @Composable

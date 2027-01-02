@@ -19,7 +19,11 @@ use crate::discovery;
 
 /// Maximum number of pre-bound IPv4 sockets held in the warm pool.
 ///
-/// Sized for 4 consecutive symmetric-NAT punch attempts (3 sockets each) before draining.
+/// Sized for 4 consecutive symmetric-NAT punch attempts (3 sockets each) on desktop/server,
+/// and capped at 4 sockets on memory-constrained ARM / Android devices.
+#[cfg(any(target_arch = "arm", target_os = "android"))]
+pub const WARM_POOL_CAPACITY: usize = 4;
+#[cfg(not(any(target_arch = "arm", target_os = "android")))]
 pub const WARM_POOL_CAPACITY: usize = 12;
 
 /// Background STUN keepalive/refresh cadence (`20s`).
@@ -71,6 +75,7 @@ struct WarmPoolInner {
     state: StdMutex<PoolState>,
     refill_notify: Notify,
     stopped: AtomicBool,
+    all_peers_connected: AtomicBool,
     bg_abort: StdMutex<Option<AbortHandle>>,
 }
 
@@ -127,6 +132,7 @@ impl WarmUdpPool {
                 }),
                 refill_notify: Notify::new(),
                 stopped: AtomicBool::new(false),
+                all_peers_connected: AtomicBool::new(false),
                 bg_abort: StdMutex::new(None),
             }),
         };
@@ -158,6 +164,25 @@ impl WarmUdpPool {
     /// Returns `true` if the background task has been stopped.
     pub fn is_stopped(&self) -> bool {
         self.inner.stopped.load(Ordering::Acquire)
+    }
+
+    /// Hint whether all known online peers already have live P2P sessions so
+    /// periodic background STUN keepalive refreshes can be skipped until needed.
+    pub fn set_all_peers_connected(&self, all_connected: bool) {
+        let prev = self
+            .inner
+            .all_peers_connected
+            .swap(all_connected, Ordering::AcqRel);
+        if prev && !all_connected && !self.inner.loopback && !self.is_stopped() {
+            self.ensure_background_task();
+            self.inner.refill_notify.notify_one();
+        }
+    }
+
+    /// Returns `true` when periodic STUN keepalive refresh is currently paused
+    /// because all known online peers already have live sessions.
+    pub fn is_all_peers_connected(&self) -> bool {
+        self.inner.all_peers_connected.load(Ordering::Acquire)
     }
 
     /// Update the controller-hosted STUN address used by warming/keepalive probes and
@@ -247,6 +272,9 @@ impl WarmUdpPool {
     /// background task to immediately re-warm `capacity` fresh IPv4 STUN sockets in
     /// bounded batches. Safe no-op for loopback controllers and already-stopped pools.
     pub fn reset_for_network_change(&self) {
+        self.inner
+            .all_peers_connected
+            .store(false, Ordering::Release);
         if let Ok(mut state) = self.inner.state.lock() {
             state.entries.clear();
             state.network_epoch = state.network_epoch.wrapping_add(1);
@@ -325,7 +353,13 @@ impl WarmUdpPool {
                 if inner.stopped.load(Ordering::Acquire) {
                     break;
                 }
-                refresh_and_refill(&inner).await;
+                if !inner.all_peers_connected.load(Ordering::Acquire) {
+                    refresh_and_refill(&inner).await;
+                } else {
+                    trace!(
+                        "WarmUdpPool skipping periodic STUN refresh (all known online peers already connected)"
+                    );
+                }
                 let notify_fut = inner.refill_notify.notified();
                 tokio::pin!(notify_fut);
                 let sleep_fut = tokio::time::sleep(keepalive);
@@ -677,6 +711,7 @@ mod tests {
         assert!(pool.is_stopped());
     }
 
+    #[cfg(not(any(target_arch = "arm", target_os = "android")))]
     #[tokio::test]
     async fn warm_pool_capacity_12_sustains_four_consecutive_checkouts_of_three() {
         assert_eq!(WARM_POOL_CAPACITY, 12);
@@ -808,6 +843,7 @@ mod tests {
             }),
             refill_notify: Notify::new(),
             stopped: AtomicBool::new(false),
+            all_peers_connected: AtomicBool::new(false),
             bg_abort: StdMutex::new(None),
         });
         let pool = WarmUdpPool {
@@ -925,6 +961,7 @@ mod tests {
             }),
             refill_notify: Notify::new(),
             stopped: AtomicBool::new(false),
+            all_peers_connected: AtomicBool::new(false),
             bg_abort: StdMutex::new(None),
         });
         let pool = WarmUdpPool {

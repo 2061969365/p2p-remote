@@ -165,8 +165,51 @@ fi
 $SUDO install -d -m 0755 /usr/local/bin
 $SUDO install -m 0755 "${TMP_DIR}/${ARTIFACT}" "${INSTALL_BIN}"
 
+resolve_device_id() {
+  existing_id=""
+  if $SUDO test -f "${CONFIG_FILE}" 2>/dev/null; then
+    existing_id="$($SUDO cat "${CONFIG_FILE}" 2>/dev/null | awk '
+      /^[[:space:]]*\[/ { exit }
+      /^[[:space:]]*device_id[[:space:]]*=/ {
+        sub(/^[^=]*=[[:space:]]*/, "")
+        if (substr($0, 1, 1) == "\"") {
+          sub(/^"/, ""); sub(/".*$/, "")
+          print; exit
+        } else if (substr($0, 1, 1) == "\x27") {
+          sub(/^\x27/, ""); sub(/\x27.*$/, "")
+          print; exit
+        }
+      }
+    ' || true)"
+  fi
+  if [ -n "${existing_id}" ]; then
+    printf '%s' "${existing_id}"
+    return
+  fi
+
+  companion_file="${CONFIG_DIR}/device_id"
+  if $SUDO test -f "${companion_file}" 2>/dev/null; then
+    existing_id="$($SUDO cat "${companion_file}" 2>/dev/null | awk 'NF { gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' || true)"
+  fi
+  if [ -n "${existing_id}" ]; then
+    printf '%s' "${existing_id}"
+    return
+  fi
+
+  hex12="$(od -An -tx1 -N6 /dev/urandom 2>/dev/null | tr -d ' \t\r\n' || true)"
+  if [ "${#hex12}" -lt 12 ] && [ -r /proc/sys/kernel/random/uuid ]; then
+    hex12="$(tr -d '-' < /proc/sys/kernel/random/uuid | cut -c1-12)"
+  fi
+  if [ "${#hex12}" -lt 12 ]; then
+    hex12="$(awk 'BEGIN { srand(); printf "%06x%06x", int(rand()*16777216), int(rand()*16777216) }')"
+  fi
+  printf 'node-%s' "$(printf '%s' "${hex12}" | cut -c1-12)"
+}
+
+DEVICE_ID="$(resolve_device_id)"
 ESC_CONTROLLER="$(escape_toml "${CONTROLLER_URL}")"
 ESC_TOKEN="$(escape_toml "${MASTER_TOKEN}")"
+ESC_DEVICE_ID="$(escape_toml "${DEVICE_ID}")"
 ESC_NAME="$(escape_toml "${DEVICE_NAME}")"
 ESC_LOCAL_API="$(escape_toml "${LOCAL_API_LISTEN}")"
 
@@ -174,6 +217,7 @@ TMP_CONFIG="${TMP_DIR}/agent.toml"
 cat > "${TMP_CONFIG}" <<EOF
 controller_url = "${ESC_CONTROLLER}"
 master_token = "${ESC_TOKEN}"
+device_id = "${ESC_DEVICE_ID}"
 device_name = "${ESC_NAME}"
 role = "auto"
 local_api_listen = "${ESC_LOCAL_API}"

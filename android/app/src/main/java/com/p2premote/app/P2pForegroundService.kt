@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.SystemClock
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -61,6 +62,15 @@ class P2pForegroundService : Service() {
     private var instanceGen: Long = 0L
 
     @Volatile
+    private var activeTransferCount: Int = 0
+
+    @Volatile
+    private var lastTrafficBytes: Long = 0L
+
+    @Volatile
+    private var lastTrafficActiveMs: Long = 0L
+
+    @Volatile
     private var lastConfigJson: String? = null
 
     @Volatile
@@ -98,9 +108,10 @@ class P2pForegroundService : Service() {
             val savedCfg = lastConfigJson?.takeIf { it.isNotBlank() } ?: loadPersistedConfig(this)
             if (KeepaliveAdvisor.shouldRestorePersistedEngine(persistedStopped, savedCfg)) {
                 val cfg = savedCfg!!
+                startStopGeneration.incrementAndGet()
                 lastConfigJson = cfg
                 explicitlyStopped = false
-                ensureLocksHeld()
+                updateLocksForPowerState(isConnectingOrPunching = true)
                 startForegroundCompat(
                     KeepaliveNotificationContent("P2P Remote · 零中继保活", "正在后台恢复直连隧道…")
                 )
@@ -121,6 +132,7 @@ class P2pForegroundService : Service() {
                 startForegroundCompat(
                     KeepaliveNotificationContent("P2P Remote · 零中继保活", "直连隧道已停止")
                 )
+                val stopGen = startStopGeneration.incrementAndGet()
                 explicitlyStopped = true
                 clearPersistedState(this)
                 lastConfigJson = null
@@ -133,14 +145,14 @@ class P2pForegroundService : Service() {
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                 Thread({
                     synchronized(engineLock) {
-                        if (explicitlyStopped) {
+                        if (startStopGeneration.get() == stopGen && explicitlyStopped) {
                             stopEngineLocked()
                         }
                     }
-                    if (explicitlyStopped) {
+                    if (startStopGeneration.get() == stopGen && explicitlyStopped) {
                         releaseLocks()
+                        stopSelf(startId)
                     }
-                    stopSelf(startId)
                 }, "p2p-service-stop").start()
                 return START_NOT_STICKY
             }
@@ -154,7 +166,8 @@ class P2pForegroundService : Service() {
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                ensureLocksHeld()
+                startStopGeneration.incrementAndGet()
+                updateLocksForPowerState(isConnectingOrPunching = true)
                 startForegroundCompat(
                     KeepaliveAdvisor.formatNotificationText(
                         status = _statusFlow.value,
@@ -187,15 +200,17 @@ class P2pForegroundService : Service() {
                     ?: loadPersistedConfig(this)
                 if (!cfg.isNullOrBlank()) {
                     val sig = buildConfigSignature(cfg)
+                    val startGen = startStopGeneration.incrementAndGet()
                     explicitlyStopped = false
                     lastConfigJson = cfg
                     persistActiveConfig(this, cfg)
-                    ensureLocksHeld()
+                    updateLocksForPowerState(isConnectingOrPunching = true)
                     if (sig == lastConfigSignature && isEngineActive()) {
                         val content = KeepaliveAdvisor.formatNotificationText(_statusFlow.value, true)
                         startForegroundCompat(content)
                         ensureWatchdogRunning()
                         scope.launch {
+                            if (startStopGeneration.get() != startGen || explicitlyStopped) return@launch
                             val latest = refreshStatus()
                             updateNotificationIfChanged(
                                 KeepaliveAdvisor.formatNotificationText(latest, isEngineActive())
@@ -209,7 +224,9 @@ class P2pForegroundService : Service() {
                     _statusFlow.value = P2pStatus(state = "connecting")
                     ensureWatchdogRunning()
                     scope.launch {
-                        startEngine(cfg)
+                        if (startStopGeneration.get() == startGen && !explicitlyStopped) {
+                            startEngine(cfg)
+                        }
                     }
                     return START_STICKY
                 }
@@ -223,7 +240,7 @@ class P2pForegroundService : Service() {
             else -> {
                 val savedCfg = lastConfigJson?.takeIf { it.isNotBlank() } ?: loadPersistedConfig(this)
                 if (KeepaliveAdvisor.shouldRestorePersistedEngine(explicitlyStopped, savedCfg)) {
-                    ensureLocksHeld()
+                    updateLocksForPowerState()
                     startForegroundCompat(
                         KeepaliveAdvisor.formatNotificationText(_statusFlow.value, isEngineActive())
                     )
@@ -242,7 +259,7 @@ class P2pForegroundService : Service() {
         // Keep the tunnel alive when the user swipes the task away from Recents.
         val savedCfg = lastConfigJson?.takeIf { it.isNotBlank() } ?: loadPersistedConfig(this)
         if (KeepaliveAdvisor.shouldRestorePersistedEngine(explicitlyStopped, savedCfg)) {
-            ensureLocksHeld()
+            updateLocksForPowerState()
             ensureWatchdogRunning()
             if (!isEngineActive()) {
                 val cfg = savedCfg!!
@@ -257,14 +274,18 @@ class P2pForegroundService : Service() {
     }
 
     override fun onTimeout(startId: Int) {
-        // API 34+ callback for foreground service timeouts; update notification gracefully
-        // without crashing the process.
+        // API 34+ (Android 14/15) callback for foreground service timeouts; log and stop cleanly
+        // to avoid RemoteServiceException process crashes.
+        Log.w(TAG, "Foreground service timeout reached (startId=$startId); stopping gracefully")
         val savedCfg = lastConfigJson?.takeIf { it.isNotBlank() } ?: loadPersistedConfig(this)
         if (KeepaliveAdvisor.shouldRestorePersistedEngine(explicitlyStopped, savedCfg)) {
             updateNotificationIfChanged(
-                KeepaliveNotificationContent("P2P Remote · 零中继保活", "系统限制前台时长，正在尝试保持连接…")
+                KeepaliveNotificationContent("P2P Remote · 零中继保活", "系统限制前台时长，服务已优雅暂停")
             )
         }
+        releaseLocks()
+        runCatching { ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE) }
+        stopSelf(startId)
         super.onTimeout(startId)
     }
 
@@ -322,27 +343,40 @@ class P2pForegroundService : Service() {
                     break
                 }
 
-                // 1. Renew partial WakeLock well before its bounded timeout expires.
-                if (nowMs - lastWakeLockRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
-                    ensureLocksHeld()
-                }
-
-                // 2. Recover engine automatically if it vanished without explicit stop.
+                // 1. Recover engine automatically if it vanished without explicit stop.
                 if (!active) {
                     val savedCfg = lastConfigJson?.takeIf { it.isNotBlank() }
                         ?: loadPersistedConfig(this@P2pForegroundService)
                     if (KeepaliveAdvisor.shouldRestorePersistedEngine(explicitlyStopped, savedCfg)) {
                         lastConfigJson = savedCfg
+                        updateLocksForPowerState(isConnectingOrPunching = true)
                         startEngine(savedCfg!!)
                     }
-                    delay(WATCHDOG_IDLE_INTERVAL_MS)
+                    val sleepMs = KeepaliveAdvisor.computeWatchdogIntervalMs(
+                        isScreenInteractive = isScreenInteractive(),
+                        activeTransferCount = activeTransferCount,
+                        isConnectingOrPunching = false
+                    )
+                    delay(sleepMs)
                     continue
                 }
 
-                // 3. Refresh live status in the service so background (e.g. Moonlight) stays monitored.
+                // 2. Refresh live status in the service so background (e.g. Moonlight) stays monitored.
                 val latest = refreshStatus()
+                observeTunnelTraffic(latest, nowMs)
 
-                // 4. Smart anti-flap auto-heal: NEVER disturb an already-connected peer tunnel.
+                val isConnectingOrPunching = latest.state.equals("connecting", ignoreCase = true) ||
+                    latest.links.any { it.isPunching }
+
+                // 3. Dynamically gate WakeLock & low-latency WiFiLock based on screen/transfer/VPN/traffic.
+                updateLocksForPowerState(
+                    status = latest,
+                    isConnectingOrPunching = isConnectingOrPunching,
+                    nowMs = nowMs
+                )
+
+                // 4. Smart anti-flap auto-heal: NEVER disturb an already-connected peer tunnel
+                // and NEVER loop-reconnect when 0 target peers are online.
                 val willReconnect = KeepaliveAdvisor.shouldAutoReconnect(
                     status = latest,
                     engineActive = true,
@@ -362,7 +396,12 @@ class P2pForegroundService : Service() {
                     )
                 }
 
-                delay(WATCHDOG_ACTIVE_INTERVAL_MS)
+                val nextDelayMs = KeepaliveAdvisor.computeWatchdogIntervalMs(
+                    isScreenInteractive = isScreenInteractive(),
+                    activeTransferCount = activeTransferCount,
+                    isConnectingOrPunching = isConnectingOrPunching || willReconnect
+                )
+                delay(nextDelayMs)
             }
         }
     }
@@ -413,6 +452,51 @@ class P2pForegroundService : Service() {
             updateNotificationIfChanged(
                 KeepaliveAdvisor.formatNotificationText(latest, true)
             )
+        }
+    }
+
+    private fun isScreenInteractive(): Boolean {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return true
+        return runCatching { pm.isInteractive }.getOrDefault(true)
+    }
+
+    private fun observeTunnelTraffic(status: P2pStatus, nowMs: Long) {
+        val stats = status.stats ?: return
+        val total = (stats.txBytes + stats.rxBytes).coerceAtLeast(0L)
+        if (total > lastTrafficBytes && lastTrafficBytes > 0L) {
+            lastTrafficActiveMs = nowMs
+        }
+        lastTrafficBytes = total
+    }
+
+    private fun updateLocksForPowerState(
+        status: P2pStatus = _statusFlow.value,
+        isConnectingOrPunching: Boolean = false,
+        nowMs: Long = SystemClock.elapsedRealtime()
+    ) {
+        if (explicitlyStopped) {
+            releaseLocks()
+            return
+        }
+        val hasActiveVpn = P2pVpnService.isVpnRunning.value || status.tunActive
+        val hasActiveTraffic = lastTrafficActiveMs > 0L &&
+            (nowMs - lastTrafficActiveMs) < TRAFFIC_ACTIVE_WINDOW_MS
+        val shouldHold = KeepaliveAdvisor.shouldHoldHighPerfLocks(
+            isScreenInteractive = isScreenInteractive(),
+            activeTransferCount = activeTransferCount,
+            hasActiveVpn = hasActiveVpn,
+            hasActiveTunnelTraffic = hasActiveTraffic,
+            isConnectingOrPunching = isConnectingOrPunching
+        )
+        if (shouldHold) {
+            val needRenew = wakeLock?.isHeld != true ||
+                wifiLock?.isHeld != true ||
+                (nowMs - lastWakeLockRenewMs) >= WAKE_LOCK_RENEW_INTERVAL_MS
+            if (needRenew) {
+                ensureLocksHeld()
+            }
+        } else {
+            releaseLocks()
         }
     }
 
@@ -472,16 +556,21 @@ class P2pForegroundService : Service() {
         val filter = IntentFilter().apply {
             addAction(PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)
             addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
         }
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 if (explicitlyStopped) return
                 val action = intent?.action ?: return
+                if (action == Intent.ACTION_SCREEN_OFF) {
+                    updateLocksForPowerState()
+                    return
+                }
                 if (action != PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED && action != Intent.ACTION_SCREEN_ON) {
                     return
                 }
                 scope.launch {
-                    ensureLocksHeld()
+                    updateLocksForPowerState()
                     val savedCfg = lastConfigJson?.takeIf { it.isNotBlank() }
                         ?: loadPersistedConfig(this@P2pForegroundService)
                     if (!isEngineActive()) {
@@ -835,14 +924,10 @@ class P2pForegroundService : Service() {
                 val active = list.filter {
                     it.status == TransferStatus.RUNNING || it.status == TransferStatus.QUEUED
                 }
+                activeTransferCount = active.size
                 if (active.isNotEmpty()) {
                     hadActiveTransfers = true
-                    val nowMs = SystemClock.elapsedRealtime()
-                    if (wakeLock?.isHeld != true || wifiLock?.isHeld != true ||
-                        nowMs - lastWakeLockRenewMs >= WAKE_LOCK_RENEW_INTERVAL_MS
-                    ) {
-                        ensureLocksHeld()
-                    }
+                    updateLocksForPowerState()
                     val first = active.first()
                     val dirArrow = if (first.direction == "up") "↑" else "↓"
                     val pct = first.progressPct ?: -1
@@ -877,25 +962,55 @@ class P2pForegroundService : Service() {
                     runCatching { nm.notify(TRANSFER_NOTIFICATION_ID, notification) }
                 } else if (hadActiveTransfers) {
                     hadActiveTransfers = false
+                    updateLocksForPowerState()
                     val doneCount = list.count { it.status == TransferStatus.COMPLETED }
                     val failCount = list.count { it.status == TransferStatus.FAILED }
                     if (doneCount == 0 && failCount == 0) {
                         runCatching { nm.cancel(TRANSFER_NOTIFICATION_ID) }
                     } else {
+                        val latestCompletedDownload = list.firstOrNull {
+                            it.status == TransferStatus.COMPLETED &&
+                                it.direction == "down" &&
+                                !it.savedUriString.isNullOrBlank()
+                        }
                         val summary = when {
                             failCount > 0 && doneCount > 0 -> "已完成 $doneCount 项，失败 $failCount 项"
                             failCount > 0 -> "传输失败 $failCount 项，点击查看或重试"
+                            latestCompletedDownload != null && doneCount == 1 ->
+                                "已保存 ${latestCompletedDownload.fileName}，点击直接打开"
                             else -> "已完成 $doneCount 项传输"
                         }
-                        val openAppIntent = Intent(this@P2pForegroundService, MainActivity::class.java).apply {
-                            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        val contentPending = if (failCount == 0 && latestCompletedDownload != null) {
+                            runCatching {
+                                val viewUri = android.net.Uri.parse(latestCompletedDownload.savedUriString)
+                                val mime = latestCompletedDownload.savedMimeType
+                                    ?.takeIf { it.isNotBlank() }
+                                    ?: inferMimeTypeFromFileName(latestCompletedDownload.fileName)
+                                val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                                    setDataAndType(viewUri, mime)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                PendingIntent.getActivity(
+                                    this@P2pForegroundService,
+                                    12,
+                                    viewIntent,
+                                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                                )
+                            }.getOrNull()
+                        } else {
+                            null
+                        } ?: run {
+                            val openAppIntent = Intent(this@P2pForegroundService, MainActivity::class.java).apply {
+                                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                            }
+                            PendingIntent.getActivity(
+                                this@P2pForegroundService,
+                                11,
+                                openAppIntent,
+                                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                            )
                         }
-                        val openAppPending = PendingIntent.getActivity(
-                            this@P2pForegroundService,
-                            11,
-                            openAppIntent,
-                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                        )
                         val doneNotification = NotificationCompat.Builder(this@P2pForegroundService, CHANNEL_ID)
                             .setContentTitle("P2P Remote · 传输已结束")
                             .setContentText(summary)
@@ -903,7 +1018,7 @@ class P2pForegroundService : Service() {
                             .setAutoCancel(true)
                             .setOnlyAlertOnce(true)
                             .setPriority(NotificationCompat.PRIORITY_LOW)
-                            .setContentIntent(openAppPending)
+                            .setContentIntent(contentPending)
                             .build()
                         runCatching { nm.notify(TRANSFER_NOTIFICATION_ID, doneNotification) }
                     }
@@ -918,6 +1033,7 @@ class P2pForegroundService : Service() {
         const val ACTION_RECONNECT = "com.p2premote.app.ACTION_RECONNECT"
         const val EXTRA_CONFIG_JSON = "config_json"
         const val CHANNEL_ID = "p2p_remote_channel"
+        private const val TAG = "P2pForegroundService"
         private const val NOTIFICATION_ID = 1001
         internal const val TRANSFER_NOTIFICATION_ID = 1003
         private const val PREFS_SERVICE_STATE = "p2p_service_state"
@@ -927,14 +1043,14 @@ class P2pForegroundService : Service() {
         private const val SOFT_PROBE_DEBOUNCE_MS = 250L
         private const val SOFT_PROBE_VERIFY_DELAY_MS = 2_500L
         private const val NETWORK_RECONNECT_MIN_INTERVAL_MS = 1_000L
-        private const val WATCHDOG_ACTIVE_INTERVAL_MS = 2_500L
-        private const val WATCHDOG_IDLE_INTERVAL_MS = 4_000L
+        private const val TRAFFIC_ACTIVE_WINDOW_MS = 20_000L
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
         private const val WAKE_LOCK_RENEW_INTERVAL_MS = 10 * 60 * 1000L
 
         private val engineLock = Any()
         private val handleLock = ReentrantReadWriteLock()
         private val serviceGeneration = AtomicLong(0L)
+        private val startStopGeneration = AtomicLong(0L)
 
         @Volatile
         private var explicitlyStopped: Boolean = false
@@ -1006,6 +1122,15 @@ class P2pForegroundService : Service() {
                 val obj = JSONObject(configJson)
                 val signalingUrl = obj.optString("signaling_url").trim()
                     .ifBlank { obj.optString("controller_url").trim() }
+                val fallbackArr = obj.optJSONArray("fallback_controller_urls")
+                val fallbackUrls = buildList {
+                    if (fallbackArr != null) {
+                        for (i in 0 until fallbackArr.length()) {
+                            val u = fallbackArr.optString(i).trim().trimEnd('/')
+                            if (u.isNotEmpty()) add(u)
+                        }
+                    }
+                }.distinct().joinToString(",")
                 val masterToken = obj.optString("master_token").trim()
                 val deviceId = obj.optString("device_id").trim()
                 val disableIpv6 = obj.optBoolean("disable_ipv6", false)
@@ -1049,6 +1174,7 @@ class P2pForegroundService : Service() {
                 }.sorted().joinToString(",")
                 listOf(
                     "sig=$signalingUrl",
+                    "fb=$fallbackUrls",
                     "tok=$masterToken",
                     "dev=$deviceId",
                     "no6=$disableIpv6",

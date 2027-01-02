@@ -393,6 +393,7 @@ fn ffi_controller_managed_mode_auto_connects_and_runs_rpc() {
 
         let host_cfg = AgentConfig {
             controller_url: ctrl_url.clone(),
+            fallback_controller_urls: Vec::new(),
             master_token: token.clone(),
             device_id: "host-pc".to_string(),
             device_name: "Host PC".to_string(),
@@ -407,6 +408,7 @@ fn ffi_controller_managed_mode_auto_connects_and_runs_rpc() {
             psk_base64: None,
             disable_ipv6_discovery: false,
             os_override: None,
+            self_update_enabled: true,
             heartbeat_interval_secs: 5,
             link_report_interval_secs: 1,
         };

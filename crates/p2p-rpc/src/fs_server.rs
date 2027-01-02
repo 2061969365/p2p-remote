@@ -2,6 +2,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -9,6 +10,24 @@ use base64::Engine;
 use p2p_proto::{FileEntry, RpcData, RpcOp};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom};
+
+/// Raw file chunk read result (zero Base64 overhead, used by Binary RPC v2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawChunkData {
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    pub eof: bool,
+    pub total_size: u64,
+}
+
+/// Raw thumbnail generation result (zero Base64 overhead, used by Binary RPC v2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RawThumbnailData {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
 
 /// Maximum bytes allowed for a single `ReadChunk` RPC call (1 MiB) so huge
 /// requests cannot exhaust memory on constrained ARMv7 targets.
@@ -377,9 +396,9 @@ pub async fn handle_fs_op(policy: &FsPolicy, op: RpcOp) -> Option<Result<RpcData
         }
         RpcOp::ListDir { path } => handle_list_dir(policy, &path).await,
         RpcOp::Stat { path } => handle_stat(policy, &path).await,
-        RpcOp::ReadChunk { path, offset, len } => {
-            handle_read_chunk(policy, &path, offset, len).await
-        }
+        RpcOp::ReadChunk {
+            path, offset, len, ..
+        } => handle_read_chunk(policy, &path, offset, len).await,
         RpcOp::WriteChunk {
             path,
             offset,
@@ -400,7 +419,7 @@ pub async fn handle_fs_op(policy: &FsPolicy, op: RpcOp) -> Option<Result<RpcData
         RpcOp::Mkdir { path } => handle_mkdir(policy, &path).await,
         RpcOp::Rename { from, to } => handle_rename(policy, &from, &to).await,
         RpcOp::Delete { path, recursive } => handle_delete(policy, &path, recursive).await,
-        RpcOp::Thumbnail { path, max_dim } => handle_thumbnail(policy, &path, max_dim).await,
+        RpcOp::Thumbnail { path, max_dim, .. } => handle_thumbnail(policy, &path, max_dim).await,
         RpcOp::PowerAction { .. } => return None,
     })
 }
@@ -516,65 +535,267 @@ async fn validate_path_cached_for_read(
     Ok(validated)
 }
 
+const READ_HANDLE_CACHE_MAX: usize = 8;
+const READ_HANDLE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct CachedReadHandle {
+    file: Arc<std::sync::Mutex<std::fs::File>>,
+    canonical_path: PathBuf,
+    opened_at: std::time::Instant,
+    last_used_seq: u64,
+}
+
+#[cfg(windows)]
+fn normalize_win_cache_path(path: &Path) -> String {
+    display_clean_path(path)
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+#[cfg(windows)]
+fn win_path_eq_or_descendant(candidate: &str, prefix: &str) -> bool {
+    if candidate == prefix {
+        return true;
+    }
+    candidate
+        .strip_prefix(prefix)
+        .is_some_and(|rest| rest.starts_with('\\'))
+}
+
+struct ReadHandleLruCache {
+    seq: u64,
+    entries: std::collections::HashMap<PathBuf, CachedReadHandle>,
+}
+
+impl ReadHandleLruCache {
+    fn new() -> Self {
+        Self {
+            seq: 0,
+            entries: std::collections::HashMap::new(),
+        }
+    }
+
+    fn evict_expired(&mut self, now: std::time::Instant) {
+        self.entries
+            .retain(|_, v| now.saturating_duration_since(v.opened_at) <= READ_HANDLE_CACHE_TTL);
+    }
+
+    fn get(&mut self, key: &Path) -> Option<Arc<std::sync::Mutex<std::fs::File>>> {
+        let now = std::time::Instant::now();
+        if let Some(entry) = self.entries.get_mut(key) {
+            if now.saturating_duration_since(entry.opened_at) <= READ_HANDLE_CACHE_TTL {
+                self.seq = self.seq.wrapping_add(1);
+                entry.last_used_seq = self.seq;
+                return Some(Arc::clone(&entry.file));
+            }
+        }
+        self.entries.remove(key);
+        None
+    }
+
+    fn put(
+        &mut self,
+        key: PathBuf,
+        canonical_path: PathBuf,
+        file: Arc<std::sync::Mutex<std::fs::File>>,
+    ) {
+        let now = std::time::Instant::now();
+        self.evict_expired(now);
+        if !self.entries.contains_key(&key) && self.entries.len() >= READ_HANDLE_CACHE_MAX {
+            if let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used_seq)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&oldest_key);
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.entries.insert(
+            key,
+            CachedReadHandle {
+                file,
+                canonical_path,
+                opened_at: now,
+                last_used_seq: self.seq,
+            },
+        );
+    }
+
+    fn remove(&mut self, key: &Path) {
+        self.entries.remove(key);
+    }
+
+    fn invalidate_path(&mut self, target: &Path) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let canon = std::fs::canonicalize(target).ok();
+        #[cfg(windows)]
+        {
+            let target_norm = normalize_win_cache_path(target);
+            let canon_norm = canon.as_deref().map(normalize_win_cache_path);
+            self.entries.retain(|k, v| {
+                let k_norm = normalize_win_cache_path(k);
+                let c_norm = normalize_win_cache_path(&v.canonical_path);
+                let matches_target = win_path_eq_or_descendant(&k_norm, &target_norm)
+                    || win_path_eq_or_descendant(&c_norm, &target_norm);
+                let matches_canon = canon_norm.as_deref().is_some_and(|cn| {
+                    win_path_eq_or_descendant(&k_norm, cn)
+                        || win_path_eq_or_descendant(&c_norm, cn)
+                });
+                !matches_target && !matches_canon
+            });
+        }
+        #[cfg(not(windows))]
+        {
+            self.entries.retain(|k, v| {
+                let matches_target = k.starts_with(target) || v.canonical_path.starts_with(target);
+                let matches_canon = canon
+                    .as_deref()
+                    .is_some_and(|cn| k.starts_with(cn) || v.canonical_path.starts_with(cn));
+                !matches_target && !matches_canon
+            });
+        }
+    }
+}
+
+fn read_handle_cache() -> &'static std::sync::Mutex<ReadHandleLruCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ReadHandleLruCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ReadHandleLruCache::new()))
+}
+
+fn invalidate_read_handle(path: &Path) {
+    if let Ok(mut guard) = read_handle_cache().lock() {
+        guard.invalidate_path(path);
+    }
+}
+
+/// Read a file chunk into raw bytes (zero Base64 overhead) using the short-TTL
+/// open-file read handle LRU cache.
+pub async fn handle_read_chunk_raw(
+    policy: &FsPolicy,
+    raw_path: &str,
+    offset: u64,
+    len: u32,
+) -> Result<RawChunkData, String> {
+    let path = validate_path_cached_for_read(policy, raw_path).await?;
+    let raw_owned = raw_path.to_string();
+    let capped_len = len.min(MAX_READ_CHUNK_LEN);
+
+    tokio::task::spawn_blocking(move || {
+        let cached = read_handle_cache()
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.get(&path));
+        let from_cache = cached.is_some();
+
+        let file_arc = if let Some(f) = cached {
+            f
+        } else {
+            let meta = std::fs::metadata(&path)
+                .map_err(|e| format!("stat '{}' failed: {e}", raw_owned))?;
+            if meta.is_dir() {
+                return Err(format!("'{}' is a directory", raw_owned));
+            }
+            if !meta.file_type().is_file() {
+                return Err(format!("'{}' is not a regular file", raw_owned));
+            }
+            let total_size = meta.len();
+            if total_size > 0 && offset > total_size {
+                return Ok(RawChunkData {
+                    offset,
+                    bytes: Vec::new(),
+                    eof: true,
+                    total_size,
+                });
+            }
+            let f = std::fs::File::open(&path)
+                .map_err(|e| format!("open '{}' failed: {e}", raw_owned))?;
+            let arc = Arc::new(std::sync::Mutex::new(f));
+            // Only cache regular non-empty files; virtual 0-size files (/proc/*, /sys/*)
+            // always open fresh to preserve per-open EOF semantics.
+            if total_size > 0 {
+                let canonical_path =
+                    std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if let Ok(mut guard) = read_handle_cache().lock() {
+                    guard.put(path.clone(), canonical_path, Arc::clone(&arc));
+                }
+            }
+            arc
+        };
+
+        let read_outcome = (|| -> Result<RawChunkData, String> {
+            let mut file = file_arc
+                .lock()
+                .map_err(|_| format!("read handle lock poisoned for '{}'", raw_owned))?;
+            let meta = file
+                .metadata()
+                .map_err(|e| format!("stat '{}' failed: {e}", raw_owned))?;
+            let total_size = meta.len();
+            if total_size > 0 && offset > total_size {
+                return Ok(RawChunkData {
+                    offset,
+                    bytes: Vec::new(),
+                    eof: true,
+                    total_size,
+                });
+            }
+
+            std::io::Seek::seek(&mut *file, SeekFrom::Start(offset))
+                .map_err(|e| format!("seek '{}' failed: {e}", raw_owned))?;
+            let mut buf = vec![0u8; capped_len as usize];
+            let mut filled = 0usize;
+            while filled < buf.len() {
+                match std::io::Read::read(&mut *file, &mut buf[filled..]) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(format!("read '{}' failed: {e}", raw_owned)),
+                }
+            }
+            buf.truncate(filled);
+            // For virtual files whose reported size is 0 (e.g. Linux `/proc/*`, `/sys/*`),
+            // EOF is reached only when `read()` returns 0 bytes.
+            let eof = if total_size == 0 {
+                filled == 0
+            } else {
+                filled == 0 || offset.saturating_add(filled as u64) >= total_size
+            };
+            Ok(RawChunkData {
+                offset,
+                bytes: buf,
+                eof,
+                total_size,
+            })
+        })();
+
+        if read_outcome.is_err() && from_cache {
+            if let Ok(mut guard) = read_handle_cache().lock() {
+                guard.remove(&path);
+            }
+        }
+        read_outcome
+    })
+    .await
+    .map_err(|e| format!("read_chunk task panicked: {e}"))?
+}
+
 async fn handle_read_chunk(
     policy: &FsPolicy,
     raw_path: &str,
     offset: u64,
     len: u32,
 ) -> Result<RpcData, String> {
-    let path = validate_path_cached_for_read(policy, raw_path).await?;
-    let meta = tokio::fs::metadata(&path)
-        .await
-        .map_err(|e| format!("stat '{}' failed: {e}", raw_path))?;
-    if meta.is_dir() {
-        return Err(format!("'{}' is a directory", raw_path));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!("'{}' is not a regular file", raw_path));
-    }
-
-    let capped_len = len.min(MAX_READ_CHUNK_LEN);
-    let total_size = meta.len();
-    if total_size > 0 && offset > total_size {
-        return Ok(RpcData::ChunkData {
-            offset,
-            data_b64: String::new(),
-            eof: true,
-            total_size,
-        });
-    }
-
-    let mut file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|e| format!("open '{}' failed: {e}", raw_path))?;
-    file.seek(SeekFrom::Start(offset))
-        .await
-        .map_err(|e| format!("seek '{}' failed: {e}", raw_path))?;
-    let mut buf = vec![0u8; capped_len as usize];
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        let n = file
-            .read(&mut buf[filled..])
-            .await
-            .map_err(|e| format!("read '{}' failed: {e}", raw_path))?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    buf.truncate(filled);
-    // For virtual files whose reported size is 0 (e.g. Linux `/proc/*`, `/sys/*`),
-    // EOF is reached only when `read()` returns 0 bytes.
-    let eof = if total_size == 0 {
-        filled == 0
-    } else {
-        filled == 0 || offset.saturating_add(filled as u64) >= total_size
-    };
+    let chunk = handle_read_chunk_raw(policy, raw_path, offset, len).await?;
     Ok(RpcData::ChunkData {
-        offset,
-        data_b64: BASE64.encode(&buf),
-        eof,
-        total_size,
+        offset: chunk.offset,
+        data_b64: BASE64.encode(&chunk.bytes),
+        eof: chunk.eof,
+        total_size: chunk.total_size,
     })
 }
 
@@ -595,6 +816,7 @@ async fn handle_write_chunk(
         ));
     }
     let path = validate_path(policy, raw_path, true).await?;
+    invalidate_read_handle(&path);
     let bytes = BASE64
         .decode(data_b64)
         .map_err(|e| format!("invalid base64 payload: {e}"))?;
@@ -660,6 +882,8 @@ async fn handle_rename(policy: &FsPolicy, raw_from: &str, raw_to: &str) -> Resul
     if is_filesystem_root(&from) || is_filesystem_root(&to) {
         return Err("refusing to rename filesystem root".to_string());
     }
+    invalidate_read_handle(&from);
+    invalidate_read_handle(&to);
     tokio::fs::rename(&from, &to)
         .await
         .map_err(|e| format!("rename '{}' -> '{}' failed: {e}", raw_from, raw_to))?;
@@ -678,6 +902,7 @@ async fn handle_delete(
     if is_filesystem_root(&path) {
         return Err("refusing to delete filesystem root".to_string());
     }
+    invalidate_read_handle(&path);
 
     let meta = tokio::fs::symlink_metadata(&path)
         .await
@@ -731,7 +956,7 @@ const MAX_IMAGE_THUMB_BYTES: u64 = 10 * 1024 * 1024;
 const MAX_IMAGE_THUMB_BYTES: u64 = 20 * 1024 * 1024;
 
 #[cfg(target_arch = "arm")]
-const MAX_IMAGE_THUMB_PIXELS: u64 = 16_000_000;
+const MAX_IMAGE_THUMB_PIXELS: u64 = 4_000_000;
 #[cfg(not(target_arch = "arm"))]
 const MAX_IMAGE_THUMB_PIXELS: u64 = 40_000_000;
 
@@ -913,12 +1138,12 @@ async fn run_ffmpeg_thumb_once(
     }
 }
 
-/// Generate a non-blocking JPEG thumbnail in memory (zero disk temp files).
-pub async fn handle_thumbnail(
+/// Generate a non-blocking JPEG thumbnail in memory into raw bytes (zero Base64 overhead).
+pub async fn handle_thumbnail_raw(
     policy: &FsPolicy,
     raw_path: &str,
     max_dim: u32,
-) -> Result<RpcData, String> {
+) -> Result<RawThumbnailData, String> {
     let path = validate_path_cached_for_read(policy, raw_path).await?;
     let meta = tokio::fs::metadata(&path)
         .await
@@ -985,9 +1210,9 @@ pub async fn handle_thumbnail(
             .await
             .map_err(|e| format!("thumbnail task panicked: {e}"))??;
 
-            Ok(RpcData::Thumbnail {
+            Ok(RawThumbnailData {
                 mime: "image/jpeg".to_string(),
-                data_b64: BASE64.encode(&jpeg_bytes),
+                bytes: jpeg_bytes,
                 width,
                 height,
             })
@@ -1028,15 +1253,30 @@ pub async fn handle_thumbnail(
             .into_dimensions()
             .unwrap_or((0, 0));
 
-            Ok(RpcData::Thumbnail {
+            Ok(RawThumbnailData {
                 mime: "image/jpeg".to_string(),
-                data_b64: BASE64.encode(&bytes),
+                bytes,
                 width,
                 height,
             })
         }
         ThumbMediaKind::Unsupported => Err("thumbnail unsupported: media type".to_string()),
     }
+}
+
+/// Generate a non-blocking JPEG thumbnail in memory (zero disk temp files).
+pub async fn handle_thumbnail(
+    policy: &FsPolicy,
+    raw_path: &str,
+    max_dim: u32,
+) -> Result<RpcData, String> {
+    let thumb = handle_thumbnail_raw(policy, raw_path, max_dim).await?;
+    Ok(RpcData::Thumbnail {
+        mime: thumb.mime,
+        data_b64: BASE64.encode(&thumb.bytes),
+        width: thumb.width,
+        height: thumb.height,
+    })
 }
 
 #[cfg(test)]
@@ -1188,6 +1428,7 @@ mod tests {
             RpcOp::Thumbnail {
                 path: png_path.to_string_lossy().into_owned(),
                 max_dim: 0, // default 160
+                binary: false,
             },
         )
         .await
@@ -1261,6 +1502,123 @@ mod tests {
             .unwrap_err();
         assert!(err_busy.contains("thumbnail busy"));
         drop(held);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn read_handle_cache_invalidates_on_rename_delete_and_write() {
+        let base = std::env::temp_dir().join(format!(
+            "p2p-rpc-handle-cache-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let policy = FsPolicy {
+            enabled: true,
+            allowed_roots: vec![base.clone()],
+            read_only: false,
+        };
+
+        // 1. Read twice (populates + hits open-file read handle cache), then Rename immediately.
+        let src_path = base.join("stream.bin");
+        let renamed_path = base.join("stream_renamed.bin");
+        std::fs::write(&src_path, b"0123456789abcdef").unwrap();
+
+        let c1 = handle_read_chunk_raw(&policy, &src_path.to_string_lossy(), 0, 8)
+            .await
+            .expect("first read chunk");
+        assert_eq!(c1.bytes, b"01234567");
+        assert!(!c1.eof);
+
+        let c2 = handle_read_chunk_raw(&policy, &src_path.to_string_lossy(), 8, 8)
+            .await
+            .expect("second cached read chunk");
+        assert_eq!(c2.bytes, b"89abcdef");
+        assert!(c2.eof);
+
+        handle_fs_op(
+            &policy,
+            RpcOp::Rename {
+                from: src_path.to_string_lossy().into_owned(),
+                to: renamed_path.to_string_lossy().into_owned(),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("rename right after ReadChunk must succeed without Windows sharing violation");
+        assert!(!src_path.exists());
+        assert!(renamed_path.exists());
+
+        // 2. Read renamed file (caches open handle), then Delete immediately.
+        let c3 = handle_read_chunk_raw(&policy, &renamed_path.to_string_lossy(), 0, 16)
+            .await
+            .expect("read renamed");
+        assert_eq!(c3.bytes, b"0123456789abcdef");
+
+        handle_fs_op(
+            &policy,
+            RpcOp::Delete {
+                path: renamed_path.to_string_lossy().into_owned(),
+                recursive: false,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("delete right after ReadChunk must succeed without Windows sharing violation");
+        assert!(!renamed_path.exists());
+
+        // 3. Read file inside subdir, then recursively delete parent subdir.
+        let subdir = base.join("nested");
+        std::fs::create_dir_all(&subdir).unwrap();
+        let nested_file = subdir.join("clip.mp4");
+        std::fs::write(&nested_file, b"video-data-bytes").unwrap();
+        let c4 = handle_read_chunk_raw(&policy, &nested_file.to_string_lossy(), 0, 16)
+            .await
+            .expect("read nested");
+        assert_eq!(c4.bytes, b"video-data-bytes");
+
+        handle_fs_op(
+            &policy,
+            RpcOp::Delete {
+                path: subdir.to_string_lossy().into_owned(),
+                recursive: true,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("recursive delete of parent dir must invalidate cached child read handles");
+        assert!(!subdir.exists());
+
+        // 4. WriteChunk invalidates cached read handle so subsequent read sees updated data.
+        let rw_path = base.join("mutable.txt");
+        std::fs::write(&rw_path, b"old-content").unwrap();
+        let before = handle_read_chunk_raw(&policy, &rw_path.to_string_lossy(), 0, 64)
+            .await
+            .expect("read before write");
+        assert_eq!(before.bytes, b"old-content");
+
+        handle_fs_op(
+            &policy,
+            RpcOp::WriteChunk {
+                path: rw_path.to_string_lossy().into_owned(),
+                offset: 0,
+                data_b64: BASE64.encode(b"new-updated-payload"),
+                truncate: true,
+                sha256_final: None,
+            },
+        )
+        .await
+        .unwrap()
+        .expect("write chunk after read");
+
+        let after = handle_read_chunk_raw(&policy, &rw_path.to_string_lossy(), 0, 64)
+            .await
+            .expect("read after write");
+        assert_eq!(after.bytes, b"new-updated-payload");
 
         let _ = std::fs::remove_dir_all(&base);
     }

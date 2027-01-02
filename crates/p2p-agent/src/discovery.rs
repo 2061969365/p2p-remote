@@ -14,7 +14,7 @@ use p2p_core::constants::{
     nat_name, DOMESTIC_STUN_SERVERS, NAT_CONE, NAT_LINEAR_SYMMETRIC, NAT_NONE,
     NAT_RANDOM_SYMMETRIC, NAT_UNCLASSIFIED,
 };
-use p2p_core::stun::{discover_mapped_concurrent, probe_nat_behavior_concurrent};
+use p2p_core::stun::{discover_mapped_concurrent, normalize_server, probe_nat_behavior_concurrent};
 use tokio::net::UdpSocket;
 use tracing::{debug, trace};
 
@@ -33,6 +33,8 @@ const IPV6_MULTI_PROBE_TARGETS: &[&str] = &[
 const IPV4_PROBE_TARGETS: &[&str] = &["223.5.5.5:53", "1.1.1.1:53", "8.8.8.8:53"];
 const STUN_PROBE_TOTAL_TIMEOUT: Duration = Duration::from_secs(3);
 const STUN_SOCKET_RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
+const IPV6_STUN_PROBE_TIMEOUT: Duration = Duration::from_millis(1200);
+const IPV6_STUN_DNS_TIMEOUT: Duration = Duration::from_millis(400);
 const OUTER_TIMEOUT_MARGIN: Duration = Duration::from_millis(1000);
 
 fn build_effective_stun_servers(
@@ -108,9 +110,11 @@ pub fn is_loopback_controller(url: &str) -> bool {
     host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Returns `true` for globally routable unicast IPv6 addresses, filtering out
-/// unspecified (`::`), loopback (`::1`), link-local (`fe80::/10`), ULA (`fc00::/7`),
-/// multicast (`ff00::/8`), and IPv4-mapped IPv6 addresses (`::ffff:0:0/96`).
+/// Returns `true` for globally routable unicast IPv6 addresses inside `2000::/3`,
+/// explicitly filtering out unspecified (`::`), loopback (`::1`), link-local (`fe80::/10`),
+/// ULA (`fc00::/7`), multicast (`ff00::/8`), IPv4-mapped (`::ffff:0:0/96`), NAT64
+/// (`64:ff9b::/96`), Teredo (`2001::/32`), Benchmarking (`2001:2::/48`), ORCHID
+/// (`2001:10::/28`, `2001:20::/28`), Documentation (`2001:db8::/32`), and 6to4 (`2002::/16`).
 pub fn is_global_unicast_ipv6(addr: Ipv6Addr) -> bool {
     if addr.is_unspecified()
         || addr.is_loopback()
@@ -119,10 +123,28 @@ pub fn is_global_unicast_ipv6(addr: Ipv6Addr) -> bool {
     {
         return false;
     }
-    let first = addr.segments()[0];
-    let is_link_local = (first & 0xffc0) == 0xfe80;
-    let is_ula = (first & 0xfe00) == 0xfc00;
-    !(is_link_local || is_ula)
+    let seg = addr.segments();
+    let is_nat64 = seg[0] == 0x0064
+        && seg[1] == 0xff9b
+        && seg[2] == 0
+        && seg[3] == 0
+        && seg[4] == 0
+        && seg[5] == 0;
+    if is_nat64 {
+        return false;
+    }
+    // Require IANA global unicast space (2000::/3).
+    if (seg[0] & 0xe000) != 0x2000 {
+        return false;
+    }
+    // Exclude non-routable / tunneled / special-purpose ranges within 2000::/3.
+    let is_teredo = seg[0] == 0x2001 && seg[1] == 0x0000;
+    let is_benchmarking = seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0x0000;
+    let is_orchid =
+        seg[0] == 0x2001 && ((seg[1] & 0xfff0) == 0x0010 || (seg[1] & 0xfff0) == 0x0020);
+    let is_documentation = seg[0] == 0x2001 && seg[1] == 0x0db8;
+    let is_6to4 = seg[0] == 0x2002;
+    !(is_teredo || is_benchmarking || is_orchid || is_documentation || is_6to4)
 }
 
 /// Probe the OS IPv6 routing table via a non-sending UDP `connect` and return the
@@ -147,12 +169,15 @@ pub fn discover_global_ipv6() -> Option<Ipv6Addr> {
 }
 
 /// Probe the OS IPv6 routing table across multiple domestic and global targets
-/// via non-sending UDP `connect` and return up to 2 deduplicated global unicast
+/// via non-sending UDP `connect` and return up to `max` deduplicated global unicast
 /// IPv6 addresses.
-pub fn discover_global_ipv6_candidates() -> Vec<Ipv6Addr> {
-    let mut out = Vec::with_capacity(2);
+pub fn discover_global_ipv6_candidates_up_to(max: usize) -> Vec<Ipv6Addr> {
+    if max == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max.min(IPV6_MULTI_PROBE_TARGETS.len()));
     for target in IPV6_MULTI_PROBE_TARGETS {
-        if out.len() >= 2 {
+        if out.len() >= max {
             break;
         }
         let Ok(socket) = StdUdpSocket::bind("[::]:0") else {
@@ -173,6 +198,13 @@ pub fn discover_global_ipv6_candidates() -> Vec<Ipv6Addr> {
         }
     }
     out
+}
+
+/// Probe the OS IPv6 routing table across multiple domestic and global targets
+/// via non-sending UDP `connect` and return up to 2 deduplicated global unicast
+/// IPv6 addresses.
+pub fn discover_global_ipv6_candidates() -> Vec<Ipv6Addr> {
+    discover_global_ipv6_candidates_up_to(2)
 }
 
 /// Probe the OS IPv4 routing table via a non-sending UDP `connect` and return the
@@ -322,8 +354,60 @@ pub async fn resolve_socket_public_addr(
     resolve_socket_public_addr_with_controller_stun(socket, stun_servers, None).await
 }
 
+/// Collect explicit STUN servers that can actually be reached over IPv6
+/// (IPv6 literals directly, or hostnames resolving an AAAA record within a short DNS budget).
+/// IPv4 literals are skipped immediately with zero DNS/network overhead.
+async fn collect_ipv6_stun_servers(
+    stun_servers: &[String],
+    controller_stun_addr: Option<&str>,
+) -> Vec<String> {
+    let mut raw_candidates: Vec<&str> = Vec::new();
+    if let Some(ctrl) = controller_stun_addr
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        raw_candidates.push(ctrl);
+    }
+    for s in stun_servers {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() && !raw_candidates.iter().any(|e| e.eq_ignore_ascii_case(trimmed)) {
+            raw_candidates.push(trimmed);
+        }
+    }
+
+    let mut v6_servers = Vec::new();
+    for server in raw_candidates {
+        let Ok((host, port)) = normalize_server(server, 3478) else {
+            continue;
+        };
+        if host.parse::<Ipv4Addr>().is_ok() {
+            continue;
+        }
+        if let Ok(v6_ip) = host.parse::<Ipv6Addr>() {
+            v6_servers.push(SocketAddr::new(IpAddr::V6(v6_ip), port).to_string());
+            continue;
+        }
+        let lookup = tokio::time::timeout(
+            IPV6_STUN_DNS_TIMEOUT,
+            tokio::net::lookup_host((host, port)),
+        )
+        .await;
+        if let Ok(Ok(addrs)) = lookup {
+            if let Some(v6_addr) = addrs.into_iter().find(|a| a.is_ipv6()) {
+                v6_servers.push(v6_addr.to_string());
+            }
+        }
+    }
+    v6_servers
+}
+
 /// Same as `resolve_socket_public_addr`, prepending `controller_stun_addr` (when provided)
 /// as the #1 STUN server.
+///
+/// For IPv6 sockets, runs a fast IPv6 STUN probe (~1.2s) whenever `controller_stun_addr`
+/// or an explicit STUN server resolves an IPv6 address (detecting NAT66/NPTv6 and proving
+/// outbound IPv6 liveness), gracefully falling back to local `discover_global_ipv6()` when
+/// controller STUN is IPv4-only or unreachable.
 pub async fn resolve_socket_public_addr_with_controller_stun(
     socket: &UdpSocket,
     stun_servers: &[String],
@@ -335,11 +419,36 @@ pub async fn resolve_socket_public_addr_with_controller_stun(
     }
 
     if let IpAddr::V6(v6) = local.ip() {
+        if v6.is_unspecified() || is_global_unicast_ipv6(v6) {
+            let v6_stun_servers =
+                collect_ipv6_stun_servers(stun_servers, controller_stun_addr).await;
+            if !v6_stun_servers.is_empty() {
+                let stun_fut =
+                    discover_mapped_concurrent(socket, &v6_stun_servers, IPV6_STUN_PROBE_TIMEOUT);
+                if let Ok(res) = tokio::time::timeout(
+                    IPV6_STUN_PROBE_TIMEOUT + Duration::from_millis(300),
+                    stun_fut,
+                )
+                .await
+                {
+                    if let Some(SocketAddr::V6(mapped_v6)) = res.mapped {
+                        if is_global_unicast_ipv6(*mapped_v6.ip()) {
+                            return Some(SocketAddr::V6(mapped_v6));
+                        }
+                    }
+                }
+            }
+        }
         if is_global_unicast_ipv6(v6) {
             return Some(local);
         }
         if v6.is_unspecified() {
-            return discover_global_ipv6().map(|ip| SocketAddr::new(IpAddr::V6(ip), local.port()));
+            let port = local.port();
+            return tokio::task::spawn_blocking(discover_global_ipv6)
+                .await
+                .ok()
+                .flatten()
+                .map(|ip| SocketAddr::new(IpAddr::V6(ip), port));
         }
     }
 
@@ -490,11 +599,41 @@ mod tests {
         ));
         assert!(!is_global_unicast_ipv6("ff02::1".parse().unwrap()));
         assert!(!is_global_unicast_ipv6("::ffff:192.0.2.1".parse().unwrap()));
+        // Special-purpose / tunneled prefixes must be rejected:
+        assert!(!is_global_unicast_ipv6("2001::1".parse().unwrap())); // Teredo
+        assert!(!is_global_unicast_ipv6(
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()
+        )); // Teredo
+        assert!(!is_global_unicast_ipv6("2002:c000:0201::1".parse().unwrap())); // 6to4
+        assert!(!is_global_unicast_ipv6("2001:db8::1".parse().unwrap())); // Documentation
+        assert!(!is_global_unicast_ipv6("2001:2::1".parse().unwrap())); // Benchmarking
+        assert!(!is_global_unicast_ipv6("2001:10::1".parse().unwrap())); // ORCHID
+        assert!(!is_global_unicast_ipv6("2001:20::1".parse().unwrap())); // ORCHIDv2
+        assert!(!is_global_unicast_ipv6("64:ff9b::192.0.2.1".parse().unwrap())); // NAT64
+        assert!(!is_global_unicast_ipv6("4000::1".parse().unwrap())); // Outside 2000::/3
 
-        assert!(is_global_unicast_ipv6("2001:db8::1".parse().unwrap()));
+        assert!(is_global_unicast_ipv6(
+            "2408:8207:1234:5678::1".parse().unwrap()
+        ));
         assert!(is_global_unicast_ipv6(
             "2606:4700:4700::1111".parse().unwrap()
         ));
+    }
+
+    #[tokio::test]
+    async fn ipv6_stun_server_collector_skips_ipv4_literals_and_keeps_ipv6_literals() {
+        let out = collect_ipv6_stun_servers(
+            &[
+                "203.0.113.1:3478".to_string(),
+                "[2408:8207::1]:3478".to_string(),
+            ],
+            Some("198.51.100.1:3478"),
+        )
+        .await;
+        assert_eq!(out, vec!["[2408:8207::1]:3478".to_string()]);
+
+        let only_v4 = collect_ipv6_stun_servers(&[], Some("198.51.100.1:3478")).await;
+        assert!(only_v4.is_empty());
     }
 
     #[test]

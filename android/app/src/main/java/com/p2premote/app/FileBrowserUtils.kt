@@ -259,3 +259,143 @@ internal fun moveShortcutOrder(
     mutable.add(toIndex, moved)
     return mutable.map { normalizeShortcutPathKey(it.path) }.filter { it.isNotEmpty() }
 }
+
+/**
+ * Infers an accurate MIME type from a filename extension for MediaStore saves,
+ * system `ACTION_VIEW` intents, and `ACTION_SEND` sharing.
+ */
+internal fun inferMimeTypeFromFileName(name: String): String {
+    val clean = name.trim()
+    val dotIdx = clean.lastIndexOf('.')
+    val ext = if (dotIdx > 0 && dotIdx < clean.lastIndex) {
+        clean.substring(dotIdx + 1).lowercase(Locale.US)
+    } else {
+        ""
+    }
+    return when (ext) {
+        // Images
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "bmp" -> "image/bmp"
+        "heic" -> "image/heic"
+        "heif" -> "image/heif"
+        "svg" -> "image/svg+xml"
+        "ico" -> "image/x-icon"
+        "tif", "tiff" -> "image/tiff"
+        // Videos
+        "mp4", "m4v" -> "video/mp4"
+        "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "mov" -> "video/quicktime"
+        "avi" -> "video/x-msvideo"
+        "ts", "m2ts", "mts" -> "video/mp2t"
+        "flv", "f4v" -> "video/x-flv"
+        "3gp" -> "video/3gpp"
+        "3g2" -> "video/3gpp2"
+        "wmv" -> "video/x-ms-wmv"
+        "mpg", "mpeg", "vob" -> "video/mpeg"
+        "ogv" -> "video/ogg"
+        // Audio
+        "mp3" -> "audio/mpeg"
+        "wav" -> "audio/wav"
+        "flac" -> "audio/flac"
+        "m4a" -> "audio/mp4"
+        "aac" -> "audio/aac"
+        "ogg", "opus" -> "audio/ogg"
+        "wma" -> "audio/x-ms-wma"
+        "amr" -> "audio/amr"
+        "aif", "aiff" -> "audio/aiff"
+        // Documents & Office
+        "pdf" -> "application/pdf"
+        "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "doc" -> "application/msword"
+        "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "xls" -> "application/vnd.ms-excel"
+        "pptx" -> "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        "ppt" -> "application/vnd.ms-powerpoint"
+        "rtf" -> "application/rtf"
+        "epub" -> "application/epub+zip"
+        // Text & Data
+        "txt", "log", "md", "markdown", "ini", "cfg", "conf", "yaml", "yml", "toml" -> "text/plain"
+        "csv" -> "text/csv"
+        "json" -> "application/json"
+        "xml" -> "application/xml"
+        "html", "htm" -> "text/html"
+        // Archives & Packages
+        "zip" -> "application/zip"
+        "rar" -> "application/vnd.rar"
+        "7z" -> "application/x-7z-compressed"
+        "gz", "tgz" -> "application/gzip"
+        "tar" -> "application/x-tar"
+        "apk" -> "application/vnd.android.package-archive"
+        else -> "application/octet-stream"
+    }
+}
+
+/**
+ * Resolves a non-colliding filename against [existingNames] (case-insensitive to stay safe on
+ * both Windows and Unix hosts). If [fileName] does not collide, returns it unchanged; otherwise
+ * inserts `" (1)"`, `" (2)"`, etc. before the file extension.
+ */
+internal fun resolveUniqueFileName(existingNames: Set<String>, fileName: String): String {
+    val clean = fileName.trim()
+    if (clean.isEmpty()) return clean
+    val lowerExisting = existingNames
+        .asSequence()
+        .map { it.trim().lowercase(Locale.US) }
+        .filter { it.isNotEmpty() }
+        .toHashSet()
+    if (clean.lowercase(Locale.US) !in lowerExisting) {
+        return clean
+    }
+    val dotIdx = clean.lastIndexOf('.')
+    val hasExtension = dotIdx > 0 && dotIdx < clean.lastIndex
+    val base = if (hasExtension) clean.substring(0, dotIdx) else clean
+    val ext = if (hasExtension) clean.substring(dotIdx) else ""
+    var counter = 1
+    while (true) {
+        val candidate = "$base ($counter)$ext"
+        if (candidate.lowercase(Locale.US) !in lowerExisting) {
+            return candidate
+        }
+        counter += 1
+    }
+}
+
+internal const val VIDEO_RESUME_MIN_MS = 5_000L
+internal const val VIDEO_RESUME_END_MARGIN_MS = 10_000L
+internal const val VIDEO_RESUME_MAX_ENTRIES = 50
+
+internal fun buildVideoResumeKey(
+    hostId: String,
+    entryPath: String,
+    size: Long,
+    modifiedUnix: Long
+): String = "$hostId|$entryPath|$size|$modifiedUnix"
+
+internal fun shouldResumeVideoPosition(savedPosMs: Long, durationMs: Long): Boolean {
+    if (savedPosMs <= VIDEO_RESUME_MIN_MS) return false
+    if (durationMs <= VIDEO_RESUME_MIN_MS + VIDEO_RESUME_END_MARGIN_MS) return false
+    return savedPosMs < durationMs - VIDEO_RESUME_END_MARGIN_MS
+}
+
+internal fun shouldClearVideoResumePosition(currentPosMs: Long, durationMs: Long): Boolean {
+    if (durationMs <= 0L) return false
+    return currentPosMs >= (durationMs - VIDEO_RESUME_END_MARGIN_MS).coerceAtLeast(0L)
+}
+
+internal fun pruneVideoResumeEntries(
+    entries: Map<String, Pair<Long, Long>>,
+    maxEntries: Int = VIDEO_RESUME_MAX_ENTRIES
+): LinkedHashMap<String, Pair<Long, Long>> {
+    val limit = maxEntries.coerceAtLeast(0)
+    val result = LinkedHashMap<String, Pair<Long, Long>>()
+    if (limit == 0) return result
+    entries.entries
+        .sortedByDescending { it.value.second }
+        .take(limit)
+        .forEach { (k, v) -> result[k] = v }
+    return result
+}

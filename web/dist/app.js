@@ -4,21 +4,26 @@ import {
   ConsoleApi,
   DEFAULT_VIRTUAL_CIDR,
   DEFAULT_UDP_FEC_K,
+  FILE_VIEW_MODE_STORAGE_KEY,
   OFFICE_PREVIEW_MAX_BYTES,
   OFFICE_XLSX_MAX_ROWS,
   addHostCustomShortcut,
+  applyHostShortcutPrefs,
   buildBindUri,
   buildNetworkPayload,
+  buildPlainConnectionDiagnosis,
   buildRdpPreset,
   buildSshPreset,
   buildSunshinePreset,
   chooseVideoPlaybackStrategy,
   classifyPreviewKind,
+  clearVideoResumePosition,
   compareSemver,
   computeBufferedAhead,
   createBoundedMemoryCache,
   evaluateDeviceUpdate,
   evaluateSunshineTarget,
+  extractTokenFromInput,
   filterFileEntries,
   findActiveRoot,
   findMappingRuleConflicts,
@@ -36,12 +41,15 @@ import {
   formatUpdateStage,
   getHostCustomShortcuts,
   getHostHomeDir,
+  getHostShortcutPrefs,
+  getVideoResumePosition,
   humanizeError,
   isLocalAgentUnreachable,
   isSafeHttpUrl,
   joinRemotePath,
   normalizePlatformKey,
   normalizePortAddrInput,
+  normalizeShortcutPrefPath,
   normalizeUdpFecK,
   parentRemotePath,
   parseDocxXml,
@@ -50,6 +58,10 @@ import {
   peerDeviceIdForLink,
   reconcileMemberVirtualIps,
   removeHostCustomShortcut,
+  resetHostShortcutPrefs,
+  resolveUniqueFileName,
+  saveHostShortcutPrefs,
+  saveVideoResumePosition,
   setHostHomeDir,
   shouldAutoFallbackToProxy,
   shouldAutoSwitchToCompat,
@@ -76,6 +88,26 @@ function loadThemeMode() {
     // Ignore storage restriction.
   }
   return "system";
+}
+
+function loadFileViewMode() {
+  try {
+    const raw = localStorage.getItem(FILE_VIEW_MODE_STORAGE_KEY);
+    if (raw === "grid" || raw === "list") return raw;
+  } catch {
+    // Ignore storage restriction.
+  }
+  return "list";
+}
+
+function saveFileViewMode(mode) {
+  const clean = mode === "grid" ? "grid" : "list";
+  try {
+    localStorage.setItem(FILE_VIEW_MODE_STORAGE_KEY, clean);
+  } catch {
+    // Ignore storage restriction.
+  }
+  return clean;
 }
 
 function applyThemeMode(mode, { suppressTransition = true } = {}) {
@@ -121,6 +153,8 @@ const TEXT_PREVIEW_MAX_BYTES = 512 * 1024;
 const DOC_PREVIEW_CACHE_MAX_FILE_BYTES = 8 * 1024 * 1024;
 const THUMB_MAX_DIM = 160;
 const THUMB_FAILED_TTL_MS = 60_000;
+const MAX_TRANSFER_HISTORY = 20;
+const MAX_RETAINED_FAILED_UPLOADS = 10;
 const VIDEO_PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const VIDEO_CODEC_FALLBACK_EXTS = new Set(["mkv", "ts", "m2ts", "mts", "flv", "f4v", "avi", "wmv", "asf", "rmvb", "rm", "vob", "mpg", "mpeg", "3gp", "3g2", "mxf"]);
 const MPEGTS_EXTS = new Set(["ts", "m2ts", "mts"]);
@@ -196,6 +230,8 @@ const state = {
   fileSortDir: "asc",
   fileFilterKind: "all",
   fileSearchQuery: "",
+  fileViewMode: loadFileViewMode(),
+  shortcutEditMode: false,
   fileLoading: false,
   fileLoadingText: "",
   fileRequestSeq: 0,
@@ -206,6 +242,13 @@ const state = {
   previewCtx: null,
   transfers: [],
   transferSeq: 0,
+  uploadPendingQueue: [],
+  uploadRunning: false,
+  fileDragDepth: 0,
+  confirmResolver: null,
+  confirmOpener: null,
+  uploadConflictResolver: null,
+  uploadConflictOpener: null,
   installPlatform: "windows",
   installCommand: "",
   installBindPayload: "",
@@ -638,6 +681,91 @@ function openModal(id) {
 function closeModal(id) {
   $(id)?.classList.remove("open");
   if (id === "presetModal") state.presetCtx = null;
+  if (id === "tokenModal") setTokenInputVisible(false);
+}
+
+function settleConfirmModal(result) {
+  const resolver = state.confirmResolver;
+  state.confirmResolver = null;
+  const opener = state.confirmOpener;
+  state.confirmOpener = null;
+  closeModal("confirmModal");
+  if (typeof resolver === "function") {
+    resolver(Boolean(result));
+  }
+  if (opener && typeof opener.focus === "function" && document.contains(opener)) {
+    try {
+      opener.focus({ preventScroll: true });
+    } catch {
+      opener.focus();
+    }
+  }
+}
+
+function openConfirmModal({
+  title = "确认操作",
+  message = "",
+  confirmText = "确认",
+  cancelText = "取消",
+  danger = false,
+} = {}) {
+  if (typeof state.confirmResolver === "function") {
+    settleConfirmModal(false);
+  }
+  const titleEl = $("confirmModalTitle");
+  const msgEl = $("confirmModalMessage");
+  const okBtn = $("btnConfirmOk");
+  const cancelBtn = $("btnConfirmCancel");
+  if (titleEl) titleEl.textContent = title;
+  if (msgEl) msgEl.textContent = message;
+  if (okBtn) {
+    okBtn.textContent = confirmText;
+    okBtn.className = danger ? "btn btn-danger-solid" : "btn btn-primary";
+  }
+  if (cancelBtn) {
+    cancelBtn.textContent = cancelText;
+  }
+  state.confirmOpener = typeof document !== "undefined" ? document.activeElement || null : null;
+  return new Promise((resolve) => {
+    state.confirmResolver = resolve;
+    openModal("confirmModal");
+    const focusTarget = danger ? cancelBtn || okBtn : okBtn || cancelBtn;
+    setTimeout(() => focusTarget?.focus(), 40);
+  });
+}
+
+function settleUploadConflictModal(decision) {
+  const resolver = state.uploadConflictResolver;
+  state.uploadConflictResolver = null;
+  const opener = state.uploadConflictOpener;
+  state.uploadConflictOpener = null;
+  closeModal("uploadConflictModal");
+  if (typeof resolver === "function") {
+    resolver(decision || "cancel");
+  }
+  if (opener && typeof opener.focus === "function" && document.contains(opener)) {
+    try {
+      opener.focus({ preventScroll: true });
+    } catch {
+      opener.focus();
+    }
+  }
+}
+
+function openUploadConflictModal({ fileName = "", suggestedName = "" } = {}) {
+  if (typeof state.uploadConflictResolver === "function") {
+    settleUploadConflictModal("cancel");
+  }
+  const msgEl = $("uploadConflictMessage");
+  if (msgEl) {
+    msgEl.textContent = `当前目录已存在「${fileName}」。\n可覆盖原文件，或保留两者并自动编号保存为「${suggestedName}」。`;
+  }
+  state.uploadConflictOpener = typeof document !== "undefined" ? document.activeElement || null : null;
+  return new Promise((resolve) => {
+    state.uploadConflictResolver = resolve;
+    openModal("uploadConflictModal");
+    setTimeout(() => $("btnConflictKeepBoth")?.focus(), 40);
+  });
 }
 
 const FOCUS_KEY_ATTRS = [
@@ -650,6 +778,8 @@ const FOCUS_KEY_ATTRS = [
   "data-fs-delete",
   "data-root",
   "data-transfer-cancel",
+  "data-transfer-retry",
+  "data-transfer-dismiss",
 ];
 
 function captureFocusSnapshot(root) {
@@ -719,8 +849,42 @@ async function copyText(text) {
 }
 
 // ---- Token Gate ----
+function setTokenInputVisible(visible) {
+  const input = $("masterTokenInput");
+  const btn = $("btnToggleTokenVisibility");
+  const show = Boolean(visible);
+  if (input) {
+    input.type = show ? "text" : "password";
+  }
+  if (btn) {
+    btn.setAttribute("aria-pressed", show ? "true" : "false");
+    btn.setAttribute("title", show ? "隐藏 Master Token" : "显示 Master Token");
+    btn.setAttribute("aria-label", show ? "隐藏 Master Token" : "显示 Master Token");
+    const showIcon = btn.querySelector(".eye-icon-show");
+    const hideIcon = btn.querySelector(".eye-icon-hide");
+    if (showIcon) showIcon.hidden = show;
+    if (hideIcon) hideIcon.hidden = !show;
+  }
+}
+
+function applyTokenPasteExtraction(rawValue, { notify = true } = {}) {
+  const parsed = extractTokenFromInput(rawValue);
+  if (!parsed.extractedFromUri || !parsed.token) return parsed;
+  const input = $("masterTokenInput");
+  if (input && input.value !== parsed.token) {
+    input.value = parsed.token;
+  }
+  const errEl = $("tokenErrorText");
+  if (errEl) errEl.hidden = true;
+  if (notify) {
+    toast("已从配对链接自动提取 Master Token", "success");
+  }
+  return parsed;
+}
+
 function openTokenModal({ allowCancel = false, error = "" } = {}) {
   $("masterTokenInput").value = api.token || "";
+  setTokenInputVisible(false);
   $("btnCancelToken").hidden = !allowCancel;
   const errEl = $("tokenErrorText");
   if (error) {
@@ -1044,7 +1208,13 @@ async function refreshAll({ confirmDiscard = false } = {}) {
     return;
   }
   if (confirmDiscard && state.networkDirty) {
-    const ok = window.confirm("组网与映射存在未保存的更改，刷新将丢弃这些更改。是否继续？");
+    const ok = await openConfirmModal({
+      title: "放弃未保存的更改？",
+      message: "组网与映射存在未保存的更改，刷新将丢弃这些更改。是否继续？",
+      confirmText: "放弃并刷新",
+      cancelText: "取消",
+      danger: true,
+    });
     if (!ok) return;
   }
 
@@ -1173,7 +1343,14 @@ async function pruneOfflineDevices(triggerBtn = null) {
   const offlineIds = offline.map((d) => d.device_id);
   const labels = offline.map((d) => d.name || d.device_id);
   const preview = `${labels.slice(0, 3).join("、")}${labels.length > 3 ? ` 等 ${labels.length} 台` : ""}`;
-  if (!window.confirm(`确定清除 ${offline.length} 台离线设备吗？（${preview}）此操作不可撤销。`)) return;
+  const confirmed = await openConfirmModal({
+    title: "清除离线设备",
+    message: `确定清除 ${offline.length} 台离线设备吗？（${preview}）此操作不可撤销。`,
+    confirmText: "确认清除",
+    cancelText: "取消",
+    danger: true,
+  });
+  if (!confirmed) return;
 
   await withButtonLoading(triggerBtn, "清除中…", async () => {
     try {
@@ -1785,6 +1962,9 @@ function renderHostStage(dev, sunshineTargetId) {
     $("metricPath").textContent = !dev.online ? "离线" : isSelfDev ? "本机" : hasSelf ? "本机未直连" : "待直连";
   }
 
+  // Plain-language connection diagnostics card (Host Stage)
+  renderHostConnDiag(dev, displayLink);
+
   // Collapsible details panel
   if (state.showHostDetails) {
     const v4 = Array.isArray(dev.ipv4_candidates) ? dev.ipv4_candidates.join(", ") : "";
@@ -1816,6 +1996,85 @@ function renderHostStage(dev, sunshineTargetId) {
   } else {
     detailsCard.hidden = true;
   }
+}
+
+function renderPlainConnectionDiagnosisCard(containerEl, diag) {
+  if (!containerEl) return;
+  if (!diag || !diag.visible) {
+    containerEl.hidden = true;
+    containerEl.innerHTML = "";
+    return;
+  }
+  containerEl.hidden = false;
+  containerEl.className = `conn-diag-card is-${diag.tone || "warn"}`;
+
+  const secondaryActionHtml = diag.allowFileProxy
+    ? diag.usingProxyNow
+      ? `<span class="conn-diag-active-pill">当前已切换应急文件通道</span>`
+      : `<button type="button" class="btn btn-sm btn-primary" data-diag-switch-proxy="${escapeHtml(diag.deviceId)}">切换应急文件通道</button>`
+    : `<button type="button" class="btn btn-sm" data-goto-enable-proxy="1">开启应急文件通道</button>`;
+
+  const html = `
+    <div class="conn-diag-steps">
+      <div class="conn-diag-step is-ok">
+        <div class="conn-diag-step-title">${escapeHtml(diag.step1Title)}</div>
+        <div class="conn-diag-step-desc">${escapeHtml(diag.step1Detail)}</div>
+      </div>
+      <div class="conn-diag-arrow" aria-hidden="true">→</div>
+      <div class="conn-diag-step is-${escapeHtml(diag.tone || "warn")}">
+        <div class="conn-diag-step-title">${escapeHtml(diag.step2Title)}</div>
+        <div class="conn-diag-step-desc">${escapeHtml(diag.step2Detail)}</div>
+      </div>
+      <div class="conn-diag-arrow" aria-hidden="true">→</div>
+      <div class="conn-diag-step is-action">
+        <div class="conn-diag-step-title">${escapeHtml(diag.step3Title)}</div>
+        <div class="conn-diag-step-desc">${escapeHtml(diag.step3Detail)}</div>
+        <div class="conn-diag-actions">
+          <button type="button" class="btn btn-sm" data-diag-reconnect="${escapeHtml(diag.deviceId)}">立即重连</button>
+          ${secondaryActionHtml}
+        </div>
+      </div>
+    </div>
+  `;
+  setHtmlPreservingFocus(containerEl, html);
+}
+
+function renderHostConnDiag(dev, displayLink) {
+  const el = $("hostConnDiagCard");
+  if (!el) return;
+  const diag = buildPlainConnectionDiagnosis({
+    device: dev,
+    link: displayLink,
+    selfDeviceId: state.selfDeviceId,
+    localAgentReachable: state.localAgentReachable,
+    allowFileProxy: relayProxyEnabled(),
+    fileActiveChannel: activeFsChannel(),
+  });
+  renderPlainConnectionDiagnosisCard(el, diag);
+}
+
+function renderFilesConnDiag() {
+  const el = $("filesConnDiagCard");
+  if (!el) return;
+  const dev = state.devices.find((d) => d.device_id === state.fileDeviceId) || null;
+  if (!dev) {
+    el.hidden = true;
+    el.innerHTML = "";
+    return;
+  }
+  const hasSelf = Boolean(state.selfDeviceId);
+  const displayLink = hasSelf && dev.device_id !== state.selfDeviceId
+    ? deviceSelfLink(dev.device_id)
+    : deviceOtherLinks(dev.device_id)[0] || null;
+  const diag = buildPlainConnectionDiagnosis({
+    device: dev,
+    link: displayLink,
+    selfDeviceId: state.selfDeviceId,
+    localAgentReachable: state.localAgentReachable,
+    allowFileProxy: relayProxyEnabled(),
+    fileActiveChannel: activeFsChannel(),
+  });
+  renderPlainConnectionDiagnosisCard(el, diag);
 }
 
 function renderHome() {
@@ -1895,8 +2154,248 @@ function renderLinksTable(tbody) {
 }
 
 // ---- Transfer Queue (Shared between #home and #files) ----
+function trimTransferHistory() {
+  if (state.transfers.length > MAX_TRANSFER_HISTORY) {
+    const dropped = state.transfers.splice(MAX_TRANSFER_HISTORY);
+    for (const item of dropped) {
+      item.retryPayload = null;
+      item.abortController = null;
+    }
+  }
+  let retainedFailed = 0;
+  for (const item of state.transfers) {
+    if (item.status === "error" && item.retryPayload) {
+      retainedFailed += 1;
+      if (retainedFailed > MAX_RETAINED_FAILED_UPLOADS) {
+        item.retryPayload = null;
+      }
+    }
+  }
+}
+
+async function runSingleUpload(transfer, file, { deviceId, dirPath, channel }) {
+  const abortController = new AbortController();
+  const targetName = transfer.uploadName || transfer.name || file.name;
+  transfer.name = targetName;
+  transfer.status = "uploading";
+  transfer.deviceId = deviceId;
+  transfer.dirPath = dirPath;
+  transfer.channel = channel;
+  transfer.targetPath = joinRemotePath(dirPath, targetName);
+  transfer.size = file.size || 0;
+  transfer.loaded = 0;
+  transfer.percent = 0;
+  transfer.speedBytesPerSec = 0;
+  transfer.shaVerified = null;
+  transfer.error = "";
+  transfer.abortController = abortController;
+  transfer.retryPayload = null;
+  renderTransferQueues();
+
+  let lastRenderAt = 0;
+  try {
+    const onProgress = (progress) => {
+      transfer.loaded = progress.loaded;
+      transfer.size = progress.total || transfer.size;
+      transfer.percent = progress.percent;
+      transfer.speedBytesPerSec = progress.speedBytesPerSec;
+      const now = Date.now();
+      if (progress.percent >= 100 || now - lastRenderAt >= 80) {
+        lastRenderAt = now;
+        renderTransferQueues();
+      }
+    };
+    const res = channel === "proxy"
+      ? await api.proxyFsUploadWithProgress(deviceId, transfer.targetPath, file, onProgress, { signal: abortController.signal })
+      : await api.uploadFileWithProgress(deviceId, transfer.targetPath, file, onProgress, { signal: abortController.signal });
+
+    transfer.status = "done";
+    transfer.percent = 100;
+    transfer.size = Number(res?.size ?? res?.bytes_written ?? file.size) || transfer.size;
+    transfer.loaded = transfer.size;
+    transfer.shaVerified = typeof res?.sha256_verified === "boolean" ? res.sha256_verified : null;
+    transfer.abortController = null;
+    transfer.retryPayload = null;
+    renderTransferQueues();
+
+    const sizeText = formatBytes(transfer.size);
+    const shaText = transfer.shaVerified === true
+      ? "，SHA-256 已校验"
+      : transfer.shaVerified === false
+        ? "，SHA-256 校验未通过"
+        : "";
+    toast(
+      `已上传：${targetName}（${sizeText}${shaText}）`,
+      transfer.shaVerified === false ? "warn" : "success",
+    );
+    return { ok: true, aborted: false };
+  } catch (err) {
+    const aborted = err?.name === "AbortError";
+    transfer.status = "error";
+    transfer.abortController = null;
+    transfer.retryPayload = { file, deviceId, dirPath, channel };
+    transfer.error = aborted
+      ? "已取消"
+      : humanizeError(err, {
+          fallback: "上传失败",
+          context: channel === "proxy" ? "proxy-fs-upload" : "local-agent",
+        });
+    trimTransferHistory();
+    renderTransferQueues();
+    if (aborted) {
+      toast(`已取消上传：${targetName}`, "warn");
+    } else {
+      toast(`上传失败：${transfer.error}`, "error");
+    }
+    return { ok: false, aborted };
+  }
+}
+
+async function drainUploadQueue() {
+  if (state.uploadRunning) return;
+  state.uploadRunning = true;
+  const refreshedDirs = new Map();
+  try {
+    while (state.uploadPendingQueue.length > 0) {
+      const job = state.uploadPendingQueue.shift();
+      if (!job || job.cancelled || job.transfer.status !== "queued") continue;
+      const res = await runSingleUpload(job.transfer, job.file, {
+        deviceId: job.deviceId,
+        dirPath: job.dirPath,
+        channel: job.channel,
+      });
+      if (res.ok) {
+        refreshedDirs.set(`${job.deviceId}\0${job.dirPath}`, {
+          deviceId: job.deviceId,
+          dirPath: job.dirPath,
+          channel: job.channel,
+        });
+      }
+    }
+  } finally {
+    state.uploadRunning = false;
+  }
+
+  for (const target of refreshedDirs.values()) {
+    if (state.fileDeviceId === target.deviceId && state.filePath === target.dirPath) {
+      await loadFileList(target.deviceId, target.dirPath, ++state.fileRequestSeq, target.channel, { preserveView: true });
+    }
+  }
+}
+
+function enqueueFilesUpload(fileList, {
+  deviceId = state.fileDeviceId,
+  dirPath = state.filePath,
+  channel = activeFsChannel(),
+} = {}) {
+  const files = Array.from(fileList || []).filter(Boolean);
+  if (!files.length) return;
+  if (!deviceId) {
+    toast("请先选择目标设备", "warn");
+    return;
+  }
+  if (!dirPath) {
+    toast("当前无有效目录，请先加载设备根目录", "warn");
+    return;
+  }
+
+  void (async () => {
+    const plannedNames = new Set();
+    if (deviceId === state.fileDeviceId && dirPath === state.filePath) {
+      for (const entry of state.fileEntries) {
+        if (entry?.name) plannedNames.add(entry.name);
+      }
+    }
+
+    let queuedCount = 0;
+    for (const file of files) {
+      let uploadName = file.name;
+      const lowerWanted = String(uploadName || "").toLowerCase();
+      const collides = Array.from(plannedNames).some(
+        (existing) => String(existing || "").toLowerCase() === lowerWanted,
+      );
+      if (collides) {
+        const suggestedName = resolveUniqueFileName(plannedNames, uploadName);
+        const decision = await openUploadConflictModal({
+          fileName: uploadName,
+          suggestedName,
+        });
+        if (decision === "cancel") {
+          continue;
+        }
+        if (decision === "rename") {
+          uploadName = suggestedName;
+        }
+      }
+
+      plannedNames.add(uploadName);
+      const targetPath = joinRemotePath(dirPath, uploadName);
+      const transfer = {
+        id: `tx-${++state.transferSeq}`,
+        name: uploadName,
+        uploadName,
+        deviceId,
+        dirPath,
+        channel,
+        targetPath,
+        size: file.size || 0,
+        loaded: 0,
+        percent: 0,
+        speedBytesPerSec: 0,
+        status: "queued",
+        shaVerified: null,
+        error: "",
+        abortController: null,
+        retryPayload: { file, deviceId, dirPath, channel },
+      };
+      state.transfers.unshift(transfer);
+      state.uploadPendingQueue.push({
+        transfer,
+        file,
+        deviceId,
+        dirPath,
+        channel,
+        cancelled: false,
+      });
+      queuedCount += 1;
+    }
+
+    if (!queuedCount) return;
+    trimTransferHistory();
+    renderTransferQueues();
+    if (queuedCount > 1) {
+      toast(`已将 ${queuedCount} 个文件加入上传队列`);
+    }
+    drainUploadQueue();
+  })();
+}
+
+function retryTransferItem(transfer) {
+  if (!transfer || transfer.status !== "error" || !transfer.retryPayload?.file) return;
+  const { file, deviceId, dirPath, channel } = transfer.retryPayload;
+  transfer.retryPayload = null;
+  transfer.status = "queued";
+  transfer.loaded = 0;
+  transfer.percent = 0;
+  transfer.speedBytesPerSec = 0;
+  transfer.shaVerified = null;
+  transfer.error = "";
+  transfer.abortController = null;
+  state.uploadPendingQueue.push({
+    transfer,
+    file,
+    deviceId,
+    dirPath,
+    channel,
+    cancelled: false,
+  });
+  renderTransferQueues();
+  drainUploadQueue();
+}
+
 function renderTransferItemHtml(item) {
   const isUploading = item.status === "uploading";
+  const isQueued = item.status === "queued";
   const isDone = item.status === "done";
   const isError = item.status === "error";
   const iconCls = isDone ? "done" : isError ? "error" : "";
@@ -1908,15 +2407,22 @@ function renderTransferItemHtml(item) {
 
   const subText = isUploading
     ? `${escapeHtml(formatBytes(item.loaded))} / ${escapeHtml(formatBytes(item.size))} · 上传至 ${escapeHtml(deviceLabel(item.deviceId))}`
-    : isDone
-      ? `${escapeHtml(formatBytes(item.size))} · ${escapeHtml(deviceLabel(item.deviceId))}`
-      : `${escapeHtml(item.error || "传输失败")} · ${escapeHtml(deviceLabel(item.deviceId))}`;
+    : isQueued
+      ? `${escapeHtml(formatBytes(item.size))} · 等待上传至 ${escapeHtml(deviceLabel(item.deviceId))}`
+      : isDone
+        ? `${escapeHtml(formatBytes(item.size))} · ${escapeHtml(deviceLabel(item.deviceId))}`
+        : `${escapeHtml(item.error || "传输失败")} · ${escapeHtml(deviceLabel(item.deviceId))}`;
 
   let rightHtml = "";
   if (isUploading) {
     rightHtml = `
       <span class="transfer-speed tabular">${escapeHtml(formatSpeed(item.speedBytesPerSec))}</span>
       <span class="transfer-pct tabular">${item.percent}%</span>
+      <button type="button" class="btn btn-sm" data-transfer-cancel="${escapeHtml(item.id)}">取消</button>
+    `;
+  } else if (isQueued) {
+    rightHtml = `
+      <span class="queue-queued-status">排队中</span>
       <button type="button" class="btn btn-sm" data-transfer-cancel="${escapeHtml(item.id)}">取消</button>
     `;
   } else if (isDone) {
@@ -1932,7 +2438,14 @@ function renderTransferItemHtml(item) {
       </span>
     `;
   } else {
-    rightHtml = `<span class="error-status">失败</span>`;
+    const retryBtn = item.retryPayload?.file
+      ? `<button type="button" class="btn btn-sm" data-transfer-retry="${escapeHtml(item.id)}">重试</button>`
+      : "";
+    rightHtml = `
+      <span class="error-status">失败</span>
+      ${retryBtn}
+      <button type="button" class="btn btn-sm queue-dismiss-btn" data-transfer-dismiss="${escapeHtml(item.id)}" title="移除记录" aria-label="移除记录">×</button>
+    `;
   }
 
   const channelBadge = item.channel === "proxy"
@@ -1966,7 +2479,7 @@ function renderTransferItemHtml(item) {
 }
 
 function renderTransferQueues() {
-  const activeCount = state.transfers.filter((t) => t.status === "uploading").length;
+  const activeCount = state.transfers.filter((t) => t.status === "uploading" || t.status === "queued").length;
   const countText = activeCount > 0 ? `${activeCount} 进行中` : state.transfers.length ? `${state.transfers.length} 条记录` : "空闲";
   const countCls = activeCount > 0 ? "count-pill tabular" : "count-pill idle tabular";
 
@@ -2664,6 +3177,7 @@ function updateFileChannelUi() {
     tokenHint.hidden = !isProxy;
   }
   updateRelayScopeWording();
+  renderFilesConnDiag();
 }
 
 function proxyDisabledEmptyHtml(title, desc) {
@@ -2826,6 +3340,25 @@ function setFileLoading(active, text = "", reqSeq = state.fileRequestSeq) {
   state.fileLoadingText = active ? text : "";
 }
 
+function syncFilesHistory(deviceId, path, mode = "push") {
+  if (mode === "none" || !deviceId || !path) return;
+  if (typeof window === "undefined" || !window.history || typeof window.history.pushState !== "function") return;
+  const cur = window.history.state;
+  const nextState = { p2pView: "files", deviceId, path };
+  if (cur?.p2pView === "files" && cur.deviceId === deviceId && cur.path === path) {
+    return;
+  }
+  try {
+    if (mode === "replace" || cur?.p2pView !== "files") {
+      window.history.replaceState(nextState, "");
+    } else {
+      window.history.pushState(nextState, "");
+    }
+  } catch {
+    // Ignore history API restrictions.
+  }
+}
+
 async function loadFileRoots(deviceId) {
   const reqSeq = ++state.fileRequestSeq;
   const prevDeviceId = state.fileDeviceId;
@@ -2834,6 +3367,7 @@ async function loadFileRoots(deviceId) {
     docPreviewMemCache.clear();
   }
   state.fileDeviceId = deviceId;
+  state.shortcutEditMode = false;
   state.fileRoots = [];
   state.fileShortcuts = [];
   state.fileEntries = [];
@@ -2880,18 +3414,19 @@ async function loadFileRoots(deviceId) {
     }
     setFileLoading(true, "正在读取远端目录内容…", reqSeq);
     renderFiles();
+    const initHistoryMode = prevDeviceId && prevDeviceId !== deviceId ? "push" : "replace";
     if (defaultHomeDir && fallbackPath && defaultHomeDir !== fallbackPath) {
       try {
-        await loadFileList(deviceId, defaultHomeDir, reqSeq, channel, { rethrow: true });
+        await loadFileList(deviceId, defaultHomeDir, reqSeq, channel, { rethrow: true }, initHistoryMode);
       } catch (homeErr) {
         if (reqSeq !== state.fileRequestSeq) return;
         if (homeErr?.status === 401) throw homeErr;
         toast(`自定义主目录暂不可访问，已回退默认目录`, "warn");
-        await loadFileList(deviceId, fallbackPath, reqSeq, channel, { rethrow: true });
+        await loadFileList(deviceId, fallbackPath, reqSeq, channel, { rethrow: true }, initHistoryMode);
       }
       return;
     }
-    await loadFileList(deviceId, initialPath, reqSeq, channel, { rethrow: true });
+    await loadFileList(deviceId, initialPath, reqSeq, channel, { rethrow: true }, initHistoryMode);
   };
 
   const fallbackFromUnreachable = async (reason = "fallback") => {
@@ -3375,9 +3910,9 @@ function scheduleVisibleThumbnails() {
   thumbState.queue.length = 0;
   thumbState.queuedKeys.clear();
   if (state.route !== "files" || typeof document === "undefined") return;
-  const tbody = $("filesTableBody");
-  if (!tbody) return;
-  const nodes = tbody.querySelectorAll('[data-thumb-pending="1"]');
+  const container = state.fileViewMode === "grid" ? $("filesGrid") : $("filesTableBody");
+  if (!container) return;
+  const nodes = container.querySelectorAll('[data-thumb-pending="1"]');
   if (!nodes.length) return;
 
   if (typeof IntersectionObserver === "function") {
@@ -3444,7 +3979,14 @@ async function runBatchDelete() {
   const confirmMsg = hasDir
     ? `确定批量删除选中的 ${total} 项吗？\n${sampleText}\n警告：其中包含目录，将递归删除且无法恢复。`
     : `确定批量删除选中的 ${total} 项吗？\n${sampleText}`;
-  if (!window.confirm(confirmMsg)) return;
+  const confirmed = await openConfirmModal({
+    title: "确认批量删除",
+    message: confirmMsg,
+    confirmText: "确认删除",
+    cancelText: "取消",
+    danger: true,
+  });
+  if (!confirmed) return;
 
   const deviceId = state.fileDeviceId;
   const dirPath = state.filePath;
@@ -3510,6 +4052,7 @@ async function loadFileList(
   reqSeq = ++state.fileRequestSeq,
   channel = activeFsChannel(),
   { rethrow = false, preserveView = false } = {},
+  historyMode = preserveView ? "none" : "push",
 ) {
   const scrollSnap = preserveView ? captureFilesScroll() : null;
   const switchingLocation = deviceId !== state.fileDeviceId || path !== state.filePath;
@@ -3538,6 +4081,7 @@ async function loadFileList(
       setFileLoading(false, "", reqSeq);
     }
     state.filePath = path;
+    syncFilesHistory(deviceId, path, historyMode);
     const rawEntries = Array.isArray(res?.entries) ? res.entries : Array.isArray(res) ? res : [];
     state.fileEntries = [...rawEntries].sort((a, b) => {
       const dirDiff = Number(Boolean(b.is_dir)) - Number(Boolean(a.is_dir));
@@ -3759,6 +4303,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   const ratesHtml = VIDEO_PLAYBACK_RATES.map(
     (r) => `<button type="button" class="vp-speed-item${r === 1 ? " active" : ""}" data-playback-rate="${r}">${r}x</button>`,
   ).join("");
+  const pipEnabled = Boolean(typeof document !== "undefined" && document.pictureInPictureEnabled);
 
   const formatVideoTime = (secs) => {
     if (!Number.isFinite(secs) || secs < 0) return "00:00";
@@ -3774,6 +4319,11 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     <div class="preview-video-wrap">
       <div class="preview-video-stage is-controls-visible" id="previewVideoStage">
         <video id="previewVideo" class="preview-video-el" playsinline preload="auto"${canUseMpegts ? "" : ` src="${escapeHtml(initialVideoSrc)}"`}></video>
+        <div class="vp-resume-pill" id="vpResumePill" hidden>
+          <span id="vpResumeText">已续播至 00:00</span>
+          <button type="button" class="vp-resume-restart" id="vpRestartBtn">从头播放</button>
+        </div>
+        <div class="vp-seek-hud" id="vpSeekHud" hidden aria-live="polite"></div>
         <div class="preview-buffer-overlay" id="previewBufferOverlay" hidden>
           <div class="preview-buffer-pill">
             <span class="btn-spinner" aria-hidden="true"></span>
@@ -3808,6 +4358,10 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
                   ${ratesHtml}
                 </div>
               </div>
+              <button type="button" class="vp-btn vp-pip-btn" id="vpPipBtn" aria-label="画中画" title="画中画"${pipEnabled ? "" : " hidden"}>
+                <svg class="vp-icon" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><rect x="12" y="11" width="7" height="5" rx="1" fill="currentColor" stroke="none"/></svg>
+                <span class="vp-pip-label">画中画</span>
+              </button>
               <button type="button" class="vp-btn" id="vpFullscreenBtn" aria-label="全屏" title="全屏 (F)">
                 <svg class="vp-icon" id="vpFsIcon" viewBox="0 0 24 24"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>
               </button>
@@ -3847,6 +4401,11 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   const volumeSlider = $("vpVolume");
   const speedBtn = $("vpSpeedBtn");
   const speedMenu = $("vpSpeedMenu");
+  const pipBtn = $("vpPipBtn");
+  const resumePill = $("vpResumePill");
+  const resumeText = $("vpResumeText");
+  const restartBtn = $("vpRestartBtn");
+  const seekHud = $("vpSeekHud");
   const fullscreenBtn = $("vpFullscreenBtn");
   const fsIcon = $("vpFsIcon");
   const codecHint = $("previewCodecHint");
@@ -3862,10 +4421,104 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   let canPlayThroughSeen = false;
   let trackCheckTimer = null;
   let hideControlsTimer = null;
+  let resumeFadeTimer = null;
+  let seekHudTimer = null;
+  let touchSingleTapTimer = null;
+  let lastTouchTapTime = 0;
+  let lastTouchTapSide = "";
+  let lastResumeSavedAt = 0;
+  let resumeApplied = false;
   let isScrubbing = false;
   let lastPointerType = "";
   let compatMode = strategy === "compat_transcode";
   let tsPlayer = null;
+
+  const hideResumePill = () => {
+    if (resumeFadeTimer) {
+      clearTimeout(resumeFadeTimer);
+      resumeFadeTimer = null;
+    }
+    if (resumePill) {
+      resumePill.classList.remove("is-fading");
+      resumePill.hidden = true;
+    }
+  };
+
+  const showResumePill = (posSecs) => {
+    if (!resumePill || !resumeText) return;
+    resumeText.textContent = `已续播至 ${formatVideoTime(posSecs)}`;
+    resumePill.classList.remove("is-fading");
+    resumePill.hidden = false;
+    if (resumeFadeTimer) clearTimeout(resumeFadeTimer);
+    resumeFadeTimer = setTimeout(() => {
+      if (!resumePill) return;
+      resumePill.classList.add("is-fading");
+      resumeFadeTimer = setTimeout(() => {
+        resumeFadeTimer = null;
+        if (resumePill) {
+          resumePill.hidden = true;
+          resumePill.classList.remove("is-fading");
+        }
+      }, 320);
+    }, 5000);
+  };
+
+  const persistResumePosition = (force = false) => {
+    const now = Date.now();
+    if (!force && now - lastResumeSavedAt < 4000) return;
+    const cur = Number(video.currentTime);
+    const dur = Number(video.duration);
+    if (!Number.isFinite(cur) || cur < 0) return;
+    lastResumeSavedAt = now;
+    saveVideoResumePosition(ctx.deviceId, entry, cur, Number.isFinite(dur) ? dur : 0, now);
+  };
+
+  const showSeekHud = (side, label) => {
+    if (!seekHud) return;
+    seekHud.textContent = label;
+    seekHud.className = `vp-seek-hud is-${side}`;
+    seekHud.hidden = false;
+    if (seekHudTimer) clearTimeout(seekHudTimer);
+    seekHudTimer = setTimeout(() => {
+      seekHudTimer = null;
+      if (seekHud) seekHud.hidden = true;
+    }, 750);
+  };
+
+  const syncPipState = () => {
+    if (!pipBtn) return;
+    const active = Boolean(document.pictureInPictureElement && document.pictureInPictureElement === video);
+    pipBtn.classList.toggle("active", active);
+    pipBtn.setAttribute("aria-pressed", active ? "true" : "false");
+  };
+
+  const onPipClick = async (e) => {
+    e?.stopPropagation?.();
+    if (!document.pictureInPictureEnabled) return;
+    try {
+      if (document.pictureInPictureElement === video) {
+        await document.exitPictureInPicture();
+      } else if (typeof video.requestPictureInPicture === "function") {
+        await video.requestPictureInPicture();
+      }
+    } catch {
+      toast("当前视频暂不支持画中画模式", "warn");
+    }
+    syncPipState();
+    bumpControls();
+  };
+
+  const onRestartFromBeginning = (e) => {
+    e?.stopPropagation?.();
+    video.currentTime = 0;
+    clearVideoResumePosition(ctx.deviceId, entry);
+    lastResumeSavedAt = Date.now();
+    hideResumePill();
+    updateBufferHud();
+    if (video.paused) {
+      video.play()?.catch(() => {});
+    }
+  };
 
   const setControlsVisible = (visible) => {
     if (!stage) return;
@@ -4226,11 +4879,17 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   const onPause = () => {
     syncPlayIcon();
     setControlsVisible(true);
+    persistResumePosition(true);
     if (guardPaused) {
       guardPaused = false;
       return;
     }
     shouldResume = false;
+  };
+
+  const onTimeUpdate = () => {
+    updateBufferHud();
+    persistResumePosition(false);
   };
 
   const onPlaying = () => {
@@ -4249,6 +4908,21 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   };
 
   const onLoadedMetadata = () => {
+    if (!resumeApplied) {
+      const dur = Number(video.duration);
+      const savedPos = getVideoResumePosition(ctx.deviceId, entry);
+      if (savedPos > 5 && Number.isFinite(dur) && dur > 0 && savedPos < dur - 10) {
+        resumeApplied = true;
+        try {
+          video.currentTime = savedPos;
+          showResumePill(savedPos);
+        } catch {
+          // Ignore seek errors on unseekable streams.
+        }
+      } else if (Number.isFinite(dur) && dur > 0) {
+        resumeApplied = true;
+      }
+    }
     updateBufferHud();
     if (video.videoWidth > 0 && video.videoHeight > 0) {
       hideCodecHint();
@@ -4389,15 +5063,49 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     const ptrType = e.pointerType || lastPointerType;
     const isTouch = ptrType === "touch" || (!ptrType && Boolean(window.matchMedia?.("(pointer: coarse)")?.matches));
     if (isTouch) {
-      const visible = stage?.classList.contains("is-controls-visible");
-      if (visible && !video.paused) {
-        setControlsVisible(false);
+      const rect = (stage || video).getBoundingClientRect();
+      const relX = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+      const side = relX <= 0.35 ? "left" : relX >= 0.65 ? "right" : "center";
+      const now = Date.now();
+      if (side !== "center" && lastTouchTapSide === side && now - lastTouchTapTime <= 320) {
+        if (touchSingleTapTimer) {
+          clearTimeout(touchSingleTapTimer);
+          touchSingleTapTimer = null;
+        }
+        lastTouchTapTime = 0;
+        lastTouchTapSide = "";
+        const delta = side === "left" ? -10 : 10;
+        const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+        video.currentTime = Math.max(0, Math.min(dur, (video.currentTime || 0) + delta));
+        showSeekHud(side, side === "left" ? "-10 秒" : "+10 秒");
+        updateBufferHud();
+        return;
+      }
+      lastTouchTapTime = now;
+      lastTouchTapSide = side;
+      if (touchSingleTapTimer) clearTimeout(touchSingleTapTimer);
+      const toggleTouchControls = () => {
+        touchSingleTapTimer = null;
+        const visible = stage?.classList.contains("is-controls-visible");
+        if (visible && !video.paused) {
+          setControlsVisible(false);
+        } else {
+          bumpControls();
+        }
+      };
+      if (side === "center") {
+        toggleTouchControls();
       } else {
-        bumpControls();
+        touchSingleTapTimer = setTimeout(toggleTouchControls, 220);
       }
       return;
     }
     togglePlayPause();
+  };
+
+  const onVideoDblClick = () => {
+    if (lastPointerType === "touch") return;
+    toggleFullscreen();
   };
 
   const onBodyOutsideClick = (e) => {
@@ -4470,7 +5178,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   video.addEventListener("playing", onPlaying);
   video.addEventListener("ended", onPause);
   video.addEventListener("progress", updateBufferHud);
-  video.addEventListener("timeupdate", updateBufferHud);
+  video.addEventListener("timeupdate", onTimeUpdate);
   video.addEventListener("loadedmetadata", onLoadedMetadata);
   video.addEventListener("loadeddata", onLoadedData);
   video.addEventListener("canplay", onCanPlay);
@@ -4479,13 +5187,17 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   video.addEventListener("error", onError);
   video.addEventListener("pointerdown", onVideoPointerDown);
   video.addEventListener("click", onVideoClick);
-  video.addEventListener("dblclick", toggleFullscreen);
+  video.addEventListener("dblclick", onVideoDblClick);
+  video.addEventListener("enterpictureinpicture", syncPipState);
+  video.addEventListener("leavepictureinpicture", syncPipState);
   stage?.addEventListener("mousemove", onStageMouseMove);
   stage?.addEventListener("mouseleave", onStageMouseLeave);
   playBtn?.addEventListener("click", togglePlayPause);
   muteBtn?.addEventListener("click", onMuteClick);
   volumeSlider?.addEventListener("input", onVolumeInput);
   speedBtn?.addEventListener("click", onSpeedToggle);
+  pipBtn?.addEventListener("click", onPipClick);
+  restartBtn?.addEventListener("click", onRestartFromBeginning);
   fullscreenBtn?.addEventListener("click", toggleFullscreen);
   progressWrap?.addEventListener("pointerdown", onProgressPointerDown);
   progressWrap?.addEventListener("pointermove", onProgressPointerMove);
@@ -4501,6 +5213,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
 
   ctx.bufferTimer = setInterval(updateBufferHud, 250);
   ctx.videoCleanup = () => {
+    persistResumePosition(true);
     if (trackCheckTimer) {
       clearTimeout(trackCheckTimer);
       trackCheckTimer = null;
@@ -4509,13 +5222,25 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
       clearTimeout(hideControlsTimer);
       hideControlsTimer = null;
     }
+    if (resumeFadeTimer) {
+      clearTimeout(resumeFadeTimer);
+      resumeFadeTimer = null;
+    }
+    if (seekHudTimer) {
+      clearTimeout(seekHudTimer);
+      seekHudTimer = null;
+    }
+    if (touchSingleTapTimer) {
+      clearTimeout(touchSingleTapTimer);
+      touchSingleTapTimer = null;
+    }
     destroyMpegtsPlayer();
     video.removeEventListener("waiting", onWaiting);
     video.removeEventListener("pause", onPause);
     video.removeEventListener("playing", onPlaying);
     video.removeEventListener("ended", onPause);
     video.removeEventListener("progress", updateBufferHud);
-    video.removeEventListener("timeupdate", updateBufferHud);
+    video.removeEventListener("timeupdate", onTimeUpdate);
     video.removeEventListener("loadedmetadata", onLoadedMetadata);
     video.removeEventListener("loadeddata", onLoadedData);
     video.removeEventListener("canplay", onCanPlay);
@@ -4524,13 +5249,17 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
     video.removeEventListener("error", onError);
     video.removeEventListener("pointerdown", onVideoPointerDown);
     video.removeEventListener("click", onVideoClick);
-    video.removeEventListener("dblclick", toggleFullscreen);
+    video.removeEventListener("dblclick", onVideoDblClick);
+    video.removeEventListener("enterpictureinpicture", syncPipState);
+    video.removeEventListener("leavepictureinpicture", syncPipState);
     stage?.removeEventListener("mousemove", onStageMouseMove);
     stage?.removeEventListener("mouseleave", onStageMouseLeave);
     playBtn?.removeEventListener("click", togglePlayPause);
     muteBtn?.removeEventListener("click", onMuteClick);
     volumeSlider?.removeEventListener("input", onVolumeInput);
     speedBtn?.removeEventListener("click", onSpeedToggle);
+    pipBtn?.removeEventListener("click", onPipClick);
+    restartBtn?.removeEventListener("click", onRestartFromBeginning);
     fullscreenBtn?.removeEventListener("click", toggleFullscreen);
     progressWrap?.removeEventListener("pointerdown", onProgressPointerDown);
     progressWrap?.removeEventListener("pointermove", onProgressPointerMove);
@@ -4546,6 +5275,7 @@ function renderVideoPreview(body, entry, inlineUrl, ctx) {
   };
   syncPlayIcon();
   syncVolumeUi();
+  syncPipState();
   syncFullscreenIcon();
   updateBufferHud();
 }
@@ -5466,6 +6196,27 @@ function navigatePreview(delta) {
   openFilePreview(ctx.list[nextIdx]);
 }
 
+function getResolvedHostShortcuts(deviceId) {
+  const discovered = Array.isArray(state.fileShortcuts) ? state.fileShortcuts : [];
+  const custom = deviceId ? getHostCustomShortcuts(deviceId) : [];
+  const merged = [];
+  const seen = new Set();
+  for (const sc of discovered) {
+    const key = normalizeShortcutPrefPath(sc.path);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push({ ...sc, isCustom: false });
+  }
+  for (const sc of custom) {
+    const key = normalizeShortcutPrefPath(sc.path);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    merged.push({ ...sc, kind: "folder", isCustom: true });
+  }
+  const prefs = deviceId ? getHostShortcutPrefs(deviceId) : { hiddenPaths: [], labelOverrides: {}, orderedPaths: [] };
+  return { prefs, ...applyHostShortcutPrefs(merged, prefs) };
+}
+
 function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
   const shortcutsBar = $("fileShortcutsBar");
   const customShortcuts = state.fileDeviceId ? getHostCustomShortcuts(state.fileDeviceId) : [];
@@ -5474,38 +6225,87 @@ function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
     ? state.fileRoots
     : state.fileShortcuts.map((s) => s.path);
   const activeRoot = findActiveRoot(rootPaths, state.filePath);
+  const { visible: visibleShortcuts, hidden: hiddenShortcuts } = getResolvedHostShortcuts(state.fileDeviceId);
+  const hasAnyShortcut = visibleShortcuts.length > 0 || hiddenShortcuts.length > 0;
 
-  const systemHtml = state.fileShortcuts
-    .map((sc) => {
-      const isExact = sc.path === state.filePath;
-      const isMatchedRoot = sc.path === activeRoot && !state.fileShortcuts.some((o) => o !== sc && o.path === state.filePath);
-      const isActive = isExact || isMatchedRoot;
-      const isHome = Boolean(defaultHomeDir && defaultHomeDir === sc.path);
-      return `
-        <button type="button" class="shortcut-pill ${isActive ? "active" : ""}" data-root="${escapeHtml(sc.path)}" title="${escapeHtml(sc.path)}">
-          ${shortcutIconSvg(sc.kind)}
-          <span>${isHome ? "★ " : ""}${escapeHtml(sc.label)}</span>
-        </button>
+  if (shortcutsBar) {
+    shortcutsBar.classList.toggle("is-editing", Boolean(state.shortcutEditMode && state.fileDeviceId));
+    if (!state.fileDeviceId || !hasAnyShortcut) {
+      shortcutsBar.innerHTML = "";
+    } else if (state.shortcutEditMode) {
+      const editChipsHtml = visibleShortcuts
+        .map((sc, idx) => {
+          const isFirst = idx === 0;
+          const isLast = idx === visibleShortcuts.length - 1;
+          const removeAttr = sc.isCustom
+            ? `data-remove-custom-shortcut="${escapeHtml(sc.path)}" title="移除收藏目录"`
+            : `data-shortcut-hide="${escapeHtml(sc.path)}" title="隐藏快捷目录"`;
+          return `
+            <span class="shortcut-edit-chip" data-shortcut-key="${escapeHtml(sc.normKey)}">
+              <button type="button" class="shortcut-edit-btn" data-shortcut-move="left" data-shortcut-path="${escapeHtml(sc.path)}" ${isFirst ? "disabled" : ""} title="向左移动" aria-label="向左移动 ${escapeHtml(sc.label)}">←</button>
+              <button type="button" class="shortcut-edit-label" data-shortcut-rename="${escapeHtml(sc.path)}" data-current-label="${escapeHtml(sc.label)}" title="点击重命名 (${escapeHtml(sc.path)})">
+                ${shortcutIconSvg(sc.kind)}
+                <span>${sc.isCustom ? "★ " : ""}${escapeHtml(sc.label)}</span>
+              </button>
+              <button type="button" class="shortcut-edit-btn" data-shortcut-move="right" data-shortcut-path="${escapeHtml(sc.path)}" ${isLast ? "disabled" : ""} title="向右移动" aria-label="向右移动 ${escapeHtml(sc.label)}">→</button>
+              <button type="button" class="shortcut-edit-btn is-danger" ${removeAttr} aria-label="${sc.isCustom ? "移除" : "隐藏"} ${escapeHtml(sc.label)}">×</button>
+            </span>
+          `;
+        })
+        .join("");
+
+      const hiddenRowHtml = hiddenShortcuts.length
+        ? `<div class="shortcuts-hidden-row"><span class="shortcuts-hidden-label">已隐藏：</span>${hiddenShortcuts
+            .map(
+              (sc) =>
+                `<button type="button" class="shortcut-restore-pill" data-shortcut-restore="${escapeHtml(sc.path)}" title="恢复显示 ${escapeHtml(sc.path)}">+ ${escapeHtml(sc.label)}</button>`,
+            )
+            .join("")}</div>`
+        : "";
+
+      shortcutsBar.innerHTML = `
+        <div class="shortcuts-main-row">
+          ${editChipsHtml || `<span class="muted" style="font-size:12px;">全部快捷目录已隐藏，可在下方恢复</span>`}
+          <span class="shortcuts-edit-actions">
+            <button type="button" class="btn btn-sm shortcut-action-btn" data-shortcut-reset="1">恢复默认</button>
+            <button type="button" class="btn btn-sm btn-primary shortcut-action-btn" data-toggle-shortcut-edit="1">完成</button>
+          </span>
+        </div>
+        ${hiddenRowHtml}
       `;
-    })
-    .join("");
+    } else {
+      const chipsHtml = visibleShortcuts
+        .map((sc) => {
+          const isExact = sc.path === state.filePath;
+          const isMatchedRoot =
+            !sc.isCustom &&
+            sc.path === activeRoot &&
+            !visibleShortcuts.some((o) => o !== sc && o.path === state.filePath);
+          const isActive = isExact || isMatchedRoot;
+          const isHome = Boolean(defaultHomeDir && defaultHomeDir === sc.path);
+          if (sc.isCustom) {
+            return `
+              <span class="shortcut-chip-wrap ${isActive ? "active" : ""}" data-custom-shortcut="1">
+                <button type="button" class="shortcut-pill ${isActive ? "active" : ""}" data-root="${escapeHtml(sc.path)}" title="${escapeHtml(sc.path)}">
+                  ${shortcutIconSvg("folder")}
+                  <span>★ ${escapeHtml(sc.label)}</span>
+                </button>
+                <button type="button" class="shortcut-remove-btn" data-remove-custom-shortcut="${escapeHtml(sc.path)}" title="移除收藏目录" aria-label="移除收藏 ${escapeHtml(sc.label)}">×</button>
+              </span>
+            `;
+          }
+          return `
+            <button type="button" class="shortcut-pill ${isActive ? "active" : ""}" data-root="${escapeHtml(sc.path)}" title="${escapeHtml(sc.path)}">
+              ${shortcutIconSvg(sc.kind)}
+              <span>${isHome ? "★ " : ""}${escapeHtml(sc.label)}</span>
+            </button>
+          `;
+        })
+        .join("");
 
-  const customHtml = customShortcuts
-    .map((sc) => {
-      const isActive = sc.path === state.filePath;
-      return `
-        <span class="shortcut-chip-wrap ${isActive ? "active" : ""}" data-custom-shortcut="1">
-          <button type="button" class="shortcut-pill ${isActive ? "active" : ""}" data-root="${escapeHtml(sc.path)}" title="${escapeHtml(sc.path)}">
-            ${shortcutIconSvg("folder")}
-            <span>★ ${escapeHtml(sc.label)}</span>
-          </button>
-          <button type="button" class="shortcut-remove-btn" data-remove-custom-shortcut="${escapeHtml(sc.path)}" title="移除收藏目录" aria-label="移除收藏 ${escapeHtml(sc.label)}">×</button>
-        </span>
-      `;
-    })
-    .join("");
-
-  shortcutsBar.innerHTML = systemHtml + customHtml;
+      shortcutsBar.innerHTML = `${chipsHtml}<button type="button" class="shortcut-edit-toggle" data-toggle-shortcut-edit="1" title="自定义快捷目录显示、排序与名称">编辑</button>`;
+    }
+  }
 
   // Update per-host home dir & bookmark buttons
   const setHomeBtn = $("btnSetHomeDir");
@@ -5533,9 +6333,14 @@ function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
     bookmarkBtn.classList.toggle("is-active", isCurrentBookmarked);
   }
 
-  // Sync filter, sort & search toolbar UI
+  // Sync filter, sort, view mode & search toolbar UI
   document.querySelectorAll("#fileFilterPills [data-file-filter]").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.fileFilter === state.fileFilterKind);
+  });
+  document.querySelectorAll("#fileViewToggle [data-file-view]").forEach((btn) => {
+    const active = btn.dataset.fileView === state.fileViewMode;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-pressed", active ? "true" : "false");
   });
   const sortSelect = $("fileSortSelect");
   if (sortSelect && sortSelect.value !== state.fileSortBy) {
@@ -5564,85 +6369,175 @@ function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
         .join("");
   }
 
+  const isGrid = state.fileViewMode === "grid";
+  const wrapEl = $("filesTableWrap");
+  const tableEl = wrapEl?.querySelector(".files-table");
   const tbody = $("filesTableBody");
+  const gridEl = $("filesGrid");
+  if (wrapEl) wrapEl.classList.toggle("is-grid-mode", isGrid);
+  if (tableEl) tableEl.hidden = isGrid;
+  if (gridEl) gridEl.hidden = !isGrid;
+
+  const setEmptyState = (contentHtml, { isDanger = false } = {}) => {
+    const styleAttr = isDanger ? ' style="color:var(--danger);"' : "";
+    if (tbody) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-state"${styleAttr}>${contentHtml}</td></tr>`;
+    }
+    if (gridEl) {
+      gridEl.innerHTML = `<div class="files-grid-empty"${styleAttr}>${contentHtml}</div>`;
+    }
+    renderBatchBar();
+    renderFilesConnDiag();
+  };
+
   disconnectThumbObserver();
   if (state.fileLoading) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-state"><span class="file-loading-state"><span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(state.fileLoadingText || "正在加载远端目录…")}</span></span></td></tr>`;
-    renderBatchBar();
+    setEmptyState(
+      `<span class="file-loading-state"><span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(state.fileLoadingText || "正在加载远端目录…")}</span></span>`,
+    );
     return;
   }
   if (emptyHtml) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">${emptyHtml}</td></tr>`;
-    renderBatchBar();
+    setEmptyState(emptyHtml);
     return;
   }
   if (errorMsg) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-state" style="color:var(--danger);">${escapeHtml(errorMsg)}</td></tr>`;
-    renderBatchBar();
+    setEmptyState(escapeHtml(errorMsg), { isDanger: true });
     return;
   }
   if (!state.fileDeviceId) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">选择目标设备后加载远端文件列表</td></tr>`;
-    renderBatchBar();
+    setEmptyState("选择目标设备后加载远端文件列表");
     return;
   }
   if (!state.fileEntries.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">此目录为空</td></tr>`;
-    renderBatchBar();
+    setEmptyState("此目录为空");
     return;
   }
 
   const visibleEntries = getVisibleFileEntries();
   if (!visibleEntries.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="empty-state">没有匹配当前筛选或搜索条件的项目 <button type="button" class="btn btn-sm" data-reset-file-filters="1" style="margin-left:8px;">重置筛选</button></td></tr>`;
-    renderBatchBar();
+    setEmptyState(
+      `没有匹配当前筛选或搜索条件的项目 <button type="button" class="btn btn-sm" data-reset-file-filters="1" style="margin-left:8px;">重置筛选</button>`,
+    );
     return;
   }
 
   const isProxy = activeFsChannel() === "proxy";
 
-  tbody.innerHTML = visibleEntries
-    .map((entry, idx) => {
-      const isSelected = state.selectedFilePaths.has(entry.path);
-      const previewKind = entry.is_dir ? "none" : classifyPreviewKind(entry.name);
-      const canPreview = previewKind !== "none";
-      const typeLabel = entry.is_dir ? "目录" : canPreview ? previewKindLabel(previewKind) : "文件";
-      const sizeLabel = entry.is_dir ? "—" : formatBytes(entry.size);
-      const dlUrl = entry.is_dir
-        ? ""
-        : buildFsDownloadUrl(state.fileDeviceId, entry.path, isProxy ? "proxy" : "direct", { inline: false });
-      const previewBtnLabel = previewKind === "video" || previewKind === "audio" ? "播放" : "预览";
-      const primaryActions = entry.is_dir
-        ? `<button type="button" class="btn btn-sm" data-fs-open="${escapeHtml(entry.path)}">打开</button>`
-        : `${canPreview ? `<button type="button" class="btn btn-sm btn-primary" data-fs-preview="${escapeHtml(entry.path)}">${previewBtnLabel}</button>` : ""}<a href="${escapeHtml(dlUrl)}" download="${escapeHtml(entry.name)}" class="btn btn-sm">下载</a><button type="button" class="btn btn-sm" data-fs-copy-link="${escapeHtml(dlUrl)}">复制直链</button>`;
+  if (isGrid && gridEl) {
+    gridEl.innerHTML = visibleEntries
+      .map((entry, idx) => {
+        const isSelected = state.selectedFilePaths.has(entry.path);
+        const previewKind = entry.is_dir ? "none" : classifyPreviewKind(entry.name);
+        const canPreview = previewKind !== "none";
+        const typeLabel = entry.is_dir ? "目录" : canPreview ? previewKindLabel(previewKind) : "文件";
+        const sizeLabel = entry.is_dir ? "目录" : formatBytes(entry.size);
+        const dlUrl = entry.is_dir
+          ? ""
+          : buildFsDownloadUrl(state.fileDeviceId, entry.path, isProxy ? "proxy" : "direct", { inline: false });
 
-      const nameCellHtml = entry.is_dir
-        ? `<button type="button" class="fs-dir-btn" data-fs-open="${escapeHtml(entry.path)}" title="${escapeHtml(entry.name)}">${fileTypeChipHtml(entry)}<span>${escapeHtml(entry.name)}</span></button>`
-        : canPreview
-          ? `<button type="button" class="fs-preview-btn" data-fs-preview="${escapeHtml(entry.path)}" title="${escapeHtml(entry.name)}">${fileTypeChipHtml(entry)}<span>${escapeHtml(entry.name)}</span></button>`
-          : `<span class="fs-entry-name" title="${escapeHtml(entry.name)}">${fileTypeChipHtml(entry)}<span>${escapeHtml(entry.name)}</span></span>`;
+        const thumbInner = fileTypeChipHtml(entry);
+        const thumbTriggerHtml = entry.is_dir
+          ? `<button type="button" class="file-grid-thumb-btn" data-fs-open="${escapeHtml(entry.path)}" title="打开 ${escapeHtml(entry.name)}">${thumbInner}</button>`
+          : canPreview
+            ? `<button type="button" class="file-grid-thumb-btn" data-fs-preview="${escapeHtml(entry.path)}" title="预览 ${escapeHtml(entry.name)}">${thumbInner}</button>`
+            : `<div class="file-grid-thumb-static" title="${escapeHtml(entry.name)}">${thumbInner}</div>`;
 
-      return `
-        <tr class="file-row${isSelected ? " is-selected" : ""}" data-row-index="${idx}">
-          <td class="col-check">
-            <input type="checkbox" class="file-row-check" data-fs-select="${escapeHtml(entry.path)}" data-row-index="${idx}" ${isSelected ? "checked" : ""} aria-label="选择 ${escapeHtml(entry.name)}" />
-          </td>
-          <td class="col-name">${nameCellHtml}</td>
-          <td class="col-type">${typeLabel}</td>
-          <td class="col-size mono tabular">${escapeHtml(sizeLabel)}</td>
-          <td class="col-mtime mono tabular">${escapeHtml(formatDateTime(entry.modified_unix))}</td>
-          <td class="col-actions">
-            <div class="btn-group">
-              ${primaryActions}
-              <button type="button" class="btn btn-sm" data-fs-rename="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">重命名</button>
-              <button type="button" class="btn btn-sm btn-danger" data-fs-delete="${escapeHtml(entry.path)}" data-dir="${entry.is_dir ? "1" : "0"}">删除</button>
+        const quickActionsHtml = entry.is_dir
+          ? `
+            <button type="button" class="grid-icon-btn" data-fs-open="${escapeHtml(entry.path)}" title="打开目录" aria-label="打开 ${escapeHtml(entry.name)}">
+              <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></svg>
+            </button>
+          `
+          : `
+            ${
+              canPreview
+                ? `<button type="button" class="grid-icon-btn is-primary" data-fs-preview="${escapeHtml(entry.path)}" title="${previewKind === "video" || previewKind === "audio" ? "播放" : "预览"}" aria-label="预览 ${escapeHtml(entry.name)}">
+                    <svg class="icon icon-xs" viewBox="0 0 24 24">${previewKind === "video" || previewKind === "audio" ? '<path d="M8 5v14l11-7z" fill="currentColor" stroke="none"/>' : '<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>'}</svg>
+                  </button>`
+                : ""
+            }
+            <a href="${escapeHtml(dlUrl)}" download="${escapeHtml(entry.name)}" class="grid-icon-btn" title="下载" aria-label="下载 ${escapeHtml(entry.name)}">
+              <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M12 4v12m0 0-4-4m4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+            </a>
+            <button type="button" class="grid-icon-btn" data-fs-copy-link="${escapeHtml(dlUrl)}" title="复制直链" aria-label="复制直链 ${escapeHtml(entry.name)}">
+              <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 1 0-7.07-7.07L10.9 5"/><path d="M14 11a5 5 0 0 0-7.07 0L4.8 13.12a5 5 0 1 0 7.07 7.07L13.1 19"/></svg>
+            </button>
+          `;
+
+        return `
+          <div class="file-grid-card${isSelected ? " is-selected" : ""}" data-row-index="${idx}">
+            <label class="file-grid-check-wrap" title="选择">
+              <input type="checkbox" class="file-row-check file-grid-check" data-fs-select="${escapeHtml(entry.path)}" data-row-index="${idx}" ${isSelected ? "checked" : ""} aria-label="选择 ${escapeHtml(entry.name)}" />
+            </label>
+            <div class="file-grid-thumb">
+              ${thumbTriggerHtml}
+              <span class="file-grid-badge">${escapeHtml(typeLabel)}</span>
             </div>
-          </td>
-        </tr>
-      `;
-    })
-    .join("");
+            <div class="file-grid-body">
+              <div class="file-grid-name" title="${escapeHtml(entry.name)}">${escapeHtml(entry.name)}</div>
+              <div class="file-grid-meta tabular">
+                <span>${escapeHtml(sizeLabel)}</span>
+              </div>
+            </div>
+            <div class="file-grid-actions">
+              ${quickActionsHtml}
+              <button type="button" class="grid-icon-btn" data-fs-rename="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}" title="重命名" aria-label="重命名 ${escapeHtml(entry.name)}">
+                <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              </button>
+              <button type="button" class="grid-icon-btn is-danger" data-fs-delete="${escapeHtml(entry.path)}" data-dir="${entry.is_dir ? "1" : "0"}" title="删除" aria-label="删除 ${escapeHtml(entry.name)}">
+                <svg class="icon icon-xs" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>
+              </button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
+  } else if (tbody) {
+    tbody.innerHTML = visibleEntries
+      .map((entry, idx) => {
+        const isSelected = state.selectedFilePaths.has(entry.path);
+        const previewKind = entry.is_dir ? "none" : classifyPreviewKind(entry.name);
+        const canPreview = previewKind !== "none";
+        const typeLabel = entry.is_dir ? "目录" : canPreview ? previewKindLabel(previewKind) : "文件";
+        const sizeLabel = entry.is_dir ? "—" : formatBytes(entry.size);
+        const dlUrl = entry.is_dir
+          ? ""
+          : buildFsDownloadUrl(state.fileDeviceId, entry.path, isProxy ? "proxy" : "direct", { inline: false });
+        const previewBtnLabel = previewKind === "video" || previewKind === "audio" ? "播放" : "预览";
+        const primaryActions = entry.is_dir
+          ? `<button type="button" class="btn btn-sm" data-fs-open="${escapeHtml(entry.path)}">打开</button>`
+          : `${canPreview ? `<button type="button" class="btn btn-sm btn-primary" data-fs-preview="${escapeHtml(entry.path)}">${previewBtnLabel}</button>` : ""}<a href="${escapeHtml(dlUrl)}" download="${escapeHtml(entry.name)}" class="btn btn-sm">下载</a><button type="button" class="btn btn-sm" data-fs-copy-link="${escapeHtml(dlUrl)}">复制直链</button>`;
+
+        const nameCellHtml = entry.is_dir
+          ? `<button type="button" class="fs-dir-btn" data-fs-open="${escapeHtml(entry.path)}" title="${escapeHtml(entry.name)}">${fileTypeChipHtml(entry)}<span>${escapeHtml(entry.name)}</span></button>`
+          : canPreview
+            ? `<button type="button" class="fs-preview-btn" data-fs-preview="${escapeHtml(entry.path)}" title="${escapeHtml(entry.name)}">${fileTypeChipHtml(entry)}<span>${escapeHtml(entry.name)}</span></button>`
+            : `<span class="fs-entry-name" title="${escapeHtml(entry.name)}">${fileTypeChipHtml(entry)}<span>${escapeHtml(entry.name)}</span></span>`;
+
+        return `
+          <tr class="file-row${isSelected ? " is-selected" : ""}" data-row-index="${idx}">
+            <td class="col-check">
+              <input type="checkbox" class="file-row-check" data-fs-select="${escapeHtml(entry.path)}" data-row-index="${idx}" ${isSelected ? "checked" : ""} aria-label="选择 ${escapeHtml(entry.name)}" />
+            </td>
+            <td class="col-name">${nameCellHtml}</td>
+            <td class="col-type">${typeLabel}</td>
+            <td class="col-size mono tabular">${escapeHtml(sizeLabel)}</td>
+            <td class="col-mtime mono tabular">${escapeHtml(formatDateTime(entry.modified_unix))}</td>
+            <td class="col-actions">
+              <div class="btn-group">
+                ${primaryActions}
+                <button type="button" class="btn btn-sm" data-fs-rename="${escapeHtml(entry.path)}" data-name="${escapeHtml(entry.name)}">重命名</button>
+                <button type="button" class="btn btn-sm btn-danger" data-fs-delete="${escapeHtml(entry.path)}" data-dir="${entry.is_dir ? "1" : "0"}">删除</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      })
+      .join("");
+  }
   renderBatchBar();
+  renderFilesConnDiag();
   scheduleVisibleThumbnails();
 }
 
@@ -5687,8 +6582,9 @@ async function loadInstallInfo(platform, { forceRefreshAndroid = false } = {}) {
   }
 
   const base = info?.controller_url || window.location.origin || "http://127.0.0.1:18080";
+  const fallbackControllerUrl = String(info?.fallback_controller_url || "").trim();
   if (!bindPayload && info?.token) {
-    bindPayload = buildBindUri(base, info.token);
+    bindPayload = buildBindUri(base, info.token, fallbackControllerUrl);
   }
   if (bindPayload) {
     state.installAndroidBindPayload = bindPayload;
@@ -5696,10 +6592,11 @@ async function loadInstallInfo(platform, { forceRefreshAndroid = false } = {}) {
     try {
       const androidInfo = await api.getInstallInfo("android");
       const aBase = androidInfo?.controller_url || base;
+      const aFallback = String(androidInfo?.fallback_controller_url || fallbackControllerUrl).trim();
       const aBind =
         androidInfo?.bind_uri ||
         androidInfo?.qr_payload ||
-        (androidInfo?.token ? buildBindUri(aBase, androidInfo.token) : "");
+        (androidInfo?.token ? buildBindUri(aBase, androidInfo.token, aFallback) : "");
       if (aBind) {
         state.installAndroidBindPayload = aBind;
       }
@@ -5711,7 +6608,7 @@ async function loadInstallInfo(platform, { forceRefreshAndroid = false } = {}) {
   if (!bindPayload) {
     bindPayload =
       state.installAndroidBindPayload ||
-      buildBindUri(base, api.token || "");
+      buildBindUri(base, api.token || "", fallbackControllerUrl);
   }
 
   if (!cmd) {
@@ -5734,6 +6631,20 @@ async function loadInstallInfo(platform, { forceRefreshAndroid = false } = {}) {
   } else {
     noteEl.textContent = "注意：一键安装命令与绑定二维码会携带你的 Master Token，请妥善保管，仅在受信任的设备上运行或扫码。";
     noteEl.style.color = "";
+  }
+
+  const fallbackEl = $("installFallbackHint");
+  if (fallbackEl) {
+    if (fallbackControllerUrl && isSafeHttpUrl(fallbackControllerUrl)) {
+      fallbackEl.hidden = false;
+      fallbackEl.innerHTML = `
+        <span>双通道直连备用地址：<code>${escapeHtml(fallbackControllerUrl)}</code>（大文件上传或 CDN 不可达时可直连）</span>
+        <a class="btn btn-sm" href="${escapeHtml(fallbackControllerUrl)}" target="_blank" rel="noopener noreferrer">打开直连域</a>
+      `;
+    } else {
+      fallbackEl.hidden = true;
+      fallbackEl.textContent = "";
+    }
   }
 
   const qrBox = $("androidQrContainer");
@@ -5785,6 +6696,27 @@ function bindEvents() {
   window.addEventListener("hashchange", () => {
     const h = window.location.hash.replace(/^#/, "");
     navigate(h || "home");
+  });
+
+  // Browser Back / Forward folder navigation inside #files
+  window.addEventListener("popstate", (e) => {
+    const st = e.state;
+    if (!st || st.p2pView !== "files" || !st.deviceId || !st.path) return;
+    if (state.route !== "files") {
+      navigate("files");
+    }
+    if (state.fileDeviceId === st.deviceId) {
+      if (state.filePath !== st.path) {
+        loadFileList(st.deviceId, st.path, ++state.fileRequestSeq, activeFsChannel(), {}, "none");
+      }
+      return;
+    }
+    const dev = state.devices.find((d) => d.device_id === st.deviceId);
+    if (dev && (dev.online || dev.is_self)) {
+      state.fileDeviceId = st.deviceId;
+      syncFileDeviceSelect();
+      loadFileList(st.deviceId, st.path, ++state.fileRequestSeq, activeFsChannel(), {}, "none");
+    }
   });
 
   document.querySelectorAll("[data-route]").forEach((el) => {
@@ -5888,7 +6820,14 @@ function bindEvents() {
   $("btnRemoveSelectedHost").addEventListener("click", async () => {
     const dev = ensureSelectedDevice();
     if (!dev) return;
-    if (!window.confirm(`确定移除设备「${dev.name || dev.device_id}」吗？`)) return;
+    const confirmed = await openConfirmModal({
+      title: "移除设备",
+      message: `确定移除设备「${dev.name || dev.device_id}」吗？此操作将从控制中心删除该设备记录。`,
+      confirmText: "确认移除",
+      cancelText: "取消",
+      danger: true,
+    });
+    if (!confirmed) return;
     await withButtonLoading($("btnRemoveSelectedHost"), "", async () => {
       try {
         await api.deleteDevice(dev.device_id);
@@ -6010,26 +6949,82 @@ function bindEvents() {
     if (dev && deviceSupportsPower(dev)) openPowerModal(dev.device_id, "shutdown");
   });
 
-  // Transfer queue cancel / clear delegation
+  // Transfer queue cancel / retry / dismiss / clear delegation
   const handleQueueClick = (e) => {
     const cancelBtn = e.target.closest("[data-transfer-cancel]");
-    if (!cancelBtn) return;
-    const item = state.transfers.find((t) => t.id === cancelBtn.dataset.transferCancel);
-    if (item && item.status === "uploading") {
-      item.abortController?.abort();
+    if (cancelBtn) {
+      const item = state.transfers.find((t) => t.id === cancelBtn.dataset.transferCancel);
+      if (!item) return;
+      if (item.status === "uploading") {
+        item.abortController?.abort();
+      } else if (item.status === "queued") {
+        const pendingJob = state.uploadPendingQueue.find((j) => j.transfer === item);
+        if (pendingJob) pendingJob.cancelled = true;
+        item.status = "error";
+        item.error = "已取消";
+        trimTransferHistory();
+        renderTransferQueues();
+        toast(`已取消上传：${item.name}`, "warn");
+      }
+      return;
+    }
+    const retryBtn = e.target.closest("[data-transfer-retry]");
+    if (retryBtn) {
+      const item = state.transfers.find((t) => t.id === retryBtn.dataset.transferRetry);
+      if (item) retryTransferItem(item);
+      return;
+    }
+    const dismissBtn = e.target.closest("[data-transfer-dismiss]");
+    if (dismissBtn) {
+      const id = dismissBtn.dataset.transferDismiss;
+      const idx = state.transfers.findIndex((t) => t.id === id);
+      if (idx >= 0) {
+        state.transfers[idx].retryPayload = null;
+        state.transfers[idx].abortController = null;
+        state.transfers.splice(idx, 1);
+        renderTransferQueues();
+      }
     }
   };
   $("homeTransferQueue").addEventListener("click", handleQueueClick);
   $("filesTransferQueue").addEventListener("click", handleQueueClick);
   $("btnClearFinishedTransfers").addEventListener("click", () => {
-    state.transfers = state.transfers.filter((t) => t.status === "uploading");
+    state.transfers = state.transfers.filter((t) => {
+      const keep = t.status === "uploading" || t.status === "queued";
+      if (!keep) {
+        t.retryPayload = null;
+        t.abortController = null;
+      }
+      return keep;
+    });
     renderTransferQueues();
   });
 
-  // Token Modal
+  // Token Modal (eye toggle + auto-extract token from pasted p2p-remote://bind?... URI)
+  $("btnToggleTokenVisibility")?.addEventListener("click", () => {
+    const input = $("masterTokenInput");
+    if (!input) return;
+    setTokenInputVisible(input.type === "password");
+    input.focus();
+  });
+  $("masterTokenInput")?.addEventListener("paste", (e) => {
+    const pasted = e.clipboardData?.getData?.("text") || "";
+    const parsed = extractTokenFromInput(pasted);
+    if (parsed.extractedFromUri && parsed.token) {
+      e.preventDefault();
+      applyTokenPasteExtraction(pasted, { notify: true });
+    }
+  });
+  $("masterTokenInput")?.addEventListener("input", (e) => {
+    const val = String(e.target?.value || "");
+    if (/^["'`\s]*p2p-remote:\/\/bind\b/i.test(val)) {
+      applyTokenPasteExtraction(val, { notify: true });
+    }
+  });
   $("tokenForm").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const token = $("masterTokenInput").value.trim();
+    const extracted = applyTokenPasteExtraction($("masterTokenInput").value, { notify: false });
+    const token = extracted.token || $("masterTokenInput").value.trim();
     const errEl = $("tokenErrorText");
     const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
     if (!token) {
@@ -6062,6 +7057,61 @@ function bindEvents() {
   });
   $("btnCancelToken").addEventListener("click", () => closeModal("tokenModal"));
 
+  // Reusable D1 Confirm Modal
+  $("btnConfirmOk")?.addEventListener("click", () => settleConfirmModal(true));
+  $("btnConfirmCancel")?.addEventListener("click", () => settleConfirmModal(false));
+
+  // Upload Overwrite Conflict 3-Button Modal
+  $("btnConflictOverwrite")?.addEventListener("click", () => settleUploadConflictModal("overwrite"));
+  $("btnConflictKeepBoth")?.addEventListener("click", () => settleUploadConflictModal("rename"));
+  $("btnConflictCancel")?.addEventListener("click", () => settleUploadConflictModal("cancel"));
+
+  // Plain-Language Connection Diagnostics Card 1-Click Actions
+  const openNetworkProxySetting = () => {
+    navigate("network");
+    setTimeout(() => {
+      const acc = $("accFileProxySettings");
+      if (acc) acc.open = true;
+      const el = $("netFileProxy");
+      el?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      el?.focus?.();
+    }, 60);
+  };
+  const handleConnDiagClick = (e) => {
+    const reconnectBtn = e.target.closest("[data-diag-reconnect]");
+    if (reconnectBtn) {
+      const deviceId = reconnectBtn.dataset.diagReconnect;
+      if (deviceId) {
+        invalidateLocalAgentProbe();
+        reconnectDevices([deviceId], reconnectBtn);
+      }
+      return;
+    }
+    const switchProxyBtn = e.target.closest("[data-diag-switch-proxy]");
+    if (switchProxyBtn) {
+      const deviceId = switchProxyBtn.dataset.diagSwitchProxy || state.fileDeviceId || state.selectedDeviceId;
+      state.fileChannelMode = "proxy";
+      if (deviceId) {
+        state.fileDeviceId = deviceId;
+      }
+      if (state.route !== "files") {
+        navigate("files");
+      }
+      if (deviceId) {
+        loadFileRoots(deviceId);
+      } else {
+        updateFileChannelUi();
+      }
+      toast("已切换至应急文件通道");
+      return;
+    }
+    if (e.target.closest("[data-goto-enable-proxy]")) {
+      openNetworkProxySetting();
+    }
+  };
+  $("hostConnDiagCard")?.addEventListener("click", handleConnDiagClick);
+  $("filesConnDiagCard")?.addEventListener("click", handleConnDiagClick);
+
   // Close buttons for generic modals
   document.querySelectorAll("[data-close-modal]").forEach((btn) => {
     btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
@@ -6072,6 +7122,14 @@ function bindEvents() {
     overlay.addEventListener("click", (e) => {
       if (e.target !== overlay) return;
       if (overlay.id === "tokenModal" && $("btnCancelToken").hidden) return;
+      if (overlay.id === "confirmModal") {
+        settleConfirmModal(false);
+        return;
+      }
+      if (overlay.id === "uploadConflictModal") {
+        settleUploadConflictModal("cancel");
+        return;
+      }
       if (overlay.id === "powerModal") {
         cancelPowerModal();
         return;
@@ -6099,6 +7157,14 @@ function bindEvents() {
     if (!openOverlays.length) return;
     const top = openOverlays[openOverlays.length - 1];
     if (top.id === "tokenModal" && $("btnCancelToken").hidden) return;
+    if (top.id === "confirmModal") {
+      settleConfirmModal(false);
+      return;
+    }
+    if (top.id === "uploadConflictModal") {
+      settleUploadConflictModal("cancel");
+      return;
+    }
     if (top.id === "powerModal") {
       cancelPowerModal();
       return;
@@ -6401,8 +7467,88 @@ function bindEvents() {
     });
   });
   $("fileShortcutsBar").addEventListener("click", (e) => {
+    if (!state.fileDeviceId) return;
+    if (e.target.closest("[data-toggle-shortcut-edit]")) {
+      state.shortcutEditMode = !state.shortcutEditMode;
+      renderFiles();
+      return;
+    }
+    if (e.target.closest("[data-shortcut-reset]")) {
+      resetHostShortcutPrefs(state.fileDeviceId);
+      toast("已恢复默认快捷目录");
+      renderFiles();
+      return;
+    }
+    const hideBtn = e.target.closest("[data-shortcut-hide]");
+    if (hideBtn) {
+      const normKey = normalizeShortcutPrefPath(hideBtn.dataset.shortcutHide);
+      if (normKey) {
+        const prefs = getHostShortcutPrefs(state.fileDeviceId);
+        if (!prefs.hiddenPaths.includes(normKey)) {
+          prefs.hiddenPaths.push(normKey);
+          saveHostShortcutPrefs(state.fileDeviceId, prefs);
+        }
+        renderFiles();
+      }
+      return;
+    }
+    const restoreBtn = e.target.closest("[data-shortcut-restore]");
+    if (restoreBtn) {
+      const normKey = normalizeShortcutPrefPath(restoreBtn.dataset.shortcutRestore);
+      if (normKey) {
+        const prefs = getHostShortcutPrefs(state.fileDeviceId);
+        prefs.hiddenPaths = prefs.hiddenPaths.filter((p) => p !== normKey);
+        saveHostShortcutPrefs(state.fileDeviceId, prefs);
+        renderFiles();
+      }
+      return;
+    }
+    const moveBtn = e.target.closest("[data-shortcut-move]");
+    if (moveBtn) {
+      const dir = moveBtn.dataset.shortcutMove;
+      const targetKey = normalizeShortcutPrefPath(moveBtn.dataset.shortcutPath);
+      const { visible, prefs } = getResolvedHostShortcuts(state.fileDeviceId);
+      const order = visible.map((item) => item.normKey);
+      const idx = order.indexOf(targetKey);
+      const swapIdx = dir === "left" ? idx - 1 : idx + 1;
+      if (idx >= 0 && swapIdx >= 0 && swapIdx < order.length) {
+        const tmp = order[idx];
+        order[idx] = order[swapIdx];
+        order[swapIdx] = tmp;
+        prefs.orderedPaths = order;
+        saveHostShortcutPrefs(state.fileDeviceId, prefs);
+        renderFiles();
+      }
+      return;
+    }
+    const renameBtn = e.target.closest("[data-shortcut-rename]");
+    if (renameBtn) {
+      const rawPath = renameBtn.dataset.shortcutRename;
+      const normKey = normalizeShortcutPrefPath(rawPath);
+      const currentLabel = renameBtn.dataset.currentLabel || rawPath;
+      const deviceId = state.fileDeviceId;
+      openPromptModal(
+        "重命名快捷目录",
+        "显示名称",
+        currentLabel,
+        (newLabel) => {
+          const prefs = getHostShortcutPrefs(deviceId);
+          prefs.labelOverrides[normKey] = newLabel;
+          saveHostShortcutPrefs(deviceId, prefs);
+          toast("快捷目录名称已更新");
+          renderFiles();
+        },
+        (val) => {
+          const clean = String(val ?? "").trim();
+          if (!clean) return { ok: false, error: "显示名称不能为空" };
+          if (clean.length > 40) return { ok: false, error: "显示名称不能超过 40 个字符" };
+          return { ok: true, value: clean };
+        },
+      );
+      return;
+    }
     const removeBtn = e.target.closest("[data-remove-custom-shortcut]");
-    if (removeBtn && state.fileDeviceId) {
+    if (removeBtn) {
       e.preventDefault();
       e.stopPropagation();
       removeHostCustomShortcut(state.fileDeviceId, removeBtn.dataset.removeCustomShortcut);
@@ -6411,7 +7557,15 @@ function bindEvents() {
       return;
     }
     const btn = e.target.closest("[data-root]");
-    if (btn && state.fileDeviceId) loadFileList(state.fileDeviceId, btn.dataset.root);
+    if (btn) loadFileList(state.fileDeviceId, btn.dataset.root);
+  });
+  $("fileViewToggle")?.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-file-view]");
+    if (!btn) return;
+    const mode = btn.dataset.fileView === "grid" ? "grid" : "list";
+    if (state.fileViewMode === mode) return;
+    state.fileViewMode = saveFileViewMode(mode);
+    renderFiles();
   });
   $("btnSetHomeDir")?.addEventListener("click", () => {
     if (!state.fileDeviceId || !state.filePath) return;
@@ -6519,91 +7673,54 @@ function bindEvents() {
     if (!state.filePath) return toast("当前无有效目录，请先加载设备根目录", "warn");
     $("fileUploadInput").click();
   });
-  $("fileUploadInput").addEventListener("change", async (e) => {
-    const file = e.target.files?.[0];
+  $("fileUploadInput").addEventListener("change", (e) => {
+    const files = Array.from(e.target.files || []);
     e.target.value = "";
-    if (!file || !state.fileDeviceId || !state.filePath) return;
+    if (!files.length) return;
+    enqueueFilesUpload(files);
+  });
 
-    const deviceId = state.fileDeviceId;
-    const dirPath = state.filePath;
-    const channel = activeFsChannel();
-    const targetPath = joinRemotePath(dirPath, file.name);
-    const abortController = new AbortController();
-    const transfer = {
-      id: `tx-${++state.transferSeq}`,
-      name: file.name,
-      deviceId,
-      channel,
-      targetPath,
-      size: file.size || 0,
-      loaded: 0,
-      percent: 0,
-      speedBytesPerSec: 0,
-      status: "uploading",
-      shaVerified: null,
-      error: "",
-      abortController,
+  // Drag-and-drop file upload onto #filesTableWrap with depth counter
+  const filesDropZone = $("filesTableWrap");
+  if (filesDropZone) {
+    const hasDraggedFiles = (e) => {
+      const types = e.dataTransfer?.types;
+      return Boolean(types && Array.from(types).includes("Files"));
     };
-
-    state.transfers.unshift(transfer);
-    if (state.transfers.length > 20) {
-      state.transfers.length = 20;
-    }
-    renderTransferQueues();
-
-    let lastRenderAt = 0;
-    await withButtonLoading($("btnFileUpload"), "上传中…", async () => {
-      try {
-        const onProgress = (progress) => {
-          transfer.loaded = progress.loaded;
-          transfer.size = progress.total || transfer.size;
-          transfer.percent = progress.percent;
-          transfer.speedBytesPerSec = progress.speedBytesPerSec;
-          const now = Date.now();
-          if (progress.percent >= 100 || now - lastRenderAt >= 80) {
-            lastRenderAt = now;
-            renderTransferQueues();
-          }
-        };
-        const res = channel === "proxy"
-          ? await api.proxyFsUploadWithProgress(deviceId, targetPath, file, onProgress, { signal: abortController.signal })
-          : await api.uploadFileWithProgress(deviceId, targetPath, file, onProgress, { signal: abortController.signal });
-
-        transfer.status = "done";
-        transfer.percent = 100;
-        transfer.size = Number(res?.size ?? res?.bytes_written ?? file.size) || transfer.size;
-        transfer.loaded = transfer.size;
-        transfer.shaVerified = typeof res?.sha256_verified === "boolean" ? res.sha256_verified : null;
-        renderTransferQueues();
-
-        const sizeText = formatBytes(transfer.size);
-        const shaText = transfer.shaVerified === true
-          ? "，SHA-256 已校验"
-          : transfer.shaVerified === false
-            ? "，SHA-256 校验未通过"
-            : "";
-        toast(
-          `已上传：${file.name}（${sizeText}${shaText}）`,
-          transfer.shaVerified === false ? "warn" : "success",
-        );
-
-        if (state.fileDeviceId === deviceId && state.filePath === dirPath) {
-          await loadFileList(deviceId, dirPath, ++state.fileRequestSeq, channel, { preserveView: true });
-        }
-      } catch (err) {
-        transfer.status = "error";
-        transfer.error =
-          err?.name === "AbortError" ? "已取消" : humanizeError(err, "上传失败");
-        renderTransferQueues();
-        if (err?.name === "AbortError") {
-          toast(`已取消上传：${file.name}`, "warn");
-        } else {
-          toast(`上传失败：${transfer.error}`, "error");
-        }
+    const clearDropActive = () => {
+      state.fileDragDepth = 0;
+      filesDropZone.classList.remove("is-drop-active");
+    };
+    filesDropZone.addEventListener("dragenter", (e) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      state.fileDragDepth += 1;
+      filesDropZone.classList.add("is-drop-active");
+    });
+    filesDropZone.addEventListener("dragover", (e) => {
+      if (!hasDraggedFiles(e)) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      filesDropZone.classList.add("is-drop-active");
+    });
+    filesDropZone.addEventListener("dragleave", () => {
+      if (state.fileDragDepth <= 0) return;
+      state.fileDragDepth -= 1;
+      if (state.fileDragDepth === 0) {
+        filesDropZone.classList.remove("is-drop-active");
       }
     });
-  });
-  $("filesTableBody").addEventListener("click", async (e) => {
+    filesDropZone.addEventListener("drop", (e) => {
+      e.preventDefault();
+      clearDropActive();
+      const files = Array.from(e.dataTransfer?.files || []);
+      if (!files.length) return;
+      enqueueFilesUpload(files);
+    });
+    window.addEventListener("dragend", clearDropActive);
+    window.addEventListener("blur", clearDropActive);
+  }
+  const handleFilesItemClick = async (e) => {
     const resetFiltersBtn = e.target.closest("[data-reset-file-filters]");
     if (resetFiltersBtn) {
       state.fileFilterKind = "all";
@@ -6648,7 +7765,7 @@ function bindEvents() {
         if (Number.isInteger(idx) && idx >= 0) {
           state.lastSelectedIndex = idx;
         }
-        const row = check.closest("tr.file-row");
+        const row = check.closest("tr.file-row, .file-grid-card");
         row?.classList.toggle("is-selected", checked);
         renderBatchBar();
       }
@@ -6656,12 +7773,7 @@ function bindEvents() {
     }
     const gotoProxyBtn = e.target.closest("[data-goto-enable-proxy]");
     if (gotoProxyBtn) {
-      navigate("network");
-      setTimeout(() => {
-        const el = $("netFileProxy");
-        el?.scrollIntoView?.({ behavior: "smooth", block: "center" });
-        el?.focus?.();
-      }, 60);
+      openNetworkProxySetting();
       return;
     }
     const previewBtn = e.target.closest("[data-fs-preview]");
@@ -6685,11 +7797,12 @@ function bindEvents() {
       const isProxy = activeFsChannel() === "proxy";
       try {
         await copyText(url);
-        const orig = copyBtn.textContent;
-        copyBtn.textContent = "已复制";
+        const isIconOnly = copyBtn.classList.contains("grid-icon-btn");
+        const orig = isIconOnly ? null : copyBtn.textContent;
+        if (!isIconOnly) copyBtn.textContent = "已复制";
         copyBtn.classList.add("btn-copied");
         setTimeout(() => {
-          copyBtn.textContent = orig;
+          if (!isIconOnly && orig !== null) copyBtn.textContent = orig;
           copyBtn.classList.remove("btn-copied");
         }, 1800);
         toast(
@@ -6742,9 +7855,17 @@ function bindEvents() {
       const confirmMsg = isDir
         ? `确定删除目录 ${path} 吗？\n警告：将递归删除目录及其全部内容，且无法恢复。`
         : `确定删除文件 ${path} 吗？`;
-      if (!window.confirm(confirmMsg)) return;
+      const confirmed = await openConfirmModal({
+        title: isDir ? "确认删除目录" : "确认删除文件",
+        message: confirmMsg,
+        confirmText: "确认删除",
+        cancelText: "取消",
+        danger: true,
+      });
+      if (!confirmed) return;
       const scrollSnap = captureFilesScroll();
-      await withButtonLoading(delBtn, "删除中…", async () => {
+      const busyLabel = delBtn.classList.contains("grid-icon-btn") ? "" : "删除中…";
+      await withButtonLoading(delBtn, busyLabel, async () => {
         try {
           if (channel === "proxy") {
             await api.proxyFsDelete(deviceId, path, isDir);
@@ -6767,7 +7888,9 @@ function bindEvents() {
         }
       });
     }
-  });
+  };
+  $("filesTableBody").addEventListener("click", handleFilesItemClick);
+  $("filesGrid")?.addEventListener("click", handleFilesItemClick);
 
   // Generic prompt modal
   $("promptForm").addEventListener("submit", async (e) => {

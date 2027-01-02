@@ -24,6 +24,14 @@ struct Cli {
     #[arg(long, env = "P2P_CONTROLLER_URL")]
     controller: Option<String>,
 
+    /// Optional fallback controller URL(s) for active-standby failover.
+    #[arg(
+        long = "fallback-controller",
+        env = "P2P_FALLBACK_CONTROLLER_URLS",
+        value_delimiter = ','
+    )]
+    fallback_controllers: Vec<String>,
+
     /// Master token for authenticating with p2p-controller.
     #[arg(long, env = "P2P_MASTER_TOKEN")]
     token: Option<String>,
@@ -93,8 +101,16 @@ struct Cli {
     direct_peer_id: Option<String>,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+    rt_builder.enable_all();
+    #[cfg(any(target_arch = "arm", target_os = "android"))]
+    rt_builder.worker_threads(2);
+    let rt = rt_builder.build()?;
+    rt.block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -115,12 +131,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(v) = cli.controller {
         cfg.controller_url = v;
     }
+    if !cli.fallback_controllers.is_empty() {
+        cfg.fallback_controller_urls = cli.fallback_controllers;
+    }
     if let Some(v) = cli.token {
         cfg.master_token = v;
     }
     if let Some(v) = cli.device_id {
         cfg.device_id = v;
     }
+    cfg.device_id = p2p_agent::config::load_or_persist_device_id(
+        cli.config.as_deref(),
+        &cfg.device_id,
+    );
     if let Some(v) = cli.name {
         cfg.device_name = v;
     }

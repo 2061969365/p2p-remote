@@ -159,6 +159,172 @@ class KeepaliveTest {
     }
 
     @Test
+    fun shouldAutoReconnectDoesNotStormWhenControllerOnlineAndZeroTargetPeersOnline() {
+        // Controller online, awaiting peer, 0 peers online (empty links): MUST NOT reconnect storm every 15s.
+        val idleZeroPeers = P2pStatus(
+            state = "awaiting_peer",
+            controllerConnected = true,
+            connectedPeers = emptyList(),
+            links = emptyList()
+        )
+        assertFalse(
+            KeepaliveAdvisor.shouldAutoReconnect(
+                status = idleZeroPeers,
+                engineActive = true,
+                explicitlyStopped = false,
+                lastReconnectMs = 0L,
+                nowMs = 60_000L
+            )
+        )
+
+        // Controller online, only offline peer links: MUST NOT reconnect storm.
+        val offlineOnlyPeer = P2pStatus(
+            state = "awaiting_peer",
+            controllerConnected = true,
+            links = listOf(
+                StatusLink(peerDeviceId = "win-1", state = "offline", phaseDetail = "peer offline")
+            )
+        )
+        assertFalse(
+            KeepaliveAdvisor.shouldAutoReconnect(
+                status = offlineOnlyPeer,
+                engineActive = true,
+                explicitlyStopped = false,
+                lastReconnectMs = 0L,
+                nowMs = 60_000L
+            )
+        )
+
+        // Controller online, explicit online target peer exists but neither connected nor punching: SHOULD reconnect.
+        assertTrue(
+            KeepaliveAdvisor.shouldAutoReconnect(
+                status = idleZeroPeers,
+                engineActive = true,
+                explicitlyStopped = false,
+                lastReconnectMs = 0L,
+                nowMs = 60_000L,
+                hasOnlineTargetPeer = true
+            )
+        )
+
+        // Controller online, stalled non-offline peer link: SHOULD reconnect.
+        val stalledOnlinePeer = P2pStatus(
+            state = "awaiting_peer",
+            controllerConnected = true,
+            links = listOf(
+                StatusLink(peerDeviceId = "win-1", state = "disconnected", phaseDetail = "handshake timeout")
+            )
+        )
+        assertTrue(
+            KeepaliveAdvisor.shouldAutoReconnect(
+                status = stalledOnlinePeer,
+                engineActive = true,
+                explicitlyStopped = false,
+                lastReconnectMs = 0L,
+                nowMs = 60_000L
+            )
+        )
+
+        // Controller online, explicit error state: SHOULD reconnect.
+        val errorStatus = P2pStatus(state = "error", controllerConnected = true, lastError = "socket closed")
+        assertTrue(
+            KeepaliveAdvisor.shouldAutoReconnect(
+                status = errorStatus,
+                engineActive = true,
+                explicitlyStopped = false,
+                lastReconnectMs = 0L,
+                nowMs = 60_000L
+            )
+        )
+    }
+
+    @Test
+    fun highPerfLocksAndWatchdogIntervalAdaptToScreenAndActivity() {
+        // Screen OFF + 0 transfers + no VPN + no active traffic + not connecting -> release locks & 15s watchdog.
+        assertFalse(
+            KeepaliveAdvisor.shouldHoldHighPerfLocks(
+                isScreenInteractive = false,
+                activeTransferCount = 0,
+                hasActiveVpn = false,
+                hasActiveTunnelTraffic = false,
+                isConnectingOrPunching = false
+            )
+        )
+        assertEquals(
+            15_000L,
+            KeepaliveAdvisor.computeWatchdogIntervalMs(
+                isScreenInteractive = false,
+                activeTransferCount = 0,
+                isConnectingOrPunching = false
+            )
+        )
+
+        // Screen ON -> hold locks & 2.5s watchdog.
+        assertTrue(
+            KeepaliveAdvisor.shouldHoldHighPerfLocks(
+                isScreenInteractive = true,
+                activeTransferCount = 0,
+                hasActiveVpn = false,
+                hasActiveTunnelTraffic = false
+            )
+        )
+        assertEquals(
+            2_500L,
+            KeepaliveAdvisor.computeWatchdogIntervalMs(
+                isScreenInteractive = true,
+                activeTransferCount = 0,
+                isConnectingOrPunching = false
+            )
+        )
+
+        // Screen OFF but active transfer -> hold locks & 2.5s watchdog.
+        assertTrue(
+            KeepaliveAdvisor.shouldHoldHighPerfLocks(
+                isScreenInteractive = false,
+                activeTransferCount = 1,
+                hasActiveVpn = false,
+                hasActiveTunnelTraffic = false
+            )
+        )
+        assertEquals(
+            2_500L,
+            KeepaliveAdvisor.computeWatchdogIntervalMs(
+                isScreenInteractive = false,
+                activeTransferCount = 1,
+                isConnectingOrPunching = false
+            )
+        )
+
+        // Screen OFF but active VPN or recent traffic -> hold locks.
+        assertTrue(
+            KeepaliveAdvisor.shouldHoldHighPerfLocks(
+                isScreenInteractive = false,
+                activeTransferCount = 0,
+                hasActiveVpn = true,
+                hasActiveTunnelTraffic = false
+            )
+        )
+        assertTrue(
+            KeepaliveAdvisor.shouldHoldHighPerfLocks(
+                isScreenInteractive = false,
+                activeTransferCount = 0,
+                hasActiveVpn = false,
+                hasActiveTunnelTraffic = true
+            )
+        )
+
+        // Screen OFF but connecting/punching -> 2.5s watchdog.
+        assertEquals(
+            2_500L,
+            KeepaliveAdvisor.computeWatchdogIntervalMs(
+                isScreenInteractive = false,
+                activeTransferCount = 0,
+                isConnectingOrPunching = true
+            )
+        )
+    }
+
+    @Test
     fun isMeaningfulNetworkChangeFiltersNoiseAndVpnFlips() {
         assertFalse(KeepaliveAdvisor.isMeaningfulNetworkChange(null, "100:wifi", false, false))
         assertFalse(KeepaliveAdvisor.isMeaningfulNetworkChange("100:wifi", "100:wifi", false, false))

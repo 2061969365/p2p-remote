@@ -46,6 +46,8 @@ pub enum RpcOp {
         path: String,
         offset: u64,
         len: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary: bool,
     },
     WriteChunk {
         path: String,
@@ -68,6 +70,8 @@ pub enum RpcOp {
     Thumbnail {
         path: String,
         max_dim: u32,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        binary: bool,
     },
     PowerAction {
         action: PowerActionKind,

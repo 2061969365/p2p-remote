@@ -2,12 +2,14 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use futures_util::future::join_all;
 use p2p_proto::{
     ControllerToAgent, DeviceInfo, LinkStatus, MemberConfig, NetworkConfig, NetworkMode,
     PeerEndpointInfo, PowerActionKind, PowerResult, RpcData, RpcOp, UpdateStage,
 };
+use sha2::Sha256;
 use thiserror::Error;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, RwLock};
@@ -25,6 +27,9 @@ use crate::updates::{
 /// if its control WebSocket is not currently tracked and it has not cleanly disconnected.
 pub const HEARTBEAT_ONLINE_SECS: u64 = 45;
 
+/// Minimum interval in seconds between SQLite writes for unchanged device heartbeats.
+pub const HEARTBEAT_PERSIST_INTERVAL_SECS: i64 = 300;
+
 /// Maximum age in seconds of a reported link before it is pruned as stale.
 pub const LINK_STALE_SECS: u64 = 15;
 
@@ -36,6 +41,29 @@ pub const AGENT_CONTROL_QUEUE_CAP: usize = 64;
 
 /// Bounded per-agent channel capacity for file-proxy frames.
 pub const AGENT_PROXY_QUEUE_CAP: usize = 64;
+
+/// Maximum number of concurrent active chunked emergency proxy upload sessions.
+pub const CHUNKED_PROXY_UPLOAD_MAX_SESSIONS: usize = 32;
+
+/// Idle TTL before an abandoned chunked emergency proxy upload session is reaped (15 minutes).
+pub const CHUNKED_PROXY_UPLOAD_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// In-memory state for an active multi-request chunked emergency proxy upload session.
+pub struct ChunkedUploadSession {
+    pub upload_id: String,
+    pub device: String,
+    pub target_path: String,
+    pub temp_path: String,
+    pub total_size: Option<u64>,
+    pub overwrite: bool,
+    pub received_bytes: u64,
+    pub wrote_any: bool,
+    pub hasher: Sha256,
+    pub last_activity: Instant,
+    pub closed: bool,
+}
+
+type ProxyUploadSessionMap = HashMap<String, Arc<tokio::sync::Mutex<ChunkedUploadSession>>>;
 
 /// Prioritized, bounded outbound channels to a connected agent WebSocket.
 #[derive(Clone)]
@@ -155,6 +183,27 @@ struct ConnectedAgent {
     tx: AgentSender,
 }
 
+#[derive(Clone)]
+struct PersistedDeviceMeta {
+    persisted_at_unix: i64,
+    snapshot: DeviceInfo,
+}
+
+fn device_metadata_changed(prev: &DeviceInfo, current: &DeviceInfo) -> bool {
+    prev.device_id != current.device_id
+        || prev.name != current.name
+        || prev.os != current.os
+        || prev.arch != current.arch
+        || prev.version != current.version
+        || prev.online != current.online
+        || prev.nat_type != current.nat_type
+        || prev.port_step != current.port_step
+        || prev.ipv4_candidates != current.ipv4_candidates
+        || prev.ipv6_candidates != current.ipv6_candidates
+        || prev.virtual_ip != current.virtual_ip
+        || prev.capabilities != current.capabilities
+}
+
 fn peer_endpoint_online(device: &DeviceInfo, live_ids: &HashSet<String>, now: u64) -> bool {
     live_ids.contains(&device.device_id)
         || (device.online
@@ -229,6 +278,8 @@ pub struct AppState {
     pub store: Store,
     pub master_token: MasterToken,
     pub public_url: String,
+    pub fallback_public_url: Option<String>,
+    pub trust_proxy_headers: bool,
     public_url_dynamic: bool,
     pub web_dir: PathBuf,
     pub releases_dir: PathBuf,
@@ -238,13 +289,18 @@ pub struct AppState {
     next_conn_id: Arc<AtomicU64>,
     next_proxy_req_id: Arc<AtomicU64>,
     next_update_job_id: Arc<AtomicU64>,
+    delete_epoch: Arc<AtomicU64>,
     online_agents: Arc<RwLock<HashMap<String, ConnectedAgent>>>,
+    last_seen_mem: Arc<RwLock<HashMap<String, i64>>>,
+    last_persisted_devices: Arc<RwLock<HashMap<String, PersistedDeviceMeta>>>,
     links: Arc<RwLock<HashMap<(String, String), LinkStatus>>>,
     pending_file_proxy: Arc<Mutex<PendingProxyMap>>,
     pending_power_control: Arc<Mutex<PendingPowerMap>>,
+    proxy_upload_sessions: Arc<Mutex<ProxyUploadSessionMap>>,
     update_jobs: Arc<RwLock<HashMap<String, UpdateJob>>>,
     manifest_cache: Arc<RwLock<Option<(u64, UnifiedReleaseManifest)>>>,
     cached_config: Arc<RwLock<NetworkConfig>>,
+    network_config_write_lock: Arc<tokio::sync::Mutex<()>>,
     allow_file_proxy_cached: Arc<AtomicBool>,
 }
 
@@ -263,6 +319,8 @@ impl AppState {
             store,
             master_token,
             public_url: public_url.trim_end_matches('/').to_string(),
+            fallback_public_url: None,
+            trust_proxy_headers: false,
             public_url_dynamic: false,
             web_dir,
             releases_dir: PathBuf::from("releases"),
@@ -272,19 +330,36 @@ impl AppState {
             next_conn_id: Arc::new(AtomicU64::new(1)),
             next_proxy_req_id: Arc::new(AtomicU64::new(1)),
             next_update_job_id: Arc::new(AtomicU64::new(1)),
+            delete_epoch: Arc::new(AtomicU64::new(0)),
             online_agents: Arc::new(RwLock::new(HashMap::new())),
+            last_seen_mem: Arc::new(RwLock::new(HashMap::new())),
+            last_persisted_devices: Arc::new(RwLock::new(HashMap::new())),
             links: Arc::new(RwLock::new(HashMap::new())),
             pending_file_proxy: Arc::new(Mutex::new(HashMap::new())),
             pending_power_control: Arc::new(Mutex::new(HashMap::new())),
+            proxy_upload_sessions: Arc::new(Mutex::new(HashMap::new())),
             update_jobs: Arc::new(RwLock::new(HashMap::new())),
             manifest_cache: Arc::new(RwLock::new(None)),
             cached_config: Arc::new(RwLock::new(initial_config)),
+            network_config_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             allow_file_proxy_cached: Arc::new(AtomicBool::new(initial_proxy)),
         }
     }
 
     pub fn with_stun_public_addr(mut self, stun_public_addr: Option<String>) -> Self {
         self.stun_public_addr = stun_public_addr;
+        self
+    }
+
+    pub fn with_fallback_public_url(mut self, fallback_public_url: Option<String>) -> Self {
+        self.fallback_public_url = fallback_public_url
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn with_trust_proxy_headers(mut self, enabled: bool) -> Self {
+        self.trust_proxy_headers = enabled;
         self
     }
 
@@ -341,6 +416,43 @@ impl AppState {
         *self.cached_config.write().await = config;
     }
 
+    /// Persists `config` to SQLite via `spawn_blocking` without holding `cached_config`
+    /// across I/O, then updates the in-memory cache.
+    pub async fn update_network_config(&self, config: NetworkConfig) -> Result<(), StoreError> {
+        let _write_guard = self.network_config_write_lock.lock().await;
+        self.store.set_network_config_async(config.clone()).await?;
+        self.set_cached_network_config(config).await;
+        Ok(())
+    }
+
+    /// Returns all devices from SQLite merged with real-time in-memory `last_seen_unix`.
+    pub async fn list_devices(&self) -> Result<Vec<DeviceInfo>, StoreError> {
+        let mut devices = self.store.list_devices_async().await?;
+        let mem = self.last_seen_mem.read().await;
+        for dev in &mut devices {
+            if let Some(&ts) = mem.get(&dev.device_id) {
+                if ts > 0 {
+                    dev.last_seen_unix = dev.last_seen_unix.max(ts as u64);
+                }
+            }
+        }
+        Ok(devices)
+    }
+
+    /// Returns a single device from SQLite merged with real-time in-memory `last_seen_unix`.
+    pub async fn get_device(&self, device_id: &str) -> Result<Option<DeviceInfo>, StoreError> {
+        let mut device = self.store.get_device_async(device_id.to_string()).await?;
+        if let Some(ref mut dev) = device {
+            let mem = self.last_seen_mem.read().await;
+            if let Some(&ts) = mem.get(&dev.device_id) {
+                if ts > 0 {
+                    dev.last_seen_unix = dev.last_seen_unix.max(ts as u64);
+                }
+            }
+        }
+        Ok(device)
+    }
+
     pub fn is_file_proxy_enabled(&self) -> bool {
         self.allow_file_proxy_cached.load(Ordering::Acquire)
     }
@@ -358,13 +470,14 @@ impl AppState {
             if prev.conn_id != conn_id {
                 prev.tx.revoke();
                 self.cancel_pending_file_proxy_conn(&device_id, prev.conn_id);
+                self.cancel_pending_power_control_conn(&device_id, prev.conn_id);
             }
         }
     }
 
-    /// Registers a live agent and persists its device record while holding the
-    /// online-agent lock, so a concurrent delete can never be resurrected by a
-    /// stale connection's heartbeat. Replaced connections are revoked.
+    /// Registers a live agent and persists its device record via `spawn_blocking`
+    /// without holding `online_agents` across SQLite I/O. Replaced connections are
+    /// revoked, and a concurrent delete race cannot resurrect a deleted row.
     pub async fn register_agent_with_device(
         &self,
         device: &DeviceInfo,
@@ -372,27 +485,62 @@ impl AppState {
         tx: AgentSender,
     ) -> Result<(), StoreError> {
         let device_id = device.device_id.clone();
+        let reg_ts = if device.last_seen_unix > 0 {
+            device.last_seen_unix as i64
+        } else {
+            unix_now() as i64
+        };
         let previous = {
             let mut agents = self.online_agents.write().await;
-            let previous = agents.insert(device_id.clone(), ConnectedAgent { conn_id, tx });
-            if let Err(err) = self.store.upsert_device(device) {
-                match previous {
-                    Some(prev) => {
-                        agents.insert(device_id.clone(), prev);
-                    }
-                    None => {
-                        agents.remove(&device_id);
-                    }
-                }
-                return Err(err);
-            }
-            previous
+            agents.insert(device_id.clone(), ConnectedAgent { conn_id, tx })
         };
         if let Some(prev) = previous {
             if prev.conn_id != conn_id {
                 prev.tx.revoke();
                 self.cancel_pending_file_proxy_conn(&device_id, prev.conn_id);
+                self.cancel_pending_power_control_conn(&device_id, prev.conn_id);
             }
+        }
+
+        let epoch_before = self.delete_epoch.load(Ordering::Acquire);
+        if let Err(err) = self.store.upsert_device_async(device.clone()).await {
+            let mut agents = self.online_agents.write().await;
+            if agents
+                .get(&device_id)
+                .is_some_and(|current| current.conn_id == conn_id)
+            {
+                agents.remove(&device_id);
+            }
+            return Err(err);
+        }
+
+        let active_conn = {
+            let agents = self.online_agents.read().await;
+            agents.get(&device_id).map(|a| a.conn_id)
+        };
+        match active_conn {
+            Some(id) if id == conn_id => {
+                {
+                    let mut mem = self.last_seen_mem.write().await;
+                    let entry = mem.entry(device_id.clone()).or_insert(reg_ts);
+                    if reg_ts > *entry {
+                        *entry = reg_ts;
+                    }
+                }
+                self.last_persisted_devices.write().await.insert(
+                    device_id,
+                    PersistedDeviceMeta {
+                        persisted_at_unix: reg_ts,
+                        snapshot: device.clone(),
+                    },
+                );
+            }
+            None if self.delete_epoch.load(Ordering::Acquire) != epoch_before => {
+                let _ = self.store.delete_device_async(device_id.clone()).await;
+                self.last_seen_mem.write().await.remove(&device_id);
+                self.last_persisted_devices.write().await.remove(&device_id);
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -400,13 +548,15 @@ impl AppState {
     /// Ensures a newly registered device is included in `network_config.members`
     /// with a unique `virtual_ip` when running in TUN/mesh modes (`mode != PortForward`).
     /// Returns `(current_config, changed)` so callers can broadcast updates when modified.
+    /// Never holds `cached_config` across SQLite I/O.
     pub async fn ensure_device_in_network_members(
         &self,
         device: &DeviceInfo,
     ) -> (NetworkConfig, bool) {
-        let mut cfg = self.cached_config.write().await;
+        let _write_guard = self.network_config_write_lock.lock().await;
+        let cfg = self.cached_config.read().await.clone();
         if cfg.mode == NetworkMode::PortForward {
-            return (cfg.clone(), false);
+            return (cfg, false);
         }
 
         let mut next = cfg.clone();
@@ -438,7 +588,7 @@ impl AppState {
         }
 
         if !needs_save {
-            return (cfg.clone(), false);
+            return (cfg, false);
         }
 
         crate::api::reconcile_member_virtual_ips(&mut next);
@@ -447,18 +597,16 @@ impl AppState {
             .unwrap_or_default()
             .as_secs();
 
-        if let Err(err) = self.store.set_network_config(&next) {
+        if let Err(err) = self.store.set_network_config_async(next.clone()).await {
             warn!(
                 device_id = %device.device_id,
                 error = %err,
                 "failed to persist auto-added network member"
             );
-            return (cfg.clone(), false);
+            return (cfg, false);
         }
 
-        self.allow_file_proxy_cached
-            .store(next.allow_file_proxy, Ordering::Release);
-        *cfg = next.clone();
+        self.set_cached_network_config(next.clone()).await;
         (next, true)
     }
 
@@ -470,46 +618,113 @@ impl AppState {
             .is_some_and(|agent| agent.conn_id == conn_id)
     }
 
-    /// Persists a heartbeat only while `conn_id` is still the active owner of
-    /// `device.device_id`. The ownership check and upsert are serialized against
-    /// delete/replace via the online-agent lock.
+    /// Updates in-memory `last_seen_unix` immediately when `conn_id` owns `device.device_id`,
+    /// coalescing SQLite writes so unchanged heartbeats only persist at most once per
+    /// `HEARTBEAT_PERSIST_INTERVAL_SECS` (5 minutes) while metadata changes persist immediately.
+    /// Never holds `online_agents` across SQLite I/O.
     pub async fn heartbeat_device_if_owner(
         &self,
         device: &DeviceInfo,
         conn_id: u64,
     ) -> Result<bool, StoreError> {
-        let agents = self.online_agents.read().await;
-        let owns = agents
-            .get(&device.device_id)
-            .is_some_and(|agent| agent.conn_id == conn_id);
+        let owns = {
+            let agents = self.online_agents.read().await;
+            agents
+                .get(&device.device_id)
+                .is_some_and(|agent| agent.conn_id == conn_id)
+        };
         if !owns {
             return Ok(false);
         }
-        self.store.upsert_device(device)?;
-        Ok(true)
+
+        let hb_ts = if device.last_seen_unix > 0 {
+            device.last_seen_unix as i64
+        } else {
+            unix_now() as i64
+        };
+
+        {
+            let mut mem = self.last_seen_mem.write().await;
+            let entry = mem.entry(device.device_id.clone()).or_insert(hb_ts);
+            if hb_ts > *entry {
+                *entry = hb_ts;
+            }
+        }
+
+        let should_persist = {
+            let persisted = self.last_persisted_devices.read().await;
+            match persisted.get(&device.device_id) {
+                None => true,
+                Some(prev) => {
+                    device_metadata_changed(&prev.snapshot, device)
+                        || hb_ts.saturating_sub(prev.persisted_at_unix)
+                            >= HEARTBEAT_PERSIST_INTERVAL_SECS
+                }
+            }
+        };
+
+        if !should_persist {
+            return Ok(true);
+        }
+
+        let epoch_before = self.delete_epoch.load(Ordering::Acquire);
+        self.store.upsert_device_async(device.clone()).await?;
+
+        if self.is_active_conn(&device.device_id, conn_id).await {
+            self.last_persisted_devices.write().await.insert(
+                device.device_id.clone(),
+                PersistedDeviceMeta {
+                    persisted_at_unix: hb_ts,
+                    snapshot: device.clone(),
+                },
+            );
+            Ok(true)
+        } else {
+            if !self.has_live_ws(&device.device_id).await
+                && self.delete_epoch.load(Ordering::Acquire) != epoch_before
+            {
+                let _ = self
+                    .store
+                    .delete_device_async(device.device_id.clone())
+                    .await;
+                self.last_seen_mem.write().await.remove(&device.device_id);
+                self.last_persisted_devices
+                    .write()
+                    .await
+                    .remove(&device.device_id);
+            }
+            Ok(false)
+        }
     }
 
-    /// Deletes a device from the store and revokes its live connection atomically
-    /// with respect to heartbeat ownership checks. Links, network members, and port
-    /// mappings that reference the device are cascaded away as well.
+    /// Deletes a device from the store and revokes its live connection without holding
+    /// `online_agents` across SQLite I/O. Links, network members, and port mappings that
+    /// reference the device are cascaded away as well.
     pub async fn delete_device_and_revoke(&self, device_id: &str) -> Result<bool, StoreError> {
-        let (removed, tombstone) = {
+        self.delete_epoch.fetch_add(1, Ordering::AcqRel);
+        let removed = {
             let mut agents = self.online_agents.write().await;
-            let tombstone = self
-                .store
-                .list_devices()
-                .ok()
-                .and_then(|devices| devices.into_iter().find(|d| d.device_id == device_id));
-            let deleted = self.store.delete_device(device_id)?;
-            if !deleted {
-                return Ok(false);
-            }
-            (agents.remove(device_id), tombstone)
+            agents.remove(device_id)
         };
         if let Some(prev) = removed {
             prev.tx.revoke();
             self.cancel_pending_file_proxy_conn(device_id, prev.conn_id);
+            self.cancel_pending_power_control_conn(device_id, prev.conn_id);
         }
+        self.last_seen_mem.write().await.remove(device_id);
+        self.last_persisted_devices.write().await.remove(device_id);
+
+        let tombstone = self
+            .store
+            .get_device_async(device_id.to_string())
+            .await
+            .ok()
+            .flatten();
+        let deleted = self.store.delete_device_async(device_id.to_string()).await?;
+        if !deleted {
+            return Ok(false);
+        }
+
         let links_changed = {
             let mut links = self.links.write().await;
             let before = links.len();
@@ -517,6 +732,7 @@ impl AppState {
             links.len() != before
         };
         self.cancel_pending_file_proxy(device_id);
+        self.cancel_pending_power_control(device_id);
         if links_changed {
             self.emit_event("links");
         }
@@ -545,12 +761,13 @@ impl AppState {
         if removed_ids.is_empty() {
             return Ok(false);
         }
-        let mut config = self.store.get_network_config()?;
+        let _write_guard = self.network_config_write_lock.lock().await;
+        let mut config = self.store.get_network_config_async().await?;
         if !prune_removed_devices_from_network(&mut config, removed_ids) {
             return Ok(false);
         }
         config.updated_at_unix = unix_now();
-        self.store.set_network_config(&config)?;
+        self.store.set_network_config_async(config.clone()).await?;
         self.set_cached_network_config(config).await;
         Ok(true)
     }
@@ -558,53 +775,66 @@ impl AppState {
     /// Deletes every genuinely offline device (no live WS and outside the heartbeat
     /// grace window), cascading through links, network members, and port mappings.
     /// Returns the IDs of the devices that were actually removed.
+    /// Never holds `online_agents` across SQLite I/O.
     pub async fn prune_offline_devices(&self) -> Result<Vec<String>, StoreError> {
-        let snapshot = self.store.list_devices()?;
-        let mut candidates = HashSet::new();
-        for device in snapshot {
-            if !self
-                .is_device_online(&device.device_id, device.online, device.last_seen_unix)
-                .await
-            {
-                candidates.insert(device.device_id);
-            }
-        }
-        if candidates.is_empty() {
+        let snapshot = self.list_devices().await?;
+        let to_delete: Vec<DeviceInfo> = {
+            let agents = self.online_agents.read().await;
+            let mem = self.last_seen_mem.read().await;
+            let now = unix_now();
+            snapshot
+                .into_iter()
+                .filter(|device| {
+                    let last_seen = mem
+                        .get(&device.device_id)
+                        .copied()
+                        .filter(|&ts| ts > 0)
+                        .map(|ts| device.last_seen_unix.max(ts as u64))
+                        .unwrap_or(device.last_seen_unix);
+                    !device_is_online(
+                        device.online,
+                        last_seen,
+                        agents.contains_key(&device.device_id),
+                        now,
+                    )
+                })
+                .collect()
+        };
+        if to_delete.is_empty() {
             return Ok(Vec::new());
         }
 
-        let now = unix_now();
+        self.delete_epoch.fetch_add(1, Ordering::AcqRel);
         let mut deleted = Vec::new();
         let mut tombstones = Vec::new();
-        {
-            // Re-check under the online-agent write lock so a concurrent
-            // register/heartbeat can never be misclassified from an older snapshot.
-            let agents = self.online_agents.write().await;
-            let devices = self.store.list_devices()?;
-            for device in devices {
-                if !candidates.contains(&device.device_id) {
-                    continue;
-                }
-                if device_is_online(
-                    device.online,
-                    device.last_seen_unix,
-                    agents.contains_key(&device.device_id),
-                    now,
-                ) {
-                    continue;
-                }
-                if self.store.delete_device(&device.device_id)? {
-                    deleted.push(device.device_id.clone());
-                    tombstones.push(device);
-                }
+        for device in to_delete {
+            if self.has_live_ws(&device.device_id).await {
+                continue;
+            }
+            if self
+                .store
+                .delete_device_async(device.device_id.clone())
+                .await?
+            {
+                deleted.push(device.device_id.clone());
+                tombstones.push(device);
             }
         }
         if deleted.is_empty() {
             return Ok(deleted);
         }
 
+        {
+            let mut mem = self.last_seen_mem.write().await;
+            let mut persisted = self.last_persisted_devices.write().await;
+            for device_id in &deleted {
+                mem.remove(device_id);
+                persisted.remove(device_id);
+            }
+        }
         for device_id in &deleted {
             self.cancel_pending_file_proxy(device_id);
+            self.cancel_pending_power_control(device_id);
         }
 
         let removed_ids: HashSet<String> = deleted.iter().cloned().collect();
@@ -635,8 +865,8 @@ impl AppState {
     }
 
     /// Removes the live WS entry (and both outgoing and incoming link entries + pending
-    /// file-proxy waiters) only if it still belongs to `conn_id`. Returns `true` if the
-    /// device is now offline.
+    /// file-proxy & power-control waiters) only if it still belongs to `conn_id`.
+    /// Returns `true` if the device is now offline.
     pub async fn unregister_agent(&self, device_id: &str, conn_id: u64) -> bool {
         let removed = {
             let mut agents = self.online_agents.write().await;
@@ -652,7 +882,12 @@ impl AppState {
             }
         };
         if removed {
-            if let Err(err) = self.store.set_device_online(device_id, false) {
+            self.last_persisted_devices.write().await.remove(device_id);
+            if let Err(err) = self
+                .store
+                .set_device_online_async(device_id.to_string(), false)
+                .await
+            {
                 warn!(device_id = %device_id, error = %err, "failed to mark device offline");
             }
             let links_changed = {
@@ -662,6 +897,7 @@ impl AppState {
                 links.len() != before
             };
             self.cancel_pending_file_proxy_conn(device_id, conn_id);
+            self.cancel_pending_power_control_conn(device_id, conn_id);
             if links_changed {
                 self.emit_event("links");
             }
@@ -806,7 +1042,14 @@ impl AppState {
         last_seen_unix: u64,
     ) -> bool {
         let has_live_ws = self.has_live_ws(device_id).await;
-        device_is_online(online_flag, last_seen_unix, has_live_ws, unix_now())
+        let effective_last_seen = {
+            let mem = self.last_seen_mem.read().await;
+            match mem.get(device_id).copied() {
+                Some(ts) if ts > 0 => last_seen_unix.max(ts as u64),
+                _ => last_seen_unix,
+            }
+        };
+        device_is_online(online_flag, effective_last_seen, has_live_ws, unix_now())
     }
 
     pub async fn send_to_device(&self, device_id: &str, msg: ControllerToAgent) -> bool {
@@ -828,7 +1071,7 @@ impl AppState {
             let agents = self.online_agents.read().await;
             agents.keys().cloned().collect()
         };
-        let Ok(devices) = self.store.list_devices() else {
+        let Ok(devices) = self.list_devices().await else {
             return Vec::new();
         };
         let now = unix_now();
@@ -973,7 +1216,13 @@ impl AppState {
         if let Some(prev) = removed {
             prev.tx.revoke();
             self.cancel_pending_file_proxy_conn(device_id, prev.conn_id);
-            if let Err(err) = self.store.set_device_online(device_id, false) {
+            self.cancel_pending_power_control_conn(device_id, prev.conn_id);
+            self.last_persisted_devices.write().await.remove(device_id);
+            if let Err(err) = self
+                .store
+                .set_device_online_async(device_id.to_string(), false)
+                .await
+            {
                 warn!(device_id = %device_id, error = %err, "failed to mark device offline");
             }
             self.emit_event("devices");
@@ -995,6 +1244,14 @@ impl AppState {
     fn cancel_pending_power_control(&self, device_id: &str) {
         if let Ok(mut pending) = self.pending_power_control.lock() {
             pending.retain(|_, (owner, _, _)| owner != device_id);
+        }
+    }
+
+    fn cancel_pending_power_control_conn(&self, device_id: &str, conn_id: u64) {
+        if let Ok(mut pending) = self.pending_power_control.lock() {
+            pending.retain(|_, (owner, owner_conn, _)| {
+                !(owner == device_id && *owner_conn == conn_id)
+            });
         }
     }
 
@@ -1340,6 +1597,113 @@ impl AppState {
             "ts": unix_now(),
             "job": job,
         }));
+    }
+
+    /// Registers a new chunked proxy upload session if under [`CHUNKED_PROXY_UPLOAD_MAX_SESSIONS`].
+    pub fn insert_proxy_upload_session(
+        &self,
+        session: ChunkedUploadSession,
+    ) -> Result<(), usize> {
+        let mut map = self
+            .proxy_upload_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.len() >= CHUNKED_PROXY_UPLOAD_MAX_SESSIONS {
+            return Err(CHUNKED_PROXY_UPLOAD_MAX_SESSIONS);
+        }
+        let id = session.upload_id.clone();
+        map.insert(id, Arc::new(tokio::sync::Mutex::new(session)));
+        Ok(())
+    }
+
+    /// Looks up an active chunked proxy upload session by `upload_id`.
+    pub fn get_proxy_upload_session(
+        &self,
+        upload_id: &str,
+    ) -> Option<Arc<tokio::sync::Mutex<ChunkedUploadSession>>> {
+        self.proxy_upload_sessions
+            .lock()
+            .ok()
+            .and_then(|map| map.get(upload_id).cloned())
+    }
+
+    /// Removes a chunked proxy upload session from the registry.
+    pub fn remove_proxy_upload_session(
+        &self,
+        upload_id: &str,
+    ) -> Option<Arc<tokio::sync::Mutex<ChunkedUploadSession>>> {
+        self.proxy_upload_sessions
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(upload_id))
+    }
+
+    /// Returns the number of currently registered chunked proxy upload sessions.
+    pub fn active_proxy_upload_session_count(&self) -> usize {
+        self.proxy_upload_sessions
+            .lock()
+            .map(|map| map.len())
+            .unwrap_or(0)
+    }
+
+    /// Reaps idle/expired chunked proxy upload sessions (`>= 15 min` idle TTL) and issues
+    /// best-effort `RpcOp::Delete` cleanup for abandoned temp files when the target device is online.
+    pub async fn reap_expired_proxy_uploads(&self) -> usize {
+        self.reap_expired_proxy_uploads_with_ttl(CHUNKED_PROXY_UPLOAD_IDLE_TTL)
+            .await
+    }
+
+    pub(crate) async fn reap_expired_proxy_uploads_with_ttl(&self, idle_ttl: Duration) -> usize {
+        let (removed_count, to_cleanup): (usize, Vec<(String, String)>) = {
+            let Ok(mut map) = self.proxy_upload_sessions.lock() else {
+                return 0;
+            };
+            let mut to_remove = Vec::new();
+            for (id, session_arc) in map.iter() {
+                if let Ok(mut session) = session_arc.try_lock() {
+                    if session.closed || session.last_activity.elapsed() >= idle_ttl {
+                        let was_closed = session.closed;
+                        session.closed = true;
+                        to_remove.push((
+                            id.clone(),
+                            if !was_closed && session.wrote_any {
+                                Some((session.device.clone(), session.temp_path.clone()))
+                            } else {
+                                None
+                            },
+                        ));
+                    }
+                }
+            }
+            let removed_count = to_remove.len();
+            let mut cleanup = Vec::new();
+            for (id, maybe_pair) in to_remove {
+                map.remove(&id);
+                if let Some(pair) = maybe_pair {
+                    cleanup.push(pair);
+                }
+            }
+            (removed_count, cleanup)
+        };
+
+        if !to_cleanup.is_empty() {
+            let tasks = to_cleanup.into_iter().map(|(device, temp_path)| async move {
+                if self.has_live_ws(&device).await {
+                    let _ = self
+                        .send_file_proxy_request(
+                            &device,
+                            RpcOp::Delete {
+                                path: temp_path,
+                                recursive: false,
+                            },
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                }
+            });
+            join_all(tasks).await;
+        }
+        removed_count
     }
 }
 
@@ -2028,5 +2392,161 @@ mod tests {
         assert!(state.prune_offline_devices().await.unwrap().is_empty());
         assert!(collect_event_kinds(&mut events).is_empty());
         assert!(rx_online.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn heartbeat_write_coalescing_updates_memory_and_persists_on_change_or_interval() {
+        let state = test_state();
+        let (tx, _c, _p) = AgentSender::channel_pair();
+        let mut dev = test_device("dev-coalesce");
+        dev.last_seen_unix = 1_000;
+        state
+            .register_agent_with_device(&dev, 1, tx)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            state
+                .store
+                .get_device("dev-coalesce")
+                .unwrap()
+                .unwrap()
+                .last_seen_unix,
+            1_000
+        );
+
+        // Unchanged heartbeat +15s: in-memory last_seen_unix advances, SQLite is NOT written.
+        let mut hb1 = dev.clone();
+        hb1.last_seen_unix = 1_015;
+        assert!(state.heartbeat_device_if_owner(&hb1, 1).await.unwrap());
+        assert_eq!(
+            state
+                .store
+                .get_device("dev-coalesce")
+                .unwrap()
+                .unwrap()
+                .last_seen_unix,
+            1_000,
+            "unchanged heartbeat within 300s must not write to SQLite"
+        );
+        assert_eq!(
+            state
+                .get_device("dev-coalesce")
+                .await
+                .unwrap()
+                .unwrap()
+                .last_seen_unix,
+            1_015,
+            "get_device must merge real-time last_seen_mem"
+        );
+        let listed = state.list_devices().await.unwrap();
+        assert_eq!(listed[0].last_seen_unix, 1_015);
+
+        // Another unchanged heartbeat +30s: still coalesced in memory.
+        let mut hb2 = dev.clone();
+        hb2.last_seen_unix = 1_030;
+        assert!(state.heartbeat_device_if_owner(&hb2, 1).await.unwrap());
+        assert_eq!(
+            state
+                .store
+                .get_device("dev-coalesce")
+                .unwrap()
+                .unwrap()
+                .last_seen_unix,
+            1_000
+        );
+        assert_eq!(
+            state
+                .get_device("dev-coalesce")
+                .await
+                .unwrap()
+                .unwrap()
+                .last_seen_unix,
+            1_030
+        );
+
+        // Metadata change (nat_type / version) immediately persists to SQLite.
+        let mut hb_changed = dev.clone();
+        hb_changed.nat_type = "symmetric".to_string();
+        hb_changed.version = "0.2.0".to_string();
+        hb_changed.last_seen_unix = 1_045;
+        assert!(state
+            .heartbeat_device_if_owner(&hb_changed, 1)
+            .await
+            .unwrap());
+        let stored_after_change = state.store.get_device("dev-coalesce").unwrap().unwrap();
+        assert_eq!(stored_after_change.nat_type, "symmetric");
+        assert_eq!(stored_after_change.version, "0.2.0");
+        assert_eq!(stored_after_change.last_seen_unix, 1_045);
+
+        // Unchanged heartbeat after >= 300s triggers periodic SQLite persistence.
+        let mut hb_periodic = hb_changed.clone();
+        hb_periodic.last_seen_unix = 1_045 + HEARTBEAT_PERSIST_INTERVAL_SECS as u64;
+        assert!(state
+            .heartbeat_device_if_owner(&hb_periodic, 1)
+            .await
+            .unwrap());
+        assert_eq!(
+            state
+                .store
+                .get_device("dev-coalesce")
+                .unwrap()
+                .unwrap()
+                .last_seen_unix,
+            1_045 + HEARTBEAT_PERSIST_INTERVAL_SECS as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn unregister_and_delete_cancel_pending_power_control() {
+        let state = test_state();
+        let (tx1, _c1, _p1) = AgentSender::channel_pair();
+        state
+            .register_agent_with_device(&test_device("dev-pwr"), 1, tx1)
+            .await
+            .unwrap();
+
+        let (reply_tx1, mut reply_rx1) = oneshot::channel();
+        state
+            .pending_power_control
+            .lock()
+            .unwrap()
+            .insert("pwr-1".to_string(), ("dev-pwr".to_string(), 1, reply_tx1));
+
+        assert!(state.unregister_agent("dev-pwr", 1).await);
+        assert!(matches!(
+            reply_rx1.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(state
+            .pending_power_control
+            .lock()
+            .unwrap()
+            .get("pwr-1")
+            .is_none());
+
+        let (tx2, _c2, _p2) = AgentSender::channel_pair();
+        state
+            .register_agent_with_device(&test_device("dev-pwr"), 2, tx2)
+            .await
+            .unwrap();
+        let (reply_tx2, mut reply_rx2) = oneshot::channel();
+        state
+            .pending_power_control
+            .lock()
+            .unwrap()
+            .insert("pwr-2".to_string(), ("dev-pwr".to_string(), 2, reply_tx2));
+
+        assert!(state.delete_device_and_revoke("dev-pwr").await.unwrap());
+        assert!(matches!(
+            reply_rx2.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(state
+            .pending_power_control
+            .lock()
+            .unwrap()
+            .get("pwr-2")
+            .is_none());
     }
 }

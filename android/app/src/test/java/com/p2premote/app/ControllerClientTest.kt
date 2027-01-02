@@ -271,6 +271,78 @@ class ControllerClientTest {
         assertTrue("tun_mtu change must change signature", baseSig != P2pForegroundService.buildConfigSignature(diffMtu))
         assertTrue("tun_cidr change must change signature", baseSig != P2pForegroundService.buildConfigSignature(diffCidr))
         assertTrue("forwards change must change signature", baseSig != P2pForegroundService.buildConfigSignature(diffForwards))
+
+        val withFallback = base.dropLast(1) + ""","fallback_controller_urls":["https://cf.example.com"]}"""
+        assertTrue("fallback_controller_urls change must change signature", baseSig != P2pForegroundService.buildConfigSignature(withFallback))
+    }
+
+    @Test
+    fun proxyFsRenamePostsRenameEndpointWithBearerAuthorization() = runBlocking {
+        val server = TinyHttpServer { method, rawPath ->
+            if (method == "POST" && rawPath == "/api/v1/proxy-fs/rename") {
+                200 to """{"ok":true}"""
+            } else {
+                404 to """{"error":"not found"}"""
+            }
+        }
+        try {
+            val res = ControllerClient.proxyFsRename(
+                controllerUrl = server.baseUrl,
+                token = "rename-token",
+                deviceId = "win-host-1",
+                from = "C:\\Users\\demo\\old.txt",
+                to = "C:\\Users\\demo\\new.txt"
+            )
+            assertTrue("Expected rename success, got: ${res.exceptionOrNull()}", res.isSuccess)
+            assertEquals(1, server.requests.size)
+            assertEquals("POST", server.requests[0].method)
+            assertEquals("/api/v1/proxy-fs/rename", server.requests[0].path)
+            assertEquals("Bearer rename-token", server.requests[0].authorization)
+        } finally {
+            server.close()
+        }
+    }
+
+    @Test
+    fun controllerClientFailsOverToFallbackUrlOn5xxAndNotOn401() = runBlocking {
+        ControllerClient.clearFallbackUrls()
+        val failingPrimary = TinyHttpServer { _, _ -> 502 to """{"error":"bad gateway"}""" }
+        val healthyFallback = TinyHttpServer { _, rawPath ->
+            if (rawPath == "/api/v1/auth/verify") {
+                200 to """{"ok":true}"""
+            } else {
+                200 to """[]"""
+            }
+        }
+        val unauthorizedPrimary = TinyHttpServer { _, _ -> 401 to """{"error":"unauthorized"}""" }
+        try {
+            val verifyRes = ControllerClient.verifyToken(
+                controllerUrl = failingPrimary.baseUrl,
+                token = "dual-path-tok",
+                fallbackControllerUrl = healthyFallback.baseUrl
+            )
+            assertTrue("Expected failover verify success, got: ${verifyRes.exceptionOrNull()}", verifyRes.isSuccess)
+            assertEquals(true, verifyRes.getOrThrow())
+            assertEquals(1, failingPrimary.requests.size)
+            assertEquals(1, healthyFallback.requests.size)
+
+            // 401 must NOT fail over to standby
+            ControllerClient.clearFallbackUrls()
+            val unauthRes = ControllerClient.verifyToken(
+                controllerUrl = unauthorizedPrimary.baseUrl,
+                token = "bad-tok",
+                fallbackControllerUrl = healthyFallback.baseUrl
+            )
+            assertTrue(unauthRes.isSuccess)
+            assertEquals(false, unauthRes.getOrThrow())
+            assertEquals(1, unauthorizedPrimary.requests.size)
+            assertEquals(1, healthyFallback.requests.size)
+        } finally {
+            ControllerClient.clearFallbackUrls()
+            failingPrimary.close()
+            healthyFallback.close()
+            unauthorizedPrimary.close()
+        }
     }
 
     private class TinyHttpServer(

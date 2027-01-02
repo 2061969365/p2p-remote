@@ -21,10 +21,13 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use futures_util::stream;
 use futures_util::StreamExt;
-use p2p_proto::{FileEntry, LinkStatus, NetworkMode, PowerActionKind, RpcData, RpcOp};
+use p2p_proto::{
+    FileEntry, LinkStatus, NetworkMode, PowerActionKind, RpcData, RpcOp, CONTROL_RPC_RULE_IDX,
+};
 use p2p_rpc::{
-    fs_server::handle_fs_op, handle_power_action_async, FsPolicy, PowerExecutor, PowerPolicy,
-    RpcClient, RpcError, DEFAULT_CHUNK_SIZE,
+    fs_server::{handle_fs_op, handle_read_chunk_raw, handle_thumbnail_raw},
+    handle_power_action_async, FsPolicy, PowerExecutor, PowerPolicy, ReadChunkPayload, RpcClient,
+    RpcError, ThumbnailPayload, DEFAULT_CHUNK_SIZE,
 };
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -132,6 +135,8 @@ const DIRECT_THUMB_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024;
 const DIRECT_THUMB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 const THUMB_UNSUPPORTED_TTL: Duration = Duration::from_secs(60);
+const THUMB_UNSUPPORTED_CACHE_MAX: usize = 256;
+const FFMPEG_CACHE_TTL: Duration = Duration::from_secs(60);
 
 type ThumbCacheKey = (String, String, u64, u64, u32);
 
@@ -220,9 +225,32 @@ fn is_peer_thumb_unsupported(peer: &str) -> bool {
     false
 }
 
+fn mark_peer_thumb_unsupported_in(
+    map: &mut std::collections::HashMap<String, std::time::Instant>,
+    peer: &str,
+    now: std::time::Instant,
+) {
+    if map.len() >= THUMB_UNSUPPORTED_CACHE_MAX && !map.contains_key(peer) {
+        map.retain(|_, ts| now.saturating_duration_since(*ts) < THUMB_UNSUPPORTED_TTL);
+        while map.len() >= THUMB_UNSUPPORTED_CACHE_MAX {
+            let oldest_key = map
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone());
+            match oldest_key {
+                Some(k) => {
+                    map.remove(&k);
+                }
+                None => break,
+            }
+        }
+    }
+    map.insert(peer.to_string(), now);
+}
+
 fn mark_peer_thumb_unsupported(peer: &str) {
     if let Ok(mut guard) = direct_thumb_unsupported_cache().lock() {
-        guard.insert(peer.to_string(), std::time::Instant::now());
+        mark_peer_thumb_unsupported_in(&mut guard, peer, std::time::Instant::now());
     }
 }
 
@@ -276,12 +304,12 @@ pub struct LocalApiState {
 
 #[derive(Clone)]
 struct OriginGuardConfig {
-    allowed_controller_origin: Option<String>,
+    allowed_controller_origins: Arc<Vec<String>>,
 }
 
 #[derive(Clone)]
 struct ProxyClientState {
-    controller_url: String,
+    manager: Arc<SessionManager>,
     client: reqwest::Client,
 }
 
@@ -333,11 +361,8 @@ async fn proxy_to_controller(proxy_state: ProxyClientState, req: Request) -> Res
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
-    let upstream_url = format!(
-        "{}{}",
-        proxy_state.controller_url.trim_end_matches('/'),
-        path_and_query
-    );
+    let active_base = normalize_controller_http_base(&proxy_state.manager.active_controller_url());
+    let upstream_url = format!("{}{}", active_base.trim_end_matches('/'), path_and_query);
 
     let (parts, body) = req.into_parts();
     let mut upstream_req = proxy_state.client.request(method.clone(), &upstream_url);
@@ -359,18 +384,7 @@ async fn proxy_to_controller(proxy_state: ProxyClientState, req: Request) -> Res
     }
 
     if method != reqwest::Method::GET && method != reqwest::Method::HEAD {
-        let req_bytes = match to_bytes(body, MAX_UPLOAD_BYTES).await {
-            Ok(b) => b,
-            Err(e) => {
-                return api_err(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("request body exceeded limit or failed: {e}"),
-                );
-            }
-        };
-        if !req_bytes.is_empty() {
-            upstream_req = upstream_req.body(req_bytes);
-        }
+        upstream_req = upstream_req.body(reqwest::Body::wrap_stream(body.into_data_stream()));
     }
 
     let upstream_resp = match upstream_req.send().await {
@@ -425,15 +439,31 @@ async fn proxy_to_controller(proxy_state: ProxyClientState, req: Request) -> Res
         .unwrap_or_else(|_| api_err(StatusCode::BAD_GATEWAY, "failed to build proxy response"))
 }
 
+/// Build deduplicated normalized origins from all configured controller URLs
+/// (`[controller_url, ...fallback_controller_urls]`).
+fn collect_allowed_controller_origins(urls: &[String]) -> Vec<String> {
+    let mut origins = Vec::new();
+    for url in urls {
+        if let Some(origin) = extract_origin(url) {
+            if !origins.iter().any(|existing| existing == &origin) {
+                origins.push(origin);
+            }
+        }
+    }
+    origins
+}
+
 /// Build the Axum router for `/local-api/*` and the same-origin loopback Web console proxy.
 pub fn build_local_api_router(state: LocalApiState) -> Router {
-    let allowed_controller_origin = extract_origin(&state.manager.config().controller_url);
-    let cors_origin = allowed_controller_origin.clone();
+    let allowed_controller_origins = Arc::new(collect_allowed_controller_origins(
+        &state.manager.config().controller_urls(),
+    ));
+    let cors_origins = Arc::clone(&allowed_controller_origins);
     let origin_guard_cfg = OriginGuardConfig {
-        allowed_controller_origin,
+        allowed_controller_origins,
     };
     let proxy_state = ProxyClientState {
-        controller_url: normalize_controller_http_base(&state.manager.config().controller_url),
+        manager: Arc::clone(&state.manager),
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .build()
@@ -446,7 +476,7 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
                 let Ok(raw) = origin.to_str() else {
                     return false;
                 };
-                is_allowed_origin(raw, cors_origin.as_deref())
+                is_allowed_origin(raw, cors_origins.as_slice())
             },
         ))
         .allow_methods(Any)
@@ -636,7 +666,7 @@ async fn origin_guard_and_pna_middleware(
         let allowed = origin_hv
             .to_str()
             .ok()
-            .is_some_and(|raw| is_allowed_origin(raw, cfg.allowed_controller_origin.as_deref()));
+            .is_some_and(|raw| is_allowed_origin(raw, cfg.allowed_controller_origins.as_slice()));
         if !allowed {
             return api_err(StatusCode::FORBIDDEN, "origin not allowed");
         }
@@ -755,15 +785,13 @@ fn parse_origin_header(origin: &str) -> Option<String> {
     normalize_authority(scheme_lower, rest)
 }
 
-/// Return true if `origin` matches the configured controller origin or a loopback origin.
-fn is_allowed_origin(origin: &str, controller_origin: Option<&str>) -> bool {
+/// Return true if `origin` matches any configured controller origin or a loopback origin.
+fn is_allowed_origin(origin: &str, controller_origins: &[String]) -> bool {
     let Some(normalized) = parse_origin_header(origin) else {
         return false;
     };
-    if let Some(ctrl) = controller_origin {
-        if normalized == ctrl {
-            return true;
-        }
+    if controller_origins.iter().any(|ctrl| normalized == *ctrl) {
+        return true;
     }
     is_loopback_origin(&normalized)
 }
@@ -828,6 +856,25 @@ fn parse_start_seconds(raw: Option<&str>) -> Option<f64> {
 }
 
 fn find_ffmpeg_in_path() -> Option<PathBuf> {
+    static FFMPEG_CACHE: std::sync::OnceLock<
+        std::sync::Mutex<Option<(std::time::Instant, Option<PathBuf>)>>,
+    > = std::sync::OnceLock::new();
+    let cache = FFMPEG_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((checked_at, ref cached_path)) = *guard {
+            if checked_at.elapsed() < FFMPEG_CACHE_TTL {
+                return cached_path.clone();
+            }
+        }
+    }
+    let found = scan_ffmpeg_in_path();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((std::time::Instant::now(), found.clone()));
+    }
+    found
+}
+
+fn scan_ffmpeg_in_path() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("P2P_FFMPEG_PATH") {
         let p = PathBuf::from(explicit);
         if p.is_file() {
@@ -1191,16 +1238,244 @@ fn rpc_err_response(err: RpcError) -> Response {
     }
 }
 
+const RPC_POOL_MAX_IDLE_PER_PEER: usize = 2;
+const RPC_POOL_IDLE_TTL: Duration = Duration::from_secs(30);
+const RPC_POOL_MAX_PEERS: usize = 16;
+
+struct PooledRpcClient {
+    client: RpcClient,
+    session: std::sync::Weak<p2p_tunnel::TunnelSession>,
+    returned_at: std::time::Instant,
+}
+
+struct RpcPoolBucket {
+    owner: std::sync::Weak<SessionManager>,
+    last_used_seq: u64,
+    clients: Vec<PooledRpcClient>,
+}
+
+struct RpcClientPool {
+    seq: u64,
+    buckets: std::collections::HashMap<(usize, String), RpcPoolBucket>,
+}
+
+impl RpcClientPool {
+    fn new() -> Self {
+        Self {
+            seq: 0,
+            buckets: std::collections::HashMap::new(),
+        }
+    }
+
+    fn prune_stale(&mut self, now: std::time::Instant, to_close: &mut Vec<RpcClient>) {
+        self.buckets.retain(|_, bucket| {
+            if bucket.owner.upgrade().is_none() {
+                for entry in bucket.clients.drain(..) {
+                    to_close.push(entry.client);
+                }
+                return false;
+            }
+            let mut i = 0;
+            while i < bucket.clients.len() {
+                let expired = now.saturating_duration_since(bucket.clients[i].returned_at)
+                    > RPC_POOL_IDLE_TTL;
+                let dead_sess = bucket.clients[i].session.upgrade().is_none();
+                if expired || dead_sess {
+                    let removed = bucket.clients.swap_remove(i);
+                    to_close.push(removed.client);
+                } else {
+                    i += 1;
+                }
+            }
+            !bucket.clients.is_empty()
+        });
+    }
+
+    fn checkout(
+        &mut self,
+        manager: &Arc<SessionManager>,
+        peer: &str,
+        active_session: &Arc<p2p_tunnel::TunnelSession>,
+    ) -> (Option<RpcClient>, Vec<RpcClient>) {
+        let now = std::time::Instant::now();
+        let mut to_close = Vec::new();
+        self.prune_stale(now, &mut to_close);
+
+        let key = (Arc::as_ptr(manager) as usize, peer.to_string());
+        let mut found = None;
+        let mut remove_empty = false;
+        if let Some(bucket) = self.buckets.get_mut(&key) {
+            if bucket
+                .owner
+                .upgrade()
+                .is_some_and(|m| Arc::ptr_eq(&m, manager))
+            {
+                while let Some(entry) = bucket.clients.pop() {
+                    let alive = now.saturating_duration_since(entry.returned_at)
+                        <= RPC_POOL_IDLE_TTL
+                        && entry
+                            .session
+                            .upgrade()
+                            .is_some_and(|s| Arc::ptr_eq(&s, active_session));
+                    if alive {
+                        self.seq = self.seq.wrapping_add(1);
+                        bucket.last_used_seq = self.seq;
+                        found = Some(entry.client);
+                        break;
+                    } else {
+                        to_close.push(entry.client);
+                    }
+                }
+            } else {
+                for entry in bucket.clients.drain(..) {
+                    to_close.push(entry.client);
+                }
+            }
+            remove_empty = bucket.clients.is_empty();
+        }
+        if remove_empty {
+            self.buckets.remove(&key);
+        }
+        (found, to_close)
+    }
+
+    fn checkin(
+        &mut self,
+        manager: &Arc<SessionManager>,
+        peer: &str,
+        session: std::sync::Weak<p2p_tunnel::TunnelSession>,
+        client: RpcClient,
+    ) -> Vec<RpcClient> {
+        let now = std::time::Instant::now();
+        let mut to_close = Vec::new();
+        if session.upgrade().is_none() {
+            to_close.push(client);
+            return to_close;
+        }
+        self.prune_stale(now, &mut to_close);
+
+        let key = (Arc::as_ptr(manager) as usize, peer.to_string());
+        if !self.buckets.contains_key(&key) && self.buckets.len() >= RPC_POOL_MAX_PEERS {
+            if let Some(oldest_key) = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, b)| b.last_used_seq)
+                .map(|(k, _)| k.clone())
+            {
+                if let Some(evicted) = self.buckets.remove(&oldest_key) {
+                    for entry in evicted.clients {
+                        to_close.push(entry.client);
+                    }
+                }
+            }
+        }
+
+        self.seq = self.seq.wrapping_add(1);
+        let seq = self.seq;
+        let bucket = self.buckets.entry(key).or_insert_with(|| RpcPoolBucket {
+            owner: Arc::downgrade(manager),
+            last_used_seq: seq,
+            clients: Vec::with_capacity(RPC_POOL_MAX_IDLE_PER_PEER),
+        });
+        bucket.owner = Arc::downgrade(manager);
+        bucket.last_used_seq = seq;
+
+        if bucket.clients.len() < RPC_POOL_MAX_IDLE_PER_PEER {
+            bucket.clients.push(PooledRpcClient {
+                client,
+                session,
+                returned_at: now,
+            });
+        } else {
+            to_close.push(client);
+        }
+        to_close
+    }
+}
+
+fn rpc_client_pool() -> &'static std::sync::Mutex<RpcClientPool> {
+    static POOL: std::sync::OnceLock<std::sync::Mutex<RpcClientPool>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(RpcClientPool::new()))
+}
+
+fn spawn_close_rpc_clients(clients: Vec<RpcClient>) {
+    if clients.is_empty() {
+        return;
+    }
+    tokio::spawn(async move {
+        for mut c in clients {
+            c.close().await;
+        }
+    });
+}
+
+fn rpc_pool_checkout(
+    manager: &Arc<SessionManager>,
+    peer: &str,
+    active_session: &Arc<p2p_tunnel::TunnelSession>,
+) -> Option<RpcClient> {
+    let (found, to_close) = match rpc_client_pool().lock() {
+        Ok(mut guard) => guard.checkout(manager, peer, active_session),
+        Err(_) => return None,
+    };
+    spawn_close_rpc_clients(to_close);
+    found
+}
+
+fn rpc_pool_checkin(
+    manager: &Arc<SessionManager>,
+    peer: &str,
+    session: std::sync::Weak<p2p_tunnel::TunnelSession>,
+    client: RpcClient,
+) {
+    let to_close = match rpc_client_pool().lock() {
+        Ok(mut guard) => guard.checkin(manager, peer, session, client),
+        Err(_) => vec![client],
+    };
+    spawn_close_rpc_clients(to_close);
+}
+
+fn is_rpc_transport_error(err: &RpcError) -> bool {
+    match err {
+        RpcError::UnexpectedEof => true,
+        RpcError::Io(io_err) => matches!(
+            io_err.kind(),
+            std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::UnexpectedEof
+                | std::io::ErrorKind::TimedOut
+        ),
+        _ => false,
+    }
+}
+
+fn is_rpc_stream_reusable_error(err: &RpcError) -> bool {
+    matches!(err, RpcError::Remote(_))
+}
+
 enum RpcTarget {
     Local {
         fs_policy: FsPolicy,
         power_policy: PowerPolicy,
         power_executor: Arc<dyn PowerExecutor>,
     },
-    Remote(RpcClient),
+    Remote {
+        client: RpcClient,
+        manager: Arc<SessionManager>,
+        peer: String,
+        session: std::sync::Weak<p2p_tunnel::TunnelSession>,
+        from_pool: bool,
+    },
 }
 
 impl RpcTarget {
+    fn is_from_pool(&self) -> bool {
+        matches!(self, RpcTarget::Remote { from_pool: true, .. })
+    }
+
     async fn call(&mut self, op: RpcOp) -> Result<RpcData, RpcError> {
         match self {
             RpcTarget::Local {
@@ -1229,18 +1504,76 @@ impl RpcTarget {
                 };
                 res.map_err(RpcError::Remote)
             }
-            RpcTarget::Remote(client) => client.call(op).await,
+            RpcTarget::Remote { client, .. } => client.call(op).await,
         }
     }
 
+    async fn read_chunk(
+        &mut self,
+        path: &str,
+        offset: u64,
+        len: u32,
+    ) -> Result<ReadChunkPayload, RpcError> {
+        match self {
+            RpcTarget::Local { fs_policy, .. } => {
+                let raw = handle_read_chunk_raw(fs_policy, path, offset, len)
+                    .await
+                    .map_err(RpcError::Remote)?;
+                Ok(ReadChunkPayload {
+                    offset: raw.offset,
+                    bytes: raw.bytes,
+                    eof: raw.eof,
+                    total_size: raw.total_size,
+                })
+            }
+            RpcTarget::Remote { client, .. } => client.read_chunk(path, offset, len).await,
+        }
+    }
+
+    async fn thumbnail(&mut self, path: &str, max_dim: u32) -> Result<ThumbnailPayload, RpcError> {
+        match self {
+            RpcTarget::Local { fs_policy, .. } => {
+                let raw = handle_thumbnail_raw(fs_policy, path, max_dim)
+                    .await
+                    .map_err(RpcError::Remote)?;
+                Ok(ThumbnailPayload {
+                    mime: raw.mime,
+                    bytes: raw.bytes,
+                    width: raw.width,
+                    height: raw.height,
+                })
+            }
+            RpcTarget::Remote { client, .. } => client.thumbnail(path, max_dim).await,
+        }
+    }
+
+    /// Return a healthy remote `RpcClient` back to the per-peer idle pool.
+    fn release(self) {
+        if let RpcTarget::Remote {
+            client,
+            manager,
+            peer,
+            session,
+            ..
+        } = self
+        {
+            rpc_pool_checkin(&manager, &peer, session, client);
+        }
+    }
+
+    /// Discard and close a broken/unsynchronized remote `RpcClient`.
     async fn close(self) {
-        if let RpcTarget::Remote(mut client) = self {
+        if let RpcTarget::Remote { mut client, .. } = self {
             client.close().await;
         }
     }
 }
 
-async fn open_rpc_target(state: &LocalApiState, peer: &str) -> Result<RpcTarget, Response> {
+async fn open_rpc_target_inner(
+    state: &LocalApiState,
+    peer: &str,
+    allow_pool: bool,
+) -> Result<RpcTarget, Response> {
     if peer == state.manager.device_id() {
         let cfg = state.manager.config();
         return Ok(RpcTarget::Local {
@@ -1249,9 +1582,102 @@ async fn open_rpc_target(state: &LocalApiState, peer: &str) -> Result<RpcTarget,
             power_executor: state.manager.power_executor(),
         });
     }
-    match state.manager.open_rpc_client(peer).await {
-        Ok(client) => Ok(RpcTarget::Remote(client)),
+    let Some(entry) = state.manager.get_peer(peer).await else {
+        return Err(api_err(
+            StatusCode::BAD_GATEWAY,
+            format!("peer '{peer}' is not connected"),
+        ));
+    };
+    if allow_pool {
+        if let Some(client) = rpc_pool_checkout(&state.manager, peer, &entry.session) {
+            return Ok(RpcTarget::Remote {
+                client,
+                manager: Arc::clone(&state.manager),
+                peer: peer.to_string(),
+                session: Arc::downgrade(&entry.session),
+                from_pool: true,
+            });
+        }
+    }
+    match entry.session.open_tcp(CONTROL_RPC_RULE_IDX).await {
+        Ok(stream) => Ok(RpcTarget::Remote {
+            client: RpcClient::new(stream),
+            manager: Arc::clone(&state.manager),
+            peer: peer.to_string(),
+            session: Arc::downgrade(&entry.session),
+            from_pool: false,
+        }),
         Err(e) => Err(api_err(StatusCode::BAD_GATEWAY, e.to_string())),
+    }
+}
+
+async fn open_rpc_target(state: &LocalApiState, peer: &str) -> Result<RpcTarget, Response> {
+    open_rpc_target_inner(state, peer, true).await
+}
+
+async fn open_fresh_rpc_target(state: &LocalApiState, peer: &str) -> Result<RpcTarget, Response> {
+    open_rpc_target_inner(state, peer, false).await
+}
+
+async fn with_pooled_rpc_raw<T, F>(
+    state: &LocalApiState,
+    peer: &str,
+    mut f: F,
+) -> Result<Result<T, RpcError>, Response>
+where
+    F: for<'a> FnMut(
+        &'a mut RpcTarget,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<T, RpcError>> + Send + 'a>,
+    >,
+{
+    let mut rpc = open_rpc_target(state, peer).await?;
+    let was_pooled = rpc.is_from_pool();
+    match f(&mut rpc).await {
+        Ok(val) => {
+            rpc.release();
+            Ok(Ok(val))
+        }
+        Err(err) if was_pooled && is_rpc_transport_error(&err) => {
+            rpc.close().await;
+            let mut fresh = open_fresh_rpc_target(state, peer).await?;
+            match f(&mut fresh).await {
+                Ok(val) => {
+                    fresh.release();
+                    Ok(Ok(val))
+                }
+                Err(err2) => {
+                    if is_rpc_stream_reusable_error(&err2) {
+                        fresh.release();
+                    } else {
+                        fresh.close().await;
+                    }
+                    Ok(Err(err2))
+                }
+            }
+        }
+        Err(err) => {
+            if is_rpc_stream_reusable_error(&err) {
+                rpc.release();
+            } else {
+                rpc.close().await;
+            }
+            Ok(Err(err))
+        }
+    }
+}
+
+async fn with_pooled_rpc<T, F>(state: &LocalApiState, peer: &str, f: F) -> Result<T, Response>
+where
+    F: for<'a> FnMut(
+        &'a mut RpcTarget,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<T, RpcError>> + Send + 'a>,
+    >,
+{
+    match with_pooled_rpc_raw(state, peer, f).await? {
+        Ok(val) => Ok(val),
+        Err(err) => Err(rpc_err_response(err)),
     }
 }
 
@@ -1600,12 +2026,34 @@ async fn prepare_download(
             }
         };
 
-        let entry = match rpc
+        let was_pooled = rpc.is_from_pool();
+        let mut stat_res = rpc
             .call(RpcOp::Stat {
                 path: q.path.clone(),
             })
-            .await
-        {
+            .await;
+        if let Err(ref e) = stat_res {
+            if was_pooled && is_rpc_transport_error(e) {
+                rpc.close().await;
+                rpc = match open_fresh_rpc_target(state, &q.peer).await {
+                    Ok(c) => c,
+                    Err(resp) => {
+                        return Err(if is_head {
+                            head_error_response(resp)
+                        } else {
+                            resp
+                        })
+                    }
+                };
+                stat_res = rpc
+                    .call(RpcOp::Stat {
+                        path: q.path.clone(),
+                    })
+                    .await;
+            }
+        }
+
+        let entry = match stat_res {
             Ok(RpcData::FileStat { entry }) => entry,
             Ok(_) => {
                 rpc.close().await;
@@ -1617,7 +2065,11 @@ async fn prepare_download(
                 });
             }
             Err(e) => {
-                rpc.close().await;
+                if is_rpc_stream_reusable_error(&e) {
+                    rpc.release();
+                } else {
+                    rpc.close().await;
+                }
                 let resp = rpc_err_response(e);
                 return Err(if is_head {
                     head_error_response(resp)
@@ -1634,7 +2086,7 @@ async fn prepare_download(
 
     if entry.is_dir {
         if let Some(rpc) = rpc_opt {
-            rpc.close().await;
+            rpc.release();
         }
         let resp = api_err(
             StatusCode::BAD_REQUEST,
@@ -1686,7 +2138,7 @@ async fn prepare_download(
                 },
                 RangeParse::Unsatisfiable => {
                     if let Some(rpc) = rpc_opt {
-                        rpc.close().await;
+                        rpc.release();
                     }
                     return Err(range_not_satisfiable_response(total_size, &etag, is_head));
                 }
@@ -1824,14 +2276,30 @@ async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQu
         Err(resp) => return resp,
     };
 
-    let roots = match rpc.call(RpcOp::ListRoots).await {
+    let was_pooled = rpc.is_from_pool();
+    let mut roots_res = rpc.call(RpcOp::ListRoots).await;
+    if let Err(ref e) = roots_res {
+        if was_pooled && is_rpc_transport_error(e) {
+            rpc.close().await;
+            rpc = match open_fresh_rpc_target(&state, &q.peer).await {
+                Ok(c) => c,
+                Err(resp) => return resp,
+            };
+            roots_res = rpc.call(RpcOp::ListRoots).await;
+        }
+    }
+    let roots = match roots_res {
         Ok(RpcData::Roots { roots }) => roots,
         Ok(_) => {
             rpc.close().await;
             return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
         }
         Err(e) => {
-            rpc.close().await;
+            if is_rpc_stream_reusable_error(&e) {
+                rpc.release();
+            } else {
+                rpc.close().await;
+            }
             return rpc_err_response(e);
         }
     };
@@ -2013,7 +2481,7 @@ async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQu
         }
     }
 
-    rpc.close().await;
+    rpc.release();
     Json(serde_json::json!({
         "ok": true,
         "roots": roots,
@@ -2023,50 +2491,48 @@ async fn fs_shortcuts(State(state): State<LocalApiState>, Query(q): Query<PeerQu
 }
 
 async fn fs_roots(State(state): State<LocalApiState>, Query(q): Query<PeerQuery>) -> Response {
-    let mut rpc = match open_rpc_target(&state, &q.peer).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    let res = rpc.call(RpcOp::ListRoots).await;
-    rpc.close().await;
-    match res {
+    match with_pooled_rpc(&state, &q.peer, |rpc| {
+        Box::pin(async move { rpc.call(RpcOp::ListRoots).await })
+    })
+    .await
+    {
         Ok(RpcData::Roots { roots }) => {
             Json(serde_json::json!({ "ok": true, "roots": roots })).into_response()
         }
         Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
-        Err(e) => rpc_err_response(e),
+        Err(resp) => resp,
     }
 }
 
 async fn fs_list(State(state): State<LocalApiState>, Query(q): Query<PeerPathQuery>) -> Response {
-    let mut rpc = match open_rpc_target(&state, &q.peer).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    let res = rpc.call(RpcOp::ListDir { path: q.path }).await;
-    rpc.close().await;
-    match res {
+    let path = q.path;
+    match with_pooled_rpc(&state, &q.peer, |rpc| {
+        let path = path.clone();
+        Box::pin(async move { rpc.call(RpcOp::ListDir { path }).await })
+    })
+    .await
+    {
         Ok(RpcData::DirEntries { entries }) => {
             Json(serde_json::json!({ "ok": true, "entries": entries })).into_response()
         }
         Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
-        Err(e) => rpc_err_response(e),
+        Err(resp) => resp,
     }
 }
 
 async fn fs_stat(State(state): State<LocalApiState>, Query(q): Query<PeerPathQuery>) -> Response {
-    let mut rpc = match open_rpc_target(&state, &q.peer).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    let res = rpc.call(RpcOp::Stat { path: q.path }).await;
-    rpc.close().await;
-    match res {
+    let path = q.path;
+    match with_pooled_rpc(&state, &q.peer, |rpc| {
+        let path = path.clone();
+        Box::pin(async move { rpc.call(RpcOp::Stat { path }).await })
+    })
+    .await
+    {
         Ok(RpcData::FileStat { entry }) => {
             Json(serde_json::json!({ "ok": true, "entry": entry })).into_response()
         }
         Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
-        Err(e) => rpc_err_response(e),
+        Err(resp) => resp,
     }
 }
 
@@ -2140,39 +2606,27 @@ async fn fs_thumb(
 
     let max_dim = clamp_thumb_dim(q.w);
 
-    let (rpc_opt, entry) = if let Some(cached) = direct_stat_cache_get(&q.peer, &q.path) {
-        (None, cached)
+    let entry = if let Some(cached) = direct_stat_cache_get(&q.peer, &q.path) {
+        cached
     } else {
-        let mut rpc = match open_rpc_target(&state, &q.peer).await {
-            Ok(c) => c,
-            Err(resp) => return resp,
-        };
-        let entry = match rpc
-            .call(RpcOp::Stat {
-                path: q.path.clone(),
-            })
-            .await
+        let stat_path = q.path.clone();
+        let entry = match with_pooled_rpc(&state, &q.peer, |rpc| {
+            let path = stat_path.clone();
+            Box::pin(async move { rpc.call(RpcOp::Stat { path }).await })
+        })
+        .await
         {
             Ok(RpcData::FileStat { entry }) => entry,
-            Ok(_) => {
-                rpc.close().await;
-                return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
-            }
-            Err(e) => {
-                rpc.close().await;
-                return rpc_err_response(e);
-            }
+            Ok(_) => return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
+            Err(resp) => return resp,
         };
         if !entry.is_dir && entry.size > 0 {
             direct_stat_cache_put(&q.peer, &q.path, &entry);
         }
-        (Some(rpc), entry)
+        entry
     };
 
     if entry.is_dir {
-        if let Some(rpc) = rpc_opt {
-            rpc.close().await;
-        }
         return api_err(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "thumbnail unsupported: path is a directory",
@@ -2181,9 +2635,6 @@ async fn fs_thumb(
 
     let etag = format!("\"thumb-{}-{}-{}\"", entry.size, entry.modified_unix, max_dim);
     if if_none_match_matches(&headers, &etag) {
-        if let Some(rpc) = rpc_opt {
-            rpc.close().await;
-        }
         return build_thumb_not_modified_response(&etag);
     }
 
@@ -2199,43 +2650,27 @@ async fn fs_thumb(
         .ok()
         .and_then(|mut guard| guard.get(&cache_key));
     if let Some(hit) = cached_hit {
-        if let Some(rpc) = rpc_opt {
-            rpc.close().await;
-        }
         return build_thumb_ok_response(&hit.mime, &etag, hit.bytes);
     }
 
-    let mut rpc = match rpc_opt {
-        Some(c) => c,
-        None => match open_rpc_target(&state, &q.peer).await {
-            Ok(c) => c,
-            Err(resp) => return resp,
-        },
+    let thumb_path = q.path.clone();
+    let res = match with_pooled_rpc_raw(&state, &q.peer, |rpc| {
+        let path = thumb_path.clone();
+        Box::pin(async move { rpc.thumbnail(&path, max_dim).await })
+    })
+    .await
+    {
+        Ok(res) => res,
+        Err(resp) => return resp,
     };
 
-    let res = rpc
-        .call(RpcOp::Thumbnail {
-            path: q.path.clone(),
-            max_dim,
-        })
-        .await;
-    rpc.close().await;
-
     match res {
-        Ok(RpcData::Thumbnail { mime, data_b64, .. }) => {
-            let bytes = match BASE64.decode(&data_b64) {
-                Ok(b) => Bytes::from(b),
-                Err(e) => {
-                    return api_err(
-                        StatusCode::BAD_GATEWAY,
-                        format!("invalid base64 thumbnail: {e}"),
-                    );
-                }
-            };
-            let content_type = if mime.trim().is_empty() {
+        Ok(thumb) => {
+            let bytes = Bytes::from(thumb.bytes);
+            let content_type = if thumb.mime.trim().is_empty() {
                 "image/jpeg".to_string()
             } else {
-                mime
+                thumb.mime
             };
             if let Ok(mut guard) = direct_thumb_cache().lock() {
                 guard.put(
@@ -2248,7 +2683,6 @@ async fn fs_thumb(
             }
             build_thumb_ok_response(&content_type, &etag, bytes)
         }
-        Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
         Err(e) => classify_thumb_rpc_err(&q.peer, e),
     }
 }
@@ -2278,7 +2712,7 @@ async fn fs_download_head(
         Err(resp) => return resp,
     };
     if let Some(rpc) = rpc_opt {
-        rpc.close().await;
+        rpc.release();
     }
     build_download_response(&plan, None, Body::empty())
 }
@@ -2481,34 +2915,34 @@ async fn fs_download(
     if !plan.is_range && !inline && plan.total_size <= SHA256_BUFFER_LIMIT {
         if plan.total_size == 0 {
             // Probe once so virtual files (`/proc/*`, `/sys/*`) reporting size 0 still stream.
-            let probe = tokio::time::timeout(
+            let was_pooled = rpc.is_from_pool();
+            let mut probe = tokio::time::timeout(
                 RPC_OP_TIMEOUT,
-                rpc.call(RpcOp::ReadChunk {
-                    path: q.path.clone(),
-                    offset: 0,
-                    len: DEFAULT_CHUNK_SIZE as u32,
-                }),
+                rpc.read_chunk(&q.path, 0, DEFAULT_CHUNK_SIZE as u32),
             )
             .await;
+            if let Ok(Err(ref e)) = probe {
+                if was_pooled && is_rpc_transport_error(e) {
+                    rpc.close().await;
+                    rpc = match open_fresh_rpc_target(&state, &q.peer).await {
+                        Ok(c) => c,
+                        Err(resp) => return resp,
+                    };
+                    probe = tokio::time::timeout(
+                        RPC_OP_TIMEOUT,
+                        rpc.read_chunk(&q.path, 0, DEFAULT_CHUNK_SIZE as u32),
+                    )
+                    .await;
+                }
+            }
             let (first_chunk, first_eof) = match probe {
-                Ok(Ok(RpcData::ChunkData { data_b64, eof, .. })) => {
-                    match BASE64.decode(&data_b64) {
-                        Ok(bytes) => (bytes, eof),
-                        Err(e) => {
-                            rpc.close().await;
-                            return api_err(
-                                StatusCode::BAD_GATEWAY,
-                                format!("invalid base64 chunk: {e}"),
-                            );
-                        }
-                    }
-                }
-                Ok(Ok(_)) => {
-                    rpc.close().await;
-                    return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
-                }
+                Ok(Ok(chunk)) => (chunk.bytes, chunk.eof),
                 Ok(Err(e)) => {
-                    rpc.close().await;
+                    if is_rpc_stream_reusable_error(&e) {
+                        rpc.release();
+                    } else {
+                        rpc.close().await;
+                    }
                     return rpc_err_response(e);
                 }
                 Err(_) => {
@@ -2518,7 +2952,7 @@ async fn fs_download(
             };
 
             if first_chunk.is_empty() {
-                rpc.close().await;
+                rpc.release();
                 let sha = hex::encode(Sha256::digest([]));
                 return build_download_response(&plan, Some(&sha), Body::empty());
             }
@@ -2528,9 +2962,10 @@ async fn fs_download(
             tokio::spawn(async move {
                 let mut offset = first_chunk.len() as u64;
                 if tx.send(Ok(Bytes::from(first_chunk))).await.is_err() || first_eof {
-                    rpc.close().await;
+                    rpc.release();
                     return;
                 }
+                let mut clean_done = false;
                 loop {
                     let read_res = tokio::select! {
                         _ = tx.closed() => {
@@ -2539,43 +2974,24 @@ async fn fs_download(
                         }
                         res = tokio::time::timeout(
                             RPC_OP_TIMEOUT,
-                            rpc.call(RpcOp::ReadChunk {
-                                path: path.clone(),
-                                offset,
-                                len: DEFAULT_CHUNK_SIZE as u32,
-                            }),
+                            rpc.read_chunk(&path, offset, DEFAULT_CHUNK_SIZE as u32),
                         ) => res,
                     };
                     match read_res {
-                        Ok(Ok(RpcData::ChunkData { data_b64, eof, .. })) => {
-                            let chunk = match BASE64.decode(&data_b64) {
-                                Ok(bytes) => bytes,
-                                Err(e) => {
-                                    let _ = tx
-                                        .send(Err(std::io::Error::new(
-                                            std::io::ErrorKind::InvalidData,
-                                            format!("invalid base64 chunk: {e}"),
-                                        )))
-                                        .await;
-                                    break;
-                                }
-                            };
-                            if chunk.is_empty() {
+                        Ok(Ok(chunk)) => {
+                            if chunk.bytes.is_empty() {
+                                clean_done = true;
                                 break;
                             }
-                            offset = offset.saturating_add(chunk.len() as u64);
-                            if tx.send(Ok(Bytes::from(chunk))).await.is_err() || eof {
+                            offset = offset.saturating_add(chunk.bytes.len() as u64);
+                            if tx.send(Ok(Bytes::from(chunk.bytes))).await.is_err() {
+                                clean_done = true;
                                 break;
                             }
-                        }
-                        Ok(Ok(_)) => {
-                            let _ = tx
-                                .send(Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    "unexpected RPC response",
-                                )))
-                                .await;
-                            break;
+                            if chunk.eof {
+                                clean_done = true;
+                                break;
+                            }
                         }
                         Ok(Err(e)) => {
                             let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
@@ -2592,7 +3008,11 @@ async fn fs_download(
                         }
                     }
                 }
-                rpc.close().await;
+                if clean_done {
+                    rpc.release();
+                } else {
+                    rpc.close().await;
+                }
             });
             let body_stream = stream::unfold(rx, |mut rx| async move {
                 rx.recv().await.map(|item| (item, rx))
@@ -2602,55 +3022,57 @@ async fn fs_download(
 
         let mut content = Vec::with_capacity(plan.total_size as usize);
         let mut offset = 0u64;
+        let mut retried_first = false;
+        let mut stream_healthy = true;
         let err: Option<(StatusCode, String)> = loop {
+            let was_pooled = offset == 0 && !retried_first && rpc.is_from_pool();
             let read_res = tokio::time::timeout(
                 RPC_OP_TIMEOUT,
-                rpc.call(RpcOp::ReadChunk {
-                    path: q.path.clone(),
-                    offset,
-                    len: STREAM_CHUNK_SIZE as u32,
-                }),
+                rpc.read_chunk(&q.path, offset, STREAM_CHUNK_SIZE as u32),
             )
             .await;
             match read_res {
-                Ok(Ok(RpcData::ChunkData { data_b64, eof, .. })) => {
-                    match BASE64.decode(&data_b64) {
-                        Ok(chunk) => {
-                            if (content.len() as u64).saturating_add(chunk.len() as u64)
-                                > SHA256_BUFFER_LIMIT
-                            {
-                                break Some((
-                                    StatusCode::BAD_GATEWAY,
-                                    "file grew beyond small-file buffer limit during download"
-                                        .to_string(),
-                                ));
-                            }
-                            offset = offset.saturating_add(chunk.len() as u64);
-                            content.extend_from_slice(&chunk);
-                        }
-                        Err(e) => {
-                            break Some((
-                                StatusCode::BAD_GATEWAY,
-                                format!("invalid base64 chunk: {e}"),
-                            ));
-                        }
+                Ok(Ok(chunk)) => {
+                    if (content.len() as u64).saturating_add(chunk.bytes.len() as u64)
+                        > SHA256_BUFFER_LIMIT
+                    {
+                        break Some((
+                            StatusCode::BAD_GATEWAY,
+                            "file grew beyond small-file buffer limit during download".to_string(),
+                        ));
                     }
-                    if eof {
+                    offset = offset.saturating_add(chunk.bytes.len() as u64);
+                    content.extend_from_slice(&chunk.bytes);
+                    if chunk.eof {
                         break None;
                     }
                 }
-                Ok(Ok(_)) => {
-                    break Some((
-                        StatusCode::BAD_GATEWAY,
-                        "unexpected RPC response".to_string(),
-                    ));
+                Ok(Err(e)) if was_pooled && is_rpc_transport_error(&e) => {
+                    retried_first = true;
+                    rpc.close().await;
+                    match open_fresh_rpc_target(&state, &q.peer).await {
+                        Ok(fresh) => {
+                            rpc = fresh;
+                            continue;
+                        }
+                        Err(_) => {
+                            return api_err(
+                                StatusCode::BAD_GATEWAY,
+                                format!("peer '{}' reconnect failed", q.peer),
+                            );
+                        }
+                    }
                 }
                 Ok(Err(RpcError::Remote(msg))) => {
                     let status = classify_rpc_message(&msg);
                     break Some((status, msg));
                 }
-                Ok(Err(e)) => break Some((StatusCode::BAD_GATEWAY, e.to_string())),
+                Ok(Err(e)) => {
+                    stream_healthy = false;
+                    break Some((StatusCode::BAD_GATEWAY, e.to_string()));
+                }
                 Err(_) => {
+                    stream_healthy = false;
                     break Some((
                         StatusCode::GATEWAY_TIMEOUT,
                         "read chunk timed out".to_string(),
@@ -2658,7 +3080,11 @@ async fn fs_download(
                 }
             }
         };
-        rpc.close().await;
+        if stream_healthy {
+            rpc.release();
+        } else {
+            rpc.close().await;
+        }
 
         if let Some((status, msg)) = err {
             return api_err(status, msg);
@@ -2691,7 +3117,7 @@ async fn fs_download(
         let mut completed_chunks: usize = 0;
         let mut inflight: std::collections::VecDeque<(
             u32,
-            tokio::task::JoinHandle<Result<RpcData, std::io::Error>>,
+            tokio::task::JoinHandle<Result<ReadChunkPayload, std::io::Error>>,
         )> = std::collections::VecDeque::with_capacity(DIRECT_STREAM_PIPELINE_DEPTH);
 
         let spawn_next = |target_depth: usize,
@@ -2700,7 +3126,7 @@ async fn fs_download(
                           scheduled_chunks: &mut usize,
                           inflight: &mut std::collections::VecDeque<(
             u32,
-            tokio::task::JoinHandle<Result<RpcData, std::io::Error>>,
+            tokio::task::JoinHandle<Result<ReadChunkPayload, std::io::Error>>,
         )>| {
             while inflight.len() < target_depth && *scheduled_remaining > 0 {
                 let chunk_cap = progressive_stream_chunk_size(*scheduled_chunks) as u64;
@@ -2730,15 +3156,30 @@ async fn fs_download(
                         }
                     }
                     let mut conn = worker_rpc.unwrap();
-                    let res = tokio::time::timeout(
+                    let was_pooled = conn.is_from_pool();
+                    let mut res = tokio::time::timeout(
                         RPC_OP_TIMEOUT,
-                        conn.call(RpcOp::ReadChunk {
-                            path: p,
-                            offset: req_offset,
-                            len: want,
-                        }),
+                        conn.read_chunk(&p, req_offset, want),
                     )
                     .await;
+                    if let Ok(Err(ref e)) = res {
+                        if was_pooled && is_rpc_transport_error(e) {
+                            conn.close().await;
+                            conn = match open_fresh_rpc_target(&st, &pr).await {
+                                Ok(c) => c,
+                                Err(_) => {
+                                    return Err(std::io::Error::other(
+                                        "failed to reopen peer RPC stream for chunk",
+                                    ));
+                                }
+                            };
+                            res = tokio::time::timeout(
+                                RPC_OP_TIMEOUT,
+                                conn.read_chunk(&p, req_offset, want),
+                            )
+                            .await;
+                        }
+                    }
                     match res {
                         Ok(Ok(data)) => {
                             let mut guard = pool.lock().await;
@@ -2746,12 +3187,16 @@ async fn fs_download(
                                 guard.push(conn);
                             } else {
                                 drop(guard);
-                                conn.close().await;
+                                conn.release();
                             }
                             Ok(data)
                         }
                         Ok(Err(e)) => {
-                            conn.close().await;
+                            if is_rpc_stream_reusable_error(&e) {
+                                conn.release();
+                            } else {
+                                conn.close().await;
+                            }
                             Err(std::io::Error::other(e.to_string()))
                         }
                         Err(_) => {
@@ -2805,19 +3250,9 @@ async fn fs_download(
                 }
             };
             match read_res {
-                Ok(RpcData::ChunkData { data_b64, eof, .. }) => {
-                    let chunk = match BASE64.decode(&data_b64) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            let _ = tx
-                                .send(Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    format!("invalid base64 chunk: {e}"),
-                                )))
-                                .await;
-                            break;
-                        }
-                    };
+                Ok(chunk_payload) => {
+                    let chunk = chunk_payload.bytes;
+                    let eof = chunk_payload.eof;
                     if chunk.is_empty() {
                         let _ = tx
                             .send(Err(std::io::Error::new(
@@ -2855,15 +3290,6 @@ async fn fs_download(
                         &mut inflight,
                     );
                 }
-                Ok(_) => {
-                    let _ = tx
-                        .send(Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "unexpected RPC response",
-                        )))
-                        .await;
-                    break;
-                }
                 Err(e) => {
                     let _ = tx.send(Err(e)).await;
                     break;
@@ -2878,7 +3304,7 @@ async fn fs_download(
             std::mem::take(&mut *guard)
         };
         for conn in leftover {
-            conn.close().await;
+            conn.release();
         }
     });
 
@@ -3042,10 +3468,12 @@ async fn fs_upload(
                 to: q.path,
             })
             .await;
-        if !matches!(rename_res, Ok(RpcData::Unit)) {
+        if matches!(rename_res, Ok(RpcData::Unit)) {
+            rpc.release();
+        } else {
             cleanup_temp_file(&mut rpc, &temp_path).await;
+            rpc.close().await;
         }
-        rpc.close().await;
 
         return match rename_res {
             Ok(RpcData::Unit) => Json(serde_json::json!({
@@ -3135,10 +3563,12 @@ async fn fs_upload(
             to: q.path,
         })
         .await;
-    if !matches!(rename_res, Ok(RpcData::Unit)) {
+    if matches!(rename_res, Ok(RpcData::Unit)) {
+        rpc.release();
+    } else {
         cleanup_temp_file(&mut rpc, &temp_path).await;
+        rpc.close().await;
     }
-    rpc.close().await;
 
     match rename_res {
         Ok(RpcData::Unit) => Json(serde_json::json!({
@@ -3153,80 +3583,76 @@ async fn fs_upload(
 }
 
 async fn fs_mkdir(State(state): State<LocalApiState>, Json(req): Json<MkdirRequest>) -> Response {
-    let mut rpc = match open_rpc_target(&state, &req.peer).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
     direct_stat_cache_invalidate(&req.peer, &req.path);
-    let res = rpc.call(RpcOp::Mkdir { path: req.path }).await;
-    rpc.close().await;
-    match res {
+    let path = req.path;
+    match with_pooled_rpc(&state, &req.peer, |rpc| {
+        let path = path.clone();
+        Box::pin(async move { rpc.call(RpcOp::Mkdir { path }).await })
+    })
+    .await
+    {
         Ok(RpcData::Unit) => Json(serde_json::json!({ "ok": true })).into_response(),
         Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
-        Err(e) => rpc_err_response(e),
+        Err(resp) => resp,
     }
 }
 
 async fn fs_rename(State(state): State<LocalApiState>, Json(req): Json<RenameRequest>) -> Response {
-    let mut rpc = match open_rpc_target(&state, &req.peer).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
     direct_stat_cache_invalidate(&req.peer, &req.from);
     direct_stat_cache_invalidate(&req.peer, &req.to);
-    let res = rpc
-        .call(RpcOp::Rename {
-            from: req.from,
-            to: req.to,
-        })
-        .await;
-    rpc.close().await;
-    match res {
+    let from = req.from;
+    let to = req.to;
+    match with_pooled_rpc(&state, &req.peer, |rpc| {
+        let from = from.clone();
+        let to = to.clone();
+        Box::pin(async move { rpc.call(RpcOp::Rename { from, to }).await })
+    })
+    .await
+    {
         Ok(RpcData::Unit) => Json(serde_json::json!({ "ok": true })).into_response(),
         Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
-        Err(e) => rpc_err_response(e),
+        Err(resp) => resp,
     }
 }
 
 async fn fs_delete(State(state): State<LocalApiState>, Json(req): Json<DeleteRequest>) -> Response {
-    let mut rpc = match open_rpc_target(&state, &req.peer).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
     direct_stat_cache_invalidate(&req.peer, &req.path);
-    let res = rpc
-        .call(RpcOp::Delete {
-            path: req.path,
-            recursive: req.recursive,
-        })
-        .await;
-    rpc.close().await;
-    match res {
+    let path = req.path;
+    let recursive = req.recursive;
+    match with_pooled_rpc(&state, &req.peer, |rpc| {
+        let path = path.clone();
+        Box::pin(async move { rpc.call(RpcOp::Delete { path, recursive }).await })
+    })
+    .await
+    {
         Ok(RpcData::Unit) => Json(serde_json::json!({ "ok": true })).into_response(),
         Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
-        Err(e) => rpc_err_response(e),
+        Err(resp) => resp,
     }
 }
 
 async fn post_power(State(state): State<LocalApiState>, Json(req): Json<PowerRequest>) -> Response {
-    let mut rpc = match open_rpc_target(&state, &req.peer).await {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
-    let res = rpc
-        .call(RpcOp::PowerAction {
-            action: req.action,
-            delay_secs: req.delay_secs,
-            confirm_token: req.confirm_token,
+    let action = req.action;
+    let delay_secs = req.delay_secs;
+    let confirm_token = req.confirm_token;
+    match with_pooled_rpc(&state, &req.peer, |rpc| {
+        let confirm_token = confirm_token.clone();
+        Box::pin(async move {
+            rpc.call(RpcOp::PowerAction {
+                action,
+                delay_secs,
+                confirm_token,
+            })
+            .await
         })
-        .await;
-    rpc.close().await;
-    match res {
+    })
+    .await
+    {
         Ok(RpcData::Power { result }) => {
             Json(serde_json::json!({ "ok": true, "result": result })).into_response()
         }
         Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
-        Err(e) => rpc_err_response(e),
+        Err(resp) => resp,
     }
 }
 
@@ -3306,12 +3732,42 @@ mod tests {
         assert_eq!(parse_origin_header("https://panel.example/path"), None);
         assert_eq!(parse_origin_header("https://user@panel.example"), None);
         assert_eq!(parse_origin_header("ws://panel.example"), None);
+        let multi_origins = collect_allowed_controller_origins(&[
+            "https://panel.example:443/".to_string(),
+            "https://direct.example:18080/ws".to_string(),
+            "https://panel.example".to_string(),
+        ]);
+        assert_eq!(
+            multi_origins,
+            vec![
+                "https://panel.example".to_string(),
+                "https://direct.example:18080".to_string(),
+            ]
+        );
         assert!(is_allowed_origin(
             "https://panel.example:443",
-            Some("https://panel.example")
+            &multi_origins
         ));
-        assert!(is_allowed_origin("http://localhost:5173", None));
-        assert!(!is_allowed_origin("https://evil.example", None));
+        assert!(is_allowed_origin(
+            "https://direct.example:18080",
+            &multi_origins
+        ));
+        assert!(is_allowed_origin("http://localhost:5173", &[]));
+        assert!(!is_allowed_origin("https://evil.example", &multi_origins));
+
+        // direct_thumb_unsupported_cache stays capped at 256 entries.
+        let mut unsupported_map = std::collections::HashMap::new();
+        let base_t = std::time::Instant::now();
+        for i in 0..300usize {
+            mark_peer_thumb_unsupported_in(
+                &mut unsupported_map,
+                &format!("peer-{i}"),
+                base_t + Duration::from_millis(i as u64),
+            );
+        }
+        assert_eq!(unsupported_map.len(), THUMB_UNSUPPORTED_CACHE_MAX);
+        assert!(unsupported_map.contains_key("peer-299"));
+        assert!(!unsupported_map.contains_key("peer-0"));
 
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, "bEaReR  sec%201".parse().unwrap());
@@ -4001,5 +4457,97 @@ mod tests {
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn rpc_client_pool_enforces_idle_cap_session_match_and_peer_eviction() {
+        use p2p_tunnel::{in_memory_pair, FaultConfig, TunnelConfig, TunnelSession};
+
+        let cfg = crate::config::AgentConfig {
+            device_id: "pool-test-node".to_string(),
+            master_token: "pool-secret".to_string(),
+            ..crate::config::AgentConfig::default()
+        };
+        let manager = Arc::new(SessionManager::new(cfg).unwrap());
+
+        let tcfg = TunnelConfig {
+            psk: [0x7Eu8; 32],
+            handshake_timeout: Duration::from_secs(5),
+            ..TunnelConfig::default()
+        };
+        let (ta1, tb1) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+        let (r1, r2) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(ta1), tcfg.clone()),
+            TunnelSession::accept_responder(Arc::new(tb1), tcfg.clone()),
+        );
+        let (sess1, _ev1) = r1.unwrap();
+        let (peer_sess1, _pev1) = r2.unwrap();
+        let sess1 = Arc::new(sess1);
+
+        let (ta2, tb2) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+        let (r3, r4) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(ta2), tcfg.clone()),
+            TunnelSession::accept_responder(Arc::new(tb2), tcfg),
+        );
+        let (sess2, _ev2) = r3.unwrap();
+        let (peer_sess2, _pev2) = r4.unwrap();
+        let sess2 = Arc::new(sess2);
+
+        let mut pool = RpcClientPool::new();
+
+        // 1. Checkin up to RPC_POOL_MAX_IDLE_PER_PEER (2); 3rd is evicted/closed.
+        let c1 = RpcClient::new(sess1.open_tcp(CONTROL_RPC_RULE_IDX).await.unwrap());
+        let c2 = RpcClient::new(sess1.open_tcp(CONTROL_RPC_RULE_IDX).await.unwrap());
+        let c3 = RpcClient::new(sess1.open_tcp(CONTROL_RPC_RULE_IDX).await.unwrap());
+        assert!(pool
+            .checkin(&manager, "peer-a", Arc::downgrade(&sess1), c1)
+            .is_empty());
+        assert!(pool
+            .checkin(&manager, "peer-a", Arc::downgrade(&sess1), c2)
+            .is_empty());
+        let overflow = pool.checkin(&manager, "peer-a", Arc::downgrade(&sess1), c3);
+        assert_eq!(overflow.len(), 1);
+        for mut c in overflow {
+            c.close().await;
+        }
+
+        // 2. Checkout returns cached client for matching session; mismatched session evicts it.
+        let (got, closed) = pool.checkout(&manager, "peer-a", &sess1);
+        assert!(got.is_some());
+        assert!(closed.is_empty());
+        got.unwrap().close().await;
+
+        let (mismatch, closed2) = pool.checkout(&manager, "peer-a", &sess2);
+        assert!(mismatch.is_none());
+        assert_eq!(closed2.len(), 1);
+        for mut c in closed2 {
+            c.close().await;
+        }
+
+        // 3. Peer bucket cap (RPC_POOL_MAX_PEERS = 16) evicts oldest peer on 17th peer.
+        for i in 0..=RPC_POOL_MAX_PEERS {
+            let c = RpcClient::new(sess1.open_tcp(CONTROL_RPC_RULE_IDX).await.unwrap());
+            let evicted = pool.checkin(&manager, &format!("peer-{i}"), Arc::downgrade(&sess1), c);
+            if i == RPC_POOL_MAX_PEERS {
+                assert_eq!(evicted.len(), 1);
+            } else {
+                assert!(evicted.is_empty());
+            }
+            for mut ev in evicted {
+                ev.close().await;
+            }
+        }
+        assert_eq!(pool.buckets.len(), RPC_POOL_MAX_PEERS);
+
+        // Clean up remaining pooled clients.
+        for (_, bucket) in pool.buckets.drain() {
+            for mut entry in bucket.clients {
+                entry.client.close().await;
+            }
+        }
+        sess1.close().await;
+        peer_sess1.close().await;
+        sess2.close().await;
+        peer_sess2.close().await;
     }
 }

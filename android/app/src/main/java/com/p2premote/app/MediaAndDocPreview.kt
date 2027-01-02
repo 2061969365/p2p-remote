@@ -8,11 +8,13 @@ import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
 import android.graphics.Color as AndroidColor
 import android.graphics.pdf.PdfRenderer
+import android.media.AudioManager
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import android.util.LruCache
 import android.view.LayoutInflater
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +32,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -59,6 +63,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Brightness6
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
@@ -70,6 +75,7 @@ import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
@@ -77,7 +83,12 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Replay10
 import androidx.compose.material.icons.rounded.ScreenLockPortrait
 import androidx.compose.material.icons.rounded.ScreenRotation
+import androidx.compose.material.icons.rounded.SkipNext
+import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.TableChart
+import androidx.compose.material.icons.rounded.VolumeOff
+import androidx.compose.material.icons.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -118,6 +129,8 @@ import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -168,23 +181,35 @@ import java.util.Locale
 import java.util.zip.ZipInputStream
 import javax.xml.parsers.SAXParser
 import javax.xml.parsers.SAXParserFactory
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
-private val PreviewCard = Color(0xFFFFFFFF)
-private val PreviewBorder = Color(0xFFE6E9EF)
-private val PreviewInkPrimary = Color(0xFF111318)
-private val PreviewInkSecondary = Color(0xFF5A6270)
-private val PreviewInkMuted = Color(0xFF8A93A2)
-private val PreviewCobalt = Color(0xFF2563EB)
-private val PreviewCobaltSoft = Color(0xFFEFF6FF)
-private val PreviewGreen = Color(0xFF16A34A)
-private val PreviewAmber = Color(0xFFD97706)
-private val PreviewViolet = Color(0xFF7C3AED)
-private val PreviewVioletSoft = Color(0xFFF5F3FF)
-private val PreviewDanger = Color(0xFFDC2626)
-private val PreviewSlate = Color(0xFF475569)
-private val PreviewSlateSoft = Color(0xFFF1F5F9)
+private val PreviewCard: Color @Composable get() = LocalD1Palette.current.card
+private val PreviewCanvas: Color @Composable get() = LocalD1Palette.current.canvas
+private val PreviewSurfaceElevated: Color @Composable get() = LocalD1Palette.current.surfaceElevated
+private val PreviewBorder: Color @Composable get() = LocalD1Palette.current.border
+private val PreviewInkPrimary: Color @Composable get() = LocalD1Palette.current.inkPrimary
+private val PreviewInkSecondary: Color @Composable get() = LocalD1Palette.current.inkSecondary
+private val PreviewInkMuted: Color @Composable get() = LocalD1Palette.current.inkMuted
+private val PreviewCobalt: Color @Composable get() = LocalD1Palette.current.cobalt
+private val PreviewCobaltSoft: Color @Composable get() = LocalD1Palette.current.cobaltSoft
+private val PreviewGreen: Color @Composable get() = LocalD1Palette.current.green
+private val PreviewAmber: Color @Composable get() = LocalD1Palette.current.amber
+private val PreviewViolet: Color @Composable get() = LocalD1Palette.current.violet
+private val PreviewVioletSoft: Color @Composable get() = LocalD1Palette.current.violetSoft
+private val PreviewDanger: Color @Composable get() = LocalD1Palette.current.danger
+private val PreviewSlate: Color @Composable get() = LocalD1Palette.current.slate
+private val PreviewSlateSoft: Color @Composable get() = LocalD1Palette.current.slateSoft
 private val PreviewTnumStyle = TextStyle(fontFeatureSettings = "tnum")
+
+/**
+ * Chooses default fullscreen orientation from video dimensions:
+ * vertical videos (`videoHeight > videoWidth`) open in `"portrait"`;
+ * landscape, square, or unknown dimensions open in `"landscape"`.
+ */
+internal fun preferredFullscreenOrientation(videoWidth: Int, videoHeight: Int): String {
+    return if (videoHeight > videoWidth) "portrait" else "landscape"
+}
 
 private val VIDEO_EXTENSIONS = setOf(
     "mp4", "mkv", "ts", "m2ts", "mts", "webm", "mov", "flv", "f4v", "m4v",
@@ -754,7 +779,7 @@ private fun appendCompatTranscodeQuery(url: String): String {
     return if (url.contains("?")) "$url&compat=1" else "$url?compat=1"
 }
 
-private fun setSystemBarsHidden(
+internal fun setSystemBarsHidden(
     activityWindow: android.view.Window?,
     dialogWindow: android.view.Window?,
     hidden: Boolean
@@ -805,12 +830,21 @@ internal fun ExoVideoPreviewPlayer(
     onDownload: () -> Unit,
     onNotify: (String, Boolean) -> Unit,
     onClose: (() -> Unit)? = null,
-    fallbackStreamUrl: String? = null
+    fallbackStreamUrl: String? = null,
+    resumeKey: String? = null,
+    loadResumePositionMs: ((String) -> Long)? = null,
+    saveResumePositionMs: ((String, Long) -> Unit)? = null,
+    clearResumePosition: ((String) -> Unit)? = null,
+    onPrevVideo: (() -> Unit)? = null,
+    onNextVideo: (() -> Unit)? = null,
+    videoIndexLabel: String? = null
 ) {
     val context = LocalContext.current
     val view = LocalView.current
     val activity = remember(context) { context.findActivity() }
     val dialogWindow = remember(view) { (view.parent as? DialogWindowProvider)?.window }
+    val audioManager = remember(context) { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }
+    val touchSlop = LocalViewConfiguration.current.touchSlop
 
     if (streamUrl.isNullOrBlank()) {
         Column(
@@ -864,13 +898,46 @@ internal fun ExoVideoPreviewPlayer(
     var hasRenderedFirstFrame by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
     var playerError by remember(activeStreamUrl, retryTick) { mutableStateOf<String?>(null) }
     var videoWidth by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
+    var videoHeight by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
     var noVideoPlayingMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
 
     var controlsVisible by remember(activeStreamUrl, retryTick) { mutableStateOf(true) }
+    var isScreenLocked by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
+    var showUnlockPill by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
+    var unlockPillTick by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
     var isScrubbing by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
     var scrubPositionMs by remember(activeStreamUrl, retryTick) { mutableStateOf(0L) }
     var showSpeedPicker by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
     var interactionTick by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
+    var stageSize by remember { mutableStateOf(IntSize.Zero) }
+
+    // Resume playback state
+    var hasAppliedResume by remember(activeStreamUrl, retryTick, resumeKey) { mutableStateOf(false) }
+    var resumeChipPosMs by remember(activeStreamUrl, retryTick, resumeKey) { mutableStateOf<Long?>(null) }
+
+    // Mobile gesture HUD state
+    var isTempSpeedActive by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
+    var gestureHudText by remember(activeStreamUrl, retryTick) { mutableStateOf<String?>(null) }
+    var gestureHudSubText by remember(activeStreamUrl, retryTick) { mutableStateOf<String?>(null) }
+    var gestureHudKind by remember(activeStreamUrl, retryTick) { mutableStateOf("") } // "brightness" | "volume" | "seek" | "tap_back" | "tap_fwd" | "tap_play" | "tap_pause"
+    var gestureHudFraction by remember(activeStreamUrl, retryTick) { mutableStateOf<Float?>(null) }
+    var gestureHudTick by remember(activeStreamUrl, retryTick) { mutableIntStateOf(0) }
+    var isGestureDragging by remember(activeStreamUrl, retryTick) { mutableStateOf(false) }
+    var hasModifiedBrightness by remember { mutableStateOf(false) }
+    val initialWindowBrightness = remember(activity) {
+        activity?.window?.attributes?.screenBrightness ?: WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    }
+
+    val persistResumeNow: (Long, Long) -> Unit = { pos, dur ->
+        val key = resumeKey?.takeIf { it.isNotBlank() }
+        if (key != null && dur > 0L) {
+            if (shouldClearVideoResumePosition(pos, dur)) {
+                clearResumePosition?.invoke(key)
+            } else if (pos > VIDEO_RESUME_MIN_MS) {
+                saveResumePositionMs?.invoke(key, pos)
+            }
+        }
+    }
 
     val exoPlayer = remember(activeStreamUrl, retryTick) {
         val loadControl = DefaultLoadControl.Builder()
@@ -916,8 +983,25 @@ internal fun ExoVideoPreviewPlayer(
             }
     }
 
-    LaunchedEffect(exoPlayer, playbackSpeed) {
-        exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+    LaunchedEffect(exoPlayer, playbackSpeed, isTempSpeedActive) {
+        exoPlayer.playbackParameters = PlaybackParameters(if (isTempSpeedActive) 2.0f else playbackSpeed)
+    }
+
+    LaunchedEffect(resumeChipPosMs) {
+        if (resumeChipPosMs != null) {
+            delay(5_000L)
+            resumeChipPosMs = null
+        }
+    }
+
+    LaunchedEffect(gestureHudTick, isGestureDragging) {
+        if (!isGestureDragging && gestureHudText != null) {
+            delay(900L)
+            gestureHudText = null
+            gestureHudSubText = null
+            gestureHudFraction = null
+            gestureHudKind = ""
+        }
     }
 
     LaunchedEffect(controlsVisible, isPlaying, isScrubbing, interactionTick) {
@@ -945,8 +1029,27 @@ internal fun ExoVideoPreviewPlayer(
         }
     }
 
+    LaunchedEffect(fullscreenMode) {
+        if (fullscreenMode == "none") {
+            isScreenLocked = false
+            showUnlockPill = false
+        }
+    }
+
+    LaunchedEffect(showUnlockPill, unlockPillTick) {
+        if (showUnlockPill) {
+            delay(2_500L)
+            showUnlockPill = false
+        }
+    }
+
     BackHandler(enabled = fullscreenMode != "none") {
-        onFullscreenModeChange("none")
+        if (isScreenLocked) {
+            showUnlockPill = true
+            unlockPillTick += 1
+        } else {
+            onFullscreenModeChange("none")
+        }
     }
 
     DisposableEffect(exoPlayer) {
@@ -955,11 +1058,23 @@ internal fun ExoVideoPreviewPlayer(
                 isBuffering = playbackState == Player.STATE_BUFFERING
                 if (playbackState == Player.STATE_READY) {
                     playerError = null
-                    durationMs = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                    val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                    durationMs = dur
+                    if (!hasAppliedResume && dur > 0L) {
+                        hasAppliedResume = true
+                        val key = resumeKey?.takeIf { it.isNotBlank() }
+                        val savedPos = key?.let { loadResumePositionMs?.invoke(it) } ?: 0L
+                        if (shouldResumeVideoPosition(savedPos, dur)) {
+                            exoPlayer.seekTo(savedPos)
+                            currentPosMs = savedPos
+                            resumeChipPosMs = savedPos
+                        }
+                    }
                 }
                 if (playbackState == Player.STATE_ENDED) {
                     isPlaying = false
                     controlsVisible = true
+                    resumeKey?.takeIf { it.isNotBlank() }?.let { clearResumePosition?.invoke(it) }
                 }
             }
 
@@ -967,6 +1082,9 @@ internal fun ExoVideoPreviewPlayer(
                 isPlaying = playing
                 if (!playing) {
                     controlsVisible = true
+                    val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                    persistResumeNow(pos, dur)
                 }
             }
 
@@ -976,6 +1094,7 @@ internal fun ExoVideoPreviewPlayer(
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 videoWidth = videoSize.width
+                videoHeight = videoSize.height
                 if (videoSize.width > 0) {
                     noVideoPlayingMs = 0L
                 }
@@ -1002,6 +1121,9 @@ internal fun ExoVideoPreviewPlayer(
         exoPlayer.addListener(listener)
 
         onDispose {
+            val finalPos = runCatching { exoPlayer.currentPosition.coerceAtLeast(0L) }.getOrDefault(0L)
+            val finalDur = runCatching { exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L }.getOrDefault(0L)
+            persistResumeNow(finalPos, finalDur)
             exoPlayer.removeListener(listener)
             runCatching { exoPlayer.release() }
         }
@@ -1011,10 +1133,18 @@ internal fun ExoVideoPreviewPlayer(
         onDispose {
             activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             setSystemBarsHidden(activity?.window, dialogWindow, false)
+            if (hasModifiedBrightness) {
+                activity?.window?.let { win ->
+                    val lp = win.attributes
+                    lp.screenBrightness = initialWindowBrightness
+                    win.attributes = lp
+                }
+            }
         }
     }
 
-    LaunchedEffect(exoPlayer) {
+    LaunchedEffect(exoPlayer, resumeKey) {
+        var lastResumeSavedMs = 0L
         while (true) {
             val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
             val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
@@ -1026,6 +1156,13 @@ internal fun ExoVideoPreviewPlayer(
             bufferedAheadSec = ((bufPos - pos).coerceAtLeast(0L)) / 1000f
             isPlaying = exoPlayer.isPlaying
             isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING
+            if (dur > 0L && exoPlayer.playbackState == Player.STATE_READY) {
+                val nowWall = System.currentTimeMillis()
+                if (nowWall - lastResumeSavedMs >= 5_000L) {
+                    persistResumeNow(pos, dur)
+                    lastResumeSavedMs = nowWall
+                }
+            }
             if (!isAudioOnly &&
                 videoWidth == 0 &&
                 exoPlayer.playbackState == Player.STATE_READY &&
@@ -1065,16 +1202,190 @@ internal fun ExoVideoPreviewPlayer(
                 .height(if (isAudioOnly) 220.dp else 320.dp)
         })
             .background(Color.Black)
-            .clickable(
-                indication = null,
-                interactionSource = remember { MutableInteractionSource() }
-            ) {
-                if (controlsVisible) {
-                    controlsVisible = false
-                    showSpeedPicker = false
-                } else {
-                    controlsVisible = true
-                    interactionTick += 1
+            .onSizeChanged { stageSize = it }
+            .pointerInput(exoPlayer, isFullscreen, isScreenLocked, isAudioOnly, durationMs, playbackSpeed) {
+                detectTapGestures(
+                    onTap = {
+                        if (isFullscreen && isScreenLocked) {
+                            showUnlockPill = !showUnlockPill
+                            if (showUnlockPill) {
+                                unlockPillTick += 1
+                            }
+                        } else if (controlsVisible) {
+                            controlsVisible = false
+                            showSpeedPicker = false
+                        } else {
+                            controlsVisible = true
+                            interactionTick += 1
+                        }
+                    },
+                    onDoubleTap = { offset ->
+                        if (isScreenLocked || isAudioOnly) return@detectTapGestures
+                        val width = stageSize.width.toFloat().coerceAtLeast(1f)
+                        val ratio = offset.x / width
+                        when {
+                            ratio < 0.33f -> {
+                                val nextPos = (exoPlayer.currentPosition - 10_000L).coerceAtLeast(0L)
+                                exoPlayer.seekTo(nextPos)
+                                currentPosMs = nextPos
+                                gestureHudKind = "tap_back"
+                                gestureHudText = "-10s"
+                                gestureHudSubText = formatPlaybackDurationMs(nextPos)
+                                gestureHudFraction = null
+                                gestureHudTick += 1
+                            }
+                            ratio > 0.67f -> {
+                                val maxDur = if (durationMs > 0L) durationMs else Long.MAX_VALUE
+                                val nextPos = (exoPlayer.currentPosition + 10_000L).coerceAtMost(maxDur)
+                                exoPlayer.seekTo(nextPos)
+                                currentPosMs = nextPos
+                                gestureHudKind = "tap_fwd"
+                                gestureHudText = "+10s"
+                                gestureHudSubText = formatPlaybackDurationMs(nextPos)
+                                gestureHudFraction = null
+                                gestureHudTick += 1
+                            }
+                            else -> {
+                                if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                    exoPlayer.seekTo(0L)
+                                    exoPlayer.playWhenReady = true
+                                    gestureHudKind = "tap_play"
+                                    gestureHudText = "播放"
+                                } else if (exoPlayer.isPlaying) {
+                                    exoPlayer.pause()
+                                    gestureHudKind = "tap_pause"
+                                    gestureHudText = "暂停"
+                                } else {
+                                    exoPlayer.play()
+                                    gestureHudKind = "tap_play"
+                                    gestureHudText = "播放"
+                                }
+                                gestureHudSubText = null
+                                gestureHudFraction = null
+                                gestureHudTick += 1
+                            }
+                        }
+                    },
+                    onPress = {
+                        tryAwaitRelease()
+                        if (isTempSpeedActive) {
+                            isTempSpeedActive = false
+                            exoPlayer.playbackParameters = PlaybackParameters(playbackSpeed)
+                        }
+                    },
+                    onLongPress = {
+                        if (!isScreenLocked && !isAudioOnly && exoPlayer.isPlaying) {
+                            isTempSpeedActive = true
+                            exoPlayer.playbackParameters = PlaybackParameters(2.0f)
+                        }
+                    }
+                )
+            }
+            .pointerInput(exoPlayer, isScreenLocked, isAudioOnly, durationMs, touchSlop) {
+                if (isScreenLocked || isAudioOnly) return@pointerInput
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val startX = down.position.x
+                    val startY = down.position.y
+                    var mode = 0 // 0=undecided, 1=horizontal scrub, 2=left brightness, 3=right volume
+                    var accumDx = 0f
+                    var accumDy = 0f
+                    val width = stageSize.width.toFloat().coerceAtLeast(1f)
+                    val height = stageSize.height.toFloat().coerceAtLeast(1f)
+
+                    val startPosMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+                    var targetScrubMs = startPosMs
+                    val win = activity?.window
+                    var curBrightness = win?.attributes?.screenBrightness?.takeIf { it >= 0f } ?: 0.5f
+                    val maxVol = audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 15
+                    var curVolFrac = if (audioManager != null) {
+                        audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVol.toFloat()
+                    } else {
+                        0.5f
+                    }
+
+                    try {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            val delta = change.position - change.previousPosition
+                            accumDx += delta.x
+                            accumDy += delta.y
+
+                            if (mode == 0) {
+                                if (abs(accumDx) > touchSlop || abs(accumDy) > touchSlop) {
+                                    mode = if (abs(accumDx) >= abs(accumDy)) {
+                                        if (durationMs > 0L) 1 else 0
+                                    } else if (startX < width * 0.5f) {
+                                        2
+                                    } else {
+                                        3
+                                    }
+                                    if (mode != 0) {
+                                        isGestureDragging = true
+                                    }
+                                }
+                            }
+
+                            when (mode) {
+                                1 -> {
+                                    change.consume()
+                                    val fullSwipeMs = durationMs.coerceIn(30_000L, 120_000L)
+                                    val deltaMs = ((accumDx / width) * fullSwipeMs).toLong()
+                                    targetScrubMs = (startPosMs + deltaMs).coerceIn(0L, durationMs)
+                                    val actualDeltaSec = ((targetScrubMs - startPosMs) / 1000L)
+                                    val deltaLabel = if (actualDeltaSec >= 0L) "+${actualDeltaSec}s" else "${actualDeltaSec}s"
+                                    gestureHudKind = "seek"
+                                    gestureHudText = "${formatPlaybackDurationMs(targetScrubMs)} / ${formatPlaybackDurationMs(durationMs)}"
+                                    gestureHudSubText = deltaLabel
+                                    gestureHudFraction = if (durationMs > 0L) (targetScrubMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else null
+                                    isScrubbing = true
+                                    scrubPositionMs = targetScrubMs
+                                }
+                                2 -> {
+                                    change.consume()
+                                    val step = -delta.y / (height * 0.7f)
+                                    curBrightness = (curBrightness + step).coerceIn(0.05f, 1.0f)
+                                    if (win != null) {
+                                        val lp = win.attributes
+                                        lp.screenBrightness = curBrightness
+                                        win.attributes = lp
+                                        hasModifiedBrightness = true
+                                    }
+                                    gestureHudKind = "brightness"
+                                    gestureHudText = "亮度 ${(curBrightness * 100f).roundToInt()}%"
+                                    gestureHudSubText = null
+                                    gestureHudFraction = curBrightness
+                                }
+                                3 -> {
+                                    change.consume()
+                                    val step = -delta.y / (height * 0.7f)
+                                    curVolFrac = (curVolFrac + step).coerceIn(0f, 1f)
+                                    audioManager?.let { am ->
+                                        val targetVol = (curVolFrac * maxVol).roundToInt().coerceIn(0, maxVol)
+                                        runCatching { am.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0) }
+                                    }
+                                    gestureHudKind = "volume"
+                                    gestureHudText = "音量 ${(curVolFrac * 100f).roundToInt()}%"
+                                    gestureHudSubText = null
+                                    gestureHudFraction = curVolFrac
+                                }
+                            }
+                        }
+                        if (mode == 1) {
+                            exoPlayer.seekTo(targetScrubMs)
+                            currentPosMs = targetScrubMs
+                        }
+                    } finally {
+                        if (mode == 1) {
+                            isScrubbing = false
+                        }
+                        if (mode != 0) {
+                            isGestureDragging = false
+                            gestureHudTick += 1
+                        }
+                    }
                 }
             },
         contentAlignment = Alignment.Center
@@ -1202,9 +1513,182 @@ internal fun ExoVideoPreviewPlayer(
                 }
             }
 
+            // Temporary 2x long-press speed pill
+            AnimatedVisibility(
+                visible = isTempSpeedActive,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier)
+                    .padding(top = 14.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xCC0071E3),
+                    border = BorderStroke(0.75.dp, Color(0x66FFFFFF))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Speed,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "2x 倍速播放中",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            // Gesture HUD overlay (brightness / volume / scrub seek / double-tap feedback)
+            AnimatedVisibility(
+                visible = gestureHudText != null,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier.align(Alignment.Center)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xCC0F172A),
+                    border = BorderStroke(0.75.dp, Color(0x44FFFFFF))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        val hudIcon = when (gestureHudKind) {
+                            "brightness" -> Icons.Rounded.Brightness6
+                            "volume" -> if ((gestureHudFraction ?: 1f) <= 0.01f) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp
+                            "tap_back" -> Icons.Rounded.Replay10
+                            "tap_fwd" -> Icons.Rounded.Forward10
+                            "tap_play" -> Icons.Rounded.PlayArrow
+                            "tap_pause" -> Icons.Rounded.Pause
+                            else -> Icons.Rounded.FastForward
+                        }
+                        Icon(
+                            imageVector = hudIcon,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(24.dp)
+                        )
+                        Text(
+                            text = gestureHudText.orEmpty(),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            style = PreviewTnumStyle
+                        )
+                        gestureHudSubText?.takeIf { it.isNotBlank() }?.let { sub ->
+                            Text(
+                                text = sub,
+                                fontSize = 11.sp,
+                                color = Color(0xFF93C5FD),
+                                style = PreviewTnumStyle
+                            )
+                        }
+                        gestureHudFraction?.let { frac ->
+                            LinearProgressIndicator(
+                                progress = { frac.coerceIn(0f, 1f) },
+                                modifier = Modifier
+                                    .width(110.dp)
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(999.dp)),
+                                color = Color(0xFF0071E3),
+                                trackColor = Color(0x44FFFFFF)
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Auto-resume playback overlay chip
+            AnimatedVisibility(
+                visible = resumeChipPosMs != null && !(isFullscreen && isScreenLocked),
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier)
+                    .padding(start = 14.dp, bottom = 74.dp)
+            ) {
+                val resumedMs = resumeChipPosMs ?: 0L
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xD90F172A),
+                    border = BorderStroke(0.75.dp, Color(0x55FFFFFF)),
+                    modifier = Modifier.clickable {
+                        exoPlayer.seekTo(0L)
+                        currentPosMs = 0L
+                        resumeChipPosMs = null
+                        resumeKey?.takeIf { it.isNotBlank() }?.let { clearResumePosition?.invoke(it) }
+                    }
+                ) {
+                    Text(
+                        text = "已续播至 ${formatPlaybackDurationMs(resumedMs)} · 从头播放",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = Color.White,
+                        style = PreviewTnumStyle,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    )
+                }
+            }
+
+            // Fullscreen Screen-Lock Unlock Pill (when locked, all other controls stay hidden)
+            AnimatedVisibility(
+                visible = isFullscreen && isScreenLocked && showUnlockPill,
+                enter = fadeIn(),
+                exit = fadeOut(),
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .displayCutoutPadding()
+                    .padding(start = 20.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xCC0F172A),
+                    border = BorderStroke(1.dp, Color(0x66FFFFFF)),
+                    modifier = Modifier.clickable {
+                        isScreenLocked = false
+                        showUnlockPill = false
+                        controlsVisible = true
+                        interactionTick += 1
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.LockOpen,
+                            contentDescription = "解锁屏幕",
+                            tint = Color.White,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = "解锁屏幕",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+
             // Unified Translucent Overlay Controller
             AnimatedVisibility(
-                visible = controlsVisible,
+                visible = controlsVisible && !(isFullscreen && isScreenLocked),
                 enter = fadeIn(),
                 exit = fadeOut(),
                 modifier = Modifier.fillMaxSize()
@@ -1237,6 +1721,21 @@ internal fun ExoVideoPreviewPlayer(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f)
                         )
+                        if (!videoIndexLabel.isNullOrBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = Color(0x44FFFFFF)
+                            ) {
+                                Text(
+                                    text = videoIndexLabel,
+                                    color = Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = PreviewTnumStyle,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = {
                                 bumpControls()
@@ -1272,13 +1771,36 @@ internal fun ExoVideoPreviewPlayer(
                         }
                     }
 
-                    // Center transport controls: -10s / Play-Pause / +10s
+                    // Center transport controls: [Prev] / -10s / Play-Pause / +10s / [Next]
                     if (!isBuffering) {
                         Row(
                             modifier = Modifier.align(Alignment.Center),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(26.dp)
+                            horizontalArrangement = Arrangement.spacedBy(if (onPrevVideo != null || onNextVideo != null) 16.dp else 26.dp)
                         ) {
+                            if (onPrevVideo != null || onNextVideo != null) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (onPrevVideo != null) Color(0x66000000) else Color(0x22000000),
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clickable(enabled = onPrevVideo != null) {
+                                            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                            val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                                            persistResumeNow(pos, dur)
+                                            onPrevVideo?.invoke()
+                                        }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SkipPrevious,
+                                            contentDescription = "上一个视频",
+                                            tint = if (onPrevVideo != null) Color.White else Color(0x66FFFFFF),
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Surface(
                                 shape = CircleShape,
                                 color = Color(0x66000000),
@@ -1349,6 +1871,30 @@ internal fun ExoVideoPreviewPlayer(
                                         tint = Color.White,
                                         modifier = Modifier.size(24.dp)
                                     )
+                                }
+                            }
+
+                            if (onPrevVideo != null || onNextVideo != null) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = if (onNextVideo != null) Color(0x66000000) else Color(0x22000000),
+                                    modifier = Modifier
+                                        .size(40.dp)
+                                        .clickable(enabled = onNextVideo != null) {
+                                            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                                            val dur = exoPlayer.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                                            persistResumeNow(pos, dur)
+                                            onNextVideo?.invoke()
+                                        }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SkipNext,
+                                            contentDescription = "下一个视频",
+                                            tint = if (onNextVideo != null) Color.White else Color(0x66FFFFFF),
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1463,6 +2009,23 @@ internal fun ExoVideoPreviewPlayer(
                                 if (isFullscreen) {
                                     IconButton(
                                         onClick = {
+                                            isScreenLocked = true
+                                            controlsVisible = false
+                                            showSpeedPicker = false
+                                            showUnlockPill = true
+                                            unlockPillTick += 1
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.ScreenLockPortrait,
+                                            contentDescription = "锁屏防误触",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = {
                                             fillScreenMode = !fillScreenMode
                                             bumpControls()
                                         },
@@ -1499,7 +2062,13 @@ internal fun ExoVideoPreviewPlayer(
                                 IconButton(
                                     onClick = {
                                         showSpeedPicker = false
-                                        onFullscreenModeChange(if (isFullscreen) "none" else "portrait")
+                                        onFullscreenModeChange(
+                                            if (isFullscreen) {
+                                                "none"
+                                            } else {
+                                                preferredFullscreenOrientation(videoWidth, videoHeight)
+                                            }
+                                        )
                                         if (!isFullscreen) bumpControls()
                                     },
                                     modifier = Modifier.size(32.dp)
@@ -1886,7 +2455,7 @@ internal fun ExoAudioPreviewPlayer(
         Surface(
             shape = CircleShape,
             color = PreviewVioletSoft,
-            border = BorderStroke(1.dp, Color(0xFFDDD6FE)),
+            border = BorderStroke(1.dp, PreviewViolet.copy(alpha = 0.28f)),
             modifier = Modifier.size(76.dp)
         ) {
             Box(contentAlignment = Alignment.Center) {
@@ -1913,7 +2482,7 @@ internal fun ExoAudioPreviewPlayer(
         Surface(
             shape = RoundedCornerShape(999.dp),
             color = PreviewVioletSoft,
-            border = BorderStroke(0.75.dp, Color(0xFFDDD6FE))
+            border = BorderStroke(0.75.dp, PreviewViolet.copy(alpha = 0.28f))
         ) {
             Row(
                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
@@ -2375,7 +2944,7 @@ internal fun PdfDocumentPreview(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 260.dp, max = 520.dp)
-                            .background(Color(0xFFE2E8F0))
+                            .background(PreviewSurfaceElevated)
                     ) {
                         val hScroll = rememberScrollState()
                         val pageWidthDp = (360f * zoomScale).dp
@@ -3425,7 +3994,7 @@ internal fun OfficeDocumentPreview(
                                     itemsIndexed(activeSheet.rows) { rIdx, row ->
                                         Row(
                                             modifier = Modifier.background(
-                                                if (rIdx % 2 == 0) PreviewCard else Color(0xFFF8FAFC)
+                                                if (rIdx % 2 == 0) PreviewCard else PreviewCanvas
                                             )
                                         ) {
                                             Box(
@@ -3693,7 +4262,7 @@ internal fun SelectableTextPreview(
                 }
                 HorizontalDivider(color = PreviewBorder, thickness = 0.5.dp)
                 Surface(
-                    color = Color(0xFFF8FAFC),
+                    color = PreviewCanvas,
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 180.dp, max = 460.dp)

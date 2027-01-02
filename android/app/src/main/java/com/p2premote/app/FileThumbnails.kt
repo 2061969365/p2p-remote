@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -47,7 +48,7 @@ private const val THUMB_CACHE_MAX_BYTES = 8 * 1024 * 1024
 private const val THUMB_NEGATIVE_TTL_MS = 60_000L
 private const val THUMB_NEGATIVE_PRUNE_THRESHOLD = 1024
 private const val MAX_THUMB_RESPONSE_BYTES = 256 * 1024
-private const val MAX_THUMB_EDGE_PX = 256
+private const val MAX_THUMB_EDGE_PX = 360
 
 private val directThumbSemaphore = Semaphore(permits = 3)
 private val proxyThumbSemaphore = Semaphore(permits = 2)
@@ -261,7 +262,10 @@ fun FileThumbnailBadge(
     authToken: String?,
     isProxyChannel: Boolean,
     isPaused: Boolean,
-    modifier: Modifier = Modifier,
+    modifier: Modifier = Modifier.size(40.dp),
+    cornerRadius: Dp = 10.dp,
+    placeholderIconSize: Dp = 20.dp,
+    videoPlayBadgeSize: Dp = 16.dp,
 ) {
     val isEligible = (previewKind == "image" || previewKind == "video") && !entry.isDir
     val thumbKey = remember(hostId, entry.path, entry.size, entry.modifiedUnix) {
@@ -323,13 +327,12 @@ fun FileThumbnailBadge(
     val activeBitmap = bitmap?.takeUnless { it.isRecycled }
     Box(
         modifier = modifier
-            .size(40.dp)
-            .clip(RoundedCornerShape(10.dp)),
+            .clip(RoundedCornerShape(cornerRadius)),
         contentAlignment = Alignment.Center,
     ) {
         Surface(
             color = badgeBg,
-            shape = RoundedCornerShape(10.dp),
+            shape = RoundedCornerShape(cornerRadius),
             modifier = Modifier.fillMaxSize(),
         ) {
             Box(contentAlignment = Alignment.Center) {
@@ -337,7 +340,7 @@ fun FileThumbnailBadge(
                     imageVector = badgeIcon,
                     contentDescription = null,
                     tint = badgeTint,
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(placeholderIconSize),
                 )
             }
         }
@@ -353,8 +356,8 @@ fun FileThumbnailBadge(
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(3.dp)
-                        .size(16.dp)
+                        .padding(if (videoPlayBadgeSize >= 22.dp) 6.dp else 3.dp)
+                        .size(videoPlayBadgeSize)
                         .clip(CircleShape)
                         .background(Color(0xB3000000)),
                     contentAlignment = Alignment.Center,
@@ -363,7 +366,7 @@ fun FileThumbnailBadge(
                         imageVector = Icons.Rounded.PlayArrow,
                         contentDescription = null,
                         tint = Color.White,
-                        modifier = Modifier.size(11.dp),
+                        modifier = Modifier.size((videoPlayBadgeSize.value * 0.68f).dp),
                     )
                 }
             }

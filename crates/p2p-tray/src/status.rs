@@ -59,19 +59,20 @@ pub fn classify_health(snapshot: Option<&AgentStatusSnapshot>) -> TrayHealth {
     }
 }
 
-/// Formats a concise tray tooltip summarizing state, IPv6/IPv4 badge, active peer count, and min/avg RTT.
+/// Formats a concise human-friendly tray tooltip and menu header summarizing state,
+/// IPv6/IPv4/LAN badge, active peer count, and RTT.
 pub fn summarize_tooltip(snapshot: Option<&AgentStatusSnapshot>) -> String {
     let Some(s) = snapshot else {
-        return "P2P Remote: Agent unreachable".to_string();
+        return "P2P Remote · 后台服务未运行".to_string();
     };
 
     if !s.controller_connected {
-        return "P2P Remote [Reconnecting] Controller offline".to_string();
+        return "P2P Remote · 正在重连控制端...".to_string();
     }
 
     let active_links: Vec<&LinkStatus> = s.links.iter().filter(|l| is_active_link(l)).collect();
     if active_links.is_empty() {
-        return "P2P Remote [Connecting] 0 peers".to_string();
+        return "P2P Remote · 正在连接...".to_string();
     }
 
     let has_v6 = active_links
@@ -79,17 +80,25 @@ pub fn summarize_tooltip(snapshot: Option<&AgentStatusSnapshot>) -> String {
         .any(|l| l.path_kind == LinkPathKind::DirectIpv6);
     let has_v4 = active_links
         .iter()
-        .any(|l| l.path_kind == LinkPathKind::DirectIpv4);
+        .any(|l| matches!(l.path_kind, LinkPathKind::DirectIpv4 | LinkPathKind::PunchIpv4));
+    let has_lan = active_links
+        .iter()
+        .any(|l| l.path_kind == LinkPathKind::DirectLan);
 
     let badge = match (has_v6, has_v4) {
         (true, true) => "IPv6+IPv4",
         (true, false) => "IPv6",
         (false, true) => "IPv4",
-        (false, false) => "Direct",
+        (false, false) => {
+            if has_lan {
+                "局域网"
+            } else {
+                "直连"
+            }
+        }
     };
 
     let peer_count = active_links.len();
-    let peer_label = if peer_count == 1 { "peer" } else { "peers" };
 
     let valid_rtts: Vec<f64> = active_links
         .iter()
@@ -98,13 +107,17 @@ pub fn summarize_tooltip(snapshot: Option<&AgentStatusSnapshot>) -> String {
         .collect();
 
     if valid_rtts.is_empty() {
-        format!("P2P Remote [OK] {badge} | {peer_count} {peer_label}")
+        format!("P2P Remote · 已直连 {peer_count} 台 ({badge})")
     } else {
         let min_rtt = valid_rtts.iter().copied().fold(f64::INFINITY, f64::min);
-        let avg_rtt = valid_rtts.iter().sum::<f64>() / valid_rtts.len() as f64;
-        format!(
-            "P2P Remote [OK] {badge} | {peer_count} {peer_label} | RTT {min_rtt:.1}/{avg_rtt:.1}ms"
-        )
+        let max_rtt = valid_rtts.iter().copied().fold(0.0_f64, f64::max);
+        let min_ms = min_rtt.round() as u64;
+        let max_ms = max_rtt.round() as u64;
+        if peer_count == 1 || min_ms == max_ms {
+            format!("P2P Remote · 已直连 {peer_count} 台 ({badge} · {min_ms} ms)")
+        } else {
+            format!("P2P Remote · 已直连 {peer_count} 台 ({badge} · {min_ms}~{max_ms} ms)")
+        }
     }
 }
 
@@ -149,6 +162,7 @@ fn escape_toml_string(value: &str) -> String {
 /// Minimal parsed subset of `agent.toml` used by `p2p-tray`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrayConfig {
+    pub device_id: Option<String>,
     pub master_token: Option<String>,
     pub local_api_listen: Option<String>,
 }
@@ -191,10 +205,11 @@ fn parse_toml_string_value(raw: &str) -> Option<String> {
     }
 }
 
-/// Parses `master_token` and `local_api_listen` from `agent.toml` (stripping UTF-8 BOM if present).
+/// Parses `device_id`, `master_token`, and `local_api_listen` from `agent.toml` (stripping UTF-8 BOM if present).
 /// Falls back to legacy `token` / `local_api_addr` keys only when the new keys are absent.
 pub fn parse_agent_toml_config(raw: &str) -> TrayConfig {
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut device_id: Option<String> = None;
     let mut master_token: Option<String> = None;
     let mut legacy_token: Option<String> = None;
     let mut local_api_listen: Option<String> = None;
@@ -220,6 +235,7 @@ pub fn parse_agent_toml_config(raw: &str) -> TrayConfig {
             continue;
         }
         match key {
+            "device_id" => device_id = Some(parsed),
             "master_token" => master_token = Some(parsed),
             "token" => legacy_token = Some(parsed),
             "local_api_listen" => local_api_listen = Some(parsed),
@@ -229,6 +245,7 @@ pub fn parse_agent_toml_config(raw: &str) -> TrayConfig {
     }
 
     TrayConfig {
+        device_id,
         master_token: master_token.or(legacy_token),
         local_api_listen: local_api_listen.or(legacy_local_api),
     }
@@ -267,7 +284,55 @@ pub fn load_tray_config(explicit_path: Option<&Path>) -> TrayConfig {
     TrayConfig::default()
 }
 
-/// Generates an `agent.toml` configuration file for `p2p-agent`.
+#[allow(dead_code)]
+fn generate_tray_device_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let mut hasher = RandomState::new().build_hasher();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.write_u128(nanos);
+    hasher.write_u32(std::process::id());
+    let h = hasher.finish();
+    format!("node-{:012x}", h & 0xFFFF_FFFF_FFFF)
+}
+
+/// Generates an `agent.toml` configuration file for `p2p-agent`, preserving an existing
+/// `device_id` when supplied or generating a stable `node-<12hex>` ID on fresh creation.
+#[allow(dead_code)]
+pub fn generate_agent_toml_with_device_id(
+    controller_url: &str,
+    token: &str,
+    existing_device_id: Option<&str>,
+    device_name: &str,
+    enable_tun: bool,
+    power_dry_run: bool,
+) -> String {
+    let device_id = existing_device_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(generate_tray_device_id);
+    format!(
+        "controller_url = \"{controller_url}\"\n\
+master_token = \"{token}\"\n\
+device_id = \"{device_id}\"\n\
+device_name = \"{device_name}\"\n\
+local_api_listen = \"127.0.0.1:18800\"\n\
+tun_enabled = {enable_tun}\n\
+power_dry_run = {power_dry_run}\n",
+        controller_url = escape_toml_string(controller_url),
+        token = escape_toml_string(token),
+        device_id = escape_toml_string(&device_id),
+        device_name = escape_toml_string(device_name),
+    )
+}
+
+/// Generates an `agent.toml` configuration file for `p2p-agent` with a generated `device_id`.
 #[allow(dead_code)]
 pub fn generate_agent_toml(
     controller_url: &str,
@@ -276,16 +341,13 @@ pub fn generate_agent_toml(
     enable_tun: bool,
     power_dry_run: bool,
 ) -> String {
-    format!(
-        "controller_url = \"{controller_url}\"\n\
-master_token = \"{token}\"\n\
-device_name = \"{device_name}\"\n\
-local_api_listen = \"127.0.0.1:18800\"\n\
-tun_enabled = {enable_tun}\n\
-power_dry_run = {power_dry_run}\n",
-        controller_url = escape_toml_string(controller_url),
-        token = escape_toml_string(token),
-        device_name = escape_toml_string(device_name),
+    generate_agent_toml_with_device_id(
+        controller_url,
+        token,
+        None,
+        device_name,
+        enable_tun,
+        power_dry_run,
     )
 }
 
@@ -432,7 +494,7 @@ mod tests {
 
     #[test]
     fn summarize_tooltip_formats_badges_and_rtt() {
-        assert_eq!(summarize_tooltip(None), "P2P Remote: Agent unreachable");
+        assert_eq!(summarize_tooltip(None), "P2P Remote · 后台服务未运行");
 
         let offline = AgentStatusSnapshot {
             device_id: "dev-a".to_string(),
@@ -443,7 +505,7 @@ mod tests {
         };
         assert_eq!(
             summarize_tooltip(Some(&offline)),
-            "P2P Remote [Reconnecting] Controller offline"
+            "P2P Remote · 正在重连控制端..."
         );
 
         let connecting = AgentStatusSnapshot {
@@ -455,7 +517,7 @@ mod tests {
         };
         assert_eq!(
             summarize_tooltip(Some(&connecting)),
-            "P2P Remote [Connecting] 0 peers"
+            "P2P Remote · 正在连接..."
         );
 
         let v6_only = AgentStatusSnapshot {
@@ -467,7 +529,7 @@ mod tests {
         };
         assert_eq!(
             summarize_tooltip(Some(&v6_only)),
-            "P2P Remote [OK] IPv6 | 1 peer | RTT 7.2/7.2ms"
+            "P2P Remote · 已直连 1 台 (IPv6 · 7 ms)"
         );
 
         let dual = AgentStatusSnapshot {
@@ -482,7 +544,7 @@ mod tests {
         };
         assert_eq!(
             summarize_tooltip(Some(&dual)),
-            "P2P Remote [OK] IPv6+IPv4 | 2 peers | RTT 6.0/10.0ms"
+            "P2P Remote · 已直连 2 台 (IPv6+IPv4 · 6~14 ms)"
         );
     }
 
@@ -497,10 +559,23 @@ mod tests {
         );
         assert!(toml_text.contains(r#"controller_url = "https://controller.example.com""#));
         assert!(toml_text.contains(r#"master_token = "tok_test_value""#));
+        assert!(toml_text.contains(r#"device_id = "node-"#));
         assert!(toml_text.contains(r#"device_name = "desk\"pc\\1""#));
         assert!(toml_text.contains("tun_enabled = false"));
         assert!(toml_text.contains("power_dry_run = true"));
         assert!(toml_text.contains(r#"local_api_listen = "127.0.0.1:18800""#));
+
+        let preserved = generate_agent_toml_with_device_id(
+            "https://controller.example.com",
+            "tok_test_value",
+            Some("node-fixed001122"),
+            "desk-pc",
+            true,
+            false,
+        );
+        assert!(preserved.contains(r#"device_id = "node-fixed001122""#));
+        let parsed = parse_agent_toml_config(&preserved);
+        assert_eq!(parsed.device_id.as_deref(), Some("node-fixed001122"));
     }
 
     #[test]

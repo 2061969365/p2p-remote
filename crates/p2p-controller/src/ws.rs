@@ -41,12 +41,25 @@ fn is_public_candidate_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast())
         }
         IpAddr::V6(v6) => {
-            let segments = v6.segments();
-            !(v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (segments[0] & 0xffc0) == 0xfe80
-                || (segments[0] & 0xfe00) == 0xfc00)
+            let s = v6.segments();
+            // Require Global Unicast 2000::/3 (implicitly excludes loopback,
+            // unspecified, multicast, link-local fe80::/10, ULA fc00::/7,
+            // NAT64 64:ff9b::/96, and IPv4-mapped ::ffff:0:0/96).
+            if (s[0] & 0xe000) != 0x2000 || v6.to_ipv4_mapped().is_some() {
+                return false;
+            }
+            let is_nat64 = s[0] == 0x0064
+                && s[1] == 0xff9b
+                && s[2] == 0
+                && s[3] == 0
+                && s[4] == 0
+                && s[5] == 0;
+            let is_teredo = s[0] == 0x2001 && s[1] == 0x0000;
+            let is_benchmarking = s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000;
+            let is_orchid = s[0] == 0x2001 && matches!(s[1] & 0xfff0, 0x0010 | 0x0020);
+            let is_documentation = s[0] == 0x2001 && s[1] == 0x0db8;
+            let is_6to4 = s[0] == 0x2002;
+            !(is_nat64 || is_teredo || is_benchmarking || is_orchid || is_documentation || is_6to4)
         }
     }
 }
@@ -621,12 +634,12 @@ mod tests {
         let base = test_device(
             "Cone",
             &["203.0.113.10:40000", "203.0.113.11:40000"],
-            &["[2001:db8::10]:40000"],
+            &["[2606:4700:4700::10]:40000"],
         );
         let mut jittered = test_device(
             "Cone",
             &["203.0.113.11:31000", "203.0.113.10:32000"],
-            &["[2001:db8::10]:45000"],
+            &["[2606:4700:4700::10]:45000"],
         );
         jittered.port_step = 9;
         jittered.last_seen_unix = 999;
@@ -640,7 +653,11 @@ mod tests {
                 "192.168.1.20:12000",
                 "127.0.0.1:12001",
             ],
-            &["[2001:db8::10]:40000", "[fe80::1]:1"],
+            &[
+                "[2606:4700:4700::10]:40000",
+                "[fe80::1]:1",
+                "[2001:db8::10]:40000",
+            ],
         );
         assert_eq!(
             endpoint_fingerprint(&base),
@@ -650,7 +667,7 @@ mod tests {
         let different_nat = test_device(
             "Symmetric",
             &["203.0.113.10:40000", "203.0.113.11:40000"],
-            &["[2001:db8::10]:40000"],
+            &["[2606:4700:4700::10]:40000"],
         );
         assert_ne!(
             endpoint_fingerprint(&base),
@@ -660,7 +677,7 @@ mod tests {
         let different_public_ip = test_device(
             "Cone",
             &["203.0.113.10:40000", "203.0.113.12:40000"],
-            &["[2001:db8::10]:40000"],
+            &["[2606:4700:4700::10]:40000"],
         );
         assert_ne!(
             endpoint_fingerprint(&base),
@@ -670,6 +687,64 @@ mod tests {
         let mut offline = base.clone();
         offline.online = false;
         assert_ne!(endpoint_fingerprint(&base), endpoint_fingerprint(&offline));
+    }
+
+    #[test]
+    fn ipv6_candidate_filter_requires_global_unicast_and_excludes_special_ranges() {
+        let allowed = [
+            "2001:4860:4860::8888",
+            "240e:390:1234::1",
+            "2606:4700:4700::1111",
+            "2001:2:1::1",
+            "2001:30::1",
+            "3fff::1",
+        ];
+        for raw in allowed {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                is_public_candidate_ip(ip),
+                "expected GUA IPv6 {raw} to be allowed"
+            );
+        }
+
+        let rejected = [
+            "::",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "ff02::1",
+            "1000::1",
+            "4000::1",
+            // Teredo 2001::/32
+            "2001::1",
+            "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+            // 6to4 2002::/16
+            "2002:cb00:7101::1",
+            // Documentation 2001:db8::/32
+            "2001:db8::1",
+            "2001:db8:ffff::42",
+            // NAT64 64:ff9b::/96
+            "64:ff9b::192.0.2.1",
+            // Benchmarking 2001:2::/48
+            "2001:2::1",
+            "2001:2:0:ffff::1",
+            // ORCHID 2001:10::/28 and 2001:20::/28
+            "2001:10::1",
+            "2001:1f:ffff::1",
+            "2001:20::1",
+            "2001:2f:ffff::1",
+            // IPv4-mapped ::ffff:0:0/96
+            "::ffff:203.0.113.10",
+            "::ffff:192.168.1.1",
+        ];
+        for raw in rejected {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                !is_public_candidate_ip(ip),
+                "expected special/non-GUA IPv6 {raw} to be rejected"
+            );
+        }
     }
 
     #[test]

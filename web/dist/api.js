@@ -11,6 +11,12 @@ export const TOKEN_STORAGE_KEY = "p2p_remote_master_token";
 export const LOCAL_AGENT_STORAGE_KEY = "p2p_remote_local_agent_origin";
 export const HOST_HOME_DIRS_STORAGE_KEY = "p2p_host_home_dirs";
 export const HOST_CUSTOM_SHORTCUTS_STORAGE_KEY = "p2p_host_custom_shortcuts";
+export const FILE_VIEW_MODE_STORAGE_KEY = "p2p_file_view_mode";
+export const VIDEO_RESUME_STORAGE_KEY = "p2p_video_resume_v1";
+export const VIDEO_RESUME_MAX_ENTRIES = 60;
+export const SHORTCUT_PREFS_STORAGE_KEY = "p2p_shortcut_prefs_v1";
+export const PROXY_CHUNKED_THRESHOLD_BYTES = 16 * 1024 * 1024;
+export const PROXY_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
 
 export const NETWORK_MODES = Object.freeze({
   PORT_FORWARD: "port_forward",
@@ -105,16 +111,63 @@ export function unwrapNetworkResponse(res) {
 }
 
 /**
- * Builds an Android/deep-link binding URI containing controller URL and optional token.
+ * Builds an Android/deep-link binding URI containing controller URL, optional token,
+ * and optional fallback direct controller URL.
  */
-export function buildBindUri(controllerUrl, token = "") {
+export function buildBindUri(controllerUrl, token = "", fallbackControllerUrl = "") {
   const base = String(controllerUrl || "").trim().replace(/\/+$/, "");
   let uri = `p2p-remote://bind?controller=${encodeURIComponent(base)}`;
   const cleanToken = String(token || "").trim();
   if (cleanToken) {
     uri += `&token=${encodeURIComponent(cleanToken)}`;
   }
+  const cleanFallback = String(fallbackControllerUrl || "").trim().replace(/\/+$/, "");
+  if (cleanFallback) {
+    uri += `&fallback=${encodeURIComponent(cleanFallback)}`;
+  }
   return uri;
+}
+
+/**
+ * Extracts a Master Token from either a raw token string or a pasted
+ * `p2p-remote://bind?controller=...&token=...` URI.
+ */
+export function extractTokenFromInput(raw) {
+  const trimmed = String(raw ?? "").trim().replace(/^["'`]+|["'`]+$/g, "").trim();
+  if (!trimmed) {
+    return { token: "", extractedFromUri: false, controllerUrl: "", fallbackControllerUrl: "" };
+  }
+  if (/^p2p-remote:\/\/bind\b/i.test(trimmed)) {
+    try {
+      const normalized = trimmed.replace(/^p2p-remote:\/\//i, "https://");
+      const parsed = new URL(normalized);
+      const tok = String(parsed.searchParams.get("token") || "").trim();
+      const ctrl = String(parsed.searchParams.get("controller") || "").trim();
+      const fallback = String(parsed.searchParams.get("fallback") || "").trim();
+      if (tok) {
+        return {
+          token: tok,
+          extractedFromUri: true,
+          controllerUrl: ctrl,
+          fallbackControllerUrl: fallback,
+        };
+      }
+    } catch {
+      const match = trimmed.match(/[?&]token=([^&#\s]+)/i);
+      if (match?.[1]) {
+        let decoded = match[1].trim();
+        try {
+          decoded = decodeURIComponent(decoded).trim();
+        } catch {
+          // Keep raw captured value on malformed percent-encoding.
+        }
+        if (decoded) {
+          return { token: decoded, extractedFromUri: true, controllerUrl: "", fallbackControllerUrl: "" };
+        }
+      }
+    }
+  }
+  return { token: trimmed, extractedFromUri: false, controllerUrl: "", fallbackControllerUrl: "" };
 }
 
 /**
@@ -1107,8 +1160,8 @@ const ERROR_CODE_HINTS = Object.freeze({
     suggestion: "请到「组网与映射」将「应急文件代理」设为开启，或改用本机直连。",
   },
   payload_too_large: {
-    reason: "文件或请求内容过大",
-    suggestion: "单文件上限 128 MiB；请压缩、拆分文件或改用本机直连上传。",
+    reason: "文件或请求内容过大（HTTP 413）",
+    suggestion: "控制中心单文件上限 128 MiB；若经由 Cloudflare Free 代理，单次上传限制为 100 MB。大文件请切换「本机直连」（P2P）或改用直连域名（direct.*）上传。",
   },
   not_found: {
     reason: "请求的资源不存在",
@@ -1194,7 +1247,16 @@ export function explainError(err, options = {}) {
     return make("成员虚拟 IP 重复", "请为每位成员分配不同的虚拟 IP 后再保存");
   }
   if (/payload too large|payload_too_large|exceeds maximum allowed size|content-length.*exceeds|request entity too large/.test(lower) || status === 413) {
-    return make("文件或请求内容过大", "单文件上限 128 MiB；请压缩、拆分文件或改用本机直连上传");
+    if (context === "proxy-fs-upload") {
+      return make(
+        "上传文件超过代理上限（HTTP 413）",
+        "Cloudflare Free 代理单次上传上限为 100 MB（控制中心单文件上限 128 MiB）；大文件请切换至「本机直连」（P2P）或改用直连域名（direct.*）上传",
+      );
+    }
+    return make(
+      "文件或请求内容过大（HTTP 413）",
+      "单文件上限 128 MiB（经 Cloudflare Free 代理时上限为 100 MB）；大文件请切换至「本机直连」（P2P）或改用直连域名（direct.*）上传",
+    );
   }
   if (/confirm_token must not be empty/.test(lower)) {
     return make("缺少电源操作确认词", "请按提示输入完整确认词（REBOOT 或 SHUTDOWN）后重试");
@@ -1634,7 +1696,7 @@ export class ConsoleApi {
     );
   }
 
-  _uploadWithXhr(url, file, onProgress = null, { signal = null, authToken = "", networkErrorMsg = "网络中断", handleUnauthorized = false } = {}) {
+  _uploadWithXhr(url, file, onProgress = null, { signal = null, authToken = "", networkErrorMsg = "网络中断", handleUnauthorized = false, onHttpError = null } = {}) {
     const totalFallback = Number(file?.size) || 0;
 
     return new Promise((resolve, reject) => {
@@ -1736,6 +1798,13 @@ export class ConsoleApi {
           }
           finish(resolve, payload);
         } else {
+          if (typeof onHttpError === "function") {
+            const customErr = onHttpError(xhr.status, payload);
+            if (customErr) {
+              finish(reject, customErr);
+              return;
+            }
+          }
           const msg =
             (payload && typeof payload === "object" && (payload.message || payload.error)) ||
             (typeof payload === "string" && payload.trim()) ||
@@ -1844,7 +1913,7 @@ export class ConsoleApi {
     );
   }
 
-  proxyFsUploadWithProgress(deviceId, path, file, onProgress = null, { signal = null } = {}) {
+  _proxyFsUploadLegacy(deviceId, path, file, onProgress = null, { signal = null } = {}) {
     const q = new URLSearchParams({ device: deviceId, path });
     const url = `${this.baseUrl}/api/v1/proxy-fs/upload?${q}`;
     return this._uploadWithXhr(url, file, onProgress, {
@@ -1852,7 +1921,193 @@ export class ConsoleApi {
       authToken: this.token,
       networkErrorMsg: "无法连接控制中心应急文件代理或网络中断",
       handleUnauthorized: true,
+      onHttpError: (status, payload) => {
+        if (status === 413) {
+          return new ApiError(
+            "上传文件超过代理上限（HTTP 413）：Cloudflare Free 单次上传限制为 100 MB（控制中心上限 128 MiB），大文件请切换至本机直连 P2P 或改用直连域名（direct.*）",
+            413,
+            payload,
+          );
+        }
+        return null;
+      },
     });
+  }
+
+  proxyFsUploadInit(deviceId, path, totalSize, { signal = null } = {}) {
+    return this.request(
+      "/api/v1/proxy-fs/upload-init",
+      {
+        method: "POST",
+        signal,
+        body: JSON.stringify({
+          device: deviceId,
+          path,
+          total_size: totalSize,
+        }),
+      },
+      { base: this.baseUrl, includeAuth: true },
+    );
+  }
+
+  proxyFsUploadFinish(deviceId, uploadId, { signal = null } = {}) {
+    return this.request(
+      "/api/v1/proxy-fs/upload-finish",
+      {
+        method: "POST",
+        signal,
+        timeoutMs: 120_000,
+        body: JSON.stringify({
+          device: deviceId,
+          upload_id: uploadId,
+        }),
+      },
+      { base: this.baseUrl, includeAuth: true },
+    );
+  }
+
+  proxyFsUploadAbort(deviceId, uploadId) {
+    return this.request(
+      "/api/v1/proxy-fs/upload-abort",
+      {
+        method: "POST",
+        timeoutMs: 8_000,
+        body: JSON.stringify({
+          device: deviceId,
+          upload_id: uploadId,
+        }),
+      },
+      { base: this.baseUrl, includeAuth: true },
+    );
+  }
+
+  async proxyFsUploadWithProgress(deviceId, path, file, onProgress = null, { signal = null } = {}) {
+    const fileSize = Number(file?.size) || 0;
+    const canSlice = Boolean(file && typeof file.slice === "function");
+    if (fileSize <= PROXY_CHUNKED_THRESHOLD_BYTES || !canSlice) {
+      return this._proxyFsUploadLegacy(deviceId, path, file, onProgress, { signal });
+    }
+
+    if (signal?.aborted) {
+      const abortErr = new ApiError("上传已取消", 0);
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+
+    let initRes;
+    try {
+      initRes = await this.proxyFsUploadInit(deviceId, path, fileSize, { signal });
+    } catch (err) {
+      if (Number(err?.status) === 404) {
+        return this._proxyFsUploadLegacy(deviceId, path, file, onProgress, { signal });
+      }
+      throw err;
+    }
+
+    const uploadId = String(initRes?.upload_id || "").trim();
+    if (!uploadId) {
+      throw new ApiError("分片上传初始化失败：缺少 upload_id", 500, initRes);
+    }
+
+    const serverChunk = Number(initRes?.chunk_size);
+    const chunkSize =
+      Number.isFinite(serverChunk) && serverChunk > 0
+        ? Math.min(Math.trunc(serverChunk), 16 * 1024 * 1024)
+        : PROXY_CHUNK_SIZE_BYTES;
+
+    const startedAt = Date.now();
+    let lastTime = startedAt;
+    let lastLoaded = 0;
+    let smoothedSpeed = 0;
+
+    const emitOverallProgress = (overallLoaded, isFinal = false) => {
+      if (typeof onProgress !== "function") return;
+      const clampedLoaded = Math.min(fileSize, Math.max(0, Number(overallLoaded) || 0));
+      const now = Date.now();
+      const dt = (now - lastTime) / 1000;
+      if (dt >= 0.08) {
+        const instSpeed = Math.max(0, (clampedLoaded - lastLoaded) / dt);
+        smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.65 + instSpeed * 0.35 : instSpeed;
+        lastTime = now;
+        lastLoaded = clampedLoaded;
+      } else if (smoothedSpeed === 0 && now > startedAt) {
+        smoothedSpeed = clampedLoaded / Math.max(0.05, (now - startedAt) / 1000);
+      }
+      const elapsed = Math.max(0.05, (now - startedAt) / 1000);
+      const pct = isFinal
+        ? 100
+        : fileSize > 0
+          ? Math.min(99, Math.round((clampedLoaded / fileSize) * 100))
+          : 0;
+      onProgress({
+        loaded: isFinal ? fileSize : clampedLoaded,
+        total: fileSize,
+        percent: pct,
+        speedBytesPerSec: smoothedSpeed || (isFinal ? fileSize / elapsed : 0),
+      });
+    };
+
+    try {
+      for (let offset = 0; offset < fileSize; offset += chunkSize) {
+        if (signal?.aborted) {
+          const abortErr = new ApiError("上传已取消", 0);
+          abortErr.name = "AbortError";
+          throw abortErr;
+        }
+        const end = Math.min(offset + chunkSize, fileSize);
+        const chunk = file.slice(offset, end);
+        const q = new URLSearchParams({
+          device: deviceId,
+          upload_id: uploadId,
+          offset: String(offset),
+        });
+        const chunkPath = `/api/v1/proxy-fs/upload-chunk?${q}`;
+        if (typeof XMLHttpRequest !== "undefined") {
+          await this._uploadWithXhr(
+            `${this.baseUrl}${chunkPath}`,
+            chunk,
+            (cp) => {
+              const chunkLoaded = Math.min(end - offset, Math.max(0, Number(cp?.loaded) || 0));
+              emitOverallProgress(offset + chunkLoaded, false);
+            },
+            {
+              signal,
+              authToken: this.token,
+              networkErrorMsg: "无法连接控制中心应急文件代理或分片上传中断",
+              handleUnauthorized: true,
+            },
+          );
+        } else {
+          await this.request(
+            chunkPath,
+            {
+              method: "POST",
+              signal,
+              timeoutMs: 120_000,
+              headers: {
+                "Content-Type": "application/octet-stream",
+              },
+              body: chunk,
+            },
+            { base: this.baseUrl, includeAuth: true },
+          );
+        }
+        emitOverallProgress(end, false);
+      }
+
+      if (signal?.aborted) {
+        const abortErr = new ApiError("上传已取消", 0);
+        abortErr.name = "AbortError";
+        throw abortErr;
+      }
+
+      const finishRes = await this.proxyFsUploadFinish(deviceId, uploadId, { signal });
+      emitOverallProgress(fileSize, true);
+      return finishRes;
+    } catch (err) {
+      await this.proxyFsUploadAbort(deviceId, uploadId).catch(() => {});
+      throw err;
+    }
   }
 
   proxyFsDownloadUrl(deviceId, path, { inline = false } = {}) {
@@ -3138,4 +3393,327 @@ export function formatUpdateStage(job) {
     default:
       return { label: stage || "处理中", pct, tone: "info", active: true, terminal: false, detail: job.message || "" };
   }
+}
+
+// ---- Wave D: Upload Conflict Naming, Video Resume, Editable Shortcuts & Plain Diagnostics ----
+
+/**
+ * Resolves a unique filename that does not collide (case-insensitively) with `existingNames`.
+ * Examples:
+ * - "photo.jpg" -> "photo (1).jpg" -> "photo (2).jpg"
+ * - "README" -> "README (1)"
+ * - ".gitignore" -> ".gitignore (1)"
+ */
+export function resolveUniqueFileName(existingNames, fileName) {
+  const rawName = String(fileName ?? "").trim();
+  if (!rawName) return "";
+  const taken = new Set();
+  if (existingNames) {
+    for (const item of existingNames) {
+      const n = String(item ?? "").trim();
+      if (n) taken.add(n.toLowerCase());
+    }
+  }
+  if (!taken.has(rawName.toLowerCase())) {
+    return rawName;
+  }
+
+  const dotIdx = rawName.lastIndexOf(".");
+  const hasExt = dotIdx > 0 && dotIdx < rawName.length - 1;
+  const stem = hasExt ? rawName.slice(0, dotIdx) : rawName;
+  const ext = hasExt ? rawName.slice(dotIdx) : "";
+
+  for (let n = 1; n <= 10_000; n += 1) {
+    const candidate = `${stem} (${n})${ext}`;
+    if (!taken.has(candidate.toLowerCase())) {
+      return candidate;
+    }
+  }
+  return `${stem} (${Date.now()})${ext}`;
+}
+
+export function buildVideoResumeKey(deviceId, entry) {
+  const id = String(deviceId || "").trim();
+  const path = String(entry?.path || "").trim();
+  if (!id || !path) return "";
+  const size = Number.isFinite(Number(entry?.size)) ? Math.trunc(Number(entry.size)) : 0;
+  const mtime = Number.isFinite(Number(entry?.modified_unix)) ? Math.trunc(Number(entry.modified_unix)) : 0;
+  return `${id}|${path}|${size}|${mtime}`;
+}
+
+export function loadVideoResumeStore() {
+  const raw = readJsonStorageMap(VIDEO_RESUME_STORAGE_KEY);
+  const out = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (!key || !val || typeof val !== "object") continue;
+    const pos = Number(val.pos);
+    const updatedAt = Number(val.updatedAt) || 0;
+    if (Number.isFinite(pos) && pos > 0) {
+      out[key] = { pos, updatedAt };
+    }
+  }
+  return out;
+}
+
+export function getVideoResumePosition(deviceId, entry) {
+  const key = buildVideoResumeKey(deviceId, entry);
+  if (!key) return 0;
+  const store = loadVideoResumeStore();
+  const rec = store[key];
+  return rec && Number.isFinite(rec.pos) && rec.pos > 0 ? rec.pos : 0;
+}
+
+export function saveVideoResumePosition(deviceId, entry, positionSecs, durationSecs = 0, nowMs = Date.now()) {
+  const key = buildVideoResumeKey(deviceId, entry);
+  if (!key) return false;
+  const pos = Number(positionSecs);
+  const dur = Number(durationSecs);
+  const store = loadVideoResumeStore();
+
+  const nearEnd = Number.isFinite(dur) && dur > 0 && Number.isFinite(pos) && pos >= dur - 10;
+  if (!Number.isFinite(pos) || pos <= 5 || nearEnd) {
+    if (Object.prototype.hasOwnProperty.call(store, key)) {
+      delete store[key];
+      writeJsonStorageMap(VIDEO_RESUME_STORAGE_KEY, store);
+    }
+    return false;
+  }
+
+  store[key] = {
+    pos: Math.floor(pos),
+    updatedAt: Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now(),
+  };
+
+  const keys = Object.keys(store);
+  if (keys.length > VIDEO_RESUME_MAX_ENTRIES) {
+    keys.sort((a, b) => (store[a]?.updatedAt || 0) - (store[b]?.updatedAt || 0));
+    const excess = keys.length - VIDEO_RESUME_MAX_ENTRIES;
+    for (let i = 0; i < excess; i += 1) {
+      delete store[keys[i]];
+    }
+  }
+  writeJsonStorageMap(VIDEO_RESUME_STORAGE_KEY, store);
+  return true;
+}
+
+export function clearVideoResumePosition(deviceId, entry) {
+  const key = buildVideoResumeKey(deviceId, entry);
+  if (!key) return;
+  const store = loadVideoResumeStore();
+  if (Object.prototype.hasOwnProperty.call(store, key)) {
+    delete store[key];
+    writeJsonStorageMap(VIDEO_RESUME_STORAGE_KEY, store);
+  }
+}
+
+export function normalizeShortcutPrefPath(rawPath) {
+  const path = String(rawPath || "").trim();
+  if (!path) return "";
+  if (/^[A-Za-z]:/.test(path)) {
+    const norm = path.replace(/\//g, "\\").replace(/\\+$/, "");
+    return (/^[A-Za-z]:$/.test(norm) ? `${norm}\\` : norm).toLowerCase();
+  }
+  const norm = path.replace(/\/+$/, "");
+  return norm || "/";
+}
+
+export function loadShortcutPrefsMap() {
+  const raw = readJsonStorageMap(SHORTCUT_PREFS_STORAGE_KEY);
+  const out = {};
+  for (const [hostId, pref] of Object.entries(raw)) {
+    const id = String(hostId || "").trim();
+    if (!id || !pref || typeof pref !== "object") continue;
+    const hiddenPaths = Array.isArray(pref.hiddenPaths)
+      ? Array.from(new Set(pref.hiddenPaths.map(normalizeShortcutPrefPath).filter(Boolean)))
+      : [];
+    const orderedPaths = Array.isArray(pref.orderedPaths)
+      ? Array.from(new Set(pref.orderedPaths.map(normalizeShortcutPrefPath).filter(Boolean)))
+      : [];
+    const labelOverrides = {};
+    if (pref.labelOverrides && typeof pref.labelOverrides === "object" && !Array.isArray(pref.labelOverrides)) {
+      for (const [k, v] of Object.entries(pref.labelOverrides)) {
+        const nk = normalizeShortcutPrefPath(k);
+        const nv = String(v ?? "").trim();
+        if (nk && nv) labelOverrides[nk] = nv;
+      }
+    }
+    out[id] = { hiddenPaths, labelOverrides, orderedPaths };
+  }
+  return out;
+}
+
+export function getHostShortcutPrefs(deviceId) {
+  const id = String(deviceId || "").trim();
+  if (!id) return { hiddenPaths: [], labelOverrides: {}, orderedPaths: [] };
+  const map = loadShortcutPrefsMap();
+  return map[id] || { hiddenPaths: [], labelOverrides: {}, orderedPaths: [] };
+}
+
+export function saveHostShortcutPrefs(deviceId, prefs) {
+  const id = String(deviceId || "").trim();
+  if (!id) return { hiddenPaths: [], labelOverrides: {}, orderedPaths: [] };
+  const map = loadShortcutPrefsMap();
+  const hiddenPaths = Array.isArray(prefs?.hiddenPaths)
+    ? Array.from(new Set(prefs.hiddenPaths.map(normalizeShortcutPrefPath).filter(Boolean)))
+    : [];
+  const orderedPaths = Array.isArray(prefs?.orderedPaths)
+    ? Array.from(new Set(prefs.orderedPaths.map(normalizeShortcutPrefPath).filter(Boolean)))
+    : [];
+  const labelOverrides = {};
+  if (prefs?.labelOverrides && typeof prefs.labelOverrides === "object") {
+    for (const [k, v] of Object.entries(prefs.labelOverrides)) {
+      const nk = normalizeShortcutPrefPath(k);
+      const nv = String(v ?? "").trim();
+      if (nk && nv) labelOverrides[nk] = nv;
+    }
+  }
+  const clean = { hiddenPaths, labelOverrides, orderedPaths };
+  if (!hiddenPaths.length && !orderedPaths.length && !Object.keys(labelOverrides).length) {
+    delete map[id];
+  } else {
+    map[id] = clean;
+  }
+  writeJsonStorageMap(SHORTCUT_PREFS_STORAGE_KEY, map);
+  return clean;
+}
+
+export function resetHostShortcutPrefs(deviceId) {
+  const id = String(deviceId || "").trim();
+  if (!id) return;
+  const map = loadShortcutPrefsMap();
+  if (Object.prototype.hasOwnProperty.call(map, id)) {
+    delete map[id];
+    writeJsonStorageMap(SHORTCUT_PREFS_STORAGE_KEY, map);
+  }
+}
+
+export function applyHostShortcutPrefs(shortcuts, prefs) {
+  const list = Array.isArray(shortcuts) ? shortcuts : [];
+  const hiddenSet = new Set((prefs?.hiddenPaths || []).map(normalizeShortcutPrefPath).filter(Boolean));
+  const overrides = prefs?.labelOverrides || {};
+  const orderIndex = new Map();
+  (prefs?.orderedPaths || []).forEach((p, idx) => {
+    const norm = normalizeShortcutPrefPath(p);
+    if (norm && !orderIndex.has(norm)) orderIndex.set(norm, idx);
+  });
+
+  const visible = [];
+  const hidden = [];
+  list.forEach((item, origIdx) => {
+    const normKey = normalizeShortcutPrefPath(item?.path);
+    if (!normKey) return;
+    const displayLabel = overrides[normKey] || item.label || item.path;
+    const enriched = {
+      ...item,
+      normKey,
+      originalLabel: item.label || item.path,
+      label: displayLabel,
+      _origIdx: origIdx,
+    };
+    if (!item.isCustom && hiddenSet.has(normKey)) {
+      hidden.push(enriched);
+    } else {
+      visible.push(enriched);
+    }
+  });
+
+  visible.sort((a, b) => {
+    const ia = orderIndex.has(a.normKey) ? orderIndex.get(a.normKey) : Number.MAX_SAFE_INTEGER;
+    const ib = orderIndex.has(b.normKey) ? orderIndex.get(b.normKey) : Number.MAX_SAFE_INTEGER;
+    if (ia !== ib) return ia - ib;
+    return a._origIdx - b._origIdx;
+  });
+
+  return {
+    visible: visible.map(({ _origIdx, ...rest }) => rest),
+    hidden: hidden.map(({ _origIdx, ...rest }) => rest),
+  };
+}
+
+/**
+ * Builds a plain-language, jargon-free 3-step connection diagnosis when an online
+ * remote host has blocked, failed, pending, or degraded direct P2P connectivity.
+ */
+export function buildPlainConnectionDiagnosis({
+  device = null,
+  link = null,
+  selfDeviceId = "",
+  localAgentReachable = null,
+  allowFileProxy = false,
+  fileActiveChannel = "direct",
+} = {}) {
+  if (!device || !device.online || device.is_self) {
+    return null;
+  }
+  if (selfDeviceId && device.device_id === selfDeviceId) {
+    return null;
+  }
+
+  const phase = link ? formatLinkPhase(link) : null;
+  const rttMs = Number(link?.rtt_ms);
+  const lossPct = Number(link?.loss_pct);
+  const isDegraded = Boolean(
+    phase?.connected &&
+      ((Number.isFinite(lossPct) && lossPct >= 5) || (Number.isFinite(rttMs) && rttMs >= 250)),
+  );
+
+  if (phase?.connected && !isDegraded) {
+    return null;
+  }
+
+  const natKey = String(device.nat_type || "").trim().toLowerCase();
+  const isSymmetric =
+    natKey.includes("symmetric") || natKey.includes("symmeric");
+
+  let step2Title = "② 点对点直连受阻";
+  let step2Detail = "";
+  let tone = "warn";
+
+  if (isDegraded) {
+    tone = "warn";
+    step2Title = "② 点对点直连波动";
+    const metrics = [];
+    if (Number.isFinite(rttMs) && rttMs >= 0) metrics.push(`延迟 ${formatRtt(rttMs)}`);
+    if (Number.isFinite(lossPct) && lossPct > 0) metrics.push(`丢包 ${lossPct.toFixed(1)}%`);
+    step2Detail = `已连通但当前网络质量偏慢（${metrics.join(" · ") || "链路波动"}），建议尝试重连刷新直连路径。`;
+  } else if (localAgentReachable === false) {
+    tone = "info";
+    step2Detail = "当前浏览器未检测到本机直连客户端（未安装或未启动，或正在手机浏览器访问），无法直接发起端到端连接。";
+  } else if (phase?.isFailed) {
+    tone = "danger";
+    step2Detail = isSymmetric
+      ? "当前网络防火墙策略较严格（对称型路由），暂时未能直接打通两台设备。"
+      : "点对点直连尝试超时，可能是防火墙拦截或临时网络波动所致。";
+  } else if (phase?.isActive) {
+    tone = "warn";
+    step2Title = "② 正在建立点对点直连";
+    step2Detail = `设备已在线，正在自动协商直连通道（${phase.label}），若长时间未连通可点击立即重连。`;
+  } else {
+    tone = "warn";
+    step2Detail = isSymmetric
+      ? "两台设备均已在线，但当前网络限制较严尚未打通直连，可先尝试立即重连。"
+      : "两台设备均已在线，但尚未建立直连隧道，可点击立即重连主动打通。";
+  }
+
+  const usingProxyNow = fileActiveChannel === "proxy";
+  const step3Detail = allowFileProxy
+    ? usingProxyNow
+      ? "已启用应急文件通道，可直接浏览和传输文件；也可点击「立即重连」恢复高速直连。"
+      : "可点击「立即重连」重试直连，或一键「切换应急文件通道」先完成文件浏览与收发。"
+    : "可点击「立即重连」重试直连；如需应急传文件，可前往组网设置开启「应急文件通道」。";
+
+  return {
+    visible: true,
+    tone,
+    deviceId: device.device_id,
+    deviceName: device.name || device.device_id,
+    allowFileProxy: Boolean(allowFileProxy),
+    usingProxyNow,
+    step1Title: "① 控制中心已连通",
+    step1Detail: `设备「${device.name || device.device_id}」在线，控制信令正常。`,
+    step2Title,
+    step2Detail,
+    step3Title: "③ 可用操作",
+    step3Detail,
+  };
 }

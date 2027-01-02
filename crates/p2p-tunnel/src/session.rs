@@ -35,7 +35,11 @@ const RESPONSE_MAGIC: [u8; 4] = [0xFE, 0x73, 0xA4, 0xC6];
 const STREAM_RECV_CHANNEL_CAP: usize = 256;
 const MAX_REORDER_CHUNKS: usize = 2048;
 const EVENT_CHANNEL_CAP: usize = 2048;
+const MAX_PENDING_TCP_EVENTS: usize = 256;
 const TCP_EVENT_RESERVE: usize = 64;
+const MAX_TCP_OPEN_RETRIES: u8 = 10;
+const TCP_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
+const STREAM_UNACKED_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 /// Maximum UDP payload length routed through the dedicated high-priority
 /// interactive queue (mouse/keyboard input, TCP ACKs, ICMP pings).
 const INTERACTIVE_UDP_MAX_LEN: usize = 200;
@@ -46,6 +50,24 @@ const CMD_CHANNEL_CAP: usize = 512;
 const MAX_STREAM_FLUSH_PER_TURN: usize = 32;
 const UDP_FEC_MAX_GROUPS: usize = 32;
 const UDP_FEC_MAX_SEEN: usize = 1024;
+const UDP_FEC_RX_PARITY_TTL: Duration = Duration::from_secs(30);
+const IDLE_HEARTBEAT_AFTER: Duration = Duration::from_secs(15);
+const IDLE_HEARTBEAT_MAX_INTERVAL: Duration = Duration::from_secs(5);
+
+fn compute_heartbeat_interval(
+    base_interval: Duration,
+    idle_timeout: Duration,
+    payload_idle_elapsed: Duration,
+) -> Duration {
+    let base = base_interval.max(Duration::from_millis(200));
+    if payload_idle_elapsed < IDLE_HEARTBEAT_AFTER {
+        return base;
+    }
+    // Relax heartbeat up to 5s when completely idle, while preserving >= 3
+    // heartbeat opportunities before `idle_timeout` expires.
+    let safe_max = (idle_timeout / 3).min(IDLE_HEARTBEAT_MAX_INTERVAL);
+    base.max(safe_max)
+}
 const UDP_FRAG_THRESHOLD: usize = 1280;
 const UDP_FRAG_CHUNK_SIZE: usize = 1240;
 const UDP_FRAG_MAX_INFLIGHT: usize = 1024;
@@ -342,6 +364,7 @@ impl UdpFecRxGroup {
 
 struct UdpFecRxChannel {
     k: Option<u8>,
+    last_parity_rx: Option<Instant>,
     groups: BTreeMap<u32, UdpFecRxGroup>,
     delivered_set: HashSet<u32>,
     delivered_order: VecDeque<u32>,
@@ -351,9 +374,25 @@ impl UdpFecRxChannel {
     fn new(initial_k: Option<u8>) -> Self {
         Self {
             k: initial_k,
+            last_parity_rx: None,
             groups: BTreeMap::new(),
             delivered_set: HashSet::new(),
             delivered_order: VecDeque::new(),
+        }
+    }
+
+    fn is_buffering_active(&mut self, now: Instant, always_active: bool) -> bool {
+        if always_active {
+            return true;
+        }
+        match self.last_parity_rx {
+            Some(ts) if now.saturating_duration_since(ts) <= UDP_FEC_RX_PARITY_TTL => true,
+            Some(_) => {
+                self.last_parity_rx = None;
+                self.groups.clear();
+                false
+            }
+            None => false,
         }
     }
 
@@ -376,7 +415,16 @@ impl UdpFecRxChannel {
         }
     }
 
-    fn on_data(&mut self, seq: u32, data: &[u8]) -> Option<(u32, Vec<u8>)> {
+    fn on_data(
+        &mut self,
+        now: Instant,
+        seq: u32,
+        data: &[u8],
+        always_active: bool,
+    ) -> Option<(u32, Vec<u8>)> {
+        if !self.is_buffering_active(now, always_active) {
+            return None;
+        }
         let k = self.k?;
         if k < 2 {
             return None;
@@ -397,11 +445,18 @@ impl UdpFecRxChannel {
         recovered
     }
 
-    fn on_parity(&mut self, group_id: u32, k: u8, parity: Vec<u8>) -> Option<(u32, Vec<u8>)> {
+    fn on_parity(
+        &mut self,
+        now: Instant,
+        group_id: u32,
+        k: u8,
+        parity: Vec<u8>,
+    ) -> Option<(u32, Vec<u8>)> {
         if k < 2 {
             return None;
         }
         self.k = Some(k);
+        self.last_parity_rx = Some(now);
         let group = self
             .groups
             .entry(group_id)
@@ -815,6 +870,7 @@ enum UnackedPayload {
 
 struct UnackedItem {
     payload: UnackedPayload,
+    first_sent_at: Instant,
     sent_at: Instant,
     retransmitted: bool,
     retransmit_count: u8,
@@ -822,6 +878,7 @@ struct UnackedItem {
 
 struct PendingOpen {
     rule_idx: u16,
+    created_at: Instant,
     sent_at: Instant,
     retransmit_count: u8,
     reply: oneshot::Sender<Result<TunnelTcpStream, TunnelError>>,
@@ -1192,6 +1249,7 @@ impl TunnelSession {
             first_fatal_send_err_at: None,
             start_instant,
             last_rx_at: start_instant,
+            last_payload_activity: start_instant,
             last_path_probe_at: start_instant,
             last_rx_ms: last_rx_ms.clone(),
             cached_init_resp,
@@ -1344,12 +1402,27 @@ struct SessionWorker {
     first_fatal_send_err_at: Option<Instant>,
     start_instant: Instant,
     last_rx_at: Instant,
+    last_payload_activity: Instant,
     last_path_probe_at: Instant,
     last_rx_ms: Arc<AtomicU64>,
     cached_init_resp: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 impl SessionWorker {
+    fn base_heartbeat_interval(&self) -> Duration {
+        self.config
+            .heartbeat_interval
+            .max(Duration::from_millis(200))
+    }
+
+    fn effective_heartbeat_interval(&self, now: Instant) -> Duration {
+        compute_heartbeat_interval(
+            self.config.heartbeat_interval,
+            self.config.idle_timeout,
+            now.saturating_duration_since(self.last_payload_activity),
+        )
+    }
+
     async fn run(mut self) {
         let initial_rto = Duration::from_millis(self.config.rto_ms.max(10));
         let tick_dur =
@@ -1357,21 +1430,20 @@ impl SessionWorker {
         let mut rto_tick = tokio::time::interval(tick_dur);
         rto_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let mut hb_tick = tokio::time::interval(
-            self.config
-                .heartbeat_interval
-                .max(Duration::from_millis(200)),
-        );
-        hb_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Consume the immediate first tick and send an immediate probe heartbeat
-        // so SRTT/RTO converge within 1 RTT.
-        hb_tick.tick().await;
+        // Send an immediate probe heartbeat so SRTT/RTO converge within 1 RTT.
         let initial_ts_us = self.start_instant.elapsed().as_micros() as u64;
         let _ = self
             .send_frame(&Frame::Heartbeat {
                 ts_us: initial_ts_us,
             })
             .await;
+
+        let hb_sleep = tokio::time::sleep(self.effective_heartbeat_interval(Instant::now()));
+        tokio::pin!(hb_sleep);
+        let mut hb_relaxed = false;
+
+        let idle_sleep = tokio::time::sleep(self.config.idle_timeout);
+        tokio::pin!(idle_sleep);
 
         loop {
             tokio::select! {
@@ -1392,13 +1464,50 @@ impl SessionWorker {
                         }
                     }
                 }
-                _ = hb_tick.tick() => {
+                _ = &mut hb_sleep => {
+                    let now = Instant::now();
+                    if now.saturating_duration_since(self.last_rx_at) >= self.config.idle_timeout {
+                        debug!("Tunnel session idle timeout");
+                        break;
+                    }
+                    self.prune_expired_udp_frags();
+                    self.cached_effective_loss_pct = self.effective_udp_loss_pct(now);
+                    self.flush_pending_tcp_events();
+                    let next_hb = self.effective_heartbeat_interval(now);
+                    hb_relaxed = next_hb > self.base_heartbeat_interval();
                     let ts_us = self.start_instant.elapsed().as_micros() as u64;
-                    let _ = self.send_frame(&Frame::Heartbeat { ts_us }).await;
+                    let probe_threshold =
+                        PATH_PROBE_IDLE_THRESHOLD.max(next_hb + Duration::from_millis(500));
+                    if now.saturating_duration_since(self.last_rx_at) >= probe_threshold
+                        && now.saturating_duration_since(self.last_path_probe_at)
+                            >= PATH_PROBE_MIN_INTERVAL
+                    {
+                        self.last_path_probe_at = now;
+                        let _ = self
+                            .send_frame_all_pairs(&Frame::Heartbeat { ts_us })
+                            .await;
+                    } else {
+                        let _ = self.send_frame(&Frame::Heartbeat { ts_us }).await;
+                    }
+                    hb_sleep.as_mut().reset(tokio::time::Instant::now() + next_hb);
+                }
+                _ = &mut idle_sleep => {
+                    let now = Instant::now();
+                    let elapsed = now.saturating_duration_since(self.last_rx_at);
+                    if elapsed >= self.config.idle_timeout {
+                        debug!("Tunnel session idle timeout");
+                        break;
+                    }
+                    let remaining = self.config.idle_timeout.saturating_sub(elapsed);
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + remaining);
                 }
                 cmd = self.cmd_rx.recv() => {
                     match cmd {
                         Some(SessionCmd::OpenTcp { rule_idx, reply }) => {
+                            let now = Instant::now();
+                            self.last_payload_activity = now;
                             let stream_id = self.next_stream_id;
                             self.next_stream_id = self.next_stream_id.wrapping_add(2);
                             let _ = self.send_frame(&Frame::TcpOpen { stream_id, rule_idx }).await;
@@ -1406,13 +1515,15 @@ impl SessionWorker {
                                 stream_id,
                                 PendingOpen {
                                     rule_idx,
-                                    sent_at: Instant::now(),
+                                    created_at: now,
+                                    sent_at: now,
                                     retransmit_count: 0,
                                     reply,
                                 },
                             );
                         }
                         Some(SessionCmd::StreamSend { stream_id, data, queued }) => {
+                            self.last_payload_activity = Instant::now();
                             if let Some(st) = self.streams.get_mut(&stream_id) {
                                 st.pending_writes.push_back((data, queued));
                                 self.flush_stream_tx(stream_id).await;
@@ -1424,6 +1535,7 @@ impl SessionWorker {
                             }
                         }
                         Some(SessionCmd::StreamFin { stream_id }) => {
+                            self.last_payload_activity = Instant::now();
                             if let Some(st) = self.streams.get_mut(&stream_id) {
                                 st.pending_fin = true;
                                 self.flush_stream_tx(stream_id).await;
@@ -1468,7 +1580,7 @@ impl SessionWorker {
                         }
                     }
                 }
-                _ = rto_tick.tick() => {
+                _ = rto_tick.tick(), if !self.streams.is_empty() || !self.pending_opens.is_empty() => {
                     if self.last_rx_at.elapsed() >= self.config.idle_timeout {
                         debug!("Tunnel session idle timeout");
                         break;
@@ -1476,7 +1588,9 @@ impl SessionWorker {
                     self.prune_expired_udp_frags();
                     let now = Instant::now();
                     self.cached_effective_loss_pct = self.effective_udp_loss_pct(now);
-                    if self.last_rx_at.elapsed() >= PATH_PROBE_IDLE_THRESHOLD
+                    let probe_threshold = PATH_PROBE_IDLE_THRESHOLD
+                        .max(self.effective_heartbeat_interval(now) + Duration::from_millis(500));
+                    if self.last_rx_at.elapsed() >= probe_threshold
                         && self.last_path_probe_at.elapsed() >= PATH_PROBE_MIN_INTERVAL
                     {
                         self.last_path_probe_at = now;
@@ -1488,6 +1602,13 @@ impl SessionWorker {
                     self.flush_pending_tcp_events();
                     self.run_retransmits().await;
                 }
+            }
+
+            if hb_relaxed && self.last_payload_activity.elapsed() < IDLE_HEARTBEAT_AFTER {
+                hb_relaxed = false;
+                hb_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + self.base_heartbeat_interval());
             }
 
             if self.should_terminate_on_fatal_send_err() {
@@ -1514,6 +1635,7 @@ impl SessionWorker {
     /// Handles an outbound UDP datagram (from either the high-priority interactive
     /// queue or the bulk queue), using the `rto_tick`-cached loss estimate for adaptive FEC.
     async fn handle_send_udp(&mut self, channel_id: u16, data: Vec<u8>) {
+        self.last_payload_activity = Instant::now();
         if data.len() > UDP_FRAG_THRESHOLD {
             let frag_count = data.len().div_ceil(UDP_FRAG_CHUNK_SIZE);
             if frag_count > UDP_FRAG_MAX_FRAGS {
@@ -1646,8 +1768,18 @@ impl SessionWorker {
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => {}
             }
-        } else {
+        } else if self.pending_tcp_events.len() < MAX_PENDING_TCP_EVENTS {
             self.pending_tcp_events.push_back(event);
+        } else {
+            debug!(
+                cap = MAX_PENDING_TCP_EVENTS,
+                "Dropping incoming TCP event because pending_tcp_events queue is full"
+            );
+            if let IncomingStreamEvent::TcpOpen { stream_id, .. } = event {
+                if let Some(mut st) = self.streams.remove(&stream_id) {
+                    st.reset();
+                }
+            }
         }
     }
 
@@ -1696,10 +1828,7 @@ impl SessionWorker {
     }
 
     fn update_udp_loss_metric(&mut self, now: Instant) {
-        let loss_pct = self.udp_loss.loss_pct(now);
-        self.counters
-            .udp_loss_pct_bits
-            .store(loss_pct.to_bits(), Ordering::Relaxed);
+        self.cached_effective_loss_pct = self.effective_udp_loss_pct(now);
     }
 
     fn local_effective_udp_loss_pct(&mut self, now: Instant) -> f64 {
@@ -1958,12 +2087,28 @@ impl SessionWorker {
                 stream_id,
                 rule_idx,
             } => {
+                self.last_payload_activity = Instant::now();
                 if self.streams.contains_key(&stream_id) {
                     // Duplicate TcpOpen due to retransmit; re-ACK without emitting twice.
                     let _ = self
                         .send_frame(&Frame::TcpOpenOk {
                             stream_id,
                             ok: true,
+                        })
+                        .await;
+                    return true;
+                }
+                self.flush_pending_tcp_events();
+                if self.pending_tcp_events.len() >= MAX_PENDING_TCP_EVENTS {
+                    debug!(
+                        stream_id,
+                        cap = MAX_PENDING_TCP_EVENTS,
+                        "Rejecting TcpOpen because pending_tcp_events queue is full"
+                    );
+                    let _ = self
+                        .send_frame(&Frame::TcpOpenOk {
+                            stream_id,
+                            ok: false,
                         })
                         .await;
                     return true;
@@ -2006,6 +2151,7 @@ impl SessionWorker {
                 });
             }
             Frame::TcpOpenOk { stream_id, ok } => {
+                self.last_payload_activity = Instant::now();
                 if let Some(pending) = self.pending_opens.remove(&stream_id) {
                     if ok {
                         let (app_tx, app_rx) = mpsc::channel(STREAM_RECV_CHANNEL_CAP);
@@ -2048,6 +2194,7 @@ impl SessionWorker {
                 seq,
                 data,
             } => {
+                self.last_payload_activity = Instant::now();
                 let ack = if let Some(st) = self.streams.get_mut(&stream_id) {
                     st.flush_deliver_queue();
                     if data.is_empty() {
@@ -2125,6 +2272,7 @@ impl SessionWorker {
                 self.gc_stream(stream_id);
             }
             Frame::TcpFin { stream_id, seq } => {
+                self.last_payload_activity = Instant::now();
                 let ack = if let Some(st) = self.streams.get_mut(&stream_id) {
                     if !st.fin_delivered {
                         st.fin_seq = Some(seq);
@@ -2153,14 +2301,20 @@ impl SessionWorker {
                 // Zero-HoL: deliver immediately regardless of ordering/drops,
                 // deduplicating already-delivered or FEC-recovered sequence numbers.
                 let now = Instant::now();
-                let initial_k = (self.config.udp_fec_k >= 2).then_some(self.config.udp_fec_k);
+                self.last_payload_activity = now;
+                let always_active = !self.config.adaptive_udp_fec && self.config.udp_fec_k >= 2;
+                let initial_k = always_active.then_some(self.config.udp_fec_k);
                 let (is_new, recovered) = {
                     let ch = self
                         .udp_fec_rx
                         .entry(channel_id)
                         .or_insert_with(|| UdpFecRxChannel::new(initial_k));
                     let is_new = ch.mark_delivered(seq);
-                    let recovered = if is_new { ch.on_data(seq, &data) } else { None };
+                    let recovered = if is_new {
+                        ch.on_data(now, seq, &data, always_active)
+                    } else {
+                        None
+                    };
                     (is_new, recovered)
                 };
                 if is_new {
@@ -2192,6 +2346,7 @@ impl SessionWorker {
                 parity,
             } => {
                 let now = Instant::now();
+                self.last_payload_activity = now;
                 if group_id & UDP_FRAG_FEC_TAG != 0 {
                     let msg_id = group_id & !UDP_FRAG_FEC_TAG;
                     let frag_count = k;
@@ -2230,7 +2385,7 @@ impl SessionWorker {
                             .udp_fec_rx
                             .entry(channel_id)
                             .or_insert_with(|| UdpFecRxChannel::new(Some(k)));
-                        ch.on_parity(group_id, k, parity)
+                        ch.on_parity(now, group_id, k, parity)
                     };
                     if let Some((rec_seq, rec_data)) = recovered {
                         let deliver = {
@@ -2257,6 +2412,7 @@ impl SessionWorker {
                 frag_count,
                 payload,
             } => {
+                self.last_payload_activity = Instant::now();
                 if frag_count == 0
                     || (frag_count as usize) > UDP_FRAG_MAX_FRAGS
                     || frag_idx >= frag_count
@@ -2308,14 +2464,16 @@ impl SessionWorker {
                 stats.current_rto_ms = Some(self.rtt.rto_ms);
             }
             Frame::UdpLossReport { loss_bps } => {
+                let now = Instant::now();
                 let clamped = loss_bps.min(10_000);
                 if clamped == 0 {
                     self.remote_udp_loss_bps = 0;
                     self.remote_udp_loss_at = None;
                 } else {
                     self.remote_udp_loss_bps = clamped;
-                    self.remote_udp_loss_at = Some(Instant::now());
+                    self.remote_udp_loss_at = Some(now);
                 }
+                self.cached_effective_loss_pct = self.effective_udp_loss_pct(now);
             }
             Frame::Close => {
                 return false;
@@ -2326,6 +2484,7 @@ impl SessionWorker {
 
     async fn flush_stream_tx(&mut self, stream_id: u32) {
         let mut to_send = Vec::new();
+        let now = Instant::now();
         if let Some(st) = self.streams.get_mut(&stream_id) {
             while to_send.len() < MAX_STREAM_FLUSH_PER_TURN {
                 let Some((chunk, queued_tx)) = st.pending_writes.pop_front() else {
@@ -2346,7 +2505,8 @@ impl SessionWorker {
                     seq,
                     UnackedItem {
                         payload: UnackedPayload::Data(chunk.clone()),
-                        sent_at: Instant::now(),
+                        first_sent_at: now,
+                        sent_at: now,
                         retransmitted: false,
                         retransmit_count: 0,
                     },
@@ -2366,7 +2526,8 @@ impl SessionWorker {
                     seq,
                     UnackedItem {
                         payload: UnackedPayload::Fin,
-                        sent_at: Instant::now(),
+                        first_sent_at: now,
+                        sent_at: now,
                         retransmitted: false,
                         retransmit_count: 0,
                     },
@@ -2385,10 +2546,22 @@ impl SessionWorker {
         let mut resend_frames = Vec::new();
         let mut window_updates = Vec::new();
         let mut probe_frames = Vec::new();
+        let mut expired_opens = Vec::new();
+        let mut stalled_streams = Vec::new();
 
         for (&stream_id, pending) in &mut self.pending_opens {
+            if pending.reply.is_closed()
+                || now.saturating_duration_since(pending.created_at) >= TCP_OPEN_TIMEOUT
+            {
+                expired_opens.push(stream_id);
+                continue;
+            }
             let effective_rto = self.rtt.rto_for_retry(pending.retransmit_count);
             if now.duration_since(pending.sent_at) >= effective_rto {
+                if pending.retransmit_count >= MAX_TCP_OPEN_RETRIES {
+                    expired_opens.push(stream_id);
+                    continue;
+                }
                 pending.sent_at = now;
                 pending.retransmit_count = pending.retransmit_count.saturating_add(1);
                 resend_frames.push(Frame::TcpOpen {
@@ -2398,7 +2571,32 @@ impl SessionWorker {
             }
         }
 
+        for stream_id in expired_opens {
+            if let Some(pending) = self.pending_opens.remove(&stream_id) {
+                debug!(
+                    stream_id,
+                    retries = pending.retransmit_count,
+                    "Evicting timed-out pending TcpOpen"
+                );
+                let _ = pending.reply.send(Err(TunnelError::Io(Error::new(
+                    ErrorKind::TimedOut,
+                    format!("TCP stream {stream_id} open timed out"),
+                ))));
+            }
+        }
+
         for (&stream_id, st) in &mut self.streams {
+            let is_stalled = [st.unacked.values().next(), st.unacked.values().next_back()]
+                .into_iter()
+                .flatten()
+                .any(|item| {
+                    now.saturating_duration_since(item.first_sent_at)
+                        >= STREAM_UNACKED_STALL_TIMEOUT
+                });
+            if is_stalled {
+                stalled_streams.push(stream_id);
+                continue;
+            }
             st.flush_deliver_queue();
             st.try_finish_rx();
             let _ = st.window_update_pending.swap(false, Ordering::AcqRel);
@@ -2445,6 +2643,17 @@ impl SessionWorker {
                     seq: st.next_tx_seq,
                     data: Vec::new(),
                 });
+            }
+        }
+
+        for stream_id in stalled_streams {
+            if let Some(mut st) = self.streams.remove(&stream_id) {
+                debug!(
+                    stream_id,
+                    "Aborting wedged TCP stream after unacked stall timeout"
+                );
+                st.reset();
+                let _ = self.send_frame(&Frame::TcpRst { stream_id }).await;
             }
         }
 
@@ -3651,5 +3860,256 @@ mod tests {
 
         init_sess.close().await;
         resp_sess.close().await;
+    }
+
+    #[test]
+    fn udp_fec_rx_channel_skips_cloning_without_parity_and_activates_on_parity() {
+        let t0 = Instant::now();
+        let mut ch = UdpFecRxChannel::new(None);
+
+        // Adaptive / 0%-loss mode: without any recent parity packet, on_data must not
+        // clone payloads or allocate FEC groups.
+        for seq in 0..4u32 {
+            assert!(ch.on_data(t0, seq, b"zero-loss-payload", false).is_none());
+        }
+        assert!(
+            ch.groups.is_empty(),
+            "0%-loss adaptive receiver must not buffer/clone UDP payloads"
+        );
+
+        // Receiving a parity frame activates buffering for subsequent packets.
+        let mut dummy_parity = Vec::new();
+        xor_into(&mut dummy_parity, b"seed");
+        let _ = ch.on_parity(t0, 0, 4, dummy_parity);
+        assert!(ch.last_parity_rx.is_some());
+
+        // Group 1 (seq 4..8): drop seq 6, deliver seq 4, 5, 7, then parity -> recovers seq 6.
+        let pkts: [&[u8]; 4] = [b"pkt-4", b"pkt-55", b"pkt-666", b"pkt-7777"];
+        let mut g1_parity = Vec::new();
+        for p in &pkts {
+            xor_into(&mut g1_parity, p);
+        }
+        let t1 = t0 + Duration::from_millis(10);
+        assert!(ch.on_data(t1, 4, pkts[0], false).is_none());
+        assert!(ch.on_data(t1, 5, pkts[1], false).is_none());
+        assert!(ch.on_data(t1, 7, pkts[3], false).is_none());
+        assert!(!ch.groups.is_empty());
+
+        let recovered = ch
+            .on_parity(t1 + Duration::from_millis(5), 1, 4, g1_parity)
+            .expect("should recover missing seq 6 after parity activation");
+        assert_eq!(recovered, (6, pkts[2].to_vec()));
+
+        // After UDP_FEC_RX_PARITY_TTL without parity, buffering deactivates and clears groups.
+        let t_expired = t1 + UDP_FEC_RX_PARITY_TTL + Duration::from_secs(1);
+        assert!(ch.on_data(t_expired, 100, b"after-ttl", false).is_none());
+        assert!(ch.groups.is_empty());
+        assert!(ch.last_parity_rx.is_none());
+
+        // Static FEC mode (always_active = true) buffers from group 0 and recovers group 0.
+        let mut static_ch = UdpFecRxChannel::new(Some(4));
+        let mut g0_parity = Vec::new();
+        for p in &pkts {
+            xor_into(&mut g0_parity, p);
+        }
+        assert!(static_ch.on_data(t0, 1, pkts[1], true).is_none());
+        assert!(static_ch.on_data(t0, 2, pkts[2], true).is_none());
+        assert!(static_ch.on_data(t0, 3, pkts[3], true).is_none());
+        let rec0 = static_ch
+            .on_parity(t0, 0, 4, g0_parity)
+            .expect("static FEC must recover group 0 immediately");
+        assert_eq!(rec0, (0, pkts[0].to_vec()));
+    }
+
+    #[test]
+    fn compute_heartbeat_interval_relaxes_when_idle_and_respects_idle_timeout() {
+        // Active payload traffic (< 15s) keeps configured base heartbeat interval.
+        assert_eq!(
+            compute_heartbeat_interval(
+                Duration::from_secs(1),
+                Duration::from_secs(15),
+                Duration::from_secs(0),
+            ),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_heartbeat_interval(
+                Duration::from_secs(1),
+                Duration::from_secs(15),
+                Duration::from_secs(14),
+            ),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            compute_heartbeat_interval(
+                Duration::from_millis(50),
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+            ),
+            Duration::from_millis(200)
+        );
+
+        // Idle (>= 15s without TCP/UDP/TUN payload) relaxes smoothly up to 5s while
+        // keeping at least 3 heartbeats per idle_timeout.
+        assert_eq!(
+            compute_heartbeat_interval(
+                Duration::from_secs(1),
+                Duration::from_secs(15),
+                Duration::from_secs(15),
+            ),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            compute_heartbeat_interval(
+                Duration::from_secs(2),
+                Duration::from_secs(20),
+                Duration::from_secs(30),
+            ),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            compute_heartbeat_interval(
+                Duration::from_secs(2),
+                Duration::from_secs(8),
+                Duration::from_secs(20),
+            ),
+            Duration::from_secs(8) / 3
+        );
+        assert_eq!(
+            compute_heartbeat_interval(
+                Duration::from_secs(60),
+                Duration::from_secs(30),
+                Duration::from_secs(20),
+            ),
+            Duration::from_secs(60)
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_open_evicts_and_times_out_after_max_retries() {
+        use crate::crypto::{AEAD_TAG_LEN, DATA_HEADER_LEN};
+
+        const TCP_OPEN_WIRE_LEN: usize = DATA_HEADER_LEN + 7 + AEAD_TAG_LEN;
+
+        struct DropTcpOpenTransport {
+            inner: InMemoryTransport,
+            armed: AtomicBool,
+            dropped_opens: AtomicUsize,
+        }
+
+        impl TunnelTransport for DropTcpOpenTransport {
+            fn send<'a>(&'a self, data: &'a [u8]) -> crate::transport::BoxFuture<'a, IoResult<()>> {
+                Box::pin(async move {
+                    if self.armed.load(Ordering::Acquire)
+                        && is_data_packet(data)
+                        && data.len() == TCP_OPEN_WIRE_LEN
+                    {
+                        self.dropped_opens.fetch_add(1, Ordering::AcqRel);
+                        return Ok(());
+                    }
+                    self.inner.send(data).await
+                })
+            }
+
+            fn recv<'a>(
+                &'a self,
+            ) -> crate::transport::BoxFuture<'a, IoResult<(Vec<u8>, Option<std::net::SocketAddr>)>>
+            {
+                self.inner.recv()
+            }
+
+            fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+                self.inner.peer_addr()
+            }
+
+            fn set_peer_addr(&self, addr: std::net::SocketAddr) {
+                self.inner.set_peer_addr(addr);
+            }
+        }
+
+        let (a, b) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+        let ta = Arc::new(DropTcpOpenTransport {
+            inner: a,
+            armed: AtomicBool::new(false),
+            dropped_opens: AtomicUsize::new(0),
+        });
+        let tb = Arc::new(b);
+        let cfg = TunnelConfig {
+            psk: [0xA5u8; 32],
+            handshake_timeout: Duration::from_secs(3),
+            heartbeat_interval: Duration::from_millis(200),
+            idle_timeout: Duration::from_secs(5),
+            rto_ms: 10,
+            min_rto_ms: 10,
+            max_rto_ms: 20,
+            ..TunnelConfig::default()
+        };
+
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(ta.clone(), cfg.clone()),
+            TunnelSession::accept_responder(tb, cfg),
+        );
+        let (client, _client_rx) = init_res.expect("initiator handshake ok");
+        let (server, _server_rx) = resp_res.expect("responder handshake ok");
+
+        ta.armed.store(true, Ordering::Release);
+        let open_res = tokio::time::timeout(Duration::from_secs(3), client.open_tcp(9))
+            .await
+            .expect("open_tcp must time out and evict instead of hanging forever");
+        match open_res {
+            Err(TunnelError::Io(err)) => assert_eq!(err.kind(), ErrorKind::TimedOut),
+            Err(other) => panic!("expected TimedOut error, got {other:?}"),
+            Ok(_) => panic!("expected open_tcp to fail when all TcpOpen packets are dropped"),
+        }
+
+        let expected_attempts = (MAX_TCP_OPEN_RETRIES as usize) + 1;
+        assert_eq!(ta.dropped_opens.load(Ordering::Acquire), expected_attempts);
+        assert!(
+            !client.is_closed(),
+            "evicting a timed-out pending_open must not kill the healthy session"
+        );
+
+        // Confirm no further TcpOpen retransmits occur after eviction.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(ta.dropped_opens.load(Ordering::Acquire), expected_attempts);
+
+        client.close().await;
+        server.close().await;
+    }
+
+    #[tokio::test]
+    async fn idle_tunnel_gates_rto_tick_and_enforces_idle_timeout() {
+        let (a, b) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+        let cfg = TunnelConfig {
+            psk: [0xB4u8; 32],
+            handshake_timeout: Duration::from_secs(3),
+            heartbeat_interval: Duration::from_secs(10),
+            idle_timeout: Duration::from_millis(300),
+            ..TunnelConfig::default()
+        };
+
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(Arc::new(a), cfg.clone()),
+            TunnelSession::accept_responder(Arc::new(b), cfg),
+        );
+        let (client, _client_rx) = init_res.expect("initiator handshake ok");
+        let (server, _server_rx) = resp_res.expect("responder handshake ok");
+
+        // Let the initial handshake + probe heartbeat finish while idle with 0 open streams.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!client.is_closed());
+
+        // With heartbeat_interval=10s and 0 open streams (rto_tick gated off),
+        // idle_sleep must still cleanly close the session once idle_timeout=300ms elapses.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !client.is_closed() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            client.is_closed(),
+            "idle session with gated rto_tick must still terminate on idle_timeout"
+        );
+
+        server.close().await;
     }
 }

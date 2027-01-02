@@ -26,11 +26,20 @@ import androidx.activity.compose.setContent
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,6 +47,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,8 +59,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -64,6 +81,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDownward
 import androidx.compose.material.icons.rounded.ArrowUpward
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
@@ -80,6 +98,9 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.InsertDriveFile
@@ -88,9 +109,11 @@ import androidx.compose.material.icons.rounded.LaptopMac
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Movie
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.PhoneAndroid
@@ -102,8 +125,10 @@ import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Sort
 import androidx.compose.material.icons.rounded.Speed
@@ -118,6 +143,7 @@ import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.material.icons.rounded.ViewList
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VpnKey
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -152,6 +178,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -160,6 +187,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -170,13 +198,18 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -184,6 +217,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -191,6 +225,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.core.content.IntentCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -217,7 +252,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
 // Unified Light + Dark Semantic Palette (WCAG-AA)
-private data class D1Palette(
+internal data class D1Palette(
     val canvas: Color,
     val card: Color,
     val surfaceElevated: Color,
@@ -243,7 +278,7 @@ private data class D1Palette(
     val slateSoft: Color
 )
 
-private val D1LightPalette = D1Palette(
+internal val D1LightPalette = D1Palette(
     canvas = Color(0xFFF5F5F7),
     card = Color(0xFFFFFFFF),
     surfaceElevated = Color(0xFFECEFF4),
@@ -269,7 +304,7 @@ private val D1LightPalette = D1Palette(
     slateSoft = Color(0xFFF1F5F9)
 )
 
-private val D1DarkPalette = D1Palette(
+internal val D1DarkPalette = D1Palette(
     canvas = Color(0xFF0B0C0E),
     card = Color(0xFF14161A),
     surfaceElevated = Color(0xFF1C1F26),
@@ -295,7 +330,7 @@ private val D1DarkPalette = D1Palette(
     slateSoft = Color(0xFF1C1F26)
 )
 
-private val LocalD1Palette = staticCompositionLocalOf { D1LightPalette }
+internal val LocalD1Palette = staticCompositionLocalOf { D1LightPalette }
 
 private val D1Canvas: Color @Composable get() = LocalD1Palette.current.canvas
 private val D1Card: Color @Composable get() = LocalD1Palette.current.card
@@ -455,6 +490,7 @@ private val KNOWN_MOONLIGHT_PACKAGES = listOf(
 class MainActivity : ComponentActivity() {
 
     private val pendingDeepLinkBind = MutableStateFlow<BindPayload?>(null)
+    private val pendingSharedUris = MutableStateFlow<List<Uri>>(emptyList())
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -488,6 +524,8 @@ class MainActivity : ComponentActivity() {
                     P2pRemoteApp(
                         pendingDeepLinkBind = pendingDeepLinkBind,
                         onConsumeDeepLinkBind = { pendingDeepLinkBind.value = null },
+                        pendingSharedUris = pendingSharedUris,
+                        onConsumeSharedUris = { pendingSharedUris.value = emptyList() },
                         themeMode = themeMode,
                         onThemeModeChange = { next ->
                             themeMode = next
@@ -506,7 +544,29 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        val data = intent?.dataString ?: return
+        if (intent == null) return
+        val action = intent.action
+        if (action == Intent.ACTION_SEND || action == Intent.ACTION_SEND_MULTIPLE) {
+            val uris = LinkedHashSet<Uri>()
+            if (action == Intent.ACTION_SEND) {
+                IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)?.let {
+                    uris.add(it)
+                }
+            } else {
+                IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                    ?.forEach { uris.add(it) }
+            }
+            intent.clipData?.let { clip ->
+                for (i in 0 until clip.itemCount) {
+                    clip.getItemAt(i)?.uri?.let { uris.add(it) }
+                }
+            }
+            if (uris.isNotEmpty()) {
+                pendingSharedUris.value = uris.toList()
+                return
+            }
+        }
+        val data = intent.dataString ?: return
         val parsed = BindUriParser.parse(data) ?: return
         pendingDeepLinkBind.value = parsed
     }
@@ -516,6 +576,8 @@ class MainActivity : ComponentActivity() {
 private fun P2pRemoteApp(
     pendingDeepLinkBind: MutableStateFlow<BindPayload?>,
     onConsumeDeepLinkBind: () -> Unit,
+    pendingSharedUris: MutableStateFlow<List<Uri>>,
+    onConsumeSharedUris: () -> Unit,
     themeMode: String = "system",
     onThemeModeChange: (String) -> Unit = {}
 ) {
@@ -529,8 +591,10 @@ private fun P2pRemoteApp(
     val isWifiLockLowLatency by P2pForegroundService.isWifiLockLowLatencyFlow.collectAsState()
     val allTransfers by TransferManager.transfers.collectAsState()
     val deepLinkBind by pendingDeepLinkBind.collectAsState()
+    val sharedUris by pendingSharedUris.collectAsState()
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    var forceProxyChannelTick by remember { mutableIntStateOf(0) }
     var showQrScanner by remember { mutableStateOf(false) }
     var showManualBindDialog by remember { mutableStateOf(false) }
     var showHostDetailId by remember { mutableStateOf<String?>(null) }
@@ -539,7 +603,12 @@ private fun P2pRemoteApp(
     var dismissedTransferSignature by remember { mutableStateOf<String?>(null) }
 
     var controllerUrl by remember { mutableStateOf(bindStore.controllerUrl) }
+    var fallbackControllerUrl by remember { mutableStateOf(bindStore.fallbackControllerUrl) }
     var masterToken by remember { mutableStateOf(bindStore.masterToken) }
+
+    LaunchedEffect(controllerUrl, fallbackControllerUrl) {
+        ControllerClient.registerFallbackUrl(controllerUrl, fallbackControllerUrl)
+    }
     var activeHostId by remember { mutableStateOf(bindStore.activeHostId) }
     var transferHostId by remember { mutableStateOf(bindStore.activeHostId) }
     var peerAddr by remember { mutableStateOf(bindStore.peerAddr) }
@@ -847,6 +916,7 @@ private fun P2pRemoteApp(
             pskB64 = resolvedPsk,
             peerAddr = resolvedPeer,
             signalingUrl = url,
+            fallbackControllerUrls = listOfNotNull(fallbackControllerUrl?.takeIf { it.isNotBlank() }),
             deviceId = selfDeviceId,
             peerDeviceId = resolvedDevice,
             masterToken = tok,
@@ -1098,10 +1168,16 @@ private fun P2pRemoteApp(
             isVerifyingQr = true
             qrBindError = null
             bannerMessage = "正在校验控制中心绑定..." to false
-            val verify = ControllerClient.verifyToken(payload.controllerUrl, payload.token)
+            val verify = ControllerClient.verifyToken(
+                controllerUrl = payload.controllerUrl,
+                token = payload.token,
+                fallbackControllerUrl = payload.fallbackControllerUrl
+            )
             if (verify.getOrDefault(false)) {
                 bindStore.saveBind(payload)
                 controllerUrl = payload.controllerUrl
+                fallbackControllerUrl = payload.fallbackControllerUrl
+                ControllerClient.registerFallbackUrl(payload.controllerUrl, payload.fallbackControllerUrl)
                 masterToken = payload.token
                 isBoundVerified = true
                 autoStartKey = null
@@ -1516,6 +1592,15 @@ private fun P2pRemoteApp(
                             showHostDetailId = null
                             selectedTab = 1
                         },
+                        onSwitchToProxyFiles = {
+                            transferHostId = detailHost.deviceId
+                            showHostDetailId = null
+                            selectedTab = 1
+                            forceProxyChannelTick += 1
+                            if (!networkConfig.allowFileProxy) {
+                                updateFileProxyEnabled(true) {}
+                            }
+                        },
                         isRemovingHost = deletingHostId == detailHost.deviceId,
                         onRemoveHost = { removeOfflineHost(detailHost) },
                         onSaveCustomMapping = { rule, onResult ->
@@ -1615,6 +1700,10 @@ private fun P2pRemoteApp(
                             networkConfig = networkConfig,
                             bindStore = bindStore,
                             isResumed = isResumed,
+                            isThirdPartyVpnActive = isThirdPartyVpnActive,
+                            isReconnecting = isReconnecting,
+                            forceProxyChannelTick = forceProxyChannelTick,
+                            onRetryDirect = { hostId -> triggerReconnectForHost(hostId) },
                             onEnableFileProxy = { onDone -> updateFileProxyEnabled(true, onDone) },
                             onNotify = { msg, err -> bannerMessage = msg to err }
                         )
@@ -1691,7 +1780,9 @@ private fun P2pRemoteApp(
                             onDisconnectBind = {
                                 stopTunnel()
                                 bindStore.clearBind()
+                                ControllerClient.clearFallbackUrls()
                                 controllerUrl = ""
+                                fallbackControllerUrl = null
                                 masterToken = ""
                                 activeHostId = ""
                                 transferHostId = ""
@@ -1828,6 +1919,28 @@ private fun P2pRemoteApp(
             onDismiss = { onConsumeDeepLinkBind() }
         )
     }
+
+    if (sharedUris.isNotEmpty()) {
+        ShareToDeviceDialog(
+            uris = sharedUris,
+            hosts = hostDevices,
+            defaultHostId = transferHostId.ifBlank { activeHostId },
+            status = status,
+            controllerUrl = controllerUrl,
+            masterToken = masterToken,
+            networkConfig = networkConfig,
+            bindStore = bindStore,
+            onEnableFileProxy = { onDone -> updateFileProxyEnabled(true, onDone) },
+            onEnqueued = { targetHostId ->
+                transferHostId = targetHostId
+                selectedTab = 1
+                showTransferQueueSheet = true
+                onConsumeSharedUris()
+            },
+            onNotify = { msg, err -> bannerMessage = msg to err },
+            onDismiss = onConsumeSharedUris
+        )
+    }
 }
 
 @Composable
@@ -1836,6 +1949,12 @@ private fun StatusBanner(
     isError: Boolean,
     onDismiss: () -> Unit
 ) {
+    LaunchedEffect(message, isError) {
+        if (!isError) {
+            delay(3_500L)
+            onDismiss()
+        }
+    }
     Surface(
         color = if (isError) D1DangerSoft else D1CobaltSoft,
         modifier = Modifier
@@ -1943,7 +2062,7 @@ private fun KeepaliveWarningBanner(
                 )
                 Text(
                     text = "待开启：${missingItems.joinToString("、")}",
-                    color = Color(0xFF92400E),
+                    color = D1Amber.copy(alpha = 0.88f),
                     fontSize = 11.sp,
                     lineHeight = 14.sp
                 )
@@ -1989,6 +2108,7 @@ private fun KeepaliveWarningBanner(
 // ============================================================
 // Tab 1 — 设备 (可控设备)
 // ============================================================
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun DevicesTab(
     hosts: List<DeviceItem>,
@@ -2130,11 +2250,16 @@ private fun DevicesTab(
             )
         }
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
+        PullToRefreshBox(
+            isRefreshing = isSyncing,
+            onRefresh = onRefresh,
+            modifier = Modifier.fillMaxSize()
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
             if (!isBound && hosts.isEmpty()) {
                 item {
                     UnboundWelcomeCard(
@@ -2297,6 +2422,7 @@ private fun DevicesTab(
                         }
                     }
                 }
+            }
             }
         }
 
@@ -2624,6 +2750,7 @@ private fun HostDetailScreen(
     onRetryDirect: () -> Unit,
     onProbeSunshine: () -> Unit,
     onOpenFiles: () -> Unit,
+    onSwitchToProxyFiles: () -> Unit,
     isRemovingHost: Boolean,
     onRemoveHost: () -> Unit,
     onSaveCustomMapping: (PortMappingRule, (String?) -> Unit) -> Unit,
@@ -2971,6 +3098,23 @@ private fun HostDetailScreen(
                             }
                         }
                     }
+                }
+            }
+
+            // Plain-Language Connection Diagnostics Card (shown when host is online but P2P direct is not ready)
+            if (host.online && !isDirectConnected) {
+                item {
+                    PlainConnectionDiagnosticsCard(
+                        hostName = host.name.ifBlank { host.deviceId },
+                        phaseDetail = badge.phaseDetail,
+                        natType = host.natType,
+                        isThirdPartyVpnActive = isThirdPartyVpnActive,
+                        isPunching = badge.isPunching,
+                        isReconnecting = isReconnecting,
+                        allowFileProxy = networkConfig.allowFileProxy,
+                        onRetryDirect = onRetryDirect,
+                        onSwitchToProxyFiles = onSwitchToProxyFiles
+                    )
                 }
             }
 
@@ -4040,6 +4184,7 @@ private fun TransferQueueSheet(
 
 @Composable
 private fun TransferRecordCard(rec: TransferRecord) {
+    val context = LocalContext.current
     var nowTickMs by remember(rec.id, rec.status) { mutableStateOf(System.currentTimeMillis()) }
     LaunchedEffect(rec.id, rec.status) {
         if (rec.status == TransferStatus.RUNNING) {
@@ -4157,12 +4302,46 @@ private fun TransferRecordCard(rec: TransferRecord) {
                     trackColor = D1CobaltSoft
                 )
             }
-            if (rec.canPause || rec.canResume || rec.canCancel || (rec.canRetry && TransferManager.hasRunner(rec.id))) {
+            val hasCompletedDownloadUri = rec.status == TransferStatus.COMPLETED &&
+                rec.direction == "down" &&
+                !rec.savedUriString.isNullOrBlank()
+            if (hasCompletedDownloadUri || rec.canPause || rec.canResume || rec.canCancel || (rec.canRetry && TransferManager.hasRunner(rec.id))) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (hasCompletedDownloadUri) {
+                        val uriStr = rec.savedUriString.orEmpty()
+                        val mime = rec.savedMimeType?.takeIf { it.isNotBlank() }
+                            ?: inferMimeTypeFromFileName(rec.fileName)
+                        TextButton(
+                            onClick = { openSavedDownload(context, uriStr, mime) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.OpenInNew,
+                                contentDescription = null,
+                                tint = D1Cobalt,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text("打开", fontSize = 11.sp, color = D1Cobalt, fontWeight = FontWeight.SemiBold)
+                        }
+                        TextButton(
+                            onClick = { shareSavedDownload(context, uriStr, mime, rec.fileName) },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Share,
+                                contentDescription = null,
+                                tint = D1InkPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(Modifier.width(3.dp))
+                            Text("分享", fontSize = 11.sp, color = D1InkPrimary, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
                     if (rec.canPause) {
                         TextButton(
                             onClick = { TransferManager.pause(rec.id) },
@@ -4203,6 +4382,7 @@ private fun TransferRecordCard(rec: TransferRecord) {
 
 private fun normalizeCustomShortcutKey(path: String): String = normalizeShortcutPathKey(path)
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun TransferTab(
     hosts: List<DeviceItem>,
@@ -4214,6 +4394,10 @@ private fun TransferTab(
     networkConfig: NetworkConfig,
     bindStore: BindStore,
     isResumed: Boolean,
+    isThirdPartyVpnActive: Boolean,
+    isReconnecting: Boolean,
+    forceProxyChannelTick: Int,
+    onRetryDirect: (String) -> Unit,
     onEnableFileProxy: (onDone: () -> Unit) -> Unit,
     onNotify: (String, Boolean) -> Unit
 ) {
@@ -4230,6 +4414,13 @@ private fun TransferTab(
     val hostDisplayName = activeHost?.name?.ifBlank { activeHost.deviceId } ?: "默认主机"
 
     var channelMode by remember { mutableStateOf("auto") } // "auto" | "direct" | "proxy"
+    LaunchedEffect(forceProxyChannelTick) {
+        if (forceProxyChannelTick > 0) {
+            channelMode = "proxy"
+        }
+    }
+    var isGridMode by remember { mutableStateOf(bindStore.fileBrowserGridMode) }
+    var pendingUploadConflict by remember { mutableStateOf<List<Pair<Uri, String>>?>(null) }
     val isDirectConnected = activeHost != null && status.isPeerConnected(activeHost.deviceId)
     val hasController = controllerUrl.isNotBlank() && masterToken.isNotBlank()
     val activeChannel = when (channelMode) {
@@ -4271,6 +4462,7 @@ private fun TransferTab(
     var browserMessage by remember(activeHostKey) { mutableStateOf("") }
     var showPullDialog by remember { mutableStateOf(false) }
     var showMkdirDialog by remember { mutableStateOf(false) }
+    var pendingRenameEntry by remember { mutableStateOf<FileEntry?>(null) }
     var pendingDeleteEntry by remember { mutableStateOf<FileEntry?>(null) }
     var selectedPaths by remember(activeHostKey, browsingPath) { mutableStateOf(setOf<String>()) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
@@ -4646,10 +4838,12 @@ private fun TransferTab(
         }
     }
 
-    val uploadUri: (Uri) -> Unit = { uri ->
+    val enqueueUploadUri: (Uri, String?) -> Unit = { uri, nameOverride ->
         val hostId = activeHost?.deviceId.orEmpty()
         val appContext = context.applicationContext
-        val rawFileName = queryDisplayName(appContext, uri) ?: "upload_${System.currentTimeMillis()}"
+        val rawFileName = nameOverride?.takeIf { it.isNotBlank() }
+            ?: queryDisplayName(appContext, uri)
+            ?: "upload_${System.currentTimeMillis()}"
         val cleanedName = rawFileName.replace('/', '_').replace('\\', '_').trim()
         val fileName = if (cleanedName.isBlank() || cleanedName == "." || cleanedName == "..") "upload_${System.currentTimeMillis()}" else cleanedName
         val targetFolder = browsingPath ?: defaultUploadBasePath
@@ -4977,9 +5171,9 @@ private fun TransferTab(
                                 }
                             ).getOrThrow()
                             if (TransferManager.isStopped(recId)) throw TransferInterruptedException()
-                            val savedLabel = saveFileToDownloads(appContext, partFile, fileName)
+                            val saved = saveFileToDownloads(appContext, partFile, fileName)
                             runCatching { partFile.delete() }
-                            bytes to savedLabel
+                            bytes to saved
                         }
                     }
                     if (res.exceptionOrNull() is TransferInterruptedException || TransferManager.isStopped(recId)) {
@@ -4988,17 +5182,22 @@ private fun TransferTab(
                         }
                         return@launch
                     }
-                    res.onSuccess { (bytes, savedLabel) ->
+                    res.onSuccess { (bytes, saved) ->
                         val accepted = TransferManager.update(
-                            recId,
-                            TransferStatus.COMPLETED,
-                            "${formatBytes(bytes)} · $savedLabel",
-                            100,
-                            ""
+                            id = recId,
+                            statusText = TransferStatus.COMPLETED,
+                            detail = "${formatBytes(bytes)} · ${saved.displayLabel}",
+                            progressPct = 100,
+                            speedText = "",
+                            bytesDone = bytes,
+                            totalBytes = bytes,
+                            speedBytesPerSec = 0L,
+                            savedUriString = saved.uri?.toString(),
+                            savedMimeType = saved.mimeType
                         )
                         if (accepted) {
                             withContext(Dispatchers.Main) {
-                                onNotify("已保存 $fileName 到 $savedLabel", false)
+                                onNotify("已保存 $fileName 到 ${saved.displayLabel}", false)
                             }
                         }
                     }.onFailure { err ->
@@ -5059,9 +5258,9 @@ private fun TransferTab(
                                     }
                                 ).getOrThrow()
                                 if (TransferManager.isStopped(recId)) throw TransferInterruptedException()
-                                val savedLabel = saveFileToDownloads(appContext, partFile, fileName)
+                                val saved = saveFileToDownloads(appContext, partFile, fileName)
                                 runCatching { partFile.delete() }
-                                bytes to savedLabel
+                                bytes to saved
                             }
                         }
                         if (res.exceptionOrNull() is TransferInterruptedException || TransferManager.isStopped(recId)) {
@@ -5070,20 +5269,22 @@ private fun TransferTab(
                             }
                             return@launch
                         }
-                        res.onSuccess { (bytes, savedLabel) ->
+                        res.onSuccess { (bytes, saved) ->
                             val accepted = TransferManager.update(
                                 id = recId,
                                 statusText = TransferStatus.COMPLETED,
-                                detail = "${formatBytes(bytes)} · $savedLabel",
+                                detail = "${formatBytes(bytes)} · ${saved.displayLabel}",
                                 progressPct = 100,
                                 speedText = "",
                                 bytesDone = bytes,
                                 totalBytes = bytes,
-                                speedBytesPerSec = 0L
+                                speedBytesPerSec = 0L,
+                                savedUriString = saved.uri?.toString(),
+                                savedMimeType = saved.mimeType
                             )
                             if (accepted) {
                                 withContext(Dispatchers.Main) {
-                                    onNotify("已保存 $fileName 到 $savedLabel", false)
+                                    onNotify("已保存 $fileName 到 ${saved.displayLabel}", false)
                                 }
                             }
                         }.onFailure { err ->
@@ -5117,11 +5318,11 @@ private fun TransferTab(
                             val tr = P2pJsonParser.parseTransfer(raw)
                             if (tr.ok && partFile.exists()) {
                                 val size = partFile.length()
-                                val savedLabel = saveFileToDownloads(appContext, partFile, fileName)
+                                val saved = saveFileToDownloads(appContext, partFile, fileName)
                                 runCatching { partFile.delete() }
-                                Triple(tr, savedLabel, size)
+                                Triple(tr, saved, size)
                             } else {
-                                Triple(tr, "", 0L)
+                                Triple(tr, null, 0L)
                             }
                         }
                     }
@@ -5131,21 +5332,23 @@ private fun TransferTab(
                         }
                         return@launch
                     }
-                    res.onSuccess { (tr, savedLabel, sizeBytes) ->
-                        if (tr.ok) {
+                    res.onSuccess { (tr, saved, sizeBytes) ->
+                        if (tr.ok && saved != null) {
                             val accepted = TransferManager.update(
                                 id = recId,
                                 statusText = TransferStatus.COMPLETED,
-                                detail = "${formatBytes(sizeBytes)} · $savedLabel",
+                                detail = "${formatBytes(sizeBytes)} · ${saved.displayLabel}",
                                 progressPct = 100,
                                 speedText = "",
                                 bytesDone = sizeBytes,
                                 totalBytes = sizeBytes,
-                                speedBytesPerSec = 0L
+                                speedBytesPerSec = 0L,
+                                savedUriString = saved.uri?.toString(),
+                                savedMimeType = saved.mimeType
                             )
                             if (accepted) {
                                 withContext(Dispatchers.Main) {
-                                    onNotify("已拉取 $fileName 至 $savedLabel", false)
+                                    onNotify("已拉取 $fileName 至 ${saved.displayLabel}", false)
                                 }
                             }
                         } else {
@@ -5169,15 +5372,43 @@ private fun TransferTab(
         }
     }
 
+    val handlePickedUris: (List<Uri>) -> Unit = { uris ->
+        if (uris.isNotEmpty()) {
+            val appContext = context.applicationContext
+            val prepared = uris.map { uri ->
+                val rawName = queryDisplayName(appContext, uri) ?: "upload_${System.currentTimeMillis()}"
+                val cleaned = rawName.replace('/', '_').replace('\\', '_').trim()
+                val safe = if (cleaned.isBlank() || cleaned == "." || cleaned == "..") {
+                    "upload_${System.currentTimeMillis()}"
+                } else {
+                    cleaned
+                }
+                uri to safe
+            }
+            val existingNamesLower = if (browsingPath != null) {
+                entries.map { it.name.trim().lowercase(Locale.US) }.toSet()
+            } else {
+                emptySet()
+            }
+            val hasConflict = existingNamesLower.isNotEmpty() &&
+                prepared.any { (_, name) -> name.lowercase(Locale.US) in existingNamesLower }
+            if (hasConflict) {
+                pendingUploadConflict = prepared
+            } else {
+                prepared.forEach { (uri, name) -> enqueueUploadUri(uri, name) }
+            }
+        }
+    }
+
     val galleryPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickMultipleVisualMedia(50)
     ) { uris ->
-        uris.forEach(uploadUri)
+        handlePickedUris(uris)
     }
     val filePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris ->
-        uris.forEach(uploadUri)
+        handlePickedUris(uris)
     }
 
     val activeBrowsePath = browsingPath
@@ -5315,93 +5546,71 @@ private fun TransferTab(
                 }
             }
 
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+            PullToRefreshBox(
+                isRefreshing = isLoadingRoots,
+                onRefresh = loadRootsAndShortcuts,
+                modifier = Modifier.fillMaxSize()
             ) {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                 if (activeChannel == "none" || activeChannel == "proxy_disabled") {
                     item {
-                        D1SurfaceCard {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(18.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = D1AmberSoft,
-                                        modifier = Modifier.size(34.dp)
-                                    ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.WarningAmber,
-                                                contentDescription = null,
-                                                tint = D1Amber,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
+                        val hostLink = activeHost?.let { findSelfStatusLink(status, it.deviceId) }
+                        val hostBadge = resolveHostLinkDisplay(activeHost?.online == true, hostLink, null)
+                        PlainConnectionDiagnosticsCard(
+                            hostName = hostDisplayName,
+                            phaseDetail = hostBadge.phaseDetail,
+                            natType = activeHost?.natType.orEmpty(),
+                            isThirdPartyVpnActive = isThirdPartyVpnActive,
+                            isPunching = hostBadge.isPunching,
+                            isReconnecting = isReconnecting,
+                            allowFileProxy = networkConfig.allowFileProxy,
+                            onRetryDirect = {
+                                if (activeHostKey.isNotBlank()) onRetryDirect(activeHostKey)
+                            },
+                            onSwitchToProxyFiles = {
+                                if (networkConfig.allowFileProxy) {
+                                    channelMode = "proxy"
+                                    loadRootsAndShortcuts()
+                                } else {
+                                    onEnableFileProxy {
+                                        channelMode = "proxy"
+                                        loadRootsAndShortcuts()
                                     }
-                                    Text(
-                                        text = "尚未建立直连隧道",
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = D1InkPrimary
-                                    )
-                                }
-                                Text(
-                                    text = "当前未与「$hostDisplayName」建立 P2P 直连隧道。你可以一键开启应急文件代理（经控制中心内存流转发，不落盘，默认关闭），立即浏览与传文件。",
-                                    fontSize = 12.sp,
-                                    color = D1InkSecondary,
-                                    lineHeight = 18.sp
-                                )
-                                Button(
-                                    onClick = {
-                                        onEnableFileProxy {
-                                            loadRootsAndShortcuts()
-                                        }
-                                    },
-                                    enabled = hasController,
-                                    modifier = Modifier.fillMaxWidth(),
-                                    shape = RoundedCornerShape(12.dp),
-                                    colors = ButtonDefaults.buttonColors(containerColor = D1Amber)
-                                ) {
-                                    Text("开启应急文件代理", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
-                        }
+                        )
                     }
                 } else if (activeChannel == "direct" && !isDirectConnected) {
                     item {
-                        D1SurfaceCard {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(Icons.Rounded.Lan, contentDescription = null, tint = D1Amber, modifier = Modifier.size(20.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "直连隧道尚未建立",
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = D1InkPrimary
-                                    )
-                                    Text(
-                                        text = "请等待自动打洞完成，或切换至「自动 / 应急代理」通道。",
-                                        fontSize = 11.sp,
-                                        color = D1InkSecondary
-                                    )
+                        val hostLink = activeHost?.let { findSelfStatusLink(status, it.deviceId) }
+                        val hostBadge = resolveHostLinkDisplay(activeHost?.online == true, hostLink, null)
+                        PlainConnectionDiagnosticsCard(
+                            hostName = hostDisplayName,
+                            phaseDetail = hostBadge.phaseDetail,
+                            natType = activeHost?.natType.orEmpty(),
+                            isThirdPartyVpnActive = isThirdPartyVpnActive,
+                            isPunching = hostBadge.isPunching,
+                            isReconnecting = isReconnecting,
+                            allowFileProxy = networkConfig.allowFileProxy,
+                            onRetryDirect = {
+                                if (activeHostKey.isNotBlank()) onRetryDirect(activeHostKey)
+                            },
+                            onSwitchToProxyFiles = {
+                                if (networkConfig.allowFileProxy) {
+                                    channelMode = "proxy"
+                                    loadRootsAndShortcuts()
+                                } else {
+                                    onEnableFileProxy {
+                                        channelMode = "proxy"
+                                        loadRootsAndShortcuts()
+                                    }
                                 }
                             }
-                        }
+                        )
                     }
                 }
 
@@ -6133,6 +6342,7 @@ private fun TransferTab(
                         TransferRecordCard(rec = rec)
                     }
                 }
+                }
             }
         }
     } else {
@@ -6601,6 +6811,28 @@ private fun TransferTab(
                                     )
                                 }
                             }
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (isGridMode) D1CobaltSoft else D1Canvas,
+                                border = BorderStroke(0.5.dp, if (isGridMode) D1CobaltBorder else D1Border),
+                                modifier = Modifier.clickable {
+                                    val next = !isGridMode
+                                    isGridMode = next
+                                    bindStore.fileBrowserGridMode = next
+                                }
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 7.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (isGridMode) Icons.Rounded.ViewList else Icons.Rounded.GridView,
+                                        contentDescription = if (isGridMode) "切换列表视图" else "切换网格画廊视图",
+                                        tint = D1Cobalt,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            }
                         }
                         LazyRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -6781,12 +7013,249 @@ private fun TransferTab(
                     ascending = sortAscending
                 )
             }
-            // Directory Entries List (keyed LazyListState preserves exact scroll position)
-            LazyColumn(
-                state = browserListState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+            // Directory Entries List or Gallery Grid (keyed LazyListState preserves exact scroll position in list mode)
+            PullToRefreshBox(
+                isRefreshing = isLoadingDir || isSilentRefreshing,
+                onRefresh = { openFolder(activeBrowsePath, pushHistory = false) },
+                modifier = Modifier.fillMaxSize()
             ) {
+                if (isGridMode) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 110.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        if (browserError != null) {
+                            item(key = "__grid_error__", span = { GridItemSpan(maxLineSpan) }) {
+                                D1SurfaceCard {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = D1Danger, modifier = Modifier.size(20.dp))
+                                        Text(
+                                            text = browserError ?: "读取目录失败",
+                                            fontSize = 12.sp,
+                                            color = D1Danger,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        TextButton(onClick = { openFolder(activeBrowsePath, pushHistory = false) }) {
+                                            Text("重试", fontSize = 12.sp, color = D1Cobalt)
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (!isLoadingDir && filteredListEntries.isEmpty()) {
+                            item(key = "__grid_empty__", span = { GridItemSpan(maxLineSpan) }) {
+                                D1SurfaceCard {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(24.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.FolderOpen,
+                                            contentDescription = null,
+                                            tint = D1InkMuted,
+                                            modifier = Modifier.size(36.dp)
+                                        )
+                                        Text(
+                                            text = if (entries.isEmpty()) "此文件夹为空" else "无匹配文件",
+                                            fontSize = 14.sp,
+                                            fontWeight = FontWeight.Medium,
+                                            color = D1InkSecondary
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                            if (entries.isNotEmpty()) {
+                                                OutlinedButton(
+                                                    onClick = {
+                                                        typeFilter = FileTypeFilter.ALL
+                                                        searchQuery = ""
+                                                    },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    border = BorderStroke(1.dp, D1Border)
+                                                ) {
+                                                    Text("清除筛选", fontSize = 12.sp, color = D1Cobalt)
+                                                }
+                                            } else {
+                                                OutlinedButton(
+                                                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    border = BorderStroke(1.dp, D1Border)
+                                                ) {
+                                                    Text("上传文件", fontSize = 12.sp, color = D1Cobalt)
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { showMkdirDialog = true },
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    border = BorderStroke(1.dp, D1Border)
+                                                ) {
+                                                    Text("新建文件夹", fontSize = 12.sp, color = D1InkPrimary)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            gridItems(
+                                items = filteredListEntries,
+                                key = { entry -> entry.path }
+                            ) { entry ->
+                                val isSelected = entry.path in selectedPaths
+                                val previewKind = if (entry.isDir) "none" else classifyAndroidPreviewKind(entry.name)
+                                val badge = fileBadgeStyle(entry.isDir, previewKind)
+                                val (thumbUrl, fallbackThumbUrl) = remember(
+                                    activeChannel,
+                                    status.localApiUrl,
+                                    controllerUrl,
+                                    masterToken,
+                                    activeHostKey,
+                                    entry.path,
+                                    entry.size,
+                                    entry.modifiedUnix,
+                                    entry.isDir,
+                                    networkConfig.allowFileProxy
+                                ) {
+                                    resolveThumbnailUrls(
+                                        activeChannel = activeChannel,
+                                        status = status,
+                                        controllerUrl = controllerUrl,
+                                        masterToken = masterToken,
+                                        hostId = activeHostKey,
+                                        entry = entry,
+                                        allowFileProxy = networkConfig.allowFileProxy,
+                                        maxDim = 320
+                                    )
+                                }
+                                val isProxyThumbChannel = activeChannel == "proxy" ||
+                                    (activeChannel == "direct" && status.localApiUrl.isNullOrBlank() && thumbUrl != null)
+
+                                Surface(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(14.dp))
+                                        .combinedClickable(
+                                            enabled = !isLoadingDir && !isMutatingFs,
+                                            onClick = {
+                                                if (selectedPaths.isNotEmpty()) {
+                                                    selectedPaths = if (isSelected) {
+                                                        selectedPaths - entry.path
+                                                    } else {
+                                                        selectedPaths + entry.path
+                                                    }
+                                                } else {
+                                                    when {
+                                                        entry.isDir -> openFolder(entry.path)
+                                                        previewKind != "none" -> previewEntry = entry
+                                                        else -> pullRemoteFile(entry.path)
+                                                    }
+                                                }
+                                            },
+                                            onLongClick = {
+                                                if (!isMutatingFs && batchProgressText == null) {
+                                                    selectedPaths = if (isSelected) {
+                                                        selectedPaths - entry.path
+                                                    } else {
+                                                        selectedPaths + entry.path
+                                                    }
+                                                }
+                                            }
+                                        ),
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (isSelected) D1CobaltSoft else D1Card,
+                                    border = BorderStroke(
+                                        width = if (isSelected) 1.5.dp else 0.5.dp,
+                                        color = if (isSelected) D1Cobalt else D1Border
+                                    )
+                                ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        Box(modifier = Modifier.fillMaxWidth()) {
+                                            FileThumbnailBadge(
+                                                hostId = activeHostKey,
+                                                entry = entry,
+                                                previewKind = previewKind,
+                                                badgeBg = badge.bg,
+                                                badgeIcon = badge.icon,
+                                                badgeTint = badge.fg,
+                                                thumbUrl = thumbUrl,
+                                                fallbackThumbUrl = fallbackThumbUrl,
+                                                authToken = masterToken,
+                                                isProxyChannel = isProxyThumbChannel,
+                                                isPaused = previewEntry != null,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .aspectRatio(1f),
+                                                cornerRadius = 12.dp,
+                                                placeholderIconSize = 34.dp,
+                                                videoPlayBadgeSize = 26.dp
+                                            )
+                                            if (selectedPaths.isNotEmpty() || isSelected) {
+                                                Surface(
+                                                    shape = CircleShape,
+                                                    color = if (isSelected) D1Cobalt else Color(0x88000000),
+                                                    border = BorderStroke(1.dp, Color.White),
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(6.dp)
+                                                        .size(22.dp)
+                                                ) {
+                                                    Box(contentAlignment = Alignment.Center) {
+                                                        if (isSelected) {
+                                                            Icon(
+                                                                imageVector = Icons.Rounded.CheckCircle,
+                                                                contentDescription = "已选",
+                                                                tint = Color.White,
+                                                                modifier = Modifier.size(16.dp)
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 8.dp, vertical = 7.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = entry.name,
+                                                fontSize = 11.sp,
+                                                lineHeight = 14.sp,
+                                                fontWeight = if (entry.isDir || isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                                color = D1InkPrimary,
+                                                maxLines = 2,
+                                                minLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = if (entry.isDir) "文件夹" else formatBytes(entry.size),
+                                                fontSize = 10.sp,
+                                                color = D1InkMuted,
+                                                style = TnumStyle,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                LazyColumn(
+                    state = browserListState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+                ) {
                 if (browserError != null) {
                     item(key = "__error__") {
                         D1SurfaceCard {
@@ -7013,49 +7482,109 @@ private fun TransferTab(
                                             }
                                         }
                                     }
-                                    if (!entry.isDir && previewKind != "none") {
-                                        IconButton(
-                                            onClick = { previewEntry = entry },
-                                            enabled = !isMutatingFs,
-                                            modifier = Modifier.size(30.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (previewKind == "video" || previewKind == "audio") {
-                                                    Icons.Rounded.PlayArrow
-                                                } else {
-                                                    Icons.Rounded.Visibility
-                                                },
-                                                contentDescription = "预览",
-                                                tint = badge.fg,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
-                                    }
                                     if (!entry.isDir) {
                                         IconButton(
                                             onClick = { pullRemoteFile(entry.path) },
                                             enabled = !isMutatingFs,
-                                            modifier = Modifier.size(30.dp)
+                                            modifier = Modifier.size(40.dp)
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Rounded.Download,
                                                 contentDescription = "下载",
                                                 tint = D1Cobalt,
-                                                modifier = Modifier.size(17.dp)
+                                                modifier = Modifier.size(20.dp)
                                             )
                                         }
                                     }
-                                    IconButton(
-                                        onClick = { pendingDeleteEntry = entry },
-                                        enabled = !isMutatingFs,
-                                        modifier = Modifier.size(30.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.DeleteOutline,
-                                            contentDescription = "删除",
-                                            tint = D1InkMuted,
-                                            modifier = Modifier.size(17.dp)
-                                        )
+                                    var rowMenuExpanded by remember(entry.path) { mutableStateOf(false) }
+                                    Box {
+                                        IconButton(
+                                            onClick = { rowMenuExpanded = true },
+                                            enabled = !isMutatingFs,
+                                            modifier = Modifier.size(40.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.MoreVert,
+                                                contentDescription = "更多操作",
+                                                tint = D1InkSecondary,
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = rowMenuExpanded,
+                                            onDismissRequest = { rowMenuExpanded = false },
+                                            containerColor = D1Card
+                                        ) {
+                                            if (!entry.isDir && previewKind != "none") {
+                                                DropdownMenuItem(
+                                                    text = { Text("预览", fontSize = 13.sp, color = D1InkPrimary) },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = if (previewKind == "video" || previewKind == "audio") {
+                                                                Icons.Rounded.PlayArrow
+                                                            } else {
+                                                                Icons.Rounded.Visibility
+                                                            },
+                                                            contentDescription = null,
+                                                            tint = badge.fg,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        rowMenuExpanded = false
+                                                        previewEntry = entry
+                                                    }
+                                                )
+                                            }
+                                            if (!entry.isDir) {
+                                                DropdownMenuItem(
+                                                    text = { Text("下载", fontSize = 13.sp, color = D1InkPrimary) },
+                                                    leadingIcon = {
+                                                        Icon(
+                                                            imageVector = Icons.Rounded.Download,
+                                                            contentDescription = null,
+                                                            tint = D1Cobalt,
+                                                            modifier = Modifier.size(18.dp)
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        rowMenuExpanded = false
+                                                        pullRemoteFile(entry.path)
+                                                    }
+                                                )
+                                            }
+                                            DropdownMenuItem(
+                                                text = { Text("重命名", fontSize = 13.sp, color = D1InkPrimary) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Edit,
+                                                        contentDescription = null,
+                                                        tint = D1InkSecondary,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                },
+                                                onClick = {
+                                                    rowMenuExpanded = false
+                                                    pendingRenameEntry = entry
+                                                }
+                                            )
+                                            HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+                                            DropdownMenuItem(
+                                                text = { Text("删除", fontSize = 13.sp, color = D1Danger) },
+                                                leadingIcon = {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.DeleteOutline,
+                                                        contentDescription = null,
+                                                        tint = D1Danger,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                },
+                                                onClick = {
+                                                    rowMenuExpanded = false
+                                                    pendingDeleteEntry = entry
+                                                }
+                                            )
+                                        }
                                     }
                                 }
                                 if (!isLast) {
@@ -7065,8 +7594,70 @@ private fun TransferTab(
                         }
                     }
                 }
+                }
+                }
             }
         }
+    }
+
+    pendingUploadConflict?.let { batch ->
+        val existingSet = remember(entries) { entries.map { it.name }.toSet() }
+        val existingLower = remember(existingSet) { existingSet.map { it.trim().lowercase(Locale.US) }.toSet() }
+        val collidingNames = remember(batch, existingLower) {
+            batch.map { it.second }.filter { it.lowercase(Locale.US) in existingLower }
+        }
+        val conflictSummary = when {
+            collidingNames.size <= 1 -> "「${collidingNames.firstOrNull().orEmpty()}」已存在于当前目录。"
+            else -> "共 ${collidingNames.size} 个文件与当前目录重名（如「${collidingNames.first()}」等）。"
+        }
+        AlertDialog(
+            onDismissRequest = { pendingUploadConflict = null },
+            containerColor = D1Card,
+            title = { Text("发现同名文件", fontWeight = FontWeight.Bold, color = D1InkPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "$conflictSummary 请选择处理方式：",
+                        fontSize = 13.sp,
+                        color = D1InkSecondary,
+                        lineHeight = 18.sp
+                    )
+                    Button(
+                        onClick = {
+                            pendingUploadConflict = null
+                            batch.forEach { (uri, name) -> enqueueUploadUri(uri, name) }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = D1Danger)
+                    ) {
+                        Text("覆盖原文件", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            pendingUploadConflict = null
+                            val runningNames = existingSet.toMutableSet()
+                            batch.forEach { (uri, name) ->
+                                val unique = resolveUniqueFileName(runningNames, name)
+                                runningNames.add(unique)
+                                enqueueUploadUri(uri, unique)
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, D1Cobalt)
+                    ) {
+                        Text("保留两者（自动编号）", fontSize = 13.sp, color = D1Cobalt, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { pendingUploadConflict = null }) {
+                    Text("取消", color = D1InkSecondary)
+                }
+            }
+        )
     }
 
     renamingShortcutTarget?.let { (targetEntry, isCustomTarget) ->
@@ -7304,6 +7895,109 @@ private fun TransferTab(
         )
     }
 
+    pendingRenameEntry?.let { entry ->
+        var newNameInput by remember(entry.path) { mutableStateOf(entry.name) }
+        val trimmedNewName = newNameInput.trim()
+        val hasInvalidSlash = trimmedNewName.contains('/') || trimmedNewName.contains('\\')
+        val canSubmitRename = trimmedNewName.isNotEmpty() && trimmedNewName != entry.name && !hasInvalidSlash
+        AlertDialog(
+            onDismissRequest = { pendingRenameEntry = null },
+            containerColor = D1Card,
+            title = {
+                Text(
+                    text = if (entry.isDir) "重命名文件夹" else "重命名文件",
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = entry.path,
+                        fontSize = 11.sp,
+                        color = D1InkMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    OutlinedTextField(
+                        value = newNameInput,
+                        onValueChange = { newNameInput = it },
+                        label = { Text("新名称") },
+                        singleLine = true,
+                        isError = hasInvalidSlash,
+                        supportingText = if (hasInvalidSlash) {
+                            { Text("名称不能包含 / 或 \\", fontSize = 11.sp, color = D1Danger) }
+                        } else null,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val finalName = trimmedNewName
+                        pendingRenameEntry = null
+                        val hostId = activeHost?.deviceId.orEmpty()
+                        val targetDir = browsingPath
+                        if (hostId.isNotBlank() && finalName.isNotEmpty()) {
+                            val pathIsWin = isPathWindows(entry.path, isWindowsHost)
+                            val parent = parentPath(entry.path, pathIsWin)
+                            val sep = if (pathIsWin) "\\" else "/"
+                            val destPath = parent.trimEnd('/', '\\') + sep + finalName
+                            scope.launch {
+                                isMutatingFs = true
+                                try {
+                                    if (activeChannel == "proxy") {
+                                        ControllerClient.proxyFsRename(
+                                            controllerUrl = controllerUrl,
+                                            token = masterToken,
+                                            deviceId = hostId,
+                                            from = entry.path,
+                                            to = destPath
+                                        ).onSuccess {
+                                            onNotify("已重命名为「$finalName」", false)
+                                            if (targetDir != null && browsingPath == targetDir) {
+                                                reloadCurrentFolderSilent(targetDir)
+                                            }
+                                        }.onFailure { err ->
+                                            onNotify("重命名失败：${UserFacingMessages.transferErrorToChinese(err.message, null)}", true)
+                                        }
+                                    } else if (activeChannel == "direct" && P2pForegroundService.isEngineActive()) {
+                                        val code = withContext(Dispatchers.IO) {
+                                            P2pForegroundService.withActiveHandle { h ->
+                                                P2pNative.nativeFsRenamePeer(h, hostId, entry.path, destPath)
+                                            } ?: P2pNative.ERR_NOT_STARTED
+                                        }
+                                        if (code == P2pNative.ERR_OK) {
+                                            onNotify("已重命名为「$finalName」", false)
+                                            if (targetDir != null && browsingPath == targetDir) {
+                                                reloadCurrentFolderSilent(targetDir)
+                                            }
+                                        } else {
+                                            onNotify("重命名失败：${UserFacingMessages.transferErrorToChinese(null, code)}", true)
+                                        }
+                                    } else {
+                                        onNotify("当前通道不可用，无法重命名", true)
+                                    }
+                                } finally {
+                                    isMutatingFs = false
+                                }
+                            }
+                        }
+                    },
+                    enabled = canSubmitRename,
+                    colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt)
+                ) {
+                    Text("确定")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRenameEntry = null }) {
+                    Text("取消", color = D1InkSecondary)
+                }
+            }
+        )
+    }
+
     pendingDeleteEntry?.let { entry ->
         AlertDialog(
             onDismissRequest = { pendingDeleteEntry = null },
@@ -7492,6 +8186,15 @@ private fun TransferTab(
     previewEntry?.let { entry ->
         val hostId = activeHost?.deviceId.orEmpty()
         val previewKind = classifyAndroidPreviewKind(entry.name)
+        val sortedSiblings = remember(entries, typeFilter, searchQuery, sortField, sortAscending) {
+            filterAndSortFileEntries(
+                entries = entries,
+                typeFilter = typeFilter,
+                query = searchQuery,
+                sortField = sortField,
+                ascending = sortAscending
+            )
+        }
         val streamUrl = remember(
             hostId,
             entry.path,
@@ -7535,6 +8238,7 @@ private fun TransferTab(
         }
         FilePreviewDialog(
             entry = entry,
+            siblingEntries = sortedSiblings,
             previewKind = previewKind,
             streamUrl = streamUrl,
             fallbackStreamUrl = fallbackStreamUrl,
@@ -7542,6 +8246,11 @@ private fun TransferTab(
             authToken = masterToken,
             activeChannel = activeChannel,
             hostId = hostId,
+            status = status,
+            controllerUrl = controllerUrl,
+            allowFileProxy = networkConfig.allowFileProxy,
+            bindStore = bindStore,
+            onSelectEntry = { previewEntry = it },
             onDownload = {
                 pullRemoteFile(entry.path)
             },
@@ -9522,13 +10231,20 @@ private fun formatSpeed(bytesPerSec: Double): String {
     }
 }
 
-private fun saveFileToDownloads(context: Context, sourceFile: File, fileName: String): String {
+private data class SavedDownloadResult(
+    val displayLabel: String,
+    val uri: Uri?,
+    val mimeType: String
+)
+
+private fun saveFileToDownloads(context: Context, sourceFile: File, fileName: String): SavedDownloadResult {
     val safeName = fileName.replace('/', '_').replace('\\', '_').ifBlank { "download.bin" }
+    val mimeType = inferMimeTypeFromFileName(safeName)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
-            put(MediaStore.MediaColumns.MIME_TYPE, "application/octet-stream")
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/P2PRemote")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
@@ -9543,7 +10259,7 @@ private fun saveFileToDownloads(context: Context, sourceFile: File, fileName: St
                 resolver.update(uri, values, null, null)
             }.isSuccess
             if (copied) {
-                return "Downloads/P2PRemote/"
+                return SavedDownloadResult("Downloads/P2PRemote/", uri, mimeType)
             }
             runCatching { resolver.delete(uri, null, null) }
         }
@@ -9556,7 +10272,112 @@ private fun saveFileToDownloads(context: Context, sourceFile: File, fileName: St
     sourceFile.inputStream().use { input ->
         dest.outputStream().use { output -> input.copyTo(output) }
     }
-    return "Downloads/P2PRemote/"
+    val fallbackUri = runCatching {
+        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
+    }.getOrNull()
+    return SavedDownloadResult("Downloads/P2PRemote/", fallbackUri, mimeType)
+}
+
+private fun openSavedDownload(context: Context, uriString: String, mimeType: String) {
+    runCatching {
+        val uri = Uri.parse(uriString)
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mimeType.ifBlank { "*/*" })
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "打开文件"))
+    }
+}
+
+private fun shareSavedDownload(context: Context, uriString: String, mimeType: String, fileName: String) {
+    runCatching {
+        val uri = Uri.parse(uriString)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType.ifBlank { "*/*" }
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, fileName)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "分享 $fileName"))
+    }
+}
+
+private fun saveImageBitmapToGallery(context: Context, bitmap: Bitmap, fileName: String): Result<String> = runCatching {
+    val safeName = fileName.replace('/', '_').replace('\\', '_').ifBlank { "image_${System.currentTimeMillis()}.jpg" }
+    val inferred = inferMimeTypeFromFileName(safeName)
+    val mimeType = if (inferred.startsWith("image/")) inferred else "image/jpeg"
+    val isPng = mimeType == "image/png"
+    val compressFormat = if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
+    val finalName = if (safeName.contains('.')) safeName else "$safeName.jpg"
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, finalName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/P2PRemote")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: error("无法创建相册条目")
+        val ok = runCatching {
+            resolver.openOutputStream(uri)?.use { out ->
+                if (!bitmap.compress(compressFormat, 95, out)) {
+                    error("图片编码失败")
+                }
+            } ?: error("无法打开相册输出流")
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+        }
+        if (ok.isSuccess) {
+            return@runCatching "Pictures/P2PRemote/$finalName"
+        }
+        runCatching { resolver.delete(uri, null, null) }
+        throw ok.exceptionOrNull() ?: IOException("保存相册失败")
+    }
+    val dir = File(
+        context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.filesDir,
+        "P2PRemote"
+    ).apply { mkdirs() }
+    val dest = File(dir, finalName)
+    dest.outputStream().use { out ->
+        if (!bitmap.compress(compressFormat, 95, out)) {
+            error("图片编码失败")
+        }
+    }
+    "Pictures/P2PRemote/$finalName"
+}
+
+private fun shareImageBitmapViaFileProvider(
+    context: Context,
+    bitmap: Bitmap,
+    fileName: String,
+    onNotify: (String, Boolean) -> Unit
+) {
+    runCatching {
+        val previewDir = PreviewCacheManager.previewDir(context).apply { mkdirs() }
+        val cleanBase = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "shared_image.jpg" }
+        val isPng = cleanBase.endsWith(".png", ignoreCase = true)
+        val outFile = File(previewDir, "share_${System.currentTimeMillis()}_$cleanBase")
+        outFile.outputStream().use { out ->
+            bitmap.compress(if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG, 95, out)
+        }
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile)
+        val mimeType = inferMimeTypeFromFileName(cleanBase).takeIf { it.startsWith("image/") } ?: "image/jpeg"
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = mimeType
+            putExtra(Intent.EXTRA_STREAM, uri)
+            putExtra(Intent.EXTRA_SUBJECT, fileName)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(Intent.createChooser(intent, "分享图片"))
+    }.onFailure { err ->
+        onNotify("分享失败：${err.message ?: "未找到可用应用"}", true)
+    }
 }
 
 private fun queryDisplayName(context: Context, uri: Uri): String? {
@@ -9808,6 +10629,7 @@ private fun fetchBoundedHttpBytes(
 @Composable
 private fun FilePreviewDialog(
     entry: FileEntry,
+    siblingEntries: List<FileEntry>,
     previewKind: String,
     streamUrl: String?,
     fallbackStreamUrl: String?,
@@ -9815,49 +10637,89 @@ private fun FilePreviewDialog(
     authToken: String,
     activeChannel: String,
     hostId: String,
+    status: P2pStatus,
+    controllerUrl: String,
+    allowFileProxy: Boolean,
+    bindStore: BindStore,
+    onSelectEntry: (FileEntry) -> Unit,
     onDownload: () -> Unit,
     onDismiss: () -> Unit,
     onNotify: (String, Boolean) -> Unit
 ) {
+    val context = LocalContext.current
     val badge = fileBadgeStyle(isDir = false, previewKind = previewKind)
     val isDarkStage = previewKind == "video" || previewKind == "image"
-    var videoFullscreenMode by remember(entry.path, streamUrl) { mutableStateOf("none") }
+    var videoFullscreenMode by remember { mutableStateOf("none") }
+    var imageFullscreen by remember { mutableStateOf(false) }
     val isVideoFullscreen = previewKind == "video" && videoFullscreenMode != "none"
+    val isImageFullscreen = previewKind == "image" && imageFullscreen
+    val isFullscreen = isVideoFullscreen || isImageFullscreen
+
+    val previewableSiblings = remember(siblingEntries) {
+        siblingEntries.filter { !it.isDir && classifyAndroidPreviewKind(it.name) != "none" }
+    }
+    val imageSiblings = remember(siblingEntries, entry) {
+        val list = siblingEntries.filter { !it.isDir && classifyAndroidPreviewKind(it.name) == "image" }
+        if (previewKind == "image" && list.none { it.path == entry.path }) list + entry else list
+    }
+    val videoSiblings = remember(siblingEntries, entry) {
+        val list = siblingEntries.filter { !it.isDir && classifyAndroidPreviewKind(it.name) == "video" }
+        if (previewKind == "video" && list.none { it.path == entry.path }) list + entry else list
+    }
+    val currentPreviewIdx = remember(previewableSiblings, entry.path) {
+        previewableSiblings.indexOfFirst { it.path == entry.path }
+    }
+    val currentVideoIdx = remember(videoSiblings, entry.path) {
+        videoSiblings.indexOfFirst { it.path == entry.path }
+    }
 
     Dialog(
         onDismissRequest = {
-            if (isVideoFullscreen) {
-                videoFullscreenMode = "none"
-            } else {
-                onDismiss()
+            when {
+                isVideoFullscreen -> videoFullscreenMode = "none"
+                isImageFullscreen -> imageFullscreen = false
+                else -> onDismiss()
             }
         },
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = !isVideoFullscreen
+            decorFitsSystemWindows = !isFullscreen
         )
     ) {
-        val dialogView = androidx.compose.ui.platform.LocalView.current
+        val dialogView = LocalView.current
         val dialogWin = remember(dialogView) { (dialogView.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window }
-        LaunchedEffect(isVideoFullscreen, dialogWin) {
+        val activityWin = remember(context) { (context as? Activity)?.window }
+        LaunchedEffect(isFullscreen, dialogWin) {
             val win = dialogWin ?: return@LaunchedEffect
-            configurePreviewDialogWindow(win, isVideoFullscreen)
+            configurePreviewDialogWindow(win, isFullscreen)
+        }
+        LaunchedEffect(isImageFullscreen, activityWin, dialogWin) {
+            if (previewKind == "image") {
+                setSystemBarsHidden(activityWin, dialogWin, isImageFullscreen)
+            }
+        }
+        DisposableEffect(activityWin, dialogWin) {
+            onDispose {
+                if (imageFullscreen) {
+                    setSystemBarsHidden(activityWin, dialogWin, false)
+                }
+            }
         }
         Surface(
-            modifier = if (isVideoFullscreen) {
+            modifier = if (isFullscreen) {
                 Modifier.fillMaxSize()
             } else {
                 Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 20.dp)
             },
-            shape = if (isVideoFullscreen) RoundedCornerShape(0.dp) else RoundedCornerShape(20.dp),
-            color = if (isDarkStage || isVideoFullscreen) Color(0xFF0F172A) else D1Card,
+            shape = if (isFullscreen) RoundedCornerShape(0.dp) else RoundedCornerShape(20.dp),
+            color = if (isDarkStage || isFullscreen) Color(0xFF0F172A) else D1Card,
             tonalElevation = 0.dp,
-            shadowElevation = if (isVideoFullscreen) 0.dp else 12.dp
+            shadowElevation = if (isFullscreen) 0.dp else 12.dp
         ) {
-            Column(modifier = if (isVideoFullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth()) {
-                if (!isVideoFullscreen) {
+            Column(modifier = if (isFullscreen) Modifier.fillMaxSize() else Modifier.fillMaxWidth()) {
+                if (!isFullscreen) {
                     // Header
                     Row(
                         modifier = Modifier
@@ -9865,7 +10727,7 @@ private fun FilePreviewDialog(
                             .background(D1Card)
                             .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Surface(
                             shape = RoundedCornerShape(9.dp),
@@ -9899,14 +10761,46 @@ private fun FilePreviewDialog(
                                 overflow = TextOverflow.Ellipsis
                             )
                         }
-                        IconButton(onClick = onDownload) {
+                        if (previewableSiblings.size > 1 && currentPreviewIdx >= 0) {
+                            IconButton(
+                                onClick = {
+                                    if (currentPreviewIdx > 0) {
+                                        onSelectEntry(previewableSiblings[currentPreviewIdx - 1])
+                                    }
+                                },
+                                enabled = currentPreviewIdx > 0,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronLeft,
+                                    contentDescription = "上一个",
+                                    tint = if (currentPreviewIdx > 0) D1InkPrimary else D1Border
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    if (currentPreviewIdx < previewableSiblings.lastIndex) {
+                                        onSelectEntry(previewableSiblings[currentPreviewIdx + 1])
+                                    }
+                                },
+                                enabled = currentPreviewIdx < previewableSiblings.lastIndex,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ChevronRight,
+                                    contentDescription = "下一个",
+                                    tint = if (currentPreviewIdx < previewableSiblings.lastIndex) D1InkPrimary else D1Border
+                                )
+                            }
+                        }
+                        IconButton(onClick = onDownload, modifier = Modifier.size(36.dp)) {
                             Icon(
                                 imageVector = Icons.Rounded.Download,
                                 contentDescription = "下载",
                                 tint = D1Cobalt
                             )
                         }
-                        IconButton(onClick = onDismiss) {
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(36.dp)) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "关闭",
@@ -9919,18 +10813,42 @@ private fun FilePreviewDialog(
 
                 // Body by preview kind
                 when (previewKind) {
-                    "video" -> ExoVideoPreviewPlayer(
-                        streamUrl = streamUrl,
-                        authToken = authToken,
-                        isAudioOnly = false,
-                        fileName = entry.name,
-                        fullscreenMode = videoFullscreenMode,
-                        onFullscreenModeChange = { videoFullscreenMode = it },
-                        onDownload = onDownload,
-                        onNotify = onNotify,
-                        onClose = onDismiss,
-                        fallbackStreamUrl = fallbackStreamUrl
-                    )
+                    "video" -> {
+                        val resumeKey = remember(hostId, entry.path, entry.size, entry.modifiedUnix) {
+                            buildVideoResumeKey(hostId, entry.path, entry.size, entry.modifiedUnix)
+                        }
+                        ExoVideoPreviewPlayer(
+                            streamUrl = streamUrl,
+                            authToken = authToken,
+                            isAudioOnly = false,
+                            fileName = entry.name,
+                            fullscreenMode = videoFullscreenMode,
+                            onFullscreenModeChange = { videoFullscreenMode = it },
+                            onDownload = onDownload,
+                            onNotify = onNotify,
+                            onClose = onDismiss,
+                            fallbackStreamUrl = fallbackStreamUrl,
+                            resumeKey = resumeKey,
+                            loadResumePositionMs = { key -> bindStore.loadVideoResumePositionMs(key) },
+                            saveResumePositionMs = { key, posMs -> bindStore.saveVideoResumePositionMs(key, posMs) },
+                            clearResumePosition = { key -> bindStore.clearVideoResumePosition(key) },
+                            onPrevVideo = if (videoSiblings.size > 1 && currentVideoIdx > 0) {
+                                { onSelectEntry(videoSiblings[currentVideoIdx - 1]) }
+                            } else {
+                                null
+                            },
+                            onNextVideo = if (videoSiblings.size > 1 && currentVideoIdx >= 0 && currentVideoIdx < videoSiblings.lastIndex) {
+                                { onSelectEntry(videoSiblings[currentVideoIdx + 1]) }
+                            } else {
+                                null
+                            },
+                            videoIndexLabel = if (videoSiblings.size > 1 && currentVideoIdx >= 0) {
+                                "${currentVideoIdx + 1} / ${videoSiblings.size}"
+                            } else {
+                                null
+                            }
+                        )
+                    }
                     "audio" -> ExoAudioPreviewPlayer(
                         fileName = entry.name,
                         streamUrl = streamUrl,
@@ -9962,12 +10880,19 @@ private fun FilePreviewDialog(
                     )
                     "image" -> ImagePreviewBody(
                         entry = entry,
-                        streamUrl = streamUrl,
-                        fallbackStreamUrl = fallbackStreamUrl,
+                        galleryImages = imageSiblings,
                         authToken = authToken,
                         activeChannel = activeChannel,
                         hostId = hostId,
-                        onDownload = onDownload
+                        status = status,
+                        controllerUrl = controllerUrl,
+                        allowFileProxy = allowFileProxy,
+                        isFullscreen = isImageFullscreen,
+                        onToggleFullscreen = { imageFullscreen = !imageFullscreen },
+                        onSelectImageEntry = onSelectEntry,
+                        onDownload = onDownload,
+                        onNotify = onNotify,
+                        onClose = onDismiss
                     )
                     else -> SelectableTextPreview(
                         entry = entry,
@@ -9976,7 +10901,748 @@ private fun FilePreviewDialog(
                         activeChannel = activeChannel,
                         hostId = hostId,
                         onDownload = onDownload,
-                        onNotify = onNotify
+                        onNotify = onNotify,
+                        fallbackStreamUrl = fallbackStreamUrl
+                    )
+                }
+            }
+        }
+    }
+}
+
+private suspend fun loadPreviewImageBitmap(
+    context: Context,
+    entry: FileEntry,
+    hostId: String,
+    activeChannel: String,
+    status: P2pStatus,
+    controllerUrl: String,
+    authToken: String,
+    allowFileProxy: Boolean
+): Result<Bitmap> {
+    val cacheKey = "$hostId|${entry.path}|${entry.modifiedUnix}"
+    PreviewBitmapCache.get(cacheKey)?.let { return Result.success(it) }
+    val streamUrl = resolveMediaStreamUrl(
+        activeChannel = activeChannel,
+        status = status,
+        controllerUrl = controllerUrl,
+        masterToken = authToken,
+        hostId = hostId,
+        remotePath = entry.path,
+        allowFileProxy = allowFileProxy
+    )
+    val fallbackStreamUrl = resolveFallbackStreamUrl(
+        primaryStreamUrl = streamUrl,
+        controllerUrl = controllerUrl,
+        masterToken = authToken,
+        hostId = hostId,
+        remotePath = entry.path,
+        allowFileProxy = allowFileProxy
+    )
+    val inMemoryLimitBytes = 12 * 1024 * 1024
+    if (entry.size > 32L * 1024L * 1024L) {
+        return Result.failure(IllegalStateException("图片体积超过 32 MB，请下载后查看"))
+    }
+    val httpCandidates = listOfNotNull(
+        streamUrl?.takeIf { it.isNotBlank() },
+        fallbackStreamUrl?.takeIf { it.isNotBlank() }
+    ).distinct()
+    if (entry.size <= inMemoryLimitBytes.toLong() && httpCandidates.isNotEmpty()) {
+        for (candidateUrl in httpCandidates) {
+            val memResult = runCatching {
+                val (bytes, truncated) = fetchBoundedHttpBytes(
+                    urlStr = candidateUrl,
+                    authToken = authToken,
+                    maxBytes = inMemoryLimitBytes,
+                    useRangeHeader = false
+                )
+                if (truncated) {
+                    null
+                } else if (bytes.isEmpty()) {
+                    error("图片内容为空")
+                } else {
+                    val bmp = decodeSampledBitmap(bytes, 2048) ?: error("无法解码图片")
+                    PreviewBitmapCache.put(cacheKey, bmp)
+                    bmp
+                }
+            }
+            val decoded = memResult.getOrNull()
+            if (decoded != null) {
+                return Result.success(decoded)
+            }
+        }
+    }
+    val fileRes = downloadFileForPreview(
+        context = context,
+        entry = entry,
+        streamUrl = streamUrl,
+        authToken = authToken,
+        activeChannel = activeChannel,
+        hostId = hostId,
+        onProgress = { _, _ -> },
+        fallbackStreamUrl = fallbackStreamUrl
+    )
+    return fileRes.mapCatching { file ->
+        try {
+            val bmp = decodeSampledBitmapFromFile(file, 2048) ?: error("无法解码图片")
+            PreviewBitmapCache.put(cacheKey, bmp)
+            bmp
+        } finally {
+            PreviewCacheManager.deleteFileQuietly(file)
+        }
+    }
+}
+
+@Composable
+private fun ImagePreviewBody(
+    entry: FileEntry,
+    galleryImages: List<FileEntry>,
+    authToken: String,
+    activeChannel: String,
+    hostId: String,
+    status: P2pStatus,
+    controllerUrl: String,
+    allowFileProxy: Boolean,
+    isFullscreen: Boolean,
+    onToggleFullscreen: () -> Unit,
+    onSelectImageEntry: (FileEntry) -> Unit,
+    onDownload: () -> Unit,
+    onNotify: (String, Boolean) -> Unit,
+    onClose: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val images = remember(galleryImages, entry) {
+        if (galleryImages.isNotEmpty()) galleryImages else listOf(entry)
+    }
+    val initialPage = remember(images, entry.path) {
+        images.indexOfFirst { it.path == entry.path }.coerceAtLeast(0)
+    }
+    val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { images.size })
+    var activeScale by remember { mutableFloatStateOf(1f) }
+    var showOverlayChrome by remember(isFullscreen) { mutableStateOf(true) }
+    var isSavingGallery by remember { mutableStateOf(false) }
+
+    // Keep pager aligned if header Prev/Next changed entry externally
+    LaunchedEffect(entry.path, images) {
+        val targetIdx = images.indexOfFirst { it.path == entry.path }
+        if (targetIdx >= 0 && targetIdx != pagerState.currentPage) {
+            activeScale = 1f
+            pagerState.scrollToPage(targetIdx)
+        }
+    }
+
+    // Sync swipe page changes back to dialog entry state + smoothly preload adjacent images
+    LaunchedEffect(pagerState.currentPage, images) {
+        activeScale = 1f
+        val current = images.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+        if (current.path != entry.path) {
+            onSelectImageEntry(current)
+        }
+        val neighbors = listOfNotNull(
+            images.getOrNull(pagerState.currentPage - 1),
+            images.getOrNull(pagerState.currentPage + 1)
+        )
+        neighbors.forEach { neighbor ->
+            launch(Dispatchers.IO) {
+                runCatching {
+                    loadPreviewImageBitmap(
+                        context = context,
+                        entry = neighbor,
+                        hostId = hostId,
+                        activeChannel = activeChannel,
+                        status = status,
+                        controllerUrl = controllerUrl,
+                        authToken = authToken,
+                        allowFileProxy = allowFileProxy
+                    )
+                }
+            }
+        }
+    }
+
+    val currentImage = images.getOrNull(pagerState.currentPage) ?: entry
+    val currentCacheKey = "$hostId|${currentImage.path}|${currentImage.modifiedUnix}"
+
+    Box(
+        modifier = (if (isFullscreen) {
+            Modifier.fillMaxSize()
+        } else {
+            Modifier
+                .fillMaxWidth()
+                .heightIn(min = 320.dp, max = 540.dp)
+        }).background(Color(0xFF090D16)),
+        contentAlignment = Alignment.Center
+    ) {
+        HorizontalPager(
+            state = pagerState,
+            userScrollEnabled = activeScale <= 1.05f,
+            modifier = Modifier.fillMaxSize()
+        ) { page ->
+            val pageEntry = images[page]
+            val pageKey = "$hostId|${pageEntry.path}|${pageEntry.modifiedUnix}"
+            var bitmap by remember(pageKey) { mutableStateOf(PreviewBitmapCache.get(pageKey)) }
+            var isLoading by remember(pageKey) { mutableStateOf(bitmap == null) }
+            var loadError by remember(pageKey) { mutableStateOf<String?>(null) }
+            var scale by remember(pageKey) { mutableFloatStateOf(1f) }
+            var offset by remember(pageKey) { mutableStateOf(Offset.Zero) }
+            var containerSize by remember { mutableStateOf(IntSize.Zero) }
+
+            // Reset zoom when leaving this page
+            LaunchedEffect(pagerState.currentPage) {
+                if (pagerState.currentPage != page) {
+                    scale = 1f
+                    offset = Offset.Zero
+                } else {
+                    activeScale = scale
+                }
+            }
+
+            LaunchedEffect(pageKey, activeChannel, controllerUrl) {
+                val memHit = PreviewBitmapCache.get(pageKey)
+                if (memHit != null) {
+                    bitmap = memHit
+                    isLoading = false
+                    loadError = null
+                    return@LaunchedEffect
+                }
+                isLoading = true
+                loadError = null
+                val loaded = withContext(Dispatchers.IO) {
+                    loadPreviewImageBitmap(
+                        context = context,
+                        entry = pageEntry,
+                        hostId = hostId,
+                        activeChannel = activeChannel,
+                        status = status,
+                        controllerUrl = controllerUrl,
+                        authToken = authToken,
+                        allowFileProxy = allowFileProxy
+                    )
+                }
+                loaded.onSuccess { bmp ->
+                    bitmap = bmp
+                }.onFailure { err ->
+                    loadError = err.message ?: "加载图片失败"
+                }
+                isLoading = false
+            }
+
+            fun clampOffset(raw: Offset, s: Float): Offset {
+                if (s <= 1f || containerSize.width <= 0 || containerSize.height <= 0) return Offset.Zero
+                val maxX = ((containerSize.width * (s - 1f)) / 2f).coerceAtLeast(0f)
+                val maxY = ((containerSize.height * (s - 1f)) / 2f).coerceAtLeast(0f)
+                return Offset(
+                    x = raw.x.coerceIn(-maxX, maxX),
+                    y = raw.y.coerceIn(-maxY, maxY)
+                )
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .onSizeChanged { containerSize = it }
+                    .pointerInput(pageKey) {
+                        detectTapGestures(
+                            onTap = {
+                                if (isFullscreen) {
+                                    showOverlayChrome = !showOverlayChrome
+                                }
+                            },
+                            onDoubleTap = { tapOffset ->
+                                if (scale > 1.05f) {
+                                    scale = 1f
+                                    offset = Offset.Zero
+                                } else {
+                                    val targetScale = 2.5f
+                                    val centerX = containerSize.width / 2f
+                                    val centerY = containerSize.height / 2f
+                                    val desired = Offset(
+                                        x = (centerX - tapOffset.x) * (targetScale - 1f),
+                                        y = (centerY - tapOffset.y) * (targetScale - 1f)
+                                    )
+                                    scale = targetScale
+                                    offset = clampOffset(desired, targetScale)
+                                }
+                                if (pagerState.currentPage == page) {
+                                    activeScale = scale
+                                }
+                            }
+                        )
+                    }
+                    .pointerInput(pageKey) {
+                        awaitEachGesture {
+                            awaitFirstDown(requireUnconsumed = false)
+                            do {
+                                val event = awaitPointerEvent()
+                                val pressedCount = event.changes.count { it.pressed }
+                                if (pressedCount >= 2) {
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    val nextScale = (scale * zoomChange).coerceIn(1f, 5f)
+                                    val nextOffset = if (nextScale <= 1.02f) {
+                                        Offset.Zero
+                                    } else {
+                                        clampOffset(offset + panChange, nextScale)
+                                    }
+                                    scale = nextScale
+                                    offset = nextOffset
+                                    if (pagerState.currentPage == page) {
+                                        activeScale = nextScale
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                } else if (pressedCount == 1 && scale > 1.05f) {
+                                    val panChange = event.calculatePan()
+                                    if (panChange != Offset.Zero) {
+                                        offset = clampOffset(offset + panChange, scale)
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                when {
+                    isLoading -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
+                                strokeWidth = 2.5.dp,
+                                color = D1Cobalt
+                            )
+                            Text("正在加载图片…", fontSize = 12.sp, color = D1Border)
+                        }
+                    }
+                    loadError != null -> {
+                        Column(
+                            modifier = Modifier.padding(24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = D1Amber, modifier = Modifier.size(30.dp))
+                            Text(
+                                text = loadError.orEmpty(),
+                                fontSize = 12.sp,
+                                color = Color.White,
+                                textAlign = TextAlign.Center
+                            )
+                            Button(
+                                onClick = onDownload,
+                                colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                                shape = RoundedCornerShape(10.dp)
+                            ) {
+                                Text("下载到本地", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    bitmap != null -> {
+                        val bmp = bitmap ?: return@Box
+                        val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
+                        Image(
+                            bitmap = imageBitmap,
+                            contentDescription = pageEntry.name,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                    translationX = offset.x
+                                    translationY = offset.y
+                                }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Top fullscreen bar (filename + counter + close/exit)
+        AnimatedVisibility(
+            visible = isFullscreen && showOverlayChrome,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(listOf(Color(0xCC000000), Color(0x00000000)))
+                    )
+                    .displayCutoutPadding()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = currentImage.name,
+                    color = Color.White,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (images.size > 1) {
+                    Surface(shape = RoundedCornerShape(999.dp), color = Color(0x55FFFFFF)) {
+                        Text(
+                            text = "${pagerState.currentPage + 1} / ${images.size}",
+                            color = Color.White,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = TnumStyle,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = onToggleFullscreen, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.FullscreenExit,
+                        contentDescription = "退出全屏",
+                        tint = Color.White
+                    )
+                }
+                IconButton(onClick = onClose, modifier = Modifier.size(34.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "关闭",
+                        tint = Color.White
+                    )
+                }
+            }
+        }
+
+        // Index pill in non-fullscreen mode when multiple images exist
+        if (!isFullscreen && images.size > 1) {
+            Surface(
+                shape = RoundedCornerShape(999.dp),
+                color = Color(0xB30F172A),
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp)
+            ) {
+                Text(
+                    text = "${pagerState.currentPage + 1} / ${images.size}",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White,
+                    style = TnumStyle,
+                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        // Bottom gallery action dock: Save to Gallery + Share + Fullscreen Toggle
+        AnimatedVisibility(
+            visible = !isFullscreen || showOverlayChrome,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(
+                        Brush.verticalGradient(listOf(Color(0x00000000), Color(0xCC000000)))
+                    )
+                    .then(if (isFullscreen) Modifier.displayCutoutPadding() else Modifier)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xCC0F172A),
+                    border = BorderStroke(0.75.dp, Color(0x44FFFFFF)),
+                    modifier = Modifier.clickable(enabled = !isSavingGallery) {
+                        val bmp = PreviewBitmapCache.get(currentCacheKey)
+                        if (bmp == null) {
+                            onNotify("图片尚未加载完成，请稍候", true)
+                        } else {
+                            isSavingGallery = true
+                            scope.launch {
+                                val res = withContext(Dispatchers.IO) {
+                                    saveImageBitmapToGallery(context.applicationContext, bmp, currentImage.name)
+                                }
+                                isSavingGallery = false
+                                res.onSuccess { savedPath ->
+                                    onNotify("已保存到相册：$savedPath", false)
+                                }.onFailure { err ->
+                                    onNotify("保存到相册失败：${err.message ?: "未知错误"}", true)
+                                }
+                            }
+                        }
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.SaveAlt,
+                            contentDescription = "保存到相册",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = if (isSavingGallery) "保存中…" else "保存到相册",
+                            fontSize = 11.sp,
+                            color = Color.White,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xCC0F172A),
+                    border = BorderStroke(0.75.dp, Color(0x44FFFFFF)),
+                    modifier = Modifier.clickable {
+                        val bmp = PreviewBitmapCache.get(currentCacheKey)
+                        if (bmp == null) {
+                            onNotify("图片尚未加载完成，请稍候", true)
+                        } else {
+                            shareImageBitmapViaFileProvider(context, bmp, currentImage.name, onNotify)
+                        }
+                    }
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Share,
+                            contentDescription = "分享",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = "分享",
+                            fontSize = 11.sp,
+                            color = Color.White,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = Color(0xCC0F172A),
+                    border = BorderStroke(0.75.dp, Color(0x44FFFFFF)),
+                    modifier = Modifier.clickable(onClick = onToggleFullscreen)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                            contentDescription = if (isFullscreen) "退出全屏" else "全屏查看",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = if (isFullscreen) "退出全屏" else "全屏",
+                            fontSize = 11.sp,
+                            color = Color.White,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PlainConnectionDiagnosticsCard(
+    hostName: String,
+    phaseDetail: String,
+    natType: String,
+    isThirdPartyVpnActive: Boolean,
+    isPunching: Boolean,
+    isReconnecting: Boolean,
+    allowFileProxy: Boolean,
+    onRetryDirect: () -> Unit,
+    onSwitchToProxyFiles: () -> Unit
+) {
+    val plainReason = remember(phaseDetail, natType, isThirdPartyVpnActive, isPunching) {
+        UserFacingMessages.plainDirectBlockedReason(
+            phaseDetail = phaseDetail,
+            natType = natType,
+            isThirdPartyVpnActive = isThirdPartyVpnActive,
+            isPunching = isPunching
+        )
+    }
+    D1SurfaceCard {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = D1AmberSoft,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = D1Amber,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = "连接诊断 · 3 步定位",
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = D1InkPrimary
+                )
+            }
+
+            // Step 1
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = D1GreenSoft,
+                    modifier = Modifier.size(20.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("1", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = D1Green)
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "① 控制中心已连通",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = D1Green
+                    )
+                    Text(
+                        text = "主机「$hostName」当前在线，控制信令正常。",
+                        fontSize = 11.sp,
+                        color = D1InkSecondary
+                    )
+                }
+            }
+
+            // Step 2
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = D1AmberSoft,
+                    modifier = Modifier.size(20.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("2", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = D1Amber)
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "② 点对点直连受阻",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = D1Amber
+                    )
+                    Text(
+                        text = plainReason,
+                        fontSize = 11.sp,
+                        color = D1InkSecondary,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
+
+            // Step 3
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = D1CobaltSoft,
+                    modifier = Modifier.size(20.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text("3", fontSize = 11.sp, fontWeight = FontWeight.Bold, color = D1Cobalt)
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "③ 快速处理",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = D1Cobalt
+                    )
+                    Text(
+                        text = "先点击下方重连直连，或切换应急文件通道先传文件；若仍不通可尝试切换 Wi-Fi / 手机流量。",
+                        fontSize = 11.sp,
+                        color = D1InkSecondary,
+                        lineHeight = 16.sp
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedButton(
+                    onClick = onRetryDirect,
+                    enabled = !isReconnecting,
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, D1Cobalt)
+                ) {
+                    if (isReconnecting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.8.dp,
+                            color = D1Cobalt
+                        )
+                        Spacer(Modifier.width(5.dp))
+                    }
+                    Text(
+                        text = if (isReconnecting) "重连中…" else "立即重连",
+                        fontSize = 12.sp,
+                        color = D1Cobalt,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                Button(
+                    onClick = onSwitchToProxyFiles,
+                    modifier = Modifier.weight(1.25f),
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = D1Amber)
+                ) {
+                    Text(
+                        text = if (allowFileProxy) "切换应急文件通道" else "开启应急文件通道",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
                     )
                 }
             }
@@ -9985,200 +11651,328 @@ private fun FilePreviewDialog(
 }
 
 @Composable
-private fun ImagePreviewBody(
-    entry: FileEntry,
-    streamUrl: String?,
-    fallbackStreamUrl: String?,
-    authToken: String,
-    activeChannel: String,
-    hostId: String,
-    onDownload: () -> Unit
+private fun ShareToDeviceDialog(
+    uris: List<Uri>,
+    hosts: List<DeviceItem>,
+    defaultHostId: String,
+    status: P2pStatus,
+    controllerUrl: String,
+    masterToken: String,
+    networkConfig: NetworkConfig,
+    bindStore: BindStore,
+    onEnableFileProxy: (onDone: () -> Unit) -> Unit,
+    onEnqueued: (targetHostId: String) -> Unit,
+    onNotify: (String, Boolean) -> Unit,
+    onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val cacheKey = "$hostId|${entry.path}|${entry.modifiedUnix}"
-    var bitmap by remember(entry.path, streamUrl) { mutableStateOf<Bitmap?>(PreviewBitmapCache.get(cacheKey)) }
-    var isLoading by remember(entry.path, streamUrl) { mutableStateOf(bitmap == null) }
-    var loadError by remember(entry.path, streamUrl) { mutableStateOf<String?>(null) }
-    var isZoomed by remember(entry.path, streamUrl) { mutableStateOf(false) }
+    val selectableHosts = remember(hosts) {
+        val online = hosts.filter { it.online }
+        if (online.isNotEmpty()) online else hosts
+    }
+    var selectedHostId by remember(selectableHosts, defaultHostId) {
+        mutableStateOf(
+            selectableHosts.firstOrNull { it.deviceId == defaultHostId }?.deviceId
+                ?: selectableHosts.firstOrNull()?.deviceId
+                ?: ""
+        )
+    }
+    val targetHost = selectableHosts.firstOrNull { it.deviceId == selectedHostId }
+    val isWindowsHost = targetHost?.isWindows ?: true
+    val hostDisplayName = targetHost?.name?.ifBlank { targetHost.deviceId } ?: "未选择主机"
+    val isDirectConnected = targetHost != null && status.isPeerConnected(targetHost.deviceId)
 
-    LaunchedEffect(entry.path, streamUrl, fallbackStreamUrl) {
-        val memHit = PreviewBitmapCache.get(cacheKey)
-        if (memHit != null) {
-            bitmap = memHit
-            isLoading = false
-            loadError = null
-            return@LaunchedEffect
+    val fileNames = remember(uris) {
+        uris.map { uri ->
+            val raw = queryDisplayName(context.applicationContext, uri) ?: "shared_${System.currentTimeMillis()}"
+            raw.replace('/', '_').replace('\\', '_').trim().ifBlank { "shared_file" }
         }
-        isLoading = true
-        loadError = null
-        bitmap = null
-        val loaded = withContext(Dispatchers.IO) {
-            val inMemoryLimitBytes = 12 * 1024 * 1024
-            if (entry.size > 32L * 1024L * 1024L) {
-                return@withContext Result.failure(IllegalStateException("图片体积超过 32 MB，请下载后查看"))
-            }
-            val httpCandidates = listOfNotNull(
-                streamUrl?.takeIf { it.isNotBlank() },
-                fallbackStreamUrl?.takeIf { it.isNotBlank() }
-            ).distinct()
-            if (entry.size <= inMemoryLimitBytes.toLong() && httpCandidates.isNotEmpty()) {
-                for (candidateUrl in httpCandidates) {
-                    val memResult = runCatching {
-                        val (bytes, truncated) = fetchBoundedHttpBytes(
-                            urlStr = candidateUrl,
-                            authToken = authToken,
-                            maxBytes = inMemoryLimitBytes,
-                            useRangeHeader = false
-                        )
-                        if (truncated) {
+    }
+
+    var availableFolders by remember(selectedHostId) { mutableStateOf<List<ShortcutEntry>>(emptyList()) }
+    var destFolder by remember(selectedHostId) {
+        mutableStateOf(
+            bindStore.loadDefaultHomeDir(selectedHostId)
+                ?: bindStore.loadCustomShortcuts(selectedHostId).firstOrNull()?.path
+                ?: if (isWindowsHost) "C:\\Users\\Public\\Downloads" else "/tmp"
+        )
+    }
+    var isLoadingFolders by remember(selectedHostId) { mutableStateOf(false) }
+
+    LaunchedEffect(selectedHostId, isDirectConnected, networkConfig.allowFileProxy, controllerUrl) {
+        if (selectedHostId.isBlank()) return@LaunchedEffect
+        val custom = bindStore.loadCustomShortcuts(selectedHostId)
+        val home = bindStore.loadDefaultHomeDir(selectedHostId)
+        val initialList = buildList {
+            if (!home.isNullOrBlank()) add(ShortcutEntry("主目录", home, "home"))
+            addAll(custom)
+        }
+        availableFolders = initialList
+        if (initialList.isNotEmpty()) {
+            destFolder = initialList.first().path
+        }
+        isLoadingFolders = true
+        val fetched = withContext(Dispatchers.IO) {
+            if (isDirectConnected && P2pForegroundService.isEngineActive()) {
+                runCatching {
+                    P2pForegroundService.withActiveHandle { h ->
+                        val raw = P2pNative.nativeFsListPeer(h, selectedHostId, "")
+                        if (parseNativeError(raw) != null) {
                             null
-                        } else if (bytes.isEmpty()) {
-                            error("图片内容为空")
                         } else {
-                            val bmp = decodeSampledBitmap(bytes, 2048) ?: error("无法解码图片")
-                            PreviewBitmapCache.put(cacheKey, bmp)
-                            bmp
+                            val rootPaths = P2pJsonParser.parseFileList(raw)
+                                .map { it.path }
+                                .filter { it.isNotBlank() }
+                            val sc = discoverDirectShortcuts(h, selectedHostId, rootPaths)
+                            sc + rootPaths.map { ShortcutEntry(it, it, "root") }
                         }
                     }
-                    val decoded = memResult.getOrNull()
-                    if (decoded != null) {
-                        return@withContext Result.success(decoded)
+                }.getOrNull()
+            } else if (networkConfig.allowFileProxy && controllerUrl.isNotBlank() && masterToken.isNotBlank()) {
+                ControllerClient.proxyFsShortcuts(controllerUrl, masterToken, selectedHostId).getOrNull()?.let { res ->
+                    res.shortcuts + res.roots.map { ShortcutEntry(it, it, "root") }
+                }
+            } else {
+                null
+            }
+        }
+        isLoadingFolders = false
+        if (!fetched.isNullOrEmpty()) {
+            val merged = (initialList + fetched).distinctBy { normalizeShortcutPathKey(it.path) }
+            availableFolders = merged
+            if (initialList.isEmpty()) {
+                val preferred = merged.firstOrNull { it.kind.equals("downloads", ignoreCase = true) }
+                    ?: merged.firstOrNull { it.kind.equals("desktop", ignoreCase = true) }
+                    ?: merged.first()
+                destFolder = preferred.path
+            }
+        }
+    }
+
+    val startSharedUploads: (Boolean) -> Unit = { useProxyFallback ->
+        val host = targetHost
+        val folder = destFolder.trim()
+        if (host == null || folder.isEmpty()) {
+            onNotify("请先选择在线主机和目标目录", true)
+        } else {
+            val appContext = context.applicationContext
+            val pathUsesWindows = isPathWindows(folder, host.isWindows)
+            val sep = if (pathUsesWindows) "\\" else "/"
+            val directReady = status.isPeerConnected(host.deviceId) && P2pForegroundService.isEngineActive()
+            val capturedLocalApi = status.localApiUrl?.trim().orEmpty()
+            val capturedController = controllerUrl
+            val capturedToken = masterToken
+
+            uris.forEachIndexed { idx, uri ->
+                val fileName = fileNames.getOrElse(idx) { "shared_${System.currentTimeMillis()}" }
+                val remotePath = folder.trimEnd('/', '\\') + sep + fileName
+                val totalSize = queryFileSize(appContext, uri) ?: -1L
+                val recId = "share-up-${UUID.randomUUID()}"
+                TransferManager.add(
+                    TransferRecord(
+                        id = recId,
+                        hostId = host.deviceId,
+                        hostName = hostDisplayName,
+                        fileName = fileName,
+                        direction = "up",
+                        status = TransferStatus.RUNNING,
+                        detail = if (directReady && !useProxyFallback) "直连分享 · $folder" else "应急代理 · $folder",
+                        progressPct = 0,
+                        totalBytes = totalSize.coerceAtLeast(0L)
+                    )
+                )
+                TransferManager.launch(recId) {
+                    val uploadRes = withContext(Dispatchers.IO) {
+                        runCatching {
+                            if (directReady && !useProxyFallback && capturedLocalApi.isNotBlank()) {
+                                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                                    ControllerClient.localApiUploadFile(
+                                        localApiUrl = capturedLocalApi,
+                                        peerDeviceId = host.deviceId,
+                                        remotePath = remotePath,
+                                        inputStream = input,
+                                        totalBytes = totalSize,
+                                        token = capturedToken,
+                                        shouldContinue = { !TransferManager.isStopped(recId) },
+                                        onProgress = { done, total, _ -> TransferManager.reportProgress(recId, done, total) }
+                                    ).getOrThrow()
+                                } ?: error("无法读取分享文件")
+                            } else {
+                                appContext.contentResolver.openInputStream(uri)?.use { input ->
+                                    ControllerClient.proxyFsUploadFile(
+                                        controllerUrl = capturedController,
+                                        token = capturedToken,
+                                        deviceId = host.deviceId,
+                                        remotePath = remotePath,
+                                        inputStream = input,
+                                        totalBytes = totalSize,
+                                        shouldContinue = { !TransferManager.isStopped(recId) },
+                                        onProgress = { done, total, _ -> TransferManager.reportProgress(recId, done, total) }
+                                    ).getOrThrow()
+                                } ?: error("无法读取分享文件")
+                            }
+                        }
+                    }
+                    if (uploadRes.exceptionOrNull() is TransferInterruptedException || TransferManager.isStopped(recId)) {
+                        return@launch
+                    }
+                    uploadRes.onSuccess { sha ->
+                        val note = if (sha.isNotBlank()) "SHA256 ${sha.take(10)}…" else "发送完成"
+                        TransferManager.update(recId, TransferStatus.COMPLETED, note, 100, "")
+                    }.onFailure { err ->
+                        val msg = UserFacingMessages.transferErrorToChinese(err.message, null)
+                        TransferManager.update(recId, TransferStatus.FAILED, msg, null, "")
                     }
                 }
             }
-            val fileRes = downloadFileForPreview(
-                context = context,
-                entry = entry,
-                streamUrl = streamUrl,
-                authToken = authToken,
-                activeChannel = activeChannel,
-                hostId = hostId,
-                onProgress = { _, _ -> },
-                fallbackStreamUrl = fallbackStreamUrl
+            onNotify("已加入 ${uris.size} 个文件发送至「$hostDisplayName」", false)
+            onEnqueued(host.deviceId)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = D1Card,
+        title = {
+            Text(
+                text = "发送到我的设备",
+                fontWeight = FontWeight.Bold,
+                color = D1InkPrimary
             )
-            fileRes.mapCatching { file ->
-                try {
-                    val bmp = decodeSampledBitmapFromFile(file, 2048) ?: error("无法解码图片")
-                    PreviewBitmapCache.put(cacheKey, bmp)
-                    bmp
-                } finally {
-                    PreviewCacheManager.deleteFileQuietly(file)
-                }
-            }
-        }
-        loaded.onSuccess { bmp ->
-            bitmap = bmp
-        }.onFailure { err ->
-            loadError = err.message ?: "加载图片失败"
-        }
-        isLoading = false
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 260.dp, max = 520.dp)
-            .background(Color(0xFF0F172A)),
-        contentAlignment = Alignment.Center
-    ) {
-        when {
-            isLoading -> {
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(28.dp),
-                        strokeWidth = 2.5.dp,
-                        color = D1Cobalt
-                    )
-                    Text("正在加载图片…", fontSize = 12.sp, color = D1Border)
-                }
-            }
-            loadError != null -> {
-                Column(
-                    modifier = Modifier.padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = D1Amber, modifier = Modifier.size(30.dp))
-                    Text(
-                        text = loadError.orEmpty(),
-                        fontSize = 12.sp,
-                        color = Color.White,
-                        textAlign = TextAlign.Center
-                    )
-                    Button(
-                        onClick = onDownload,
-                        colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text("下载到本地", fontSize = 12.sp)
-                    }
-                }
-            }
-            bitmap != null -> {
-                val bmp = bitmap ?: return@Box
-                val imageBitmap = remember(bmp) { bmp.asImageBitmap() }
-                if (isZoomed) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(480.dp)
-                            .verticalScroll(rememberScrollState())
-                            .horizontalScroll(rememberScrollState())
-                            .clickable { isZoomed = false },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Image(
-                            bitmap = imageBitmap,
-                            contentDescription = entry.name,
-                            contentScale = ContentScale.None,
-                            modifier = Modifier.padding(8.dp)
-                        )
-                    }
-                } else {
-                    Image(
-                        bitmap = imageBitmap,
-                        contentDescription = entry.name,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 240.dp, max = 480.dp)
-                            .clickable { isZoomed = true }
-                            .padding(8.dp)
-                    )
-                }
-
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0xB30F172A),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(12.dp)
-                        .clickable { isZoomed = !isZoomed }
+                    shape = RoundedCornerShape(10.dp),
+                    color = D1Canvas,
+                    border = BorderStroke(0.5.dp, D1Border),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Icon(
-                            imageVector = if (isZoomed) Icons.Rounded.ZoomOut else Icons.Rounded.ZoomIn,
-                            contentDescription = if (isZoomed) "还原" else "放大",
-                            tint = Color.White,
-                            modifier = Modifier.size(16.dp)
-                        )
                         Text(
-                            text = if (isZoomed) "点击还原" else "点击放大",
+                            text = "已接收 ${uris.size} 个待发送文件",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = D1InkPrimary
+                        )
+                        val previewNames = fileNames.take(3).joinToString("、")
+                        val suffix = if (fileNames.size > 3) " 等 ${fileNames.size} 项" else ""
+                        Text(
+                            text = "$previewNames$suffix",
                             fontSize = 11.sp,
-                            color = Color.White
+                            color = D1InkSecondary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (selectableHosts.isEmpty()) {
+                    Text(
+                        text = "当前没有可用主机，请先绑定控制中心并确认电脑在线。",
+                        fontSize = 12.sp,
+                        color = D1Danger
+                    )
+                } else {
+                    Text("选择目标主机", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = D1InkSecondary)
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(selectableHosts, key = { it.deviceId }) { host ->
+                            val selected = host.deviceId == selectedHostId
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (selected) D1Cobalt else D1Canvas,
+                                border = if (selected) null else BorderStroke(0.75.dp, D1Border),
+                                modifier = Modifier.clickable { selectedHostId = host.deviceId }
+                            ) {
+                                Text(
+                                    text = host.name.ifBlank { host.deviceId },
+                                    fontSize = 12.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (selected) Color.White else D1InkPrimary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text("目标文件夹", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = D1InkSecondary)
+                        if (isLoadingFolders) {
+                            CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.6.dp, color = D1Cobalt)
+                        }
+                    }
+                    if (availableFolders.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(availableFolders.take(8), key = { it.path }) { sc ->
+                                val selected = normalizeShortcutPathKey(destFolder) == normalizeShortcutPathKey(sc.path)
+                                Surface(
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = if (selected) D1CobaltSoft else D1Canvas,
+                                    border = BorderStroke(0.75.dp, if (selected) D1CobaltBorder else D1Border),
+                                    modifier = Modifier.clickable { destFolder = sc.path }
+                                ) {
+                                    Text(
+                                        text = sc.label,
+                                        fontSize = 11.sp,
+                                        color = if (selected) D1Cobalt else D1InkPrimary,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = destFolder,
+                        onValueChange = { destFolder = it },
+                        singleLine = true,
+                        label = { Text("保存路径", fontSize = 11.sp) },
+                        textStyle = TextStyle(fontSize = 12.sp, fontFamily = FontFamily.Monospace),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (!isDirectConnected && !networkConfig.allowFileProxy) {
+                        Text(
+                            text = "当前未直连，点击发送将自动开启应急文件通道上传。",
+                            fontSize = 11.sp,
+                            color = D1Amber
                         )
                     }
                 }
             }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    if (!isDirectConnected && !networkConfig.allowFileProxy) {
+                        onEnableFileProxy { startSharedUploads(true) }
+                    } else {
+                        startSharedUploads(!isDirectConnected)
+                    }
+                },
+                enabled = selectableHosts.isNotEmpty() && destFolder.isNotBlank(),
+                colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Text("发送 (${uris.size})")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("取消", color = D1InkSecondary)
+            }
         }
-    }
+    )
 }
 
 

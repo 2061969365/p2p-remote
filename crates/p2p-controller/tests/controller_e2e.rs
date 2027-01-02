@@ -35,6 +35,7 @@ fn sample_device(id: &str, name: &str, os: DeviceOs) -> DeviceInfo {
             tun_supported: true,
             ota_update: true,
             thumbnails: true,
+            ..DeviceCapabilities::default()
         },
     }
 }

@@ -21,6 +21,7 @@ import java.net.URLEncoder
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class AppUpdateInfo(
     val available: Boolean,
@@ -130,8 +131,64 @@ object ControllerClient {
     private const val SUNSHINE_PROBE_TIMEOUT_MS = 1_500
     private const val STREAM_BUFFER_SIZE = 64 * 1024
     private const val PROGRESS_INTERVAL_MS = 120L
+    private const val FALLBACK_STICKY_WINDOW_MS = 60_000L
+    internal const val PROXY_CHUNKED_UPLOAD_THRESHOLD_BYTES = 16L * 1024L * 1024L
+    internal const val PROXY_CHUNKED_UPLOAD_DEFAULT_CHUNK_SIZE = 4 * 1024 * 1024
 
-    suspend fun verifyToken(controllerUrl: String, token: String): Result<Boolean> =
+    private val fallbackUrlMap = ConcurrentHashMap<String, String>()
+    private val preferFallbackUntilMap = ConcurrentHashMap<String, Long>()
+
+    fun registerFallbackUrl(primaryUrl: String, fallbackUrl: String?) {
+        val cleanPrimary = primaryUrl.trim().trimEnd('/')
+        if (cleanPrimary.isEmpty()) return
+        val cleanFallback = fallbackUrl?.trim()?.trimEnd('/').orEmpty()
+        if (cleanFallback.isEmpty() || cleanFallback.equals(cleanPrimary, ignoreCase = true)) {
+            fallbackUrlMap.remove(cleanPrimary)
+            preferFallbackUntilMap.remove(cleanPrimary)
+        } else {
+            fallbackUrlMap[cleanPrimary] = cleanFallback
+        }
+    }
+
+    fun clearFallbackUrls() {
+        fallbackUrlMap.clear()
+        preferFallbackUntilMap.clear()
+    }
+
+    fun resolveCandidateUrls(
+        primaryUrl: String,
+        fallbackUrl: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<String> {
+        val cleanPrimary = primaryUrl.trim().trimEnd('/')
+        if (cleanPrimary.isEmpty()) return emptyList()
+        val explicitFallback = fallbackUrl?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+        val resolvedFallback = (explicitFallback ?: fallbackUrlMap[cleanPrimary])
+            ?.takeIf { !it.equals(cleanPrimary, ignoreCase = true) }
+            ?: return listOf(cleanPrimary)
+        val stickyUntil = preferFallbackUntilMap[cleanPrimary] ?: 0L
+        return if (nowMs < stickyUntil) {
+            listOf(resolvedFallback, cleanPrimary)
+        } else {
+            listOf(cleanPrimary, resolvedFallback)
+        }
+    }
+
+    private fun markFallbackPreferred(primaryUrl: String, preferred: Boolean, nowMs: Long = System.currentTimeMillis()) {
+        val cleanPrimary = primaryUrl.trim().trimEnd('/')
+        if (cleanPrimary.isEmpty()) return
+        if (preferred) {
+            preferFallbackUntilMap[cleanPrimary] = nowMs + FALLBACK_STICKY_WINDOW_MS
+        } else {
+            preferFallbackUntilMap.remove(cleanPrimary)
+        }
+    }
+
+    suspend fun verifyToken(
+        controllerUrl: String,
+        token: String,
+        fallbackControllerUrl: String? = null
+    ): Result<Boolean> =
         withContext(Dispatchers.IO) {
             runCatching {
                 val (code, body) = executeRequest(
@@ -139,7 +196,8 @@ object ControllerClient {
                     baseUrl = controllerUrl,
                     path = "/api/v1/auth/verify",
                     token = token,
-                    jsonBody = "{}"
+                    jsonBody = "{}",
+                    fallbackBaseUrl = fallbackControllerUrl
                 )
                 if (code == HttpURLConnection.HTTP_UNAUTHORIZED) {
                     return@runCatching false
@@ -413,85 +471,105 @@ object ControllerClient {
         onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> }
     ): Result<Long> = withContext(Dispatchers.IO) {
         runCatching {
-            val cleanBase = controllerUrl.trim().trimEnd('/')
+            val candidates = resolveCandidateUrls(controllerUrl)
+            require(candidates.isNotEmpty()) { "controllerUrl must not be blank" }
+            val cleanPrimary = controllerUrl.trim().trimEnd('/')
             val reqPath = "/api/v1/proxy-fs/download?device=${encodeQuery(deviceId)}&path=${encodeQuery(remotePath)}"
-            val existingOffset = if (resumeFromPart && destFile.exists()) destFile.length().coerceAtLeast(0L) else 0L
-            val conn = (URL("$cleanBase$reqPath").openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = PROXY_READ_TIMEOUT_MS
-                useCaches = false
-                setRequestProperty("Authorization", "Bearer ${token.trim()}")
-                if (existingOffset > 0L) {
-                    setRequestProperty("Range", "bytes=$existingOffset-")
+            var lastError: Throwable? = null
+            for (idx in candidates.indices) {
+                val cleanBase = candidates[idx]
+                val hasNext = idx + 1 < candidates.size
+                val existingOffset = if (resumeFromPart && destFile.exists()) destFile.length().coerceAtLeast(0L) else 0L
+                val conn = (URL("$cleanBase$reqPath").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = PROXY_READ_TIMEOUT_MS
+                    useCaches = false
+                    setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                    if (existingOffset > 0L) {
+                        setRequestProperty("Range", "bytes=$existingOffset-")
+                    }
                 }
-            }
-            try {
-                val statusCode = conn.responseCode
-                if (statusCode == 416 && existingOffset > 0L) {
-                    onProgress(existingOffset, existingOffset, 0.0)
-                    return@runCatching existingOffset
-                }
-                if (statusCode !in 200..299) {
-                    val errBody = conn.errorStream?.let { input ->
-                        BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
-                    }.orEmpty()
-                    requireSuccess(statusCode, errBody)
-                }
-                val isPartial = statusCode == HttpURLConnection.HTTP_PARTIAL && existingOffset > 0L
-                val startOffset = if (isPartial) existingOffset else 0L
-                val contentRangeTotal = conn.getHeaderField("Content-Range")
-                    ?.substringAfter('/', "")
-                    ?.trim()
-                    ?.toLongOrNull()
-                    ?.takeIf { it > 0L }
-                val expectedLength = conn.contentLengthLong
-                val totalBytes = contentRangeTotal
-                    ?: if (expectedLength > 0L) startOffset + expectedLength else 0L
+                try {
+                    val statusCode = conn.responseCode
+                    if (statusCode in 500..599 && hasNext) {
+                        val errBody = conn.errorStream?.let { input ->
+                            BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
+                        }.orEmpty()
+                        lastError = IOException(if (errBody.isNotBlank()) "HTTP $statusCode: $errBody" else "HTTP $statusCode")
+                        continue
+                    }
+                    if (statusCode == 416 && existingOffset > 0L) {
+                        markFallbackPreferred(cleanPrimary, !cleanBase.equals(cleanPrimary, ignoreCase = true))
+                        onProgress(existingOffset, existingOffset, 0.0)
+                        return@runCatching existingOffset
+                    }
+                    if (statusCode !in 200..299) {
+                        val errBody = conn.errorStream?.let { input ->
+                            BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
+                        }.orEmpty()
+                        requireSuccess(statusCode, errBody)
+                    }
+                    val isPartial = statusCode == HttpURLConnection.HTTP_PARTIAL && existingOffset > 0L
+                    val startOffset = if (isPartial) existingOffset else 0L
+                    val contentRangeTotal = conn.getHeaderField("Content-Range")
+                        ?.substringAfter('/', "")
+                        ?.trim()
+                        ?.toLongOrNull()
+                        ?.takeIf { it > 0L }
+                    val expectedLength = conn.contentLengthLong
+                    val totalBytes = contentRangeTotal
+                        ?: if (expectedLength > 0L) startOffset + expectedLength else 0L
 
-                destFile.parentFile?.mkdirs()
-                val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                var bytesDone = startOffset
-                val startNs = System.nanoTime()
-                var lastReportNs = startNs
-                if (startOffset > 0L) {
-                    onProgress(bytesDone, totalBytes, 0.0)
-                }
+                    destFile.parentFile?.mkdirs()
+                    val buffer = ByteArray(STREAM_BUFFER_SIZE)
+                    var bytesDone = startOffset
+                    val startNs = System.nanoTime()
+                    var lastReportNs = startNs
+                    if (startOffset > 0L) {
+                        onProgress(bytesDone, totalBytes, 0.0)
+                    }
 
-                conn.inputStream.use { input ->
-                    FileOutputStream(destFile, isPartial).use { output ->
-                        while (true) {
-                            if (!shouldContinue()) {
-                                output.flush()
-                                throw TransferInterruptedException()
+                    conn.inputStream.use { input ->
+                        FileOutputStream(destFile, isPartial).use { output ->
+                            while (true) {
+                                if (!shouldContinue()) {
+                                    output.flush()
+                                    throw TransferInterruptedException()
+                                }
+                                val read = input.read(buffer)
+                                if (read < 0) break
+                                if (read == 0) continue
+                                output.write(buffer, 0, read)
+                                bytesDone += read
+                                val nowNs = System.nanoTime()
+                                if ((nowNs - lastReportNs) / 1_000_000L >= PROGRESS_INTERVAL_MS) {
+                                    val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                                    onProgress(bytesDone, totalBytes, (bytesDone - startOffset) / elapsedSec)
+                                    lastReportNs = nowNs
+                                }
                             }
-                            val read = input.read(buffer)
-                            if (read < 0) break
-                            if (read == 0) continue
-                            output.write(buffer, 0, read)
-                            bytesDone += read
-                            val nowNs = System.nanoTime()
-                            if ((nowNs - lastReportNs) / 1_000_000L >= PROGRESS_INTERVAL_MS) {
-                                val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
-                                onProgress(bytesDone, totalBytes, (bytesDone - startOffset) / elapsedSec)
-                                lastReportNs = nowNs
-                            }
+                            output.flush()
                         }
-                        output.flush()
                     }
-                }
-                if (totalBytes > 0L && bytesDone < totalBytes) {
-                    if (!resumeFromPart) {
-                        runCatching { destFile.delete() }
+                    if (totalBytes > 0L && bytesDone < totalBytes) {
+                        if (!resumeFromPart) {
+                            runCatching { destFile.delete() }
+                        }
+                        throw IOException("下载不完整: 已接收 $bytesDone / $totalBytes 字节")
                     }
-                    throw IOException("下载不完整: 已接收 $bytesDone / $totalBytes 字节")
+                    val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                    onProgress(bytesDone, totalBytes.coerceAtLeast(bytesDone), (bytesDone - startOffset) / finalElapsedSec)
+                    markFallbackPreferred(cleanPrimary, !cleanBase.equals(cleanPrimary, ignoreCase = true))
+                    return@runCatching bytesDone
+                } catch (io: IOException) {
+                    lastError = io
+                    if (!hasNext) throw io
+                } finally {
+                    conn.disconnect()
                 }
-                val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
-                onProgress(bytesDone, totalBytes.coerceAtLeast(bytesDone), (bytesDone - startOffset) / finalElapsedSec)
-                bytesDone
-            } finally {
-                conn.disconnect()
             }
+            throw (lastError ?: IOException("下载失败"))
         }
     }
 
@@ -503,65 +581,253 @@ object ControllerClient {
         inputStream: InputStream,
         totalBytes: Long,
         shouldContinue: () -> Boolean = { true },
-        onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> }
+        onProgress: (Long, Long, Double) -> Unit = { _, _, _ -> },
+        chunkedThresholdBytes: Long = PROXY_CHUNKED_UPLOAD_THRESHOLD_BYTES
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
-            val cleanBase = controllerUrl.trim().trimEnd('/')
-            val reqPath = "/api/v1/proxy-fs/upload?device=${encodeQuery(deviceId)}&path=${encodeQuery(remotePath)}"
-            val conn = (URL("$cleanBase$reqPath").openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = CONNECT_TIMEOUT_MS
-                readTimeout = PROXY_READ_TIMEOUT_MS
-                useCaches = false
-                doOutput = true
-                setRequestProperty("Accept", "application/json")
-                setRequestProperty("Content-Type", "application/octet-stream")
-                setRequestProperty("Authorization", "Bearer ${token.trim()}")
-                // Always stream with chunked encoding: Android Photo Picker / DocumentProvider
-                // frequently reports SIZE=0 or a slightly stale size (e.g. EXIF redaction /
-                // transcoding), which causes HttpURLConnection.setFixedLengthStreamingMode to
-                // abort with ProtocolException before or mid-stream.
-                setChunkedStreamingMode(STREAM_BUFFER_SIZE)
-            }
-            try {
-                val buffer = ByteArray(STREAM_BUFFER_SIZE)
-                var bytesDone = 0L
-                val expectedTotal = totalBytes.coerceAtLeast(0L)
-                val startNs = System.nanoTime()
-                var lastReportNs = startNs
-
-                conn.outputStream.use { output ->
-                    while (true) {
-                        if (!shouldContinue()) {
-                            throw TransferInterruptedException()
-                        }
-                        val read = inputStream.read(buffer)
-                        if (read < 0) break
-                        if (read == 0) continue
-                        output.write(buffer, 0, read)
-                        bytesDone += read
-                        val nowNs = System.nanoTime()
-                        if ((nowNs - lastReportNs) / 1_000_000L >= PROGRESS_INTERVAL_MS) {
-                            val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
-                            onProgress(bytesDone, expectedTotal, bytesDone / elapsedSec)
-                            lastReportNs = nowNs
-                        }
+            val cleanBase = resolveCandidateUrls(controllerUrl).firstOrNull()
+                ?: controllerUrl.trim().trimEnd('/')
+            if (totalBytes > chunkedThresholdBytes && chunkedThresholdBytes >= 0L) {
+                val initPayload = JSONObject()
+                    .put("device", deviceId)
+                    .put("path", remotePath)
+                    .put("total_size", totalBytes)
+                    .toString()
+                val (initCode, initBody) = executeSingleRequest(
+                    method = "POST",
+                    cleanBase = cleanBase,
+                    path = "/api/v1/proxy-fs/upload-init",
+                    token = token,
+                    jsonBody = initPayload,
+                    readTimeoutMs = PROXY_READ_TIMEOUT_MS
+                )
+                if (initCode != HttpURLConnection.HTTP_NOT_FOUND) {
+                    requireSuccess(initCode, initBody)
+                    val initObj = JSONObject(initBody)
+                    val uploadId = initObj.optString("upload_id", "").trim()
+                    if (uploadId.isEmpty()) {
+                        error("分片上传初始化未返回有效 upload_id")
                     }
-                    output.flush()
+                    val rawChunkSize = initObj.optInt("chunk_size", PROXY_CHUNKED_UPLOAD_DEFAULT_CHUNK_SIZE)
+                    val chunkSize = if (rawChunkSize > 0) {
+                        rawChunkSize.coerceAtMost(16 * 1024 * 1024)
+                    } else {
+                        PROXY_CHUNKED_UPLOAD_DEFAULT_CHUNK_SIZE
+                    }
+                    return@runCatching proxyFsUploadChunkedInternal(
+                        cleanBase = cleanBase,
+                        token = token,
+                        deviceId = deviceId,
+                        uploadId = uploadId,
+                        chunkSize = chunkSize,
+                        inputStream = inputStream,
+                        totalBytes = totalBytes,
+                        shouldContinue = shouldContinue,
+                        onProgress = onProgress
+                    )
                 }
-                val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
-                onProgress(bytesDone, expectedTotal.coerceAtLeast(bytesDone), bytesDone / finalElapsedSec)
-
-                val statusCode = conn.responseCode
-                val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
-                val body = stream?.let { input ->
-                    BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
-                }.orEmpty()
-                requireSuccess(statusCode, body)
-                JSONObject(body).optString("sha256", "")
-            } finally {
-                conn.disconnect()
+                // Graceful fallback to legacy single-POST ONLY when upload-init returns HTTP 404.
             }
+            proxyFsUploadLegacyInternal(
+                cleanBase = cleanBase,
+                token = token,
+                deviceId = deviceId,
+                remotePath = remotePath,
+                inputStream = inputStream,
+                totalBytes = totalBytes,
+                shouldContinue = shouldContinue,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    private fun proxyFsUploadChunkedInternal(
+        cleanBase: String,
+        token: String,
+        deviceId: String,
+        uploadId: String,
+        chunkSize: Int,
+        inputStream: InputStream,
+        totalBytes: Long,
+        shouldContinue: () -> Boolean,
+        onProgress: (Long, Long, Double) -> Unit
+    ): String {
+        val chunkBuf = ByteArray(chunkSize)
+        val expectedTotal = totalBytes.coerceAtLeast(0L)
+        var offset = 0L
+        val startNs = System.nanoTime()
+        var lastReportNs = startNs
+
+        try {
+            while (true) {
+                if (!shouldContinue()) {
+                    throw TransferInterruptedException()
+                }
+                var filled = 0
+                while (filled < chunkSize) {
+                    if (!shouldContinue()) {
+                        throw TransferInterruptedException()
+                    }
+                    val read = inputStream.read(chunkBuf, filled, chunkSize - filled)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    filled += read
+                }
+                if (filled == 0) break
+
+                val chunkPath = "/api/v1/proxy-fs/upload-chunk" +
+                    "?device=${encodeQuery(deviceId)}" +
+                    "&upload_id=${encodeQuery(uploadId)}" +
+                    "&offset=$offset"
+                val conn = (URL("$cleanBase$chunkPath").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = CONNECT_TIMEOUT_MS
+                    readTimeout = PROXY_READ_TIMEOUT_MS
+                    useCaches = false
+                    doOutput = true
+                    setRequestProperty("Accept", "application/json")
+                    setRequestProperty("Content-Type", "application/octet-stream")
+                    setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                    setFixedLengthStreamingMode(filled)
+                }
+                try {
+                    conn.outputStream.use { output ->
+                        var pos = 0
+                        while (pos < filled) {
+                            if (!shouldContinue()) {
+                                throw TransferInterruptedException()
+                            }
+                            val toWrite = minOf(STREAM_BUFFER_SIZE, filled - pos)
+                            output.write(chunkBuf, pos, toWrite)
+                            pos += toWrite
+                            val sentSoFar = offset + pos
+                            val nowNs = System.nanoTime()
+                            if ((nowNs - lastReportNs) / 1_000_000L >= PROGRESS_INTERVAL_MS) {
+                                val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                                onProgress(sentSoFar, expectedTotal, sentSoFar / elapsedSec)
+                                lastReportNs = nowNs
+                            }
+                        }
+                        output.flush()
+                    }
+                    val statusCode = conn.responseCode
+                    val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+                    val body = stream?.let { input ->
+                        BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
+                    }.orEmpty()
+                    requireSuccess(statusCode, body)
+                } finally {
+                    conn.disconnect()
+                }
+                offset += filled
+                val nowNs = System.nanoTime()
+                val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                onProgress(offset, expectedTotal.coerceAtLeast(offset), offset / elapsedSec)
+                lastReportNs = nowNs
+            }
+
+            if (!shouldContinue()) {
+                throw TransferInterruptedException()
+            }
+            val finishPayload = JSONObject()
+                .put("device", deviceId)
+                .put("upload_id", uploadId)
+                .toString()
+            val (finishCode, finishBody) = executeSingleRequest(
+                method = "POST",
+                cleanBase = cleanBase,
+                path = "/api/v1/proxy-fs/upload-finish",
+                token = token,
+                jsonBody = finishPayload,
+                readTimeoutMs = PROXY_READ_TIMEOUT_MS
+            )
+            requireSuccess(finishCode, finishBody)
+            val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+            onProgress(offset, expectedTotal.coerceAtLeast(offset), offset / finalElapsedSec)
+            return JSONObject(finishBody).optString("sha256", "")
+        } catch (t: Throwable) {
+            runCatching {
+                val abortPayload = JSONObject()
+                    .put("device", deviceId)
+                    .put("upload_id", uploadId)
+                    .toString()
+                executeSingleRequest(
+                    method = "POST",
+                    cleanBase = cleanBase,
+                    path = "/api/v1/proxy-fs/upload-abort",
+                    token = token,
+                    jsonBody = abortPayload,
+                    readTimeoutMs = READ_TIMEOUT_MS
+                )
+            }
+            throw t
+        }
+    }
+
+    private fun proxyFsUploadLegacyInternal(
+        cleanBase: String,
+        token: String,
+        deviceId: String,
+        remotePath: String,
+        inputStream: InputStream,
+        totalBytes: Long,
+        shouldContinue: () -> Boolean,
+        onProgress: (Long, Long, Double) -> Unit
+    ): String {
+        val reqPath = "/api/v1/proxy-fs/upload?device=${encodeQuery(deviceId)}&path=${encodeQuery(remotePath)}"
+        val conn = (URL("$cleanBase$reqPath").openConnection() as HttpURLConnection).apply {
+            requestMethod = "POST"
+            connectTimeout = CONNECT_TIMEOUT_MS
+            readTimeout = PROXY_READ_TIMEOUT_MS
+            useCaches = false
+            doOutput = true
+            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Content-Type", "application/octet-stream")
+            setRequestProperty("Authorization", "Bearer ${token.trim()}")
+            // Always stream with chunked encoding: Android Photo Picker / DocumentProvider
+            // frequently reports SIZE=0 or a slightly stale size (e.g. EXIF redaction /
+            // transcoding), which causes HttpURLConnection.setFixedLengthStreamingMode to
+            // abort with ProtocolException before or mid-stream.
+            setChunkedStreamingMode(STREAM_BUFFER_SIZE)
+        }
+        try {
+            val buffer = ByteArray(STREAM_BUFFER_SIZE)
+            var bytesDone = 0L
+            val expectedTotal = totalBytes.coerceAtLeast(0L)
+            val startNs = System.nanoTime()
+            var lastReportNs = startNs
+
+            conn.outputStream.use { output ->
+                while (true) {
+                    if (!shouldContinue()) {
+                        throw TransferInterruptedException()
+                    }
+                    val read = inputStream.read(buffer)
+                    if (read < 0) break
+                    if (read == 0) continue
+                    output.write(buffer, 0, read)
+                    bytesDone += read
+                    val nowNs = System.nanoTime()
+                    if ((nowNs - lastReportNs) / 1_000_000L >= PROGRESS_INTERVAL_MS) {
+                        val elapsedSec = ((nowNs - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+                        onProgress(bytesDone, expectedTotal, bytesDone / elapsedSec)
+                        lastReportNs = nowNs
+                    }
+                }
+                output.flush()
+            }
+            val finalElapsedSec = ((System.nanoTime() - startNs).coerceAtLeast(1L)) / 1_000_000_000.0
+            onProgress(bytesDone, expectedTotal.coerceAtLeast(bytesDone), bytesDone / finalElapsedSec)
+
+            val statusCode = conn.responseCode
+            val stream = if (statusCode in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.let { input ->
+                BufferedReader(InputStreamReader(input, Charsets.UTF_8)).use { it.readText() }
+            }.orEmpty()
+            requireSuccess(statusCode, body)
+            return JSONObject(body).optString("sha256", "")
+        } finally {
+            conn.disconnect()
         }
     }
 
@@ -580,6 +846,31 @@ object ControllerClient {
                 method = "POST",
                 baseUrl = controllerUrl,
                 path = "/api/v1/proxy-fs/mkdir",
+                token = token,
+                jsonBody = payload,
+                readTimeoutMs = PROXY_READ_TIMEOUT_MS
+            )
+            requireSuccess(code, body)
+        }
+    }
+
+    suspend fun proxyFsRename(
+        controllerUrl: String,
+        token: String,
+        deviceId: String,
+        from: String,
+        to: String
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = JSONObject()
+                .put("device", deviceId)
+                .put("from", from)
+                .put("to", to)
+                .toString()
+            val (code, body) = executeRequest(
+                method = "POST",
+                baseUrl = controllerUrl,
+                path = "/api/v1/proxy-fs/rename",
                 token = token,
                 jsonBody = payload,
                 readTimeoutMs = PROXY_READ_TIMEOUT_MS
@@ -1075,9 +1366,53 @@ object ControllerClient {
         path: String,
         token: String,
         jsonBody: String? = null,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+        fallbackBaseUrl: String? = null
+    ): Pair<Int, String> {
+        val cleanPrimary = baseUrl.trim().trimEnd('/')
+        val candidates = resolveCandidateUrls(cleanPrimary, fallbackBaseUrl)
+        if (candidates.isEmpty()) {
+            throw IOException("Empty controller URL")
+        }
+        var lastIoError: IOException? = null
+        var lastResponse: Pair<Int, String>? = null
+        for (idx in candidates.indices) {
+            val candidateBase = candidates[idx]
+            val hasNext = idx + 1 < candidates.size
+            try {
+                val resp = executeSingleRequest(
+                    method = method,
+                    cleanBase = candidateBase,
+                    path = path,
+                    token = token,
+                    jsonBody = jsonBody,
+                    readTimeoutMs = readTimeoutMs
+                )
+                if (resp.first in 500..599 && hasNext) {
+                    lastResponse = resp
+                    continue
+                }
+                val usedFallback = !candidateBase.equals(cleanPrimary, ignoreCase = true)
+                markFallbackPreferred(cleanPrimary, usedFallback)
+                return resp
+            } catch (io: IOException) {
+                lastIoError = io
+                if (!hasNext) {
+                    return lastResponse ?: throw io
+                }
+            }
+        }
+        return lastResponse ?: throw (lastIoError ?: IOException("Request failed"))
+    }
+
+    private fun executeSingleRequest(
+        method: String,
+        cleanBase: String,
+        path: String,
+        token: String,
+        jsonBody: String? = null,
         readTimeoutMs: Int = READ_TIMEOUT_MS
     ): Pair<Int, String> {
-        val cleanBase = baseUrl.trim().trimEnd('/')
         val conn = (URL("$cleanBase$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
             connectTimeout = CONNECT_TIMEOUT_MS
@@ -1123,6 +1458,19 @@ class BindStore(context: Context) {
         get() = prefs.getString(KEY_CONTROLLER_URL, "") ?: ""
         set(value) = prefs.edit().putString(KEY_CONTROLLER_URL, value.trim().trimEnd('/')).apply()
 
+    var fallbackControllerUrl: String?
+        get() = prefs.getString(KEY_FALLBACK_CONTROLLER_URL, null)
+            ?.trim()
+            ?.trimEnd('/')
+            ?.takeIf { it.isNotEmpty() }
+        set(value) {
+            val clean = value?.trim()?.trimEnd('/').orEmpty()
+            prefs.edit().apply {
+                if (clean.isEmpty()) remove(KEY_FALLBACK_CONTROLLER_URL)
+                else putString(KEY_FALLBACK_CONTROLLER_URL, clean)
+            }.apply()
+        }
+
     var masterToken: String
         get() = prefs.getString(KEY_MASTER_TOKEN, "") ?: ""
         set(value) = prefs.edit().putString(KEY_MASTER_TOKEN, value.trim()).apply()
@@ -1157,6 +1505,10 @@ class BindStore(context: Context) {
         get() = prefs.getBoolean(KEY_ENABLE_VPN_MODE, false)
         set(value) = prefs.edit().putBoolean(KEY_ENABLE_VPN_MODE, value).apply()
 
+    var fileBrowserGridMode: Boolean
+        get() = prefs.getBoolean(KEY_FILE_BROWSER_GRID_MODE, false)
+        set(value) = prefs.edit().putBoolean(KEY_FILE_BROWSER_GRID_MODE, value).apply()
+
     /** "system" | "light" | "dark" (default "system") */
     var themeMode: String
         get() = prefs.getString(KEY_THEME_MODE, "system")?.takeIf {
@@ -1169,16 +1521,50 @@ class BindStore(context: Context) {
 
     fun isBound(): Boolean = controllerUrl.isNotBlank() && masterToken.isNotBlank()
 
+    fun save(
+        controllerUrl: String,
+        token: String,
+        fallbackControllerUrl: String? = null
+    ) {
+        saveBind(
+            BindPayload(
+                controllerUrl = controllerUrl,
+                token = token,
+                fallbackControllerUrl = fallbackControllerUrl
+            )
+        )
+    }
+
+    fun load(): BindPayload? {
+        val url = controllerUrl.trim().trimEnd('/')
+        val tok = masterToken.trim()
+        if (url.isEmpty() || tok.isEmpty()) return null
+        return BindPayload(
+            controllerUrl = url,
+            token = tok,
+            fallbackControllerUrl = fallbackControllerUrl
+        )
+    }
+
     fun saveBind(payload: BindPayload) {
+        val cleanFallback = payload.fallbackControllerUrl?.trim()?.trimEnd('/').orEmpty()
         prefs.edit()
             .putString(KEY_CONTROLLER_URL, payload.controllerUrl.trim().trimEnd('/'))
             .putString(KEY_MASTER_TOKEN, payload.token.trim())
+            .apply {
+                if (cleanFallback.isEmpty()) {
+                    remove(KEY_FALLBACK_CONTROLLER_URL)
+                } else {
+                    putString(KEY_FALLBACK_CONTROLLER_URL, cleanFallback)
+                }
+            }
             .apply()
     }
 
     fun clearBind() {
         prefs.edit()
             .remove(KEY_CONTROLLER_URL)
+            .remove(KEY_FALLBACK_CONTROLLER_URL)
             .remove(KEY_MASTER_TOKEN)
             .remove(KEY_ACTIVE_HOST_ID)
             .apply()
@@ -1366,9 +1752,78 @@ class BindStore(context: Context) {
         prefs.edit().remove("$KEY_DEFAULT_HOME_PREFIX$cleanHost").apply()
     }
 
+    fun loadVideoResumePositionMs(key: String): Long {
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) return 0L
+        val map = readVideoResumeMap()
+        return map[cleanKey]?.first?.coerceAtLeast(0L) ?: 0L
+    }
+
+    fun saveVideoResumePositionMs(key: String, posMs: Long) {
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) return
+        if (posMs <= VIDEO_RESUME_MIN_MS) {
+            clearVideoResumePosition(cleanKey)
+            return
+        }
+        val map = readVideoResumeMap()
+        map[cleanKey] = posMs to System.currentTimeMillis()
+        val pruned = pruneVideoResumeEntries(map, VIDEO_RESUME_MAX_ENTRIES)
+        writeVideoResumeMap(pruned)
+    }
+
+    fun clearVideoResumePosition(key: String) {
+        val cleanKey = key.trim()
+        if (cleanKey.isEmpty()) return
+        val map = readVideoResumeMap()
+        if (map.remove(cleanKey) != null) {
+            writeVideoResumeMap(map)
+        }
+    }
+
+    private fun readVideoResumeMap(): LinkedHashMap<String, Pair<Long, Long>> {
+        val raw = prefs.getString(KEY_VIDEO_RESUME_MAP, null) ?: return LinkedHashMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val map = LinkedHashMap<String, Pair<Long, Long>>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val entryObj = obj.optJSONObject(k)
+                if (entryObj != null) {
+                    val pos = entryObj.optLong("pos", 0L)
+                    val ts = entryObj.optLong("ts", 0L)
+                    if (pos > 0L) {
+                        map[k] = pos to ts
+                    }
+                } else {
+                    val pos = obj.optLong(k, 0L)
+                    if (pos > 0L) {
+                        map[k] = pos to 0L
+                    }
+                }
+            }
+            map
+        }.getOrDefault(LinkedHashMap())
+    }
+
+    private fun writeVideoResumeMap(map: Map<String, Pair<Long, Long>>) {
+        val obj = JSONObject()
+        map.forEach { (k, v) ->
+            obj.put(
+                k,
+                JSONObject()
+                    .put("pos", v.first)
+                    .put("ts", v.second)
+            )
+        }
+        prefs.edit().putString(KEY_VIDEO_RESUME_MAP, obj.toString()).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "p2p_remote_bind"
         private const val KEY_CONTROLLER_URL = "controller_url"
+        private const val KEY_FALLBACK_CONTROLLER_URL = "fallback_controller_url"
         private const val KEY_MASTER_TOKEN = "master_token"
         private const val KEY_ACTIVE_HOST_ID = "active_host_id"
         private const val KEY_DEVICE_ID = "device_id"
@@ -1376,9 +1831,11 @@ class BindStore(context: Context) {
         private const val KEY_PSK_B64 = "psk_b64"
         private const val KEY_ENABLE_FEC = "enable_fec"
         private const val KEY_ENABLE_VPN_MODE = "enable_vpn_mode"
+        private const val KEY_FILE_BROWSER_GRID_MODE = "file_browser_grid_mode"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_CUSTOM_SHORTCUTS_PREFIX = "custom_shortcuts_"
         private const val KEY_SHORTCUT_PREFS_PREFIX = "shortcut_prefs_"
         private const val KEY_DEFAULT_HOME_PREFIX = "default_home_dir_"
+        private const val KEY_VIDEO_RESUME_MAP = "video_resume_positions"
     }
 }

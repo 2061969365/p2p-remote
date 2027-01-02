@@ -76,11 +76,12 @@ fn is_transient_udp_err(err: &Error) -> bool {
     matches!(
         err.kind(),
         ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionRefused
             | ErrorKind::ConnectionAborted
             | ErrorKind::TimedOut
             | ErrorKind::WouldBlock
             | ErrorKind::Interrupted
-    )
+    ) || err.raw_os_error() == Some(10054)
 }
 
 /// Best-effort tuning of UDP socket receive and send buffer sizes.
@@ -418,4 +419,30 @@ pub fn in_memory_pair(
         peer: RwLock::new(None),
     };
     (a, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_udp_err_accepts_connection_refused_and_wsa_10054() {
+        assert!(is_transient_udp_err(&Error::new(
+            ErrorKind::ConnectionRefused,
+            "ICMPv6 port unreachable"
+        )));
+        assert!(is_transient_udp_err(&Error::new(
+            ErrorKind::ConnectionReset,
+            "ICMP port unreachable"
+        )));
+        assert!(is_transient_udp_err(&Error::from_raw_os_error(10054)));
+        assert!(!is_transient_udp_err(&Error::new(
+            ErrorKind::InvalidInput,
+            "invalid argument"
+        )));
+        assert!(!is_transient_udp_err(&Error::new(
+            ErrorKind::PermissionDenied,
+            "permission denied"
+        )));
+    }
 }

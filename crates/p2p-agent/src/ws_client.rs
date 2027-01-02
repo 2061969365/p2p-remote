@@ -9,7 +9,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -49,6 +49,91 @@ pub const WS_MAX_BACKOFF_SECS: u64 = 15;
 /// Maximum time to wait for a controller WebSocket connect handshake before
 /// aborting and retrying, preventing blackholed SYNs from stalling recovery.
 pub const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Number of consecutive failed connection attempts before rotating to the next
+/// standby controller URL in active-standby failover.
+pub const WS_FAILOVER_FAILURE_THRESHOLD: u32 = 2;
+
+/// Active-standby controller URL selector (strictly single-connection; never dual-connected).
+#[derive(Debug, Clone)]
+struct ControllerFailoverState {
+    candidates: Vec<String>,
+    active_idx: usize,
+    consecutive_failures: u32,
+}
+
+impl ControllerFailoverState {
+    fn new(candidates: Vec<String>, fallback_single: String) -> Self {
+        let mut normalized = Vec::new();
+        for url in candidates {
+            let trimmed = url.trim().trim_end_matches('/');
+            if !trimmed.is_empty() && !normalized.iter().any(|u| u == trimmed) {
+                normalized.push(trimmed.to_string());
+            }
+        }
+        if normalized.is_empty() {
+            let trimmed = fallback_single.trim().trim_end_matches('/');
+            normalized.push(trimmed.to_string());
+        }
+        Self {
+            candidates: normalized,
+            active_idx: 0,
+            consecutive_failures: 0,
+        }
+    }
+
+    fn active_url(&self) -> &str {
+        &self.candidates[self.active_idx]
+    }
+
+    /// Record a connection attempt outcome. Returns `true` if failover rotated
+    /// to a different candidate controller URL.
+    fn record_disconnect(&mut self, was_connected: bool) -> bool {
+        if was_connected {
+            self.consecutive_failures = 0;
+            return false;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        if self.candidates.len() > 1 && self.consecutive_failures >= WS_FAILOVER_FAILURE_THRESHOLD {
+            self.active_idx = (self.active_idx + 1) % self.candidates.len();
+            self.consecutive_failures = 0;
+            return true;
+        }
+        false
+    }
+}
+
+/// Apply ±20% random jitter to a reconnect backoff interval (`1..=15s`) to avoid
+/// thundering herd reconnect storms after controller restarts.
+fn apply_backoff_jitter(backoff_secs: u64, unit_random: f64) -> Duration {
+    let clamped_secs = backoff_secs.clamp(1, WS_MAX_BACKOFF_SECS);
+    let r = unit_random.clamp(0.0, 1.0);
+    let factor = 0.8 + 0.4 * r;
+    let ms = ((clamped_secs as f64) * 1000.0 * factor).round() as u64;
+    Duration::from_millis(ms.max(200))
+}
+
+fn jittered_backoff_duration(backoff_secs: u64) -> Duration {
+    let unit_random = rand::random::<f64>();
+    apply_backoff_jitter(backoff_secs, unit_random)
+}
+
+/// RAII single-flight guard ensuring overlapping `reconcile_tick` tasks never pile up.
+struct ReconcileFlightGuard(Arc<AtomicBool>);
+
+impl ReconcileFlightGuard {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for ReconcileFlightGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 fn ipv6_prefix64(addr: Ipv6Addr) -> [u16; 4] {
     let s = addr.segments();
@@ -108,6 +193,11 @@ fn evaluate_network_transition(
 }
 
 fn network_monitor_enabled(ws_url: &str) -> bool {
+    // On Android, ConnectivityManager.NetworkCallback already notifies Rust via
+    // `nativeNetworkChanged`, so periodic 2s route-table polling is redundant.
+    if cfg!(target_os = "android") {
+        return false;
+    }
     !discovery::is_loopback_controller(ws_url)
 }
 
@@ -135,6 +225,7 @@ pub struct ControllerHandle {
     connected: Arc<AtomicBool>,
     start_instant: Instant,
     last_server_rx_ms: Arc<AtomicU64>,
+    active_controller_url: Arc<StdRwLock<String>>,
     reconnect_notify: Arc<Notify>,
     shutdown_notify: Arc<Notify>,
 }
@@ -143,6 +234,14 @@ impl ControllerHandle {
     /// Whether the WebSocket signaling channel is currently connected.
     pub fn is_connected(&self) -> bool {
         self.connected.load(Ordering::Acquire)
+    }
+
+    /// Currently active controller HTTP/HTTPS base URL selected by active-standby failover.
+    pub fn active_controller_url(&self) -> String {
+        self.active_controller_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Whether the WebSocket is currently connected and received a server frame
@@ -179,6 +278,7 @@ impl ControllerHandle {
             connected: Arc::new(AtomicBool::new(connected)),
             start_instant,
             last_server_rx_ms: Arc::new(AtomicU64::new(0)),
+            active_controller_url: Arc::new(StdRwLock::new("http://127.0.0.1:18080".to_string())),
             reconnect_notify: Arc::clone(&reconnect_notify),
             shutdown_notify: Arc::new(Notify::new()),
         };
@@ -233,6 +333,7 @@ pub fn run_controller_client(manager: Arc<SessionManager>) -> (ControllerHandle,
     let connected = Arc::new(AtomicBool::new(false));
     let start_instant = Instant::now();
     let last_server_rx_ms = Arc::new(AtomicU64::new(0));
+    let active_controller_url = manager.active_controller_url_handle();
     let reconnect_notify = Arc::new(Notify::new());
     let shutdown_notify = Arc::new(Notify::new());
 
@@ -240,18 +341,29 @@ pub fn run_controller_client(manager: Arc<SessionManager>) -> (ControllerHandle,
         connected: Arc::clone(&connected),
         start_instant,
         last_server_rx_ms: Arc::clone(&last_server_rx_ms),
+        active_controller_url,
         reconnect_notify: Arc::clone(&reconnect_notify),
         shutdown_notify: Arc::clone(&shutdown_notify),
     };
 
     let task = tokio::spawn(async move {
+        let mut failover = ControllerFailoverState::new(
+            manager.config().controller_urls(),
+            manager.config().controller_url.clone(),
+        );
         let mut backoff_secs: u64 = 1;
         let mut last_backoff_network: Option<LocalNetworkFingerprint> = None;
 
         'outer: loop {
-            let ws_url = manager.config().controller_ws_url();
+            let active_base = failover.active_url().to_string();
+            manager.set_active_controller_url(active_base.clone());
+            let ws_url = manager.config().controller_ws_url_for(&active_base);
             let monitor_network = network_monitor_enabled(&ws_url);
-            debug!(device_id = %manager.device_id(), "Connecting to controller WebSocket");
+            debug!(
+                device_id = %manager.device_id(),
+                controller = %active_base,
+                "Connecting to controller WebSocket"
+            );
 
             match connect_once(
                 &manager,
@@ -278,9 +390,27 @@ pub fn run_controller_client(manager: Arc<SessionManager>) -> (ControllerHandle,
                     info!("Immediate controller reconnect requested");
                     continue;
                 }
-                SessionExit::Disconnected { was_connected } => {
+                SessionExit::Disconnected {
+                    was_connected,
+                    liveness_timed_out,
+                } => {
                     connected.store(false, Ordering::Release);
                     manager.set_ws_sender(None).await;
+                    if liveness_timed_out {
+                        manager.reset_warm_pool_after_wake().await;
+                    }
+                    let rotated = failover.record_disconnect(was_connected);
+                    if rotated {
+                        let next_base = failover.active_url().to_string();
+                        manager.set_active_controller_url(next_base.clone());
+                        backoff_secs = 1;
+                        warn!(
+                            previous = %active_base,
+                            next = %next_base,
+                            "Controller WebSocket failed consecutively; rotating active-standby controller URL"
+                        );
+                        continue;
+                    }
                     if was_connected {
                         backoff_secs = 1;
                         last_backoff_network = if monitor_network {
@@ -293,12 +423,13 @@ pub fn run_controller_client(manager: Arc<SessionManager>) -> (ControllerHandle,
                     }
                     info!(
                         backoff_secs,
+                        controller = %active_base,
                         "Controller WebSocket disconnected; existing direct tunnels remain alive"
                     );
                 }
             }
 
-            let sleep = tokio::time::sleep(Duration::from_secs(backoff_secs));
+            let sleep = tokio::time::sleep(jittered_backoff_duration(backoff_secs));
             tokio::pin!(sleep);
             let mut network_tick = tokio::time::interval(LOCAL_NETWORK_MONITOR_INTERVAL);
             network_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -350,7 +481,10 @@ pub fn run_controller_client(manager: Arc<SessionManager>) -> (ControllerHandle,
 enum SessionExit {
     Shutdown,
     ReconnectRequested,
-    Disconnected { was_connected: bool },
+    Disconnected {
+        was_connected: bool,
+        liveness_timed_out: bool,
+    },
 }
 
 async fn connect_once(
@@ -368,6 +502,7 @@ async fn connect_once(
             warn!(error = %e, "Failed to construct controller WebSocket request");
             return SessionExit::Disconnected {
                 was_connected: false,
+                liveness_timed_out: false,
             };
         }
     };
@@ -378,14 +513,20 @@ async fn connect_once(
             Ok(Ok((stream, _))) => stream,
             Ok(Err(e)) => {
                 debug!(error = %e, "Failed to connect to controller WebSocket");
-                return SessionExit::Disconnected { was_connected: false };
+                return SessionExit::Disconnected {
+                    was_connected: false,
+                    liveness_timed_out: false,
+                };
             }
             Err(_) => {
                 warn!(
                     timeout_secs = WS_CONNECT_TIMEOUT.as_secs(),
                     "Timed out connecting to controller WebSocket"
                 );
-                return SessionExit::Disconnected { was_connected: false };
+                return SessionExit::Disconnected {
+                    was_connected: false,
+                    liveness_timed_out: false,
+                };
             }
         },
         _ = shutdown_notify.notified() => return SessionExit::Shutdown,
@@ -448,6 +589,7 @@ async fn connect_once(
         writer_task.abort();
         return SessionExit::Disconnected {
             was_connected: true,
+            liveness_timed_out: false,
         };
     }
 
@@ -462,6 +604,7 @@ async fn connect_once(
     network_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let link_notify = manager.link_report_notify();
     let hb_notify = manager.heartbeat_notify();
+    let reconcile_in_flight = Arc::new(AtomicBool::new(false));
     let mut had_links = false;
     // Skip immediate first tick for heartbeat (we just sent Register) and reconcile
     // (Welcome triggers reconcile upon arrival).
@@ -483,6 +626,7 @@ async fn connect_once(
         if writer_task.is_finished() {
             break SessionExit::Disconnected {
                 was_connected: true,
+                liveness_timed_out: false,
             };
         }
 
@@ -501,7 +645,10 @@ async fn connect_once(
                         debug!("Control WS channel full; skipping periodic Heartbeat");
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                        break SessionExit::Disconnected { was_connected: true };
+                        break SessionExit::Disconnected {
+                            was_connected: true,
+                            liveness_timed_out: false,
+                        };
                     }
                 }
             }
@@ -513,15 +660,23 @@ async fn connect_once(
                         debug!("Control WS channel full; skipping notified Heartbeat");
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
-                        break SessionExit::Disconnected { was_connected: true };
+                        break SessionExit::Disconnected {
+                            was_connected: true,
+                            liveness_timed_out: false,
+                        };
                     }
                 }
             }
             _ = reconcile_tick.tick() => {
-                let mgr = Arc::clone(manager);
-                tokio::spawn(async move {
-                    mgr.reconcile_peers().await;
-                });
+                if let Some(flight_guard) = ReconcileFlightGuard::try_acquire(&reconcile_in_flight) {
+                    let mgr = Arc::clone(manager);
+                    tokio::spawn(async move {
+                        let _guard = flight_guard;
+                        mgr.reconcile_peers().await;
+                    });
+                } else {
+                    debug!("Skipping overlapping reconcile_tick while previous reconcile_peers is in flight");
+                }
             }
             _ = link_tick.tick() => {
                 let links = manager.link_statuses().await;
@@ -535,7 +690,10 @@ async fn connect_once(
                             debug!("Control WS channel full; skipping periodic LinkReport");
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
-                            break SessionExit::Disconnected { was_connected: true };
+                            break SessionExit::Disconnected {
+                                was_connected: true,
+                                liveness_timed_out: false,
+                            };
                         }
                     }
                 }
@@ -552,7 +710,10 @@ async fn connect_once(
                             debug!("Control WS channel full; skipping notified LinkReport");
                         }
                         Err(mpsc::error::TrySendError::Closed(_)) => {
-                            break SessionExit::Disconnected { was_connected: true };
+                            break SessionExit::Disconnected {
+                                was_connected: true,
+                                liveness_timed_out: false,
+                            };
                         }
                     }
                 }
@@ -564,7 +725,10 @@ async fn connect_once(
                         idle_secs = now.saturating_duration_since(last_server_rx).as_secs(),
                         "Controller WebSocket read liveness timeout; dropping half-open connection"
                     );
-                    break SessionExit::Disconnected { was_connected: true };
+                    break SessionExit::Disconnected {
+                        was_connected: true,
+                        liveness_timed_out: true,
+                    };
                 }
             }
             _ = network_tick.tick(), if monitor_network => {
@@ -618,17 +782,26 @@ async fn connect_once(
                                 let _ = pong_tx.try_send(payload);
                             }
                             Message::Close(_) => {
-                                break SessionExit::Disconnected { was_connected: true };
+                                break SessionExit::Disconnected {
+                                    was_connected: true,
+                                    liveness_timed_out: false,
+                                };
                             }
                             _ => {}
                         }
                     }
                     None => {
-                        break SessionExit::Disconnected { was_connected: true };
+                        break SessionExit::Disconnected {
+                            was_connected: true,
+                            liveness_timed_out: false,
+                        };
                     }
                     Some(Err(e)) => {
                         debug!(error = %e, "Controller WebSocket read error");
-                        break SessionExit::Disconnected { was_connected: true };
+                        break SessionExit::Disconnected {
+                            was_connected: true,
+                            liveness_timed_out: false,
+                        };
                     }
                 }
             }
@@ -1090,5 +1263,61 @@ mod tests {
         assert!(should_interrupt_backoff_for_fingerprint(v4_a, v4_b));
         assert!(should_interrupt_backoff_for_fingerprint(dual_a, dual_b));
         assert!(should_interrupt_backoff_for_fingerprint(v4_a, dual_a));
+    }
+
+    #[test]
+    fn active_standby_failover_rotates_after_two_failures_and_stays_stable() {
+        let mut failover = ControllerFailoverState::new(
+            vec![
+                "https://panel.example.com/".to_string(),
+                "https://direct.example.com:18080".to_string(),
+                "https://panel.example.com".to_string(),
+            ],
+            "https://panel.example.com".to_string(),
+        );
+        assert_eq!(failover.active_url(), "https://panel.example.com");
+
+        // Healthy disconnect stays on primary without flapping.
+        assert!(!failover.record_disconnect(true));
+        assert_eq!(failover.active_url(), "https://panel.example.com");
+
+        // First failed attempt does not rotate yet.
+        assert!(!failover.record_disconnect(false));
+        assert_eq!(failover.active_url(), "https://panel.example.com");
+
+        // Second consecutive failed attempt rotates to standby.
+        assert!(failover.record_disconnect(false));
+        assert_eq!(failover.active_url(), "https://direct.example.com:18080");
+
+        // Once healthy on standby, stays stable without flapping back.
+        assert!(!failover.record_disconnect(true));
+        assert_eq!(failover.active_url(), "https://direct.example.com:18080");
+
+        // Only rotates back if standby fails twice consecutively too.
+        assert!(!failover.record_disconnect(false));
+        assert!(failover.record_disconnect(false));
+        assert_eq!(failover.active_url(), "https://panel.example.com");
+    }
+
+    #[test]
+    fn backoff_jitter_stays_within_plus_minus_twenty_percent() {
+        assert_eq!(apply_backoff_jitter(1, 0.0), Duration::from_millis(800));
+        assert_eq!(apply_backoff_jitter(1, 0.5), Duration::from_millis(1000));
+        assert_eq!(apply_backoff_jitter(1, 1.0), Duration::from_millis(1200));
+        assert_eq!(apply_backoff_jitter(15, 0.0), Duration::from_millis(12_000));
+        assert_eq!(apply_backoff_jitter(15, 0.5), Duration::from_millis(15_000));
+        assert_eq!(apply_backoff_jitter(15, 1.0), Duration::from_millis(18_000));
+        // Values above WS_MAX_BACKOFF_SECS are clamped to 15s before jitter.
+        assert_eq!(apply_backoff_jitter(99, 1.0), Duration::from_millis(18_000));
+    }
+
+    #[test]
+    fn reconcile_single_flight_guard_skips_overlapping_ticks() {
+        let flag = Arc::new(AtomicBool::new(false));
+        let g1 = ReconcileFlightGuard::try_acquire(&flag).expect("first acquire");
+        assert!(ReconcileFlightGuard::try_acquire(&flag).is_none());
+        drop(g1);
+        let g2 = ReconcileFlightGuard::try_acquire(&flag).expect("acquire after drop");
+        drop(g2);
     }
 }

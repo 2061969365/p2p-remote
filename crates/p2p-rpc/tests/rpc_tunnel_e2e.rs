@@ -457,6 +457,7 @@ async fn fs_server_sorting_safety_and_symlink_regressions() {
             path: root.join("Alpha_dir").to_string_lossy().into_owned(),
             offset: 0,
             len: 64,
+            binary: false,
         })
         .await
         .unwrap_err();
@@ -471,6 +472,7 @@ async fn fs_server_sorting_safety_and_symlink_regressions() {
             path: big_file.to_string_lossy().into_owned(),
             offset: 0,
             len: u32::MAX,
+            binary: false,
         })
         .await
         .expect("capped ReadChunk");
@@ -584,4 +586,279 @@ async fn fs_server_rejects_dangling_symlink_outside_root() {
         res.is_err(),
         "uncanonicalizable allowed root must fail explicitly"
     );
+}
+
+#[tokio::test]
+async fn binary_rpc_v2_read_chunk_and_thumbnail_wire_and_client() {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+    use p2p_proto::{RpcData, RpcResponse};
+    use p2p_rpc::{
+        decode_frame, BinaryReadChunkMeta, BinaryThumbnailMeta, RawFrame, TunnelFrameStream,
+    };
+
+    let root = make_temp_dir("binary-rpc-v2");
+    let _guard = TempDirGuard(root.clone());
+
+    let bin_path = root.join("payload.bin");
+    let raw_data: Vec<u8> = (0usize..(96 * 1024 + 13))
+        .map(|i| (i.wrapping_mul(37).wrapping_add(11) & 0xFF) as u8)
+        .collect();
+    std::fs::write(&bin_path, &raw_data).expect("write payload.bin");
+
+    let png_path = root.join("sample.png");
+    let img = image::RgbImage::from_fn(240, 120, |x, y| {
+        image::Rgb([(x % 256) as u8, (y % 256) as u8, 96])
+    });
+    img.save_with_format(&png_path, image::ImageFormat::Png)
+        .expect("save sample.png");
+
+    let fs_policy = FsPolicy {
+        enabled: true,
+        allowed_roots: vec![root.clone()],
+        read_only: false,
+    };
+    let (init, resp, mut client, server_task) =
+        setup_tunnel_pair(fs_policy, PowerPolicy::default(), Arc::new(OsPowerExecutor)).await;
+
+    // 1. High-level RpcClient::read_chunk uses Binary RPC v2 and returns exact raw bytes.
+    let chunk = client
+        .read_chunk(&bin_path.to_string_lossy(), 1000, 32 * 1024)
+        .await
+        .expect("binary read_chunk");
+    assert_eq!(chunk.offset, 1000);
+    assert_eq!(chunk.total_size, raw_data.len() as u64);
+    assert!(!chunk.eof);
+    assert_eq!(chunk.bytes, &raw_data[1000..1000 + 32 * 1024]);
+
+    // 2. High-level RpcClient::thumbnail uses Binary RPC v2 and returns raw JPEG bytes.
+    let thumb = client
+        .thumbnail(&png_path.to_string_lossy(), 160)
+        .await
+        .expect("binary thumbnail");
+    assert_eq!(thumb.mime, "image/jpeg");
+    assert_eq!(thumb.width, 160);
+    assert_eq!(thumb.height, 80);
+    assert!(
+        thumb.bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "expected raw JPEG header"
+    );
+    // Close first stream so `setup_tunnel_pair`'s sequential server loop accepts the next stream.
+    client.close().await;
+
+    // 3. Raw wire check: binary=true returns RawFrame::Binary (zero Base64),
+    // while binary=false returns legacy RawFrame::Json with data_b64.
+    let raw_stream = init
+        .open_tcp(CONTROL_RPC_RULE_IDX)
+        .await
+        .expect("open raw stream");
+    let mut framed = TunnelFrameStream::new(raw_stream);
+
+    framed
+        .send_request(&RpcRequest {
+            id: 10,
+            op: RpcOp::ReadChunk {
+                path: bin_path.to_string_lossy().into_owned(),
+                offset: 0,
+                len: 4096,
+                binary: true,
+            },
+        })
+        .await
+        .expect("send binary read_chunk");
+    match framed
+        .recv_frame_raw()
+        .await
+        .expect("recv raw")
+        .expect("frame")
+    {
+        RawFrame::Binary { meta_json, payload } => {
+            let meta: BinaryReadChunkMeta =
+                serde_json::from_slice(&meta_json).expect("decode meta");
+            assert_eq!(meta.id, 10);
+            assert!(meta.ok);
+            assert_eq!(meta.offset, 0);
+            assert!(!meta.eof);
+            assert_eq!(meta.total_size, raw_data.len() as u64);
+            assert_eq!(payload, &raw_data[..4096]);
+        }
+        other => panic!("expected RawFrame::Binary for binary=true, got {other:?}"),
+    }
+
+    framed
+        .send_request(&RpcRequest {
+            id: 11,
+            op: RpcOp::ReadChunk {
+                path: bin_path.to_string_lossy().into_owned(),
+                offset: 0,
+                len: 4096,
+                binary: false,
+            },
+        })
+        .await
+        .expect("send legacy json read_chunk");
+    match framed
+        .recv_frame_raw()
+        .await
+        .expect("recv raw")
+        .expect("frame")
+    {
+        RawFrame::Json(json_bytes) => {
+            let resp_msg: RpcResponse = decode_frame(&json_bytes).expect("decode json resp");
+            assert_eq!(resp_msg.id, 11);
+            assert!(resp_msg.ok);
+            match resp_msg.data {
+                Some(RpcData::ChunkData { data_b64, .. }) => {
+                    assert_eq!(BASE64.decode(&data_b64).unwrap(), &raw_data[..4096]);
+                }
+                other => panic!("expected ChunkData, got {other:?}"),
+            }
+        }
+        other => panic!("expected RawFrame::Json for binary=false, got {other:?}"),
+    }
+
+    framed
+        .send_request(&RpcRequest {
+            id: 12,
+            op: RpcOp::Thumbnail {
+                path: png_path.to_string_lossy().into_owned(),
+                max_dim: 120,
+                binary: true,
+            },
+        })
+        .await
+        .expect("send binary thumbnail");
+    match framed
+        .recv_frame_raw()
+        .await
+        .expect("recv raw")
+        .expect("frame")
+    {
+        RawFrame::Binary { meta_json, payload } => {
+            let meta: BinaryThumbnailMeta =
+                serde_json::from_slice(&meta_json).expect("decode thumb meta");
+            assert_eq!(meta.id, 12);
+            assert!(meta.ok);
+            assert_eq!(meta.mime, "image/jpeg");
+            assert_eq!(meta.width, 120);
+            assert_eq!(meta.height, 60);
+            assert!(payload.starts_with(&[0xFF, 0xD8, 0xFF]));
+        }
+        other => panic!("expected RawFrame::Binary for binary=true thumb, got {other:?}"),
+    }
+    framed.close().await;
+
+    // 4. Rename & Delete immediately after cached ReadChunk succeeds cleanly on Windows.
+    let mut client2 = RpcClient::new(
+        init.open_tcp(CONTROL_RPC_RULE_IDX)
+            .await
+            .expect("open second rpc stream"),
+    );
+    let renamed_path = root.join("payload_renamed.bin");
+    client2
+        .rename(&bin_path.to_string_lossy(), &renamed_path.to_string_lossy())
+        .await
+        .expect("rename immediately after ReadChunk");
+    let _ = client2
+        .read_chunk(&renamed_path.to_string_lossy(), 0, 1024)
+        .await
+        .expect("read renamed chunk");
+    client2
+        .delete(&renamed_path.to_string_lossy(), false)
+        .await
+        .expect("delete immediately after ReadChunk");
+    assert!(!renamed_path.exists());
+
+    client2.close().await;
+    init.close().await;
+    resp.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+}
+
+#[tokio::test]
+async fn binary_rpc_v2_client_falls_back_to_legacy_json_server() {
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use base64::Engine;
+    use p2p_proto::{RpcData, RpcResponse};
+    use p2p_rpc::TunnelFrameStream;
+
+    let (t_a, t_b) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+    let cfg = TunnelConfig {
+        psk: [0x6Bu8; 32],
+        handshake_timeout: Duration::from_secs(5),
+        heartbeat_interval: Duration::from_secs(1),
+        idle_timeout: Duration::from_secs(10),
+        ..TunnelConfig::default()
+    };
+    let (init_res, resp_res) = tokio::join!(
+        TunnelSession::connect_initiator(Arc::new(t_a), cfg.clone()),
+        TunnelSession::accept_responder(Arc::new(t_b), cfg),
+    );
+    let (initiator, _init_events) = init_res.expect("initiator connect");
+    let (responder, mut resp_events) = resp_res.expect("responder accept");
+
+    let fake_chunk = b"legacy-v0.2.31-chunk-payload".to_vec();
+    let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    let chunk_for_srv = fake_chunk.clone();
+    let jpeg_for_srv = fake_jpeg.clone();
+
+    let server_task = tokio::spawn(async move {
+        if let Some(IncomingStreamEvent::TcpOpen { stream, .. }) = resp_events.recv().await {
+            let mut framed = TunnelFrameStream::new(stream);
+            while let Some(req) = framed.recv_request().await.expect("recv req") {
+                // Simulate an older v0.2.31 peer that always emits JSON RpcResponse with data_b64.
+                let data = match req.op {
+                    RpcOp::ReadChunk { offset, .. } => RpcData::ChunkData {
+                        offset,
+                        data_b64: BASE64.encode(&chunk_for_srv),
+                        eof: true,
+                        total_size: chunk_for_srv.len() as u64,
+                    },
+                    RpcOp::Thumbnail { .. } => RpcData::Thumbnail {
+                        mime: "image/jpeg".to_string(),
+                        data_b64: BASE64.encode(&jpeg_for_srv),
+                        width: 160,
+                        height: 90,
+                    },
+                    _ => RpcData::Unit,
+                };
+                framed
+                    .send_response(&RpcResponse {
+                        id: req.id,
+                        ok: true,
+                        error: None,
+                        data: Some(data),
+                    })
+                    .await
+                    .expect("send legacy json resp");
+            }
+        }
+    });
+
+    let stream = initiator
+        .open_tcp(CONTROL_RPC_RULE_IDX)
+        .await
+        .expect("open control rpc stream");
+    let mut client = RpcClient::new(stream);
+
+    let got_chunk = client
+        .read_chunk("/legacy.bin", 0, 1024)
+        .await
+        .expect("read_chunk fallback");
+    assert_eq!(got_chunk.bytes, fake_chunk);
+    assert!(got_chunk.eof);
+
+    let got_thumb = client
+        .thumbnail("/legacy.jpg", 160)
+        .await
+        .expect("thumbnail fallback");
+    assert_eq!(got_thumb.mime, "image/jpeg");
+    assert_eq!(got_thumb.bytes, fake_jpeg);
+    assert_eq!(got_thumb.width, 160);
+    assert_eq!(got_thumb.height, 90);
+
+    client.close().await;
+    initiator.close().await;
+    responder.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
 }

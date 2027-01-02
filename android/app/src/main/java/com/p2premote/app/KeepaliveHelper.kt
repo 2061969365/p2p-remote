@@ -63,6 +63,34 @@ enum class KeepaliveReadiness {
 object KeepaliveAdvisor {
 
     const val DEFAULT_RECONNECT_COOLDOWN_MS = 15_000L
+    const val WATCHDOG_ACTIVE_INTERVAL_MS = 2_500L
+    const val WATCHDOG_IDLE_INTERVAL_MS = 15_000L
+
+    fun shouldHoldHighPerfLocks(
+        isScreenInteractive: Boolean,
+        activeTransferCount: Int,
+        hasActiveVpn: Boolean,
+        hasActiveTunnelTraffic: Boolean,
+        isConnectingOrPunching: Boolean = false
+    ): Boolean {
+        return isScreenInteractive ||
+            activeTransferCount > 0 ||
+            hasActiveVpn ||
+            hasActiveTunnelTraffic ||
+            isConnectingOrPunching
+    }
+
+    fun computeWatchdogIntervalMs(
+        isScreenInteractive: Boolean,
+        activeTransferCount: Int,
+        isConnectingOrPunching: Boolean
+    ): Long {
+        return if (isScreenInteractive || activeTransferCount > 0 || isConnectingOrPunching) {
+            WATCHDOG_ACTIVE_INTERVAL_MS
+        } else {
+            WATCHDOG_IDLE_INTERVAL_MS
+        }
+    }
 
     fun evaluateReadiness(state: KeepaliveState): KeepaliveReadiness {
         return when {
@@ -207,7 +235,8 @@ object KeepaliveAdvisor {
 
     /**
      * Returns true ONLY when the service should gently invoke `nativeReconnect`
-     * to recover a disconnected controller/tunnel without disrupting a healthy peer.
+     * to recover a disconnected controller/tunnel without disrupting a healthy peer
+     * or causing a reconnect storm when 0 target peers are online.
      */
     fun shouldAutoReconnect(
         status: P2pStatus,
@@ -215,17 +244,21 @@ object KeepaliveAdvisor {
         explicitlyStopped: Boolean,
         lastReconnectMs: Long,
         nowMs: Long,
-        cooldownMs: Long = DEFAULT_RECONNECT_COOLDOWN_MS
+        cooldownMs: Long = DEFAULT_RECONNECT_COOLDOWN_MS,
+        hasOnlineTargetPeer: Boolean = status.links.any {
+            !it.state.equals("offline", ignoreCase = true) &&
+                !it.phaseDetail.contains("offline", ignoreCase = true)
+        }
     ): Boolean {
         if (explicitlyStopped || !engineActive) return false
         if (nowMs - lastReconnectMs < cooldownMs) return false
         val hasConnectedPeer = status.links.any { it.isConnected } || status.connectedPeers.isNotEmpty()
         val hasPunchingPeer = status.links.any { it.isPunching }
-        if (hasConnectedPeer && status.controllerConnected) return false
         if (hasConnectedPeer) return false
         if (hasPunchingPeer && status.controllerConnected) return false
-        return !status.controllerConnected || status.state.equals("error", ignoreCase = true) ||
-            (!hasConnectedPeer && !hasPunchingPeer)
+        return !status.controllerConnected ||
+            status.state.equals("error", ignoreCase = true) ||
+            (hasOnlineTargetPeer && !hasConnectedPeer && !hasPunchingPeer)
     }
 
     /**

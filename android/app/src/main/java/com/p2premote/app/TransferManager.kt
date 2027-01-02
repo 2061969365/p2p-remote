@@ -41,7 +41,9 @@ data class TransferRecord(
     val speedBytesPerSec: Long = 0L,
     val errorMessage: String = "",
     val startedAtMs: Long = System.currentTimeMillis(),
-    val finishedAtMs: Long? = null
+    val finishedAtMs: Long? = null,
+    val savedUriString: String? = null,
+    val savedMimeType: String? = null
 ) {
     val canCancel: Boolean
         get() = status == TransferStatus.RUNNING ||
@@ -156,7 +158,9 @@ object TransferManager {
         bytesDone: Long?,
         totalBytes: Long?,
         speedBytesPerSec: Long?,
-        errorMessage: String? = null
+        errorMessage: String? = null,
+        savedUriString: String? = null,
+        savedMimeType: String? = null
     ): Boolean {
         if (id in canceledIds && statusText != TransferStatus.CANCELED) return false
         if (id in pausedIds && statusText == TransferStatus.RUNNING) return false
@@ -212,7 +216,9 @@ object TransferManager {
                         totalBytes = nextTotalBytes,
                         speedBytesPerSec = speedBytesPerSec ?: if (statusText == TransferStatus.RUNNING) item.speedBytesPerSec else 0L,
                         errorMessage = errorMessage ?: if (statusText == TransferStatus.FAILED) detail else "",
-                        finishedAtMs = finishedAt
+                        finishedAtMs = finishedAt,
+                        savedUriString = savedUriString ?: item.savedUriString,
+                        savedMimeType = savedMimeType ?: item.savedMimeType
                     )
                 } else {
                     item

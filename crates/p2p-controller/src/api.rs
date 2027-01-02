@@ -154,7 +154,7 @@ pub async fn get_overview(
         return unauthorized();
     }
 
-    let devices = match state.store.list_devices() {
+    let devices = match state.list_devices().await {
         Ok(list) => list,
         Err(err) => return internal_error(err.to_string()),
     };
@@ -216,7 +216,7 @@ pub async fn get_overview(
 }
 
 async fn build_devices_snapshot(state: &AppState) -> Result<Vec<DeviceInfo>, String> {
-    let mut devices = state.store.list_devices().map_err(|e| e.to_string())?;
+    let mut devices = state.list_devices().await.map_err(|e| e.to_string())?;
     for dev in &mut devices {
         dev.online = state
             .is_device_online(&dev.device_id, dev.online, dev.last_seen_unix)
@@ -377,8 +377,8 @@ pub async fn reconnect_device(
             .into_response();
     }
 
-    match state.store.list_devices() {
-        Ok(devices) if devices.iter().any(|d| d.device_id == device_id) => (
+    match state.get_device(&device_id).await {
+        Ok(Some(_)) => (
             StatusCode::CONFLICT,
             Json(json!({
                 "ok": false,
@@ -387,7 +387,7 @@ pub async fn reconnect_device(
             })),
         )
             .into_response(),
-        Ok(_) => (
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "ok": false, "error": "device_not_found" })),
         )
@@ -450,13 +450,23 @@ pub async fn sse_events(
         },
     );
 
-    Sse::new(event_stream)
+    let mut resp = Sse::new(event_stream)
         .keep_alive(
             KeepAlive::new()
                 .interval(Duration::from_secs(15))
                 .text("keepalive"),
         )
-        .into_response()
+        .into_response();
+    let resp_headers = resp.headers_mut();
+    resp_headers.insert(
+        header::HeaderName::from_static("x-accel-buffering"),
+        header::HeaderValue::from_static("no"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache, no-transform"),
+    );
+    resp
 }
 
 /// `GET /api/v1/network`
@@ -575,11 +585,10 @@ pub async fn put_network(
 
     reconcile_member_virtual_ips(&mut config);
     config.updated_at_unix = unix_now();
-    if let Err(err) = state.store.set_network_config(&config) {
+    if let Err(err) = state.update_network_config(config.clone()).await {
         return internal_error(err.to_string());
     }
 
-    state.set_cached_network_config(config.clone()).await;
     state.emit_event("network");
     let pushed_to = state.broadcast_config(&config).await;
     Json(NetworkUpdateResponse { config, pushed_to }).into_response()
@@ -688,7 +697,24 @@ fn sanitize_host_authority(raw: &str) -> Option<String> {
     })
 }
 
-fn public_url_scheme(fallback: &str) -> &str {
+fn forwarded_proto_scheme(headers: &HeaderMap) -> Option<&'static str> {
+    let raw = headers.get("x-forwarded-proto")?.to_str().ok()?;
+    let first = raw.split(',').next()?.trim();
+    if first.eq_ignore_ascii_case("https") {
+        Some("https")
+    } else if first.eq_ignore_ascii_case("http") {
+        Some("http")
+    } else {
+        None
+    }
+}
+
+fn public_url_scheme(fallback: &str, headers: &HeaderMap, trust_proxy_headers: bool) -> &'static str {
+    if trust_proxy_headers {
+        if let Some(proto) = forwarded_proto_scheme(headers) {
+            return proto;
+        }
+    }
     match fallback.split_once("://") {
         Some((scheme, _)) if scheme.eq_ignore_ascii_case("https") => "https",
         _ => "http",
@@ -702,7 +728,10 @@ fn resolve_controller_url(state: &AppState, headers: &HeaderMap) -> String {
             .and_then(|value| value.to_str().ok())
         {
             if let Some(authority) = sanitize_host_authority(host) {
-                return format!("{}://{authority}", public_url_scheme(&state.public_url));
+                return format!(
+                    "{}://{authority}",
+                    public_url_scheme(&state.public_url, headers, state.trust_proxy_headers)
+                );
             }
         }
     }
@@ -721,8 +750,12 @@ pub async fn get_install_payload(
     }
 
     let controller_url = resolve_controller_url(&state, &headers);
+    let fallback_controller_url = state.fallback_public_url.as_deref();
     let token = state.master_token.as_str();
-    if has_forbidden_install_char(&controller_url) || has_forbidden_install_char(token) {
+    if has_forbidden_install_char(&controller_url)
+        || has_forbidden_install_char(token)
+        || fallback_controller_url.is_some_and(has_forbidden_install_char)
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({
@@ -734,13 +767,17 @@ pub async fn get_install_payload(
             .into_response();
     }
 
-    let bind_uri = format!(
+    let mut bind_uri = format!(
         "p2p-remote://bind?controller={}&token={}",
         percent_encode_query(&controller_url),
         percent_encode_query(token),
     );
+    if let Some(fallback) = fallback_controller_url {
+        bind_uri.push_str("&fallback=");
+        bind_uri.push_str(&percent_encode_query(fallback));
+    }
 
-    match platform.to_ascii_lowercase().as_str() {
+    let mut payload = match platform.to_ascii_lowercase().as_str() {
         "windows" => {
             let ps_ctrl = escape_ps_single_quoted(&controller_url);
             let ps_tok = escape_ps_single_quoted(token);
@@ -749,15 +786,14 @@ pub async fn get_install_payload(
             let command = format!(
                 "$env:P2P_CONTROLLER='{ps_ctrl}'; $env:P2P_TOKEN='{ps_tok}'; irm '{ps_script_url}' | iex"
             );
-            Json(json!({
+            json!({
                 "platform": "windows",
                 "controller_url": controller_url,
                 "token": token,
                 "command": command,
                 "bind_uri": bind_uri,
                 "qr_payload": bind_uri,
-            }))
-            .into_response()
+            })
         }
         "linux" => {
             let sh_ctrl = escape_posix_single_quoted(&controller_url);
@@ -767,35 +803,43 @@ pub async fn get_install_payload(
             let command = format!(
                 "curl -fsSL '{sh_script_url}' | bash -s -- --controller '{sh_ctrl}' --token '{sh_tok}'"
             );
-            Json(json!({
+            json!({
                 "platform": "linux",
                 "controller_url": controller_url,
                 "token": token,
                 "command": command,
                 "bind_uri": bind_uri,
                 "qr_payload": bind_uri,
-            }))
-            .into_response()
+            })
         }
-        "android" => Json(json!({
+        "android" => json!({
             "platform": "android",
             "controller_url": controller_url,
             "token": token,
             "command": bind_uri,
             "bind_uri": bind_uri,
             "qr_payload": bind_uri,
-        }))
-        .into_response(),
-        _ => (
-            StatusCode::BAD_REQUEST,
-            Json(json!({
-                "ok": false,
-                "error": "unsupported_platform",
-                "message": "supported platforms: windows, linux, android",
-            })),
-        )
-            .into_response(),
+        }),
+        _ => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "ok": false,
+                    "error": "unsupported_platform",
+                    "message": "supported platforms: windows, linux, android",
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if let Some(fallback) = fallback_controller_url {
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert("fallback_controller_url".to_string(), json!(fallback));
+        }
     }
+
+    Json(payload).into_response()
 }
 
 const DEFAULT_GITHUB_RELEASE_URL: &str = "https://github.com/2061969365/p2p-remote/releases/latest";
@@ -1059,6 +1103,7 @@ async fn serve_android_latest_apk(
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                .header(header::CACHE_CONTROL, "no-store")
                 .body(Body::empty())
                 .unwrap_or_else(|e| internal_error(e.to_string()));
         }
@@ -1074,7 +1119,8 @@ async fn serve_android_latest_apk(
         )
         .header(header::CONTENT_DISPOSITION, content_disposition)
         .header(header::ACCEPT_RANGES, "bytes")
-        .header(header::CONTENT_LENGTH, len.to_string());
+        .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::CACHE_CONTROL, "no-store");
 
     if let Some(cr) = content_range {
         builder = builder.header(header::CONTENT_RANGE, cr);
@@ -1144,7 +1190,7 @@ pub async fn list_releases(
         return unauthorized();
     }
 
-    match state.store.list_releases() {
+    match state.store.list_releases_async().await {
         Ok(releases) if !releases.is_empty() => Json(releases).into_response(),
         Ok(_) => match state.load_or_refresh_manifest(false).await {
             Ok((_, manifest)) => Json(manifest_to_release_artifacts(&manifest)).into_response(),
@@ -1307,6 +1353,7 @@ async fn serve_release_artifact_impl(
                 .status(StatusCode::RANGE_NOT_SATISFIABLE)
                 .header(header::ACCEPT_RANGES, "bytes")
                 .header(header::CONTENT_RANGE, format!("bytes */{total_size}"))
+                .header(header::CACHE_CONTROL, "no-store")
                 .body(Body::empty())
                 .unwrap_or_else(|e| internal_error(e.to_string()));
         }
@@ -1325,6 +1372,7 @@ async fn serve_release_artifact_impl(
         .header(header::CONTENT_DISPOSITION, content_disposition)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, len.to_string())
+        .header(header::CACHE_CONTROL, "no-store")
         .header("x-artifact-sha256", &art.sha256);
 
     if let Some(cr) = content_range {
@@ -2661,5 +2709,218 @@ mod tests {
             !matches_update_all_filter(&req, p2p_proto::DeviceOs::Linux, "x86_64"),
             "linux-x86_64 must NOT match windows-x86_64/linux-armv7 platforms filter"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_events_sets_anti_buffering_and_no_transform_headers() {
+        use crate::auth::MasterToken;
+        use crate::store::Store;
+
+        let state = AppState::new(
+            Store::open_in_memory().unwrap(),
+            MasterToken::new("tok"),
+            "http://127.0.0.1:18080".to_string(),
+            PathBuf::from("web/dist"),
+        );
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer tok".parse().unwrap());
+        let resp = sse_events(State(state), headers, Query(TokenQuery::default())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-accel-buffering")
+                .and_then(|v| v.to_str().ok()),
+            Some("no")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-cache, no-transform")
+        );
+    }
+
+    #[tokio::test]
+    async fn release_apk_and_artifact_downloads_include_cache_control_no_store() {
+        use crate::auth::MasterToken;
+        use crate::store::Store;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "p2p-controller-no-store-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        std::fs::write(tmp_dir.join(ANDROID_LATEST_APK_FILE), b"APK-BYTES").unwrap();
+        std::fs::write(tmp_dir.join("p2p-agent-linux-x86_64"), b"AGENT-BYTES").unwrap();
+        let unified_manifest = json!({
+            "schema_version": 1,
+            "version": "0.2.31",
+            "published_at": "2027-01-01T00:00:00Z",
+            "targets": {
+                "linux-x86_64": {
+                    "version": "0.2.31",
+                    "artifacts": {
+                        "agent": {
+                            "filename": "p2p-agent-linux-x86_64",
+                            "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+                            "size_bytes": 11,
+                            "url": "/api/v1/releases/download/linux-x86_64/agent"
+                        }
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            tmp_dir.join("latest.json"),
+            serde_json::to_vec(&unified_manifest).unwrap(),
+        )
+        .unwrap();
+
+        let state = AppState::new(
+            Store::open_in_memory().unwrap(),
+            MasterToken::new("tok"),
+            "http://127.0.0.1:18080".to_string(),
+            PathBuf::from("web/dist"),
+        )
+        .with_releases_dir(tmp_dir.clone());
+
+        let apk_resp = download_android_latest_apk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(AndroidApkQuery::default()),
+        )
+        .await;
+        assert_eq!(apk_resp.status(), StatusCode::OK);
+        assert_eq!(
+            apk_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let apk_head = head_android_latest_apk(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(AndroidApkQuery::default()),
+        )
+        .await;
+        assert_eq!(apk_head.status(), StatusCode::OK);
+        assert_eq!(
+            apk_head
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let art_resp = download_release_artifact(
+            State(state.clone()),
+            HeaderMap::new(),
+            AxumPath(("linux-x86_64".to_string(), "agent".to_string())),
+        )
+        .await;
+        assert_eq!(art_resp.status(), StatusCode::OK);
+        assert_eq!(
+            art_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let art_head = head_release_artifact(
+            State(state),
+            HeaderMap::new(),
+            AxumPath(("linux-x86_64".to_string(), "agent".to_string())),
+        )
+        .await;
+        assert_eq!(art_head.status(), StatusCode::OK);
+        assert_eq!(
+            art_head
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn x_forwarded_proto_trusted_proxy_and_fallback_public_url() {
+        use crate::auth::MasterToken;
+        use crate::store::Store;
+
+        // Trusted proxy enabled: X-Forwarded-Proto: https upgrades dynamically derived URL.
+        let trusted_state = AppState::new(
+            Store::open_in_memory().unwrap(),
+            MasterToken::new("tok"),
+            "http://127.0.0.1:18080".to_string(),
+            PathBuf::from("web/dist"),
+        )
+        .with_dynamic_public_url(true)
+        .with_trust_proxy_headers(true)
+        .with_fallback_public_url(Some("https://direct.example.com:18443/".to_string()));
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, "Bearer tok".parse().unwrap());
+        headers.insert(header::HOST, "ctrl.example.com".parse().unwrap());
+        headers.insert("x-forwarded-proto", "https, http".parse().unwrap());
+
+        let resp = get_install_payload(
+            State(trusted_state.clone()),
+            headers.clone(),
+            Query(TokenQuery::default()),
+            AxumPath("android".to_string()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["controller_url"], "https://ctrl.example.com");
+        assert_eq!(
+            v["fallback_controller_url"],
+            "https://direct.example.com:18443"
+        );
+        assert!(v["bind_uri"]
+            .as_str()
+            .unwrap()
+            .contains("controller=https%3A%2F%2Fctrl.example.com"));
+        assert!(v["bind_uri"]
+            .as_str()
+            .unwrap()
+            .contains("&fallback=https%3A%2F%2Fdirect.example.com%3A18443"));
+
+        // Trusted proxy disabled: X-Forwarded-Proto is ignored; unset fallback omits field.
+        let untrusted_state = AppState::new(
+            Store::open_in_memory().unwrap(),
+            MasterToken::new("tok"),
+            "http://127.0.0.1:18080".to_string(),
+            PathBuf::from("web/dist"),
+        )
+        .with_dynamic_public_url(true)
+        .with_trust_proxy_headers(false);
+
+        let resp = get_install_payload(
+            State(untrusted_state),
+            headers,
+            Query(TokenQuery::default()),
+            AxumPath("linux".to_string()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["controller_url"], "http://ctrl.example.com");
+        assert!(v.get("fallback_controller_url").is_none());
+        assert!(!v["bind_uri"].as_str().unwrap().contains("&fallback="));
     }
 }

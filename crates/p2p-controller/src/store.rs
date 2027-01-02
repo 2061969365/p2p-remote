@@ -74,6 +74,7 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         let _ = conn.pragma_update(None, "synchronous", "NORMAL");
+        let _ = conn.pragma_update(None, "journal_size_limit", 16_777_216i64);
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS meta (
@@ -104,6 +105,71 @@ impl Store {
             "#,
         )?;
         Ok(())
+    }
+
+    /// Truncates the SQLite WAL file and runs the SQLite query planner optimizer.
+    pub fn checkpoint_wal(&self) -> Result<(), StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;")?;
+        Ok(())
+    }
+
+    async fn run_blocking<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(Store) -> Result<T, StoreError> + Send + 'static,
+        T: Send + 'static,
+    {
+        let store = self.clone();
+        tokio::task::spawn_blocking(move || f(store))
+            .await
+            .map_err(|err| {
+                StoreError::Io(std::io::Error::other(format!(
+                    "sqlite blocking task failed: {err}"
+                )))
+            })?
+    }
+
+    pub async fn checkpoint_wal_async(&self) -> Result<(), StoreError> {
+        self.run_blocking(|s| s.checkpoint_wal()).await
+    }
+
+    pub async fn get_network_config_async(&self) -> Result<NetworkConfig, StoreError> {
+        self.run_blocking(|s| s.get_network_config()).await
+    }
+
+    pub async fn set_network_config_async(&self, config: NetworkConfig) -> Result<(), StoreError> {
+        self.run_blocking(move |s| s.set_network_config(&config))
+            .await
+    }
+
+    pub async fn upsert_device_async(&self, device: DeviceInfo) -> Result<(), StoreError> {
+        self.run_blocking(move |s| s.upsert_device(&device)).await
+    }
+
+    pub async fn set_device_online_async(
+        &self,
+        device_id: String,
+        online: bool,
+    ) -> Result<(), StoreError> {
+        self.run_blocking(move |s| s.set_device_online(&device_id, online))
+            .await
+    }
+
+    pub async fn list_devices_async(&self) -> Result<Vec<DeviceInfo>, StoreError> {
+        self.run_blocking(|s| s.list_devices()).await
+    }
+
+    pub async fn get_device_async(&self, device_id: String) -> Result<Option<DeviceInfo>, StoreError> {
+        self.run_blocking(move |s| s.get_device(&device_id)).await
+    }
+
+    pub async fn delete_device_async(&self, device_id: String) -> Result<bool, StoreError> {
+        self.run_blocking(move |s| s.delete_device(&device_id))
+            .await
+    }
+
+    pub async fn list_releases_async(&self) -> Result<Vec<ReleaseArtifact>, StoreError> {
+        self.run_blocking(|s| s.list_releases()).await
     }
 
     /// Loads or initializes the master token.
@@ -415,5 +481,22 @@ mod tests {
         assert_eq!(after.nat_type, "RandomSymmetric");
         assert_eq!(after.port_step, 3);
         assert_eq!(after.ipv4_candidates, vec!["203.0.113.20:4099".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn journal_size_limit_and_wal_checkpoint_work() {
+        let store = Store::open_in_memory().expect("open_in_memory");
+        {
+            let conn = store.conn.lock().unwrap();
+            let limit: i64 = conn
+                .query_row("PRAGMA journal_size_limit", [], |row| row.get(0))
+                .expect("read journal_size_limit");
+            assert_eq!(limit, 16_777_216);
+        }
+        store.checkpoint_wal().expect("sync checkpoint_wal");
+        store
+            .checkpoint_wal_async()
+            .await
+            .expect("async checkpoint_wal");
     }
 }

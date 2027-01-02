@@ -314,10 +314,49 @@ if (-not $DownloadedFromController -and -not [string]::IsNullOrWhiteSpace($BaseU
     Write-Warning "TUN is enabled, but $WintunDll does not exist. Place wintun.dll in $InstallDir before starting TUN mode."
 }
 
+function Resolve-StableDeviceId {
+    param(
+        [string]$ConfigFile,
+        [string]$Directory
+    )
+    if (Test-Path $ConfigFile) {
+        try {
+            $lines = Get-Content -Path $ConfigFile -ErrorAction Stop
+            foreach ($line in $lines) {
+                $trimmed = $line.Trim().TrimStart([char]0xFEFF)
+                if ([string]::IsNullOrWhiteSpace($trimmed) -or $trimmed.StartsWith('#')) { continue }
+                if ($trimmed.StartsWith('[')) { break }
+                if ($trimmed -match '^device_id\s*=\s*"([^"]+)"') {
+                    $val = $Matches[1].Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($val)) { return $val }
+                } elseif ($trimmed -match "^device_id\s*=\s*'([^']+)'") {
+                    $val = $Matches[1].Trim()
+                    if (-not [string]::IsNullOrWhiteSpace($val)) { return $val }
+                }
+            }
+        } catch {}
+    }
+
+    $companionPath = Join-Path $Directory "device_id"
+    if (Test-Path $companionPath) {
+        try {
+            $lines = Get-Content -Path $companionPath -ErrorAction Stop
+            foreach ($line in $lines) {
+                $val = $line.Trim().TrimStart([char]0xFEFF)
+                if (-not [string]::IsNullOrWhiteSpace($val)) { return $val }
+            }
+        } catch {}
+    }
+
+    return "node-" + [Guid]::NewGuid().ToString("N").Substring(0, 12).ToLowerInvariant()
+}
+
+$DeviceId = Resolve-StableDeviceId -ConfigFile $ConfigPath -Directory $InstallDir
 $TunBool = if ($TunEnabled) { "true" } else { "false" }
 $TomlContent = @"
 controller_url = "$(Escape-TomlString $ControllerUrl)"
 master_token = "$(Escape-TomlString $Token)"
+device_id = "$(Escape-TomlString $DeviceId)"
 device_name = "$(Escape-TomlString $DeviceName)"
 role = "auto"
 local_api_listen = "$(Escape-TomlString $LocalApiListen)"

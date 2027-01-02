@@ -120,4 +120,12 @@ class FriendlyMessagesTest {
         assertEquals("已连接", UserFacingMessages.connectionStateLabel("CONNECTED"))
         assertEquals("未连接", UserFacingMessages.connectionStateLabel("unknown_state"))
     }
+
+    @Test
+    fun cloudflareHttp413MapsToClearChineseMessage() {
+        val expected = "应急通道单次上传超限（Cloudflare 免费版上限 100 MB），建议切换直连通道或直连域名上传"
+        assertEquals(expected, UserFacingMessages.transferErrorToChinese("HTTP 413: Payload Too Large", null))
+        assertEquals(expected, UserFacingMessages.transferErrorToChinese("Request Entity Too Large", null))
+        assertEquals(expected, UserFacingMessages.lastErrorToChinese("HTTP 413"))
+    }
 }

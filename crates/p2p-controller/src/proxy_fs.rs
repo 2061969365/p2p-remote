@@ -97,6 +97,88 @@ fn proxy_stat_cache_invalidate(device: &str, path: &str) {
     }
 }
 
+const PROXY_THUMB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+type ProxyThumbCacheKey = (String, String, u64, u64, u32);
+
+#[derive(Clone)]
+struct CachedProxyThumb {
+    mime: String,
+    bytes: Bytes,
+}
+
+struct ProxyThumbLruCache {
+    max_bytes: usize,
+    total_bytes: usize,
+    seq: u64,
+    map: std::collections::HashMap<ProxyThumbCacheKey, (u64, CachedProxyThumb)>,
+    order: std::collections::BTreeMap<u64, ProxyThumbCacheKey>,
+}
+
+impl ProxyThumbLruCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: 0,
+            seq: 0,
+            map: std::collections::HashMap::new(),
+            order: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &ProxyThumbCacheKey) -> Option<CachedProxyThumb> {
+        let entry = self.map.get_mut(key)?;
+        self.order.remove(&entry.0);
+        self.seq = self.seq.wrapping_add(1);
+        entry.0 = self.seq;
+        self.order.insert(self.seq, key.clone());
+        Some(entry.1.clone())
+    }
+
+    fn put(&mut self, key: ProxyThumbCacheKey, value: CachedProxyThumb) {
+        let len = value.bytes.len();
+        if len > self.max_bytes {
+            return;
+        }
+        if let Some((old_seq, old_val)) = self.map.remove(&key) {
+            self.order.remove(&old_seq);
+            self.total_bytes = self.total_bytes.saturating_sub(old_val.bytes.len());
+        }
+        while self.total_bytes.saturating_add(len) > self.max_bytes {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((_, evicted)) = self.map.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.order.insert(self.seq, key.clone());
+        self.map.insert(key, (self.seq, value));
+        self.total_bytes = self.total_bytes.saturating_add(len);
+    }
+}
+
+fn proxy_thumb_cache() -> &'static std::sync::Mutex<ProxyThumbLruCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ProxyThumbLruCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ProxyThumbLruCache::new(PROXY_THUMB_CACHE_MAX_BYTES)))
+}
+
+fn proxy_thumb_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
+fn clamp_thumb_dim(raw: Option<u32>) -> u32 {
+    let d = raw.unwrap_or(160);
+    if d == 0 {
+        160
+    } else {
+        d.clamp(64, 320)
+    }
+}
+
 /// Maximum upload size accepted by `/api/v1/proxy-fs/upload` (128 MiB).
 pub const MAX_UPLOAD_BYTES: usize = 128 * 1024 * 1024;
 
@@ -136,6 +218,17 @@ pub struct DevicePathQuery {
     pub token: Option<String>,
     #[serde(default)]
     pub inline: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DeviceThumbQuery {
+    pub device: String,
+    pub path: String,
+    #[serde(default)]
+    pub w: Option<u32>,
+    #[serde(default, rename = "v")]
+    pub _v: Option<String>,
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -179,6 +272,7 @@ struct DownloadPlan {
     len: u64,
     total_size: u64,
     is_range: bool,
+    inline: bool,
     etag: String,
     content_type: &'static str,
     disposition: String,
@@ -337,6 +431,34 @@ fn if_range_matches_etag(if_range_raw: &str, current_etag: &str) -> bool {
     candidate.starts_with('"') && candidate.ends_with('"') && candidate == current
 }
 
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let current = strip_weak_etag_prefix(current_etag);
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|raw| {
+            raw.split(',').any(|part| {
+                let trimmed = part.trim();
+                trimmed == "*" || strip_weak_etag_prefix(trimmed) == current
+            })
+        })
+}
+
+fn is_document_or_text_mime(mime: &str) -> bool {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    base.starts_with("text/")
+        || matches!(
+            base,
+            "application/pdf"
+                | "application/json"
+                | "application/xml"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        )
+}
+
 fn parse_content_length_header(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(header::CONTENT_LENGTH)
@@ -479,6 +601,11 @@ fn build_content_disposition(raw_path: &str) -> String {
 }
 
 fn build_download_response(plan: &DownloadPlan, body: Body) -> Response {
+    let cache_control = if plan.inline && is_document_or_text_mime(plan.content_type) {
+        "no-store, no-transform"
+    } else {
+        "no-transform"
+    };
     let mut builder = Response::builder()
         .status(plan.status)
         .header(header::CONTENT_TYPE, plan.content_type)
@@ -487,7 +614,7 @@ fn build_download_response(plan: &DownloadPlan, body: Body) -> Response {
         .header(header::CONTENT_LENGTH, plan.len.to_string())
         .header(header::ETAG, &plan.etag)
         .header(header::CONTENT_DISPOSITION, &plan.disposition)
-        .header(header::CACHE_CONTROL, "no-transform")
+        .header(header::CACHE_CONTROL, cache_control)
         .header("x-accel-buffering", "no");
 
     if plan.content_type == "image/svg+xml" || plan.content_type.starts_with("text/html") {
@@ -714,6 +841,7 @@ async fn prepare_download(
                         len: end.saturating_sub(start).saturating_add(1),
                         total_size,
                         is_range: true,
+                        inline,
                         etag,
                         content_type,
                         disposition,
@@ -734,6 +862,7 @@ async fn prepare_download(
         len: total_size,
         total_size,
         is_range: false,
+        inline,
         etag,
         content_type,
         disposition,
@@ -1009,6 +1138,214 @@ pub async fn proxy_fs_stat(
     }
 }
 
+fn build_proxy_thumb_ok_response(mime: &str, etag: &str, bytes: Bytes) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::ETAG, etag)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn build_proxy_thumb_not_modified_response(etag: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::ETAG, etag)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::empty())
+        .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn classify_proxy_thumb_err(err: ProxyError) -> Response {
+    match err {
+        ProxyError::Remote(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("thumbnail busy") {
+                api_err(StatusCode::SERVICE_UNAVAILABLE, msg)
+            } else if lower.contains("thumbnail unsupported") {
+                api_err(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg)
+            } else if lower.contains("unknown variant")
+                || lower.contains("unknown op")
+                || lower.contains("unsupported rpc")
+                || lower.contains("unsupported file proxy operation")
+            {
+                api_err(StatusCode::NOT_IMPLEMENTED, msg)
+            } else {
+                api_err(classify_rpc_message(&msg), msg)
+            }
+        }
+        other => proxy_err_response(other),
+    }
+}
+
+/// `GET /api/v1/proxy-fs/thumb?device=<id>&path=<p>&w=<dim>`
+pub async fn proxy_fs_thumb(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DeviceThumbQuery>,
+) -> Response {
+    if !is_authorized(&state, &headers, q.token.as_deref()) {
+        return unauthorized();
+    }
+    if let Err(resp) = ensure_file_proxy_enabled(&state) {
+        return resp;
+    }
+
+    // Critical backward-compat gate: never send RpcOp::Thumbnail over WebSocket to older agents
+    // that do not advertise `capabilities.thumbnails == true` (prevents 30s WS timeouts).
+    match state.store.get_device(&q.device) {
+        Ok(Some(dev)) => {
+            if !dev.capabilities.thumbnails {
+                return api_err(
+                    StatusCode::NOT_IMPLEMENTED,
+                    "remote device does not support thumbnails",
+                );
+            }
+        }
+        Ok(None) => {
+            if !state.has_live_ws(&q.device).await {
+                return api_err(
+                    StatusCode::BAD_GATEWAY,
+                    format!("target device '{}' is offline", q.device),
+                );
+            }
+            return api_err(
+                StatusCode::NOT_IMPLEMENTED,
+                "remote device does not support thumbnails",
+            );
+        }
+        Err(e) => {
+            return api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
+    }
+
+    let max_dim = clamp_thumb_dim(q.w);
+
+    // Fast path: stat cache hit -> check 304 / LRU cache before touching WS or semaphore.
+    if let Some(entry) = proxy_stat_cache_get(&q.device, &q.path) {
+        if entry.is_dir {
+            return api_err(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "thumbnail unsupported: path is a directory",
+            );
+        }
+        let etag = format!("\"thumb-{}-{}-{}\"", entry.size, entry.modified_unix, max_dim);
+        if if_none_match_matches(&headers, &etag) {
+            return build_proxy_thumb_not_modified_response(&etag);
+        }
+        let cache_key: ProxyThumbCacheKey = (
+            q.device.clone(),
+            q.path.clone(),
+            entry.size,
+            entry.modified_unix,
+            max_dim,
+        );
+        if let Ok(mut guard) = proxy_thumb_cache().lock() {
+            if let Some(hit) = guard.get(&cache_key) {
+                return build_proxy_thumb_ok_response(&hit.mime, &etag, hit.bytes);
+            }
+        }
+    }
+
+    // Dedicated controller-side concurrency cap so thumbnails can never starve ListDir/ReadChunk.
+    let Ok(_permit) = proxy_thumb_semaphore().try_acquire() else {
+        return api_err(StatusCode::SERVICE_UNAVAILABLE, "thumbnail busy");
+    };
+
+    let entry = if let Some(cached) = proxy_stat_cache_get(&q.device, &q.path) {
+        cached
+    } else {
+        let entry = match state
+            .send_file_proxy_request(
+                &q.device,
+                RpcOp::Stat {
+                    path: q.path.clone(),
+                },
+                PROXY_OP_TIMEOUT,
+            )
+            .await
+        {
+            Ok(RpcData::FileStat { entry }) => entry,
+            Ok(_) => return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
+            Err(err) => return proxy_err_response(err),
+        };
+        if !entry.is_dir && entry.size > 0 {
+            proxy_stat_cache_put(&q.device, &q.path, &entry);
+        }
+        entry
+    };
+
+    if entry.is_dir {
+        return api_err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "thumbnail unsupported: path is a directory",
+        );
+    }
+
+    let etag = format!("\"thumb-{}-{}-{}\"", entry.size, entry.modified_unix, max_dim);
+    if if_none_match_matches(&headers, &etag) {
+        return build_proxy_thumb_not_modified_response(&etag);
+    }
+
+    let cache_key: ProxyThumbCacheKey = (
+        q.device.clone(),
+        q.path.clone(),
+        entry.size,
+        entry.modified_unix,
+        max_dim,
+    );
+    if let Ok(mut guard) = proxy_thumb_cache().lock() {
+        if let Some(hit) = guard.get(&cache_key) {
+            return build_proxy_thumb_ok_response(&hit.mime, &etag, hit.bytes);
+        }
+    }
+
+    match state
+        .send_file_proxy_request(
+            &q.device,
+            RpcOp::Thumbnail {
+                path: q.path.clone(),
+                max_dim,
+            },
+            PROXY_OP_TIMEOUT,
+        )
+        .await
+    {
+        Ok(RpcData::Thumbnail { mime, data_b64, .. }) => {
+            let bytes = match BASE64.decode(&data_b64) {
+                Ok(b) => Bytes::from(b),
+                Err(e) => {
+                    return api_err(
+                        StatusCode::BAD_GATEWAY,
+                        format!("invalid base64 thumbnail: {e}"),
+                    );
+                }
+            };
+            let content_type = if mime.trim().is_empty() {
+                "image/jpeg".to_string()
+            } else {
+                mime
+            };
+            if let Ok(mut guard) = proxy_thumb_cache().lock() {
+                guard.put(
+                    cache_key,
+                    CachedProxyThumb {
+                        mime: content_type.clone(),
+                        bytes: bytes.clone(),
+                    },
+                );
+            }
+            build_proxy_thumb_ok_response(&content_type, &etag, bytes)
+        }
+        Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
+        Err(err) => classify_proxy_thumb_err(err),
+    }
+}
+
 /// `HEAD /api/v1/proxy-fs/download?device=<id>&path=<p>`
 pub async fn proxy_fs_download_head(
     State(state): State<AppState>,
@@ -1030,13 +1367,23 @@ pub async fn proxy_fs_download_head(
 }
 
 fn build_virtual_download_response(plan: &DownloadPlan, body: Body) -> Response {
-    Response::builder()
+    let cache_control = if plan.inline && is_document_or_text_mime(plan.content_type) {
+        "no-store, no-transform"
+    } else {
+        "no-transform"
+    };
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, plan.content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::ACCEPT_RANGES, "none")
         .header(header::CONTENT_DISPOSITION, &plan.disposition)
-        .header(header::CACHE_CONTROL, "no-transform")
-        .header("x-accel-buffering", "no")
+        .header(header::CACHE_CONTROL, cache_control)
+        .header("x-accel-buffering", "no");
+    if plan.content_type == "image/svg+xml" || plan.content_type.starts_with("text/html") {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+    }
+    builder
         .body(body)
         .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
@@ -1913,6 +2260,7 @@ mod tests {
             len: 10,
             total_size: 10,
             is_range: false,
+            inline: true,
             etag: "\"10-1\"".to_string(),
             content_type: infer_mime_type("/movies/clip.mp4"),
             disposition: inline_disp,
@@ -1923,6 +2271,12 @@ mod tests {
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
             Some("video/mp4")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-transform")
         );
         assert!(resp
             .headers()
@@ -1941,6 +2295,7 @@ mod tests {
             len: 16,
             total_size: 16,
             is_range: false,
+            inline: true,
             etag: "\"16-1\"".to_string(),
             content_type: infer_mime_type("/icons/logo.svg"),
             disposition: build_content_disposition_with_mode("/icons/logo.svg", true),
@@ -1969,6 +2324,233 @@ mod tests {
             progressive_proxy_pipeline_depth(0, 4) >= 2,
             "Chunk 0 must overlap with Chunk 1 (depth >= 2) to eliminate a full RTT stall before playback buffer fills"
         );
+    }
+
+    #[test]
+    fn inline_document_preview_sets_no_store_cache_control() {
+        let pdf_plan = DownloadPlan {
+            status: StatusCode::OK,
+            start: 0,
+            end: 9,
+            len: 10,
+            total_size: 10,
+            is_range: false,
+            inline: true,
+            etag: "\"10-1\"".to_string(),
+            content_type: infer_mime_type("/docs/manual.pdf"),
+            disposition: build_content_disposition_with_mode("/docs/manual.pdf", true),
+        };
+        let resp_pdf = build_download_response(&pdf_plan, Body::empty());
+        assert_eq!(
+            resp_pdf
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store, no-transform")
+        );
+
+        let txt_plan = DownloadPlan {
+            content_type: infer_mime_type("/docs/notes.txt"),
+            ..pdf_plan
+        };
+        let resp_txt = build_download_response(&txt_plan, Body::empty());
+        assert_eq!(
+            resp_txt
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store, no-transform")
+        );
+
+        let attach_plan = DownloadPlan {
+            inline: false,
+            ..txt_plan
+        };
+        let resp_attach = build_download_response(&attach_plan, Body::empty());
+        assert_eq!(
+            resp_attach
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-transform")
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_thumb_capability_gate_returns_501_without_ws_hang_and_serves_new_nodes() {
+        use crate::state::{AgentSender, FileProxyReply};
+        use p2p_proto::{ControllerToAgent, DeviceCapabilities, DeviceInfo, DeviceOs, NetworkConfig};
+
+        let store = crate::Store::open_in_memory().unwrap();
+        let mut net_cfg = NetworkConfig::default();
+        net_cfg.allow_file_proxy = true;
+        store.set_network_config(&net_cfg).unwrap();
+        let state = AppState::new(
+            store,
+            crate::MasterToken::new("proxy-thumb-tok".to_string()),
+            "http://127.0.0.1".to_string(),
+            std::path::PathBuf::from("web/dist"),
+        );
+
+        // 1. Register an older agent (`capabilities.thumbnails = false`) with a live channel.
+        let legacy_dev = DeviceInfo {
+            device_id: "legacy-node".to_string(),
+            name: "Legacy".to_string(),
+            os: DeviceOs::Linux,
+            arch: "armv7".to_string(),
+            version: "0.2.29".to_string(),
+            online: true,
+            nat_type: "cone".to_string(),
+            port_step: 1,
+            ipv4_candidates: Vec::new(),
+            ipv6_candidates: Vec::new(),
+            virtual_ip: None,
+            last_seen_unix: 1_700_000_000,
+            capabilities: DeviceCapabilities {
+                file_manager: true,
+                power_control: false,
+                tun_supported: true,
+                ota_update: true,
+                thumbnails: false,
+            },
+        };
+        let (legacy_tx, _ctrl_rx, mut legacy_proxy_rx) = AgentSender::channel_pair();
+        state
+            .register_agent_with_device(&legacy_dev, 1, legacy_tx)
+            .await
+            .unwrap();
+
+        let resp_501 = tokio::time::timeout(
+            Duration::from_secs(1),
+            proxy_fs_thumb(
+                State(state.clone()),
+                HeaderMap::new(),
+                Query(DeviceThumbQuery {
+                    device: "legacy-node".to_string(),
+                    path: "/photos/old.jpg".to_string(),
+                    w: Some(160),
+                    _v: None,
+                    token: Some("proxy-thumb-tok".to_string()),
+                }),
+            ),
+        )
+        .await
+        .expect("501 capability gate must return immediately without waiting on WS");
+        assert_eq!(resp_501.status(), StatusCode::NOT_IMPLEMENTED);
+        assert!(
+            legacy_proxy_rx.try_recv().is_err(),
+            "must NOT send any FileProxyRequest over WS to legacy node"
+        );
+
+        // 2. Register a modern agent (`capabilities.thumbnails = true`) and verify 200 + ETag + 304.
+        let modern_dev = DeviceInfo {
+            device_id: "modern-node".to_string(),
+            capabilities: DeviceCapabilities {
+                thumbnails: true,
+                ..legacy_dev.capabilities.clone()
+            },
+            ..legacy_dev
+        };
+        let (modern_tx, _m_ctrl_rx, mut modern_proxy_rx) = AgentSender::channel_pair();
+        state
+            .register_agent_with_device(&modern_dev, 2, modern_tx)
+            .await
+            .unwrap();
+
+        let state_responder = state.clone();
+        let responder = tokio::spawn(async move {
+            let fake_jpeg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+            while let Some(ControllerToAgent::FileProxyRequest { request_id, op }) =
+                modern_proxy_rx.recv().await
+            {
+                let reply = match op {
+                    RpcOp::Stat { path } => FileProxyReply {
+                        ok: true,
+                        error: None,
+                        data: Some(RpcData::FileStat {
+                            entry: FileEntry {
+                                name: "pic.jpg".to_string(),
+                                path,
+                                is_dir: false,
+                                size: 4096,
+                                modified_unix: 1_700_000_123,
+                                readonly: false,
+                            },
+                        }),
+                    },
+                    RpcOp::Thumbnail { .. } => FileProxyReply {
+                        ok: true,
+                        error: None,
+                        data: Some(RpcData::Thumbnail {
+                            mime: "image/jpeg".to_string(),
+                            data_b64: BASE64.encode(&fake_jpeg),
+                            width: 160,
+                            height: 120,
+                        }),
+                    },
+                    _ => FileProxyReply {
+                        ok: false,
+                        error: Some("unexpected".to_string()),
+                        data: None,
+                    },
+                };
+                state_responder.resolve_file_proxy_response(&request_id, reply);
+            }
+        });
+
+        let resp_200 = proxy_fs_thumb(
+            State(state.clone()),
+            HeaderMap::new(),
+            Query(DeviceThumbQuery {
+                device: "modern-node".to_string(),
+                path: "/photos/pic.jpg".to_string(),
+                w: Some(160),
+                _v: None,
+                token: Some("proxy-thumb-tok".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_200.status(), StatusCode::OK);
+        assert_eq!(
+            resp_200
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            resp_200
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=3600")
+        );
+        let etag = resp_200
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag header")
+            .to_string();
+        assert_eq!(etag, "\"thumb-4096-1700000123-160\"");
+
+        // Conditional If-None-Match -> 304 Not Modified
+        let mut cond_headers = HeaderMap::new();
+        cond_headers.insert(header::IF_NONE_MATCH, etag.parse().unwrap());
+        let resp_304 = proxy_fs_thumb(
+            State(state.clone()),
+            cond_headers,
+            Query(DeviceThumbQuery {
+                device: "modern-node".to_string(),
+                path: "/photos/pic.jpg".to_string(),
+                w: Some(160),
+                _v: None,
+                token: Some("proxy-thumb-tok".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+        responder.abort();
     }
 
 }

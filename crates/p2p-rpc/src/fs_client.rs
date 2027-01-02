@@ -22,6 +22,15 @@ pub const RPC_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Callback invoked during chunked transfers as `(bytes_transferred, total_bytes)`.
 pub type ProgressCallback<'a> = &'a mut (dyn FnMut(u64, u64) + Send);
 
+/// Decoded thumbnail payload returned by [`RpcClient::thumbnail`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThumbnailPayload {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// Stateful client bound to a single `CONTROL_RPC_RULE_IDX` tunnel stream.
 pub struct RpcClient {
     stream: TunnelFrameStream,
@@ -105,6 +114,37 @@ impl RpcClient {
             .await?
         {
             RpcData::FileStat { entry } => Ok(entry),
+            _ => Err(RpcError::UnexpectedResponse),
+        }
+    }
+
+    /// Generate and fetch a JPEG thumbnail for `path` on the remote peer.
+    pub async fn thumbnail(
+        &mut self,
+        path: &str,
+        max_dim: u32,
+    ) -> Result<ThumbnailPayload, RpcError> {
+        match self
+            .call(RpcOp::Thumbnail {
+                path: path.to_string(),
+                max_dim,
+            })
+            .await?
+        {
+            RpcData::Thumbnail {
+                mime,
+                data_b64,
+                width,
+                height,
+            } => {
+                let bytes = BASE64.decode(&data_b64)?;
+                Ok(ThumbnailPayload {
+                    mime,
+                    bytes,
+                    width,
+                    height,
+                })
+            }
             _ => Err(RpcError::UnexpectedResponse),
         }
     }

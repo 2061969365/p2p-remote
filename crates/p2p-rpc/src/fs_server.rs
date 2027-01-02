@@ -400,6 +400,7 @@ pub async fn handle_fs_op(policy: &FsPolicy, op: RpcOp) -> Option<Result<RpcData
         RpcOp::Mkdir { path } => handle_mkdir(policy, &path).await,
         RpcOp::Rename { from, to } => handle_rename(policy, &from, &to).await,
         RpcOp::Delete { path, recursive } => handle_delete(policy, &path, recursive).await,
+        RpcOp::Thumbnail { path, max_dim } => handle_thumbnail(policy, &path, max_dim).await,
         RpcOp::PowerAction { .. } => return None,
     })
 }
@@ -719,6 +720,325 @@ async fn handle_delete(
     Ok(RpcData::Unit)
 }
 
+const DEFAULT_THUMB_MAX_DIM: u32 = 160;
+const MIN_THUMB_MAX_DIM: u32 = 64;
+const MAX_THUMB_MAX_DIM: u32 = 320;
+const VIDEO_THUMB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+#[cfg(target_arch = "arm")]
+const MAX_IMAGE_THUMB_BYTES: u64 = 10 * 1024 * 1024;
+#[cfg(not(target_arch = "arm"))]
+const MAX_IMAGE_THUMB_BYTES: u64 = 20 * 1024 * 1024;
+
+#[cfg(target_arch = "arm")]
+const MAX_IMAGE_THUMB_PIXELS: u64 = 16_000_000;
+#[cfg(not(target_arch = "arm"))]
+const MAX_IMAGE_THUMB_PIXELS: u64 = 40_000_000;
+
+fn image_thumb_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| {
+        #[cfg(target_arch = "arm")]
+        let permits = 1;
+        #[cfg(not(target_arch = "arm"))]
+        let permits = 2;
+        tokio::sync::Semaphore::new(permits)
+    })
+}
+
+fn video_thumb_semaphore() -> &'static tokio::sync::Semaphore {
+    static SEM: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SEM.get_or_init(|| tokio::sync::Semaphore::new(1))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThumbMediaKind {
+    Image,
+    Video,
+    Unsupported,
+}
+
+fn classify_thumb_media(path: &Path) -> ThumbMediaKind {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "jpg" | "jpeg" | "png" | "webp" | "gif" | "bmp" => ThumbMediaKind::Image,
+        "mp4" | "m4v" | "webm" | "mov" | "mkv" | "avi" | "ogv" | "ts" | "m2ts" | "mts"
+        | "flv" | "f4v" | "wmv" | "asf" | "rmvb" | "rm" | "vob" | "mpg" | "mpeg" | "3gp"
+        | "3g2" | "mxf" => ThumbMediaKind::Video,
+        _ => ThumbMediaKind::Unsupported,
+    }
+}
+
+fn clamp_thumb_dim(max_dim: u32) -> u32 {
+    if max_dim == 0 {
+        DEFAULT_THUMB_MAX_DIM
+    } else {
+        max_dim.clamp(MIN_THUMB_MAX_DIM, MAX_THUMB_MAX_DIM)
+    }
+}
+
+fn find_ffmpeg_cli() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("P2P_FFMPEG_PATH") {
+        let p = PathBuf::from(explicit);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    #[cfg(windows)]
+    let names = ["ffmpeg.exe", "ffmpeg"];
+    #[cfg(not(windows))]
+    let names = ["ffmpeg"];
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+            #[cfg(windows)]
+            if let Some(local_app_data) = dir.parent() {
+                let winget_link = local_app_data
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("ffmpeg.exe");
+                if winget_link.is_file() {
+                    return Some(winget_link);
+                }
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for name in names {
+                let candidate = dir.join(name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        let mut extras: Vec<PathBuf> = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            extras.push(
+                PathBuf::from(local)
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("ffmpeg.exe"),
+            );
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            extras.push(
+                PathBuf::from(profile)
+                    .join("AppData")
+                    .join("Local")
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("ffmpeg.exe"),
+            );
+        }
+        extras.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"));
+        extras.push(PathBuf::from(r"C:\ffmpeg\bin\ffmpeg.exe"));
+        for candidate in extras {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
+}
+
+async fn run_ffmpeg_thumb_once(
+    ffmpeg: &Path,
+    input_path: &str,
+    seek_secs: &str,
+    max_dim: u32,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
+    let mut cmd = tokio::process::Command::new(ffmpeg);
+    cmd.arg("-hide_banner")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-threads")
+        .arg("1")
+        .arg("-ss")
+        .arg(seek_secs)
+        .arg("-i")
+        .arg(input_path)
+        .arg("-frames:v")
+        .arg("1")
+        .arg("-vf")
+        .arg(format!(
+            "scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease"
+        ))
+        .arg("-q:v")
+        .arg("6")
+        .arg("-f")
+        .arg("image2pipe")
+        .arg("-vcodec")
+        .arg("mjpeg")
+        .arg("pipe:1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("thumbnail unsupported: ffmpeg spawn failed: {e}"))?;
+
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(Ok(output)) => Ok(output.stdout),
+        Ok(Err(e)) => Err(format!("thumbnail unsupported: ffmpeg failed: {e}")),
+        Err(_) => Err("thumbnail unsupported: ffmpeg timed out".to_string()),
+    }
+}
+
+/// Generate a non-blocking JPEG thumbnail in memory (zero disk temp files).
+pub async fn handle_thumbnail(
+    policy: &FsPolicy,
+    raw_path: &str,
+    max_dim: u32,
+) -> Result<RpcData, String> {
+    let path = validate_path_cached_for_read(policy, raw_path).await?;
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("stat '{}' failed: {e}", raw_path))?;
+    if meta.is_dir() {
+        return Err("thumbnail unsupported: path is a directory".to_string());
+    }
+    if !meta.file_type().is_file() {
+        return Err("thumbnail unsupported: not a regular file".to_string());
+    }
+
+    let max_dim = clamp_thumb_dim(max_dim);
+    match classify_thumb_media(&path) {
+        ThumbMediaKind::Image => {
+            if meta.len() > MAX_IMAGE_THUMB_BYTES {
+                return Err("thumbnail unsupported: file too large".to_string());
+            }
+            let _permit = image_thumb_semaphore()
+                .try_acquire()
+                .map_err(|_| "thumbnail busy".to_string())?;
+
+            let path_owned = path.clone();
+            let (jpeg_bytes, width, height) = tokio::task::spawn_blocking(move || {
+                let reader = image::ImageReader::open(&path_owned)
+                    .map_err(|e| format!("thumbnail open failed: {e}"))?
+                    .with_guessed_format()
+                    .map_err(|e| format!("thumbnail unsupported: image format error: {e}"))?;
+                let (w, h) = reader
+                    .into_dimensions()
+                    .map_err(|e| format!("thumbnail unsupported: invalid image header: {e}"))?;
+                if w == 0 || h == 0 || (w as u64).saturating_mul(h as u64) > MAX_IMAGE_THUMB_PIXELS
+                {
+                    return Err("thumbnail unsupported: image dimensions too large".to_string());
+                }
+
+                let img = image::ImageReader::open(&path_owned)
+                    .map_err(|e| format!("thumbnail open failed: {e}"))?
+                    .with_guessed_format()
+                    .map_err(|e| format!("thumbnail unsupported: image format error: {e}"))?
+                    .decode()
+                    .map_err(|e| format!("thumbnail unsupported: image decode failed: {e}"))?;
+
+                let resized = if w > max_dim || h > max_dim {
+                    let filter = if w.max(h) > max_dim.saturating_mul(4) {
+                        image::imageops::FilterType::Nearest
+                    } else {
+                        image::imageops::FilterType::Triangle
+                    };
+                    img.resize(max_dim, max_dim, filter)
+                } else {
+                    img
+                };
+
+                let rgb = resized.to_rgb8();
+                let out_w = rgb.width();
+                let out_h = rgb.height();
+                let mut out = Vec::new();
+                let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 72);
+                encoder
+                    .encode(rgb.as_raw(), out_w, out_h, image::ExtendedColorType::Rgb8)
+                    .map_err(|e| format!("thumbnail encode failed: {e}"))?;
+                Ok::<(Vec<u8>, u32, u32), String>((out, out_w, out_h))
+            })
+            .await
+            .map_err(|e| format!("thumbnail task panicked: {e}"))??;
+
+            Ok(RpcData::Thumbnail {
+                mime: "image/jpeg".to_string(),
+                data_b64: BASE64.encode(&jpeg_bytes),
+                width,
+                height,
+            })
+        }
+        ThumbMediaKind::Video => {
+            let Some(ffmpeg) = find_ffmpeg_cli() else {
+                return Err("thumbnail unsupported: ffmpeg unavailable".to_string());
+            };
+            let _permit = video_thumb_semaphore()
+                .try_acquire()
+                .map_err(|_| "thumbnail busy".to_string())?;
+
+            let canonical = tokio::fs::canonicalize(&path)
+                .await
+                .unwrap_or_else(|_| path.clone());
+            let clean_input = display_clean_path(&canonical);
+            let deadline = std::time::Instant::now() + VIDEO_THUMB_TIMEOUT;
+
+            let mut bytes =
+                run_ffmpeg_thumb_once(&ffmpeg, &clean_input, "1", max_dim, VIDEO_THUMB_TIMEOUT)
+                    .await?;
+            if bytes.is_empty() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err("thumbnail unsupported: ffmpeg timed out".to_string());
+                }
+                bytes =
+                    run_ffmpeg_thumb_once(&ffmpeg, &clean_input, "0", max_dim, remaining).await?;
+            }
+            if bytes.is_empty() {
+                return Err("thumbnail unsupported: empty video thumbnail".to_string());
+            }
+
+            let (width, height) = image::ImageReader::with_format(
+                std::io::Cursor::new(&bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .into_dimensions()
+            .unwrap_or((0, 0));
+
+            Ok(RpcData::Thumbnail {
+                mime: "image/jpeg".to_string(),
+                data_b64: BASE64.encode(&bytes),
+                width,
+                height,
+            })
+        }
+        ThumbMediaKind::Unsupported => Err("thumbnail unsupported: media type".to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -835,6 +1155,113 @@ mod tests {
         );
 
         assert_eq!(ANDROID_ROOT_CANDIDATES, ["/storage/emulated/0", "/sdcard"]);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn handle_thumbnail_generates_jpeg_for_png_and_jpeg_and_enforces_limits() {
+        let base = std::env::temp_dir().join(format!(
+            "p2p-rpc-thumb-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let policy = FsPolicy {
+            enabled: true,
+            allowed_roots: vec![base.clone()],
+            read_only: false,
+        };
+
+        // 1. PNG image (400x200) -> resized to 160x80 JPEG
+        let png_path = base.join("sample.png");
+        let img = image::RgbImage::from_fn(400, 200, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
+        });
+        img.save_with_format(&png_path, image::ImageFormat::Png)
+            .unwrap();
+
+        let res = handle_fs_op(
+            &policy,
+            RpcOp::Thumbnail {
+                path: png_path.to_string_lossy().into_owned(),
+                max_dim: 0, // default 160
+            },
+        )
+        .await
+        .unwrap()
+        .expect("png thumbnail should succeed");
+        match res {
+            RpcData::Thumbnail {
+                mime,
+                data_b64,
+                width,
+                height,
+            } => {
+                assert_eq!(mime, "image/jpeg");
+                assert_eq!(width, 160);
+                assert_eq!(height, 80);
+                let bytes = BASE64.decode(&data_b64).unwrap();
+                assert!(bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
+            }
+            other => panic!("unexpected RpcData: {other:?}"),
+        }
+
+        // 2. JPEG image (500x500) with max_dim=1000 clamped to 320 -> 320x320 JPEG
+        let jpg_path = base.join("photo.jpg");
+        let img2 = image::RgbImage::from_pixel(500, 500, image::Rgb([32, 160, 220]));
+        img2.save_with_format(&jpg_path, image::ImageFormat::Jpeg)
+            .unwrap();
+
+        let res2 = handle_thumbnail(&policy, &jpg_path.to_string_lossy(), 1000)
+            .await
+            .expect("jpeg thumbnail should succeed");
+        match res2 {
+            RpcData::Thumbnail {
+                mime,
+                width,
+                height,
+                ..
+            } => {
+                assert_eq!(mime, "image/jpeg");
+                assert_eq!(width, 320);
+                assert_eq!(height, 320);
+            }
+            other => panic!("unexpected RpcData: {other:?}"),
+        }
+
+        // 3. Unsupported media type (.txt) -> "thumbnail unsupported"
+        let txt_path = base.join("notes.txt");
+        std::fs::write(&txt_path, b"hello world").unwrap();
+        let err_txt = handle_thumbnail(&policy, &txt_path.to_string_lossy(), 160)
+            .await
+            .unwrap_err();
+        assert!(err_txt.contains("thumbnail unsupported"));
+
+        // 4. Oversized file (> MAX_IMAGE_THUMB_BYTES) -> "thumbnail unsupported: file too large"
+        let big_path = base.join("huge.jpg");
+        let big_file = std::fs::File::create(&big_path).unwrap();
+        big_file.set_len(MAX_IMAGE_THUMB_BYTES + 1).unwrap();
+        drop(big_file);
+        let err_big = handle_thumbnail(&policy, &big_path.to_string_lossy(), 160)
+            .await
+            .unwrap_err();
+        assert!(err_big.contains("thumbnail unsupported: file too large"));
+
+        // 5. Busy semaphore immediately returns "thumbnail busy" without blocking
+        let sem = image_thumb_semaphore();
+        let mut held = Vec::new();
+        while let Ok(p) = sem.try_acquire() {
+            held.push(p);
+        }
+        let err_busy = handle_thumbnail(&policy, &png_path.to_string_lossy(), 160)
+            .await
+            .unwrap_err();
+        assert!(err_busy.contains("thumbnail busy"));
+        drop(held);
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

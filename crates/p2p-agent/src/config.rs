@@ -190,6 +190,7 @@ impl AgentConfig {
                 power_control: self.power_enabled,
                 tun_supported: cfg!(any(target_os = "linux", windows, target_os = "android")),
                 ota_update: self.self_update_enabled,
+                thumbnails: true,
             },
         }
     }

@@ -164,6 +164,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -393,7 +394,8 @@ private data class CachedFolderState(
     val browsingPath: String? = null,
     val entries: List<FileEntry> = emptyList(),
     val scrollIndex: Int = 0,
-    val scrollOffset: Int = 0
+    val scrollOffset: Int = 0,
+    val navBackStack: List<String?> = emptyList()
 )
 
 /**
@@ -406,7 +408,12 @@ private object FileBrowserStateCache {
     fun get(hostId: String): CachedFolderState =
         if (hostId.isBlank()) CachedFolderState() else map[hostId] ?: CachedFolderState()
 
-    fun updateFolder(hostId: String, path: String?, entries: List<FileEntry>) {
+    fun updateFolder(
+        hostId: String,
+        path: String?,
+        entries: List<FileEntry>,
+        navBackStack: List<String?>? = null
+    ) {
         if (hostId.isBlank()) return
         map.compute(hostId) { _, existing ->
             val base = existing ?: CachedFolderState()
@@ -415,7 +422,8 @@ private object FileBrowserStateCache {
                 browsingPath = path,
                 entries = entries,
                 scrollIndex = if (dirChanged) 0 else base.scrollIndex,
-                scrollOffset = if (dirChanged) 0 else base.scrollOffset
+                scrollOffset = if (dirChanged) 0 else base.scrollOffset,
+                navBackStack = navBackStack ?: base.navBackStack
             )
         }
     }
@@ -450,6 +458,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        PreviewCacheManager.sweepAsync(applicationContext)
         enableEdgeToEdge()
         handleIncomingIntent(intent)
         setContent {
@@ -4192,14 +4201,7 @@ private fun TransferRecordCard(rec: TransferRecord) {
     }
 }
 
-private fun normalizeCustomShortcutKey(path: String): String {
-    val trimmed = path.trim().replace('/', '\\').trimEnd('\\')
-    return if (trimmed.length == 2 && trimmed[1] == ':') {
-        "$trimmed\\".lowercase(Locale.US)
-    } else {
-        trimmed.lowercase(Locale.US)
-    }
-}
+private fun normalizeCustomShortcutKey(path: String): String = normalizeShortcutPathKey(path)
 
 @Composable
 private fun TransferTab(
@@ -4245,10 +4247,15 @@ private fun TransferTab(
     val initialCache = remember(activeHostKey) { FileBrowserStateCache.get(activeHostKey) }
     var browsingPath by remember(activeHostKey) { mutableStateOf(initialCache.browsingPath) }
     var entries by remember(activeHostKey) { mutableStateOf(initialCache.entries) }
+    var navBackStack by remember(activeHostKey) { mutableStateOf(initialCache.navBackStack) }
     var diskRoots by remember(activeHostKey) { mutableStateOf<List<String>>(emptyList()) }
     var shortcuts by remember(activeHostKey) { mutableStateOf<List<ShortcutEntry>>(emptyList()) }
     var customShortcuts by remember(activeHostKey) { mutableStateOf(bindStore.loadCustomShortcuts(activeHostKey)) }
+    var shortcutPrefs by remember(activeHostKey) { mutableStateOf(bindStore.loadShortcutPrefs(activeHostKey)) }
     var defaultHomeDir by remember(activeHostKey) { mutableStateOf(bindStore.loadDefaultHomeDir(activeHostKey)) }
+    var isEditingShortcuts by remember(activeHostKey) { mutableStateOf(false) }
+    var renamingShortcutTarget by remember(activeHostKey) { mutableStateOf<Pair<ShortcutEntry, Boolean>?>(null) }
+    var showAddCustomShortcutDialog by remember(activeHostKey) { mutableStateOf(false) }
     var sortField by remember(activeHostKey) { mutableStateOf(FileSortField.NAME) }
     var sortAscending by remember(activeHostKey) { mutableStateOf(true) }
     var typeFilter by remember(activeHostKey, browsingPath) { mutableStateOf(FileTypeFilter.ALL) }
@@ -4276,8 +4283,23 @@ private fun TransferTab(
         )
     }
 
-    LaunchedEffect(activeHostKey, browsingPath, entries) {
-        FileBrowserStateCache.updateFolder(activeHostKey, browsingPath, entries)
+    val latestBrowsingPath by rememberUpdatedState(browsingPath)
+    val latestEntries by rememberUpdatedState(entries)
+    val latestNavBackStack by rememberUpdatedState(navBackStack)
+
+    LaunchedEffect(activeHostKey, browsingPath, entries, navBackStack) {
+        FileBrowserStateCache.updateFolder(activeHostKey, browsingPath, entries, navBackStack)
+    }
+
+    DisposableEffect(activeHostKey) {
+        onDispose {
+            FileBrowserStateCache.updateFolder(
+                activeHostKey,
+                latestBrowsingPath,
+                latestEntries,
+                latestNavBackStack
+            )
+        }
     }
 
     LaunchedEffect(activeHostKey, browsingPath, browserListState) {
@@ -4290,11 +4312,18 @@ private fun TransferTab(
             }
     }
 
-    val defaultUploadBasePath = remember(browsingPath, shortcuts, customShortcuts, diskRoots, isWindowsHost) {
+    val visibleShortcuts = remember(shortcuts, shortcutPrefs) {
+        resolveVisibleShortcuts(shortcuts, shortcutPrefs)
+    }
+    val hiddenShortcuts = remember(shortcuts, shortcutPrefs) {
+        resolveHiddenShortcuts(shortcuts, shortcutPrefs)
+    }
+
+    val defaultUploadBasePath = remember(browsingPath, visibleShortcuts, customShortcuts, diskRoots, isWindowsHost) {
         browsingPath
             ?: customShortcuts.firstOrNull()?.path
-            ?: shortcuts.firstOrNull { it.kind.equals("downloads", ignoreCase = true) }?.path
-            ?: shortcuts.firstOrNull()?.path
+            ?: visibleShortcuts.firstOrNull { it.kind.equals("downloads", ignoreCase = true) }?.path
+            ?: visibleShortcuts.firstOrNull()?.path
             ?: diskRoots.firstOrNull()
             ?: if (isWindowsHost) "C:\\" else "/"
     }
@@ -4368,14 +4397,18 @@ private fun TransferTab(
         }
     }
 
-    val openFolder: (String) -> Unit = { path ->
+    fun openFolder(path: String, pushHistory: Boolean = true) {
         val hostId = activeHost?.deviceId.orEmpty()
         if (hostId.isBlank()) {
             onNotify("请先选择目标主机", true)
         } else if (path == browsingPath && entries.isNotEmpty() && browserError == null) {
             reloadCurrentFolderSilent(path)
         } else if (activeChannel == "proxy") {
-            val changingDir = browsingPath != path
+            val prevPath = browsingPath
+            val changingDir = prevPath == null || normalizeShortcutPathKey(prevPath) != normalizeShortcutPathKey(path)
+            if (changingDir && pushHistory) {
+                navBackStack = pushNavigationOrigin(navBackStack, prevPath, path)
+            }
             browsingPath = path
             if (changingDir) {
                 entries = emptyList()
@@ -4415,7 +4448,11 @@ private fun TransferTab(
                     isReconnectingHint = true
                 }
             } else {
-                val changingDir = browsingPath != path
+                val prevPath = browsingPath
+                val changingDir = prevPath == null || normalizeShortcutPathKey(prevPath) != normalizeShortcutPathKey(path)
+                if (changingDir && pushHistory) {
+                    navBackStack = pushNavigationOrigin(navBackStack, prevPath, path)
+                }
                 browsingPath = path
                 if (changingDir) {
                     entries = emptyList()
@@ -4567,8 +4604,10 @@ private fun TransferTab(
 
     LaunchedEffect(isResumed, activeHost?.deviceId) {
         if (isResumed) {
-            customShortcuts = bindStore.loadCustomShortcuts(activeHost?.deviceId.orEmpty())
-            defaultHomeDir = bindStore.loadDefaultHomeDir(activeHost?.deviceId.orEmpty())
+            val hostId = activeHost?.deviceId.orEmpty()
+            customShortcuts = bindStore.loadCustomShortcuts(hostId)
+            shortcutPrefs = bindStore.loadShortcutPrefs(hostId)
+            defaultHomeDir = bindStore.loadDefaultHomeDir(hostId)
             val currentPath = browsingPath
             if (currentPath != null) {
                 reloadCurrentFolderSilent(currentPath)
@@ -4582,13 +4621,28 @@ private fun TransferTab(
             selectedPaths = emptySet()
             return@BackHandler
         }
+        val popped = popNavigationOrigin(navBackStack)
+        if (popped != null) {
+            val (prev, remaining) = popped
+            navBackStack = remaining
+            if (prev == null) {
+                browsingPath = null
+                entries = emptyList()
+                browserError = null
+                isReconnectingHint = false
+            } else {
+                openFolder(prev, pushHistory = false)
+            }
+            return@BackHandler
+        }
         if (isTopLevelRoot(current, diskRoots, isWindowsHost)) {
             browsingPath = null
+            navBackStack = emptyList()
             entries = emptyList()
             browserError = null
             isReconnectingHint = false
         } else {
-            openFolder(parentPath(current, isPathWindows(current, isWindowsHost)))
+            openFolder(parentPath(current, isPathWindows(current, isWindowsHost)), pushHistory = false)
         }
     }
 
@@ -5626,7 +5680,13 @@ private fun TransferTab(
                                         shape = RoundedCornerShape(999.dp),
                                         color = D1AmberSoft,
                                         border = BorderStroke(1.dp, D1AmberBorder),
-                                        modifier = Modifier.clickable { openFolder(sc.path) }
+                                        modifier = Modifier.clickable {
+                                            if (isEditingShortcuts) {
+                                                renamingShortcutTarget = sc to true
+                                            } else {
+                                                openFolder(sc.path)
+                                            }
+                                        }
                                     ) {
                                         Row(
                                             modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
@@ -5647,6 +5707,24 @@ private fun TransferTab(
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
                                             )
+                                            if (isEditingShortcuts) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(18.dp)
+                                                        .clip(CircleShape)
+                                                        .clickable {
+                                                            renamingShortcutTarget = sc to true
+                                                        },
+                                                    contentAlignment = Alignment.Center
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Edit,
+                                                        contentDescription = "重命名收藏",
+                                                        tint = D1Cobalt,
+                                                        modifier = Modifier.size(12.dp)
+                                                    )
+                                                }
+                                            }
                                             Box(
                                                 modifier = Modifier
                                                     .size(18.dp)
@@ -5672,28 +5750,100 @@ private fun TransferTab(
                     }
                 }
 
-                // 常用快捷目录 (dynamically discovered in BOTH direct & proxy modes)
+                // 常用快捷目录 (dynamically discovered in BOTH direct & proxy modes, editable per device)
                 item {
-                    Text(
-                        text = "常用快捷目录",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = D1InkSecondary,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = "常用快捷目录",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = D1InkSecondary
+                            )
+                            if (hiddenShortcuts.isNotEmpty()) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = D1AmberSoft,
+                                    border = BorderStroke(0.5.dp, D1AmberBorder)
+                                ) {
+                                    Text(
+                                        text = "已隐藏 ${hiddenShortcuts.size}",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = D1Amber,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (activeHostKey.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = if (isEditingShortcuts) D1CobaltSoft else D1Card,
+                                border = BorderStroke(
+                                    0.75.dp,
+                                    if (isEditingShortcuts) D1CobaltBorder else D1Border
+                                ),
+                                modifier = Modifier.clickable { isEditingShortcuts = !isEditingShortcuts }
+                            ) {
+                                Text(
+                                    text = if (isEditingShortcuts) "完成" else "编辑",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (isEditingShortcuts) D1Cobalt else D1InkSecondary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
                 }
                 item {
+                    val hasShortcutCustomizations = hiddenShortcuts.isNotEmpty() ||
+                        shortcutPrefs.hiddenPaths.isNotEmpty() ||
+                        shortcutPrefs.labelOverrides.isNotEmpty() ||
+                        shortcutPrefs.orderedPaths.isNotEmpty()
+
                     D1SurfaceCard {
-                        if (shortcuts.isEmpty()) {
-                            Text(
-                                text = if (isLoadingRoots) "正在探测常用快捷目录..." else "暂无快捷目录，请从上方「全部磁盘 / 根目录」进入浏览",
-                                fontSize = 12.sp,
-                                color = D1InkMuted,
-                                modifier = Modifier.padding(16.dp)
-                            )
-                        } else {
-                            Column {
-                                shortcuts.forEachIndexed { idx, sc ->
+                        Column {
+                            if (visibleShortcuts.isEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = when {
+                                            hiddenShortcuts.isNotEmpty() ->
+                                                "已隐藏全部 ${hiddenShortcuts.size} 个默认快捷目录，点击「编辑」可恢复或自定义添加"
+                                            isLoadingRoots -> "正在探测常用快捷目录..."
+                                            else -> "暂无快捷目录，请从上方「全部磁盘 / 根目录」进入浏览或点击「编辑」手动添加"
+                                        },
+                                        fontSize = 12.sp,
+                                        color = D1InkMuted,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (!isEditingShortcuts && hiddenShortcuts.isNotEmpty()) {
+                                        TextButton(
+                                            onClick = { isEditingShortcuts = true },
+                                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Text("管理", fontSize = 12.sp, color = D1Cobalt, fontWeight = FontWeight.SemiBold)
+                                        }
+                                    }
+                                }
+                            } else {
+                                visibleShortcuts.forEachIndexed { idx, sc ->
                                     val icon = when (sc.kind.lowercase(Locale.US)) {
                                         "downloads" -> Icons.Rounded.Download
                                         "desktop" -> Icons.Rounded.DesktopWindows
@@ -5705,10 +5855,10 @@ private fun TransferTab(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clickable { openFolder(sc.path) }
-                                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                                            .clickable(enabled = !isEditingShortcuts) { openFolder(sc.path) }
+                                            .padding(horizontal = 14.dp, vertical = if (isEditingShortcuts) 10.dp else 12.dp),
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
                                         Surface(
                                             shape = RoundedCornerShape(10.dp),
@@ -5729,7 +5879,9 @@ private fun TransferTab(
                                                 text = sc.label.ifBlank { sc.path },
                                                 fontSize = 14.sp,
                                                 fontWeight = FontWeight.Medium,
-                                                color = D1InkPrimary
+                                                color = D1InkPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
                                                 text = sc.path,
@@ -5739,18 +5891,215 @@ private fun TransferTab(
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                         }
-                                        Icon(
-                                            imageVector = Icons.Rounded.ChevronRight,
-                                            contentDescription = null,
-                                            tint = D1InkMuted
-                                        )
+                                        if (isEditingShortcuts) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                IconButton(
+                                                    onClick = {
+                                                        val nextOrder = moveShortcutOrder(visibleShortcuts, idx, idx - 1)
+                                                        val nextPrefs = shortcutPrefs.copy(orderedPaths = nextOrder)
+                                                        shortcutPrefs = nextPrefs
+                                                        bindStore.saveShortcutPrefs(activeHostKey, nextPrefs)
+                                                    },
+                                                    enabled = idx > 0,
+                                                    modifier = Modifier.size(30.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.ArrowUpward,
+                                                        contentDescription = "上移",
+                                                        tint = if (idx > 0) D1InkSecondary else D1Border,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        val nextOrder = moveShortcutOrder(visibleShortcuts, idx, idx + 1)
+                                                        val nextPrefs = shortcutPrefs.copy(orderedPaths = nextOrder)
+                                                        shortcutPrefs = nextPrefs
+                                                        bindStore.saveShortcutPrefs(activeHostKey, nextPrefs)
+                                                    },
+                                                    enabled = idx < visibleShortcuts.lastIndex,
+                                                    modifier = Modifier.size(30.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.ArrowDownward,
+                                                        contentDescription = "下移",
+                                                        tint = if (idx < visibleShortcuts.lastIndex) D1InkSecondary else D1Border,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = { renamingShortcutTarget = sc to false },
+                                                    modifier = Modifier.size(30.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.Edit,
+                                                        contentDescription = "重命名",
+                                                        tint = D1Cobalt,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                                IconButton(
+                                                    onClick = {
+                                                        val normKey = normalizeShortcutPathKey(sc.path)
+                                                        if (normKey.isNotEmpty()) {
+                                                            val nextPrefs = shortcutPrefs.copy(
+                                                                hiddenPaths = shortcutPrefs.hiddenPaths + normKey
+                                                            )
+                                                            shortcutPrefs = nextPrefs
+                                                            bindStore.saveShortcutPrefs(activeHostKey, nextPrefs)
+                                                            onNotify("已隐藏快捷目录「${sc.label}」", false)
+                                                        }
+                                                    },
+                                                    modifier = Modifier.size(30.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.DeleteOutline,
+                                                        contentDescription = "隐藏",
+                                                        tint = D1Danger,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Rounded.ChevronRight,
+                                                contentDescription = null,
+                                                tint = D1InkMuted
+                                            )
+                                        }
                                     }
-                                    if (idx < shortcuts.lastIndex) {
+                                    if (idx < visibleShortcuts.lastIndex) {
                                         HorizontalDivider(
                                             color = D1Border,
                                             thickness = 0.5.dp,
                                             modifier = Modifier.padding(start = 60.dp)
                                         )
+                                    }
+                                }
+                            }
+
+                            if (isEditingShortcuts) {
+                                HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { showAddCustomShortcutDialog = true },
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, D1CobaltBorder),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = null,
+                                            tint = D1Cobalt,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(
+                                            text = "+ 添加自定义快捷目录",
+                                            fontSize = 12.sp,
+                                            color = D1Cobalt,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (hasShortcutCustomizations) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                bindStore.clearShortcutPrefs(activeHostKey)
+                                                shortcutPrefs = HostShortcutPrefs()
+                                                onNotify("已恢复默认快捷目录", false)
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, D1Border),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 7.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.RestartAlt,
+                                                contentDescription = null,
+                                                tint = D1InkSecondary,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(Modifier.width(3.dp))
+                                            Text("恢复默认", fontSize = 12.sp, color = D1InkSecondary)
+                                        }
+                                    }
+                                }
+
+                                if (hiddenShortcuts.isNotEmpty()) {
+                                    HorizontalDivider(color = D1Border, thickness = 0.5.dp)
+                                    Text(
+                                        text = "已隐藏的默认目录",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = D1InkMuted,
+                                        modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 10.dp, bottom = 4.dp)
+                                    )
+                                    hiddenShortcuts.forEachIndexed { hIdx, hiddenSc ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = hiddenSc.label.ifBlank { hiddenSc.path },
+                                                    fontSize = 13.sp,
+                                                    color = D1InkSecondary,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = hiddenSc.path,
+                                                    fontSize = 11.sp,
+                                                    color = D1InkMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            OutlinedButton(
+                                                onClick = {
+                                                    val normKey = normalizeShortcutPathKey(hiddenSc.path)
+                                                    val nextPrefs = shortcutPrefs.copy(
+                                                        hiddenPaths = shortcutPrefs.hiddenPaths.filterNot {
+                                                            normalizeShortcutPathKey(it) == normKey
+                                                        }.toSet()
+                                                    )
+                                                    shortcutPrefs = nextPrefs
+                                                    bindStore.saveShortcutPrefs(activeHostKey, nextPrefs)
+                                                    onNotify("已恢复快捷目录「${hiddenSc.label}」", false)
+                                                },
+                                                shape = RoundedCornerShape(8.dp),
+                                                border = BorderStroke(0.75.dp, D1CobaltBorder),
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                            ) {
+                                                Text(
+                                                    text = "恢复",
+                                                    fontSize = 11.sp,
+                                                    color = D1Cobalt,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                            }
+                                        }
+                                        if (hIdx < hiddenShortcuts.lastIndex) {
+                                            HorizontalDivider(
+                                                color = D1Border,
+                                                thickness = 0.5.dp,
+                                                modifier = Modifier.padding(start = 14.dp)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -5810,8 +6159,10 @@ private fun TransferTab(
                         TextButton(
                             onClick = {
                                 browsingPath = null
+                                navBackStack = emptyList()
                                 entries = emptyList()
                                 browserError = null
+                                isReconnectingHint = false
                             },
                             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp)
                         ) {
@@ -5828,10 +6179,12 @@ private fun TransferTab(
                             onClick = {
                                 if (isRootLevel) {
                                     browsingPath = null
+                                    navBackStack = emptyList()
                                     entries = emptyList()
                                     browserError = null
+                                    isReconnectingHint = false
                                 } else {
-                                    openFolder(parentPath(activeBrowsePath, pathIsWindows))
+                                    openFolder(parentPath(activeBrowsePath, pathIsWindows), pushHistory = true)
                                 }
                             },
                             enabled = !isLoadingDir,
@@ -5962,8 +6315,10 @@ private fun TransferTab(
                                 border = BorderStroke(0.75.dp, D1Border),
                                 modifier = Modifier.clickable {
                                     browsingPath = null
+                                    navBackStack = emptyList()
                                     entries = emptyList()
                                     browserError = null
+                                    isReconnectingHint = false
                                 }
                             ) {
                                 Text(
@@ -6449,7 +6804,7 @@ private fun TransferTab(
                                     color = D1Danger,
                                     modifier = Modifier.weight(1f)
                                 )
-                                TextButton(onClick = { openFolder(activeBrowsePath) }) {
+                                TextButton(onClick = { openFolder(activeBrowsePath, pushHistory = false) }) {
                                     Text("重试", fontSize = 12.sp, color = D1Cobalt)
                                 }
                             }
@@ -6573,20 +6928,44 @@ private fun TransferTab(
                                         ),
                                         modifier = Modifier.size(36.dp)
                                     )
-                                    Surface(
-                                        shape = RoundedCornerShape(9.dp),
-                                        color = badge.bg,
-                                        modifier = Modifier.size(34.dp)
+                                    val (thumbUrl, fallbackThumbUrl) = remember(
+                                        activeChannel,
+                                        status.localApiUrl,
+                                        controllerUrl,
+                                        masterToken,
+                                        activeHostKey,
+                                        entry.path,
+                                        entry.size,
+                                        entry.modifiedUnix,
+                                        entry.isDir,
+                                        networkConfig.allowFileProxy
                                     ) {
-                                        Box(contentAlignment = Alignment.Center) {
-                                            Icon(
-                                                imageVector = badge.icon,
-                                                contentDescription = null,
-                                                tint = badge.fg,
-                                                modifier = Modifier.size(18.dp)
-                                            )
-                                        }
+                                        resolveThumbnailUrls(
+                                            activeChannel = activeChannel,
+                                            status = status,
+                                            controllerUrl = controllerUrl,
+                                            masterToken = masterToken,
+                                            hostId = activeHostKey,
+                                            entry = entry,
+                                            allowFileProxy = networkConfig.allowFileProxy,
+                                            maxDim = 160
+                                        )
                                     }
+                                    val isProxyThumbChannel = activeChannel == "proxy" ||
+                                        (activeChannel == "direct" && status.localApiUrl.isNullOrBlank() && thumbUrl != null)
+                                    FileThumbnailBadge(
+                                        hostId = activeHostKey,
+                                        entry = entry,
+                                        previewKind = previewKind,
+                                        badgeBg = badge.bg,
+                                        badgeIcon = badge.icon,
+                                        badgeTint = badge.fg,
+                                        thumbUrl = thumbUrl,
+                                        fallbackThumbUrl = fallbackThumbUrl,
+                                        authToken = masterToken,
+                                        isProxyChannel = isProxyThumbChannel,
+                                        isPaused = previewEntry != null
+                                    )
                                     Column(
                                         modifier = Modifier
                                             .weight(1f)
@@ -6688,6 +7067,136 @@ private fun TransferTab(
                 }
             }
         }
+    }
+
+    renamingShortcutTarget?.let { (targetEntry, isCustomTarget) ->
+        var labelInput by remember(targetEntry.path, isCustomTarget) {
+            mutableStateOf(targetEntry.label)
+        }
+        AlertDialog(
+            onDismissRequest = { renamingShortcutTarget = null },
+            containerColor = D1Card,
+            title = { Text("重命名快捷目录", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = targetEntry.path,
+                        fontSize = 11.sp,
+                        color = D1InkMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    OutlinedTextField(
+                        value = labelInput,
+                        onValueChange = { labelInput = it },
+                        label = { Text("显示名称") },
+                        placeholder = { Text(if (isCustomTarget) "输入新名称" else "留空恢复默认名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val trimmed = labelInput.trim()
+                        if (isCustomTarget) {
+                            if (trimmed.isNotEmpty() && activeHostKey.isNotBlank()) {
+                                customShortcuts = bindStore.renameCustomShortcut(
+                                    activeHostKey,
+                                    targetEntry.path,
+                                    trimmed
+                                )
+                                onNotify("已重命名为「$trimmed」", false)
+                            }
+                        } else if (activeHostKey.isNotBlank()) {
+                            val normKey = normalizeShortcutPathKey(targetEntry.path)
+                            if (normKey.isNotEmpty()) {
+                                val nextLabels = shortcutPrefs.labelOverrides.toMutableMap()
+                                if (trimmed.isEmpty()) {
+                                    nextLabels.remove(normKey)
+                                } else {
+                                    nextLabels[normKey] = trimmed
+                                }
+                                val nextPrefs = shortcutPrefs.copy(labelOverrides = nextLabels)
+                                shortcutPrefs = nextPrefs
+                                bindStore.saveShortcutPrefs(activeHostKey, nextPrefs)
+                                onNotify(
+                                    if (trimmed.isEmpty()) "已恢复默认名称" else "已重命名为「$trimmed」",
+                                    false
+                                )
+                            }
+                        }
+                        renamingShortcutTarget = null
+                    },
+                    enabled = !isCustomTarget || labelInput.trim().isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt)
+                ) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { renamingShortcutTarget = null }) {
+                    Text("取消", color = D1InkSecondary)
+                }
+            }
+        )
+    }
+
+    if (showAddCustomShortcutDialog) {
+        var pathInput by remember { mutableStateOf("") }
+        var nameInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddCustomShortcutDialog = false },
+            containerColor = D1Card,
+            title = { Text("添加自定义快捷目录", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = pathInput,
+                        onValueChange = { pathInput = it },
+                        label = { Text("远端目录路径") },
+                        placeholder = { Text(if (isWindowsHost) "D:\\Games" else "/mnt/data") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        label = { Text("显示名称（可选）") },
+                        placeholder = { Text("留空自动使用目录名") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleanPath = pathInput.trim()
+                        if (cleanPath.isNotEmpty() && activeHostKey.isNotBlank()) {
+                            customShortcuts = bindStore.addCustomShortcut(
+                                activeHostKey,
+                                cleanPath,
+                                nameInput.trim()
+                            )
+                            val shown = nameInput.trim().ifBlank { cleanPath }
+                            onNotify("已添加快捷目录「$shown」", false)
+                            showAddCustomShortcutDialog = false
+                        }
+                    },
+                    enabled = pathInput.trim().isNotEmpty(),
+                    colors = ButtonDefaults.buttonColors(containerColor = D1Cobalt)
+                ) {
+                    Text("添加")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showAddCustomShortcutDialog = false }) {
+                    Text("取消", color = D1InkSecondary)
+                }
+            }
+        )
     }
 
     if (showPullDialog) {
@@ -9141,6 +9650,55 @@ private fun resolveFallbackStreamUrl(
     return proxyUrl.takeIf { it != primaryStreamUrl }
 }
 
+private fun resolveThumbnailUrls(
+    activeChannel: String,
+    status: P2pStatus,
+    controllerUrl: String,
+    masterToken: String,
+    hostId: String,
+    entry: FileEntry,
+    allowFileProxy: Boolean,
+    maxDim: Int = 160
+): Pair<String?, String?> {
+    if (entry.isDir || hostId.isBlank() || entry.path.isBlank()) return null to null
+    val versionKey = "${entry.size}-${entry.modifiedUnix}"
+    val directUrl = if (activeChannel == "direct") {
+        ControllerClient.localApiThumbUrl(
+            localApiUrl = status.localApiUrl,
+            peerId = hostId,
+            remotePath = entry.path,
+            token = masterToken,
+            maxDim = maxDim,
+            versionKey = versionKey
+        )
+    } else {
+        null
+    }
+    val proxyUrl = if (allowFileProxy) {
+        ControllerClient.proxyFsThumbUrl(
+            controllerUrl = controllerUrl,
+            token = masterToken,
+            deviceId = hostId,
+            remotePath = entry.path,
+            maxDim = maxDim,
+            versionKey = versionKey
+        )
+    } else {
+        null
+    }
+    return when (activeChannel) {
+        "direct" -> {
+            if (directUrl != null) {
+                directUrl to proxyUrl?.takeIf { it != directUrl }
+            } else {
+                proxyUrl to null
+            }
+        }
+        "proxy" -> proxyUrl to null
+        else -> null to null
+    }
+}
+
 private object PreviewBitmapCache {
     private val cache = object : android.util.LruCache<String, Bitmap>(16 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
@@ -9388,7 +9946,8 @@ private fun FilePreviewDialog(
                         activeChannel = activeChannel,
                         hostId = hostId,
                         onDownload = onDownload,
-                        onNotify = onNotify
+                        onNotify = onNotify,
+                        fallbackStreamUrl = fallbackStreamUrl
                     )
                     "docx", "xlsx" -> OfficeDocumentPreview(
                         entry = entry,
@@ -9398,7 +9957,8 @@ private fun FilePreviewDialog(
                         activeChannel = activeChannel,
                         hostId = hostId,
                         onDownload = onDownload,
-                        onNotify = onNotify
+                        onNotify = onNotify,
+                        fallbackStreamUrl = fallbackStreamUrl
                     )
                     "image" -> ImagePreviewBody(
                         entry = entry,
@@ -9453,8 +10013,38 @@ private fun ImagePreviewBody(
         loadError = null
         bitmap = null
         val loaded = withContext(Dispatchers.IO) {
+            val inMemoryLimitBytes = 12 * 1024 * 1024
             if (entry.size > 32L * 1024L * 1024L) {
                 return@withContext Result.failure(IllegalStateException("图片体积超过 32 MB，请下载后查看"))
+            }
+            val httpCandidates = listOfNotNull(
+                streamUrl?.takeIf { it.isNotBlank() },
+                fallbackStreamUrl?.takeIf { it.isNotBlank() }
+            ).distinct()
+            if (entry.size <= inMemoryLimitBytes.toLong() && httpCandidates.isNotEmpty()) {
+                for (candidateUrl in httpCandidates) {
+                    val memResult = runCatching {
+                        val (bytes, truncated) = fetchBoundedHttpBytes(
+                            urlStr = candidateUrl,
+                            authToken = authToken,
+                            maxBytes = inMemoryLimitBytes,
+                            useRangeHeader = false
+                        )
+                        if (truncated) {
+                            null
+                        } else if (bytes.isEmpty()) {
+                            error("图片内容为空")
+                        } else {
+                            val bmp = decodeSampledBitmap(bytes, 2048) ?: error("无法解码图片")
+                            PreviewBitmapCache.put(cacheKey, bmp)
+                            bmp
+                        }
+                    }
+                    val decoded = memResult.getOrNull()
+                    if (decoded != null) {
+                        return@withContext Result.success(decoded)
+                    }
+                }
             }
             val fileRes = downloadFileForPreview(
                 context = context,
@@ -9467,9 +10057,13 @@ private fun ImagePreviewBody(
                 fallbackStreamUrl = fallbackStreamUrl
             )
             fileRes.mapCatching { file ->
-                val bmp = decodeSampledBitmapFromFile(file, 2048) ?: error("无法解码图片")
-                PreviewBitmapCache.put(cacheKey, bmp)
-                bmp
+                try {
+                    val bmp = decodeSampledBitmapFromFile(file, 2048) ?: error("无法解码图片")
+                    PreviewBitmapCache.put(cacheKey, bmp)
+                    bmp
+                } finally {
+                    PreviewCacheManager.deleteFileQuietly(file)
+                }
             }
         }
         loaded.onSuccess { bmp ->

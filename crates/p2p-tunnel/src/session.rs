@@ -80,6 +80,10 @@ fn adaptive_frag2_fec_enabled(loss_pct: f64) -> bool {
 }
 const PATH_PROBE_IDLE_THRESHOLD: Duration = Duration::from_millis(1500);
 const PATH_PROBE_MIN_INTERVAL: Duration = Duration::from_millis(400);
+/// Minimum cooldown between stray-`TcpData` `TcpRst` replies for the same unknown `stream_id`.
+const STRAY_RST_COOLDOWN: Duration = Duration::from_millis(50);
+const STRAY_RST_TRACK_MAX: usize = 256;
+const STRAY_RST_TTL: Duration = Duration::from_secs(10);
 
 fn is_fatal_unreachable_error(err: &Error) -> bool {
     matches!(
@@ -1171,6 +1175,7 @@ impl TunnelSession {
             next_stream_id: if is_initiator { 1 } else { 2 },
             streams: HashMap::new(),
             pending_opens: HashMap::new(),
+            stray_rst_sent: HashMap::new(),
             udp_tx_seq: HashMap::new(),
             udp_fec_tx: HashMap::new(),
             udp_fec_rx: HashMap::new(),
@@ -1322,6 +1327,7 @@ struct SessionWorker {
     next_stream_id: u32,
     streams: HashMap<u32, StreamState>,
     pending_opens: HashMap<u32, PendingOpen>,
+    stray_rst_sent: HashMap<u32, Instant>,
     udp_tx_seq: HashMap<u16, u32>,
     udp_fec_tx: HashMap<u16, UdpFecTxGroup>,
     udp_fec_rx: HashMap<u16, UdpFecRxChannel>,
@@ -1929,6 +1935,23 @@ impl SessionWorker {
         self.handle_frame(frame).await
     }
 
+    fn should_send_stray_rst(&mut self, stream_id: u32, now: Instant) -> bool {
+        if let Some(&last) = self.stray_rst_sent.get(&stream_id) {
+            if now.saturating_duration_since(last) < STRAY_RST_COOLDOWN {
+                return false;
+            }
+        }
+        if self.stray_rst_sent.len() >= STRAY_RST_TRACK_MAX {
+            self.stray_rst_sent
+                .retain(|_, ts| now.saturating_duration_since(*ts) < STRAY_RST_TTL);
+            if self.stray_rst_sent.len() >= STRAY_RST_TRACK_MAX {
+                self.stray_rst_sent.clear();
+            }
+        }
+        self.stray_rst_sent.insert(stream_id, now);
+        true
+    }
+
     async fn handle_frame(&mut self, frame: Frame) -> bool {
         match frame {
             Frame::TcpOpen {
@@ -2056,6 +2079,10 @@ impl SessionWorker {
                 };
                 if let Some(ack_frame) = ack {
                     let _ = self.send_frame(&ack_frame).await;
+                } else if !self.pending_opens.contains_key(&stream_id)
+                    && self.should_send_stray_rst(stream_id, Instant::now())
+                {
+                    let _ = self.send_frame(&Frame::TcpRst { stream_id }).await;
                 }
                 self.gc_stream(stream_id);
             }
@@ -3521,6 +3548,105 @@ mod tests {
         assert!(
             video_before_last_mouse < video_count / 2,
             "interactive packets should jump ahead of queued video burst (video_before_last_mouse={video_before_last_mouse}/{video_count})"
+        );
+
+        init_sess.close().await;
+        resp_sess.close().await;
+    }
+
+    #[tokio::test]
+    async fn stray_tcp_data_replies_with_rst_to_stop_orphaned_retransmits() {
+        /// Drops the very first outgoing encrypted `TcpRst` packet from the receiver
+        /// (simulating a lost 1-shot RST during UDP congestion on video seek) while
+        /// letting subsequent stray-data RSTs pass through.
+        struct DropFirstRstTransport {
+            inner: InMemoryTransport,
+            rst_drop_armed: AtomicBool,
+            dropped_once: AtomicBool,
+        }
+
+        impl TunnelTransport for DropFirstRstTransport {
+            fn send<'a>(&'a self, data: &'a [u8]) -> crate::transport::BoxFuture<'a, IoResult<()>> {
+                Box::pin(async move {
+                    // Encrypted TcpRst frame is very small (header + 5-byte TcpRst + 16-byte AEAD tag).
+                    // Armed only right before stream abort so we drop the 1-shot abort RST.
+                    if self.rst_drop_armed.load(Ordering::Acquire)
+                        && data.len() <= 40
+                        && !self.dropped_once.swap(true, Ordering::AcqRel)
+                    {
+                        return Ok(());
+                    }
+                    self.inner.send(data).await
+                })
+            }
+
+            fn recv<'a>(
+                &'a self,
+            ) -> crate::transport::BoxFuture<'a, IoResult<(Vec<u8>, Option<std::net::SocketAddr>)>>
+            {
+                self.inner.recv()
+            }
+
+            fn peer_addr(&self) -> Option<std::net::SocketAddr> {
+                self.inner.peer_addr()
+            }
+
+            fn set_peer_addr(&self, addr: std::net::SocketAddr) {
+                self.inner.set_peer_addr(addr);
+            }
+        }
+
+        let (a, b) = in_memory_pair(FaultConfig::default(), FaultConfig::default());
+        let ta = Arc::new(a);
+        let tb = Arc::new(DropFirstRstTransport {
+            inner: b,
+            rst_drop_armed: AtomicBool::new(false),
+            dropped_once: AtomicBool::new(false),
+        });
+        let cfg = TunnelConfig {
+            psk: [0x99u8; 32],
+            handshake_timeout: Duration::from_secs(3),
+            rto_ms: 40,
+            min_rto_ms: 25,
+            ..TunnelConfig::default()
+        };
+
+        let (init_res, resp_res) = tokio::join!(
+            TunnelSession::connect_initiator(ta, cfg.clone()),
+            TunnelSession::accept_responder(tb.clone(), cfg),
+        );
+        let (init_sess, _init_rx) = init_res.expect("initiator handshake ok");
+        let (resp_sess, mut resp_rx) = resp_res.expect("responder handshake ok");
+
+        let mut client_stream = init_sess.open_tcp(1).await.expect("open tcp");
+        let server_stream = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(IncomingStreamEvent::TcpOpen { stream, .. }) = resp_rx.recv().await {
+                    break stream;
+                }
+            }
+        })
+        .await
+        .expect("server received TcpOpen");
+
+        // Arm the drop for the 1-shot RST when the receiver aborts the stream (video seek abort).
+        tb.rst_drop_armed.store(true, Ordering::Release);
+        drop(server_stream);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            tb.dropped_once.load(Ordering::Acquire),
+            "expected the initial 1-shot TcpRst to be dropped"
+        );
+
+        // Sender sends a stray TcpData chunk for the already-aborted stream;
+        // receiver must reply with a fresh TcpRst so sender observes EOF/reset promptly.
+        let _ = client_stream.send(&vec![0xABu8; 512]).await;
+        let closed_promptly = tokio::time::timeout(Duration::from_secs(2), client_stream.recv())
+            .await
+            .expect("sender stream must be reset promptly by stray-TcpData RST");
+        assert!(
+            closed_promptly.is_none(),
+            "sender stream should close with None after stray-TcpData TcpRst"
         );
 
         init_sess.close().await;

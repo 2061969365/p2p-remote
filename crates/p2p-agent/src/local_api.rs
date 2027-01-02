@@ -49,11 +49,11 @@ const RPC_OP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Range requests and files larger than this stream chunks directly without buffering.
 const SHA256_BUFFER_LIMIT: u64 = 2 * 1024 * 1024;
 
-/// Chunk size and bounded read-ahead depth for streaming downloads (`12 MiB` buffer).
+/// Chunk size and bounded read-ahead depth for streaming downloads (`4 MiB` buffer).
 const STREAM_CHUNK_SIZE: usize = 1024 * 1024;
 const STREAM_FIRST_CHUNK_SIZE: usize = 64 * 1024;
 const STREAM_SECOND_CHUNK_SIZE: usize = 256 * 1024;
-const STREAM_READ_AHEAD_CHUNKS: usize = 12;
+const STREAM_READ_AHEAD_CHUNKS: usize = 4;
 
 /// Progressive chunk sizing: small first chunk for fast video first-frame TTFB and cheap
 /// MP4 header probes, ramping smoothly to `STREAM_CHUNK_SIZE` for sustained throughput.
@@ -123,6 +123,115 @@ fn direct_stat_cache_put(peer: &str, path: &str, entry: &FileEntry) {
 fn direct_stat_cache_invalidate(peer: &str, path: &str) {
     if let Ok(mut guard) = direct_stat_cache().lock() {
         guard.remove(&(peer.to_string(), path.to_string()));
+    }
+}
+
+#[cfg(target_arch = "arm")]
+const DIRECT_THUMB_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024;
+#[cfg(not(target_arch = "arm"))]
+const DIRECT_THUMB_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+const THUMB_UNSUPPORTED_TTL: Duration = Duration::from_secs(60);
+
+type ThumbCacheKey = (String, String, u64, u64, u32);
+
+#[derive(Clone)]
+struct CachedThumb {
+    mime: String,
+    bytes: Bytes,
+}
+
+struct ThumbLruCache {
+    max_bytes: usize,
+    total_bytes: usize,
+    seq: u64,
+    map: std::collections::HashMap<ThumbCacheKey, (u64, CachedThumb)>,
+    order: std::collections::BTreeMap<u64, ThumbCacheKey>,
+}
+
+impl ThumbLruCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            max_bytes,
+            total_bytes: 0,
+            seq: 0,
+            map: std::collections::HashMap::new(),
+            order: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &ThumbCacheKey) -> Option<CachedThumb> {
+        let entry = self.map.get_mut(key)?;
+        self.order.remove(&entry.0);
+        self.seq = self.seq.wrapping_add(1);
+        entry.0 = self.seq;
+        self.order.insert(self.seq, key.clone());
+        Some(entry.1.clone())
+    }
+
+    fn put(&mut self, key: ThumbCacheKey, value: CachedThumb) {
+        let len = value.bytes.len();
+        if len > self.max_bytes {
+            return;
+        }
+        if let Some((old_seq, old_val)) = self.map.remove(&key) {
+            self.order.remove(&old_seq);
+            self.total_bytes = self.total_bytes.saturating_sub(old_val.bytes.len());
+        }
+        while self.total_bytes.saturating_add(len) > self.max_bytes {
+            let Some((_, oldest_key)) = self.order.pop_first() else {
+                break;
+            };
+            if let Some((_, evicted)) = self.map.remove(&oldest_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes.len());
+            }
+        }
+        self.seq = self.seq.wrapping_add(1);
+        self.order.insert(self.seq, key.clone());
+        self.map.insert(key, (self.seq, value));
+        self.total_bytes = self.total_bytes.saturating_add(len);
+    }
+}
+
+fn direct_thumb_cache() -> &'static std::sync::Mutex<ThumbLruCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<ThumbLruCache>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(ThumbLruCache::new(DIRECT_THUMB_CACHE_MAX_BYTES)))
+}
+
+fn direct_thumb_unsupported_cache(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn is_peer_thumb_unsupported(peer: &str) -> bool {
+    let Ok(mut guard) = direct_thumb_unsupported_cache().lock() else {
+        return false;
+    };
+    if let Some(&ts) = guard.get(peer) {
+        if ts.elapsed() < THUMB_UNSUPPORTED_TTL {
+            return true;
+        }
+        guard.remove(peer);
+    }
+    false
+}
+
+fn mark_peer_thumb_unsupported(peer: &str) {
+    if let Ok(mut guard) = direct_thumb_unsupported_cache().lock() {
+        guard.insert(peer.to_string(), std::time::Instant::now());
+    }
+}
+
+fn clamp_thumb_dim(raw: Option<u32>) -> u32 {
+    let d = raw.unwrap_or(160);
+    if d == 0 {
+        160
+    } else {
+        d.clamp(64, 320)
     }
 }
 
@@ -233,12 +342,13 @@ async fn proxy_to_controller(proxy_state: ProxyClientState, req: Request) -> Res
     let (parts, body) = req.into_parts();
     let mut upstream_req = proxy_state.client.request(method.clone(), &upstream_url);
 
-    let safe_req_headers: [HeaderName; 7] = [
+    let safe_req_headers: [HeaderName; 8] = [
         header::AUTHORIZATION,
         header::CONTENT_TYPE,
         header::ACCEPT,
         header::RANGE,
         header::IF_RANGE,
+        header::IF_NONE_MATCH,
         LAST_EVENT_ID,
         header::CONTENT_LENGTH,
     ];
@@ -275,7 +385,7 @@ async fn proxy_to_controller(proxy_state: ProxyClientState, req: Request) -> Res
 
     let status = upstream_resp.status();
     let mut resp_headers = HeaderMap::new();
-    let safe_resp_headers: [HeaderName; 9] = [
+    let safe_resp_headers: [HeaderName; 10] = [
         header::CONTENT_TYPE,
         header::CONTENT_LENGTH,
         header::CONTENT_RANGE,
@@ -283,6 +393,7 @@ async fn proxy_to_controller(proxy_state: ProxyClientState, req: Request) -> Res
         header::CONTENT_DISPOSITION,
         header::ETAG,
         header::CACHE_CONTROL,
+        header::X_CONTENT_TYPE_OPTIONS,
         X_CONTENT_SHA256,
         X_ACCEL_BUFFERING,
     ];
@@ -344,6 +455,7 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
             header::CONTENT_TYPE,
             header::RANGE,
             header::IF_RANGE,
+            header::IF_NONE_MATCH,
             header::ACCEPT,
             X_LOCAL_API_TOKEN,
             X_MASTER_TOKEN,
@@ -367,6 +479,7 @@ pub fn build_local_api_router(state: LocalApiState) -> Router {
         .route("/local-api/fs/shortcuts", get(fs_shortcuts))
         .route("/local-api/fs/list", get(fs_list))
         .route("/local-api/fs/stat", get(fs_stat))
+        .route("/local-api/fs/thumb", get(fs_thumb))
         .route(
             "/local-api/fs/download",
             get(fs_download).head(fs_download_head),
@@ -497,7 +610,9 @@ fn extract_local_api_token(
         }
     }
 
-    if (method == Method::GET || method == Method::HEAD) && path == "/local-api/fs/download" {
+    if (method == Method::GET || method == Method::HEAD)
+        && (path == "/local-api/fs/download" || path == "/local-api/fs/thumb")
+    {
         return extract_query_token(query);
     }
 
@@ -972,6 +1087,18 @@ struct PeerPathQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct PeerThumbQuery {
+    peer: String,
+    path: String,
+    #[serde(default)]
+    w: Option<u32>,
+    #[serde(default, rename = "v")]
+    _v: Option<String>,
+    #[serde(default, rename = "token")]
+    _token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct MkdirRequest {
     peer: String,
     path: String,
@@ -1197,6 +1324,7 @@ struct DownloadPlan {
     total_size: u64,
     modified_unix: u64,
     is_range: bool,
+    inline: bool,
     etag: String,
     content_type: &'static str,
     disposition: String,
@@ -1282,6 +1410,34 @@ fn if_range_matches_etag(if_range_raw: &str, current_etag: &str) -> bool {
     candidate.starts_with('"') && candidate.ends_with('"') && candidate == current
 }
 
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let current = strip_weak_etag_prefix(current_etag);
+    headers
+        .get_all(header::IF_NONE_MATCH)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|raw| {
+            raw.split(',').any(|part| {
+                let trimmed = part.trim();
+                trimmed == "*" || strip_weak_etag_prefix(trimmed) == current
+            })
+        })
+}
+
+fn is_document_or_text_mime(mime: &str) -> bool {
+    let base = mime.split(';').next().unwrap_or(mime).trim();
+    base.starts_with("text/")
+        || matches!(
+            base,
+            "application/pdf"
+                | "application/json"
+                | "application/xml"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        )
+}
+
 fn parse_content_length_header(headers: &HeaderMap) -> Option<u64> {
     headers
         .get(header::CONTENT_LENGTH)
@@ -1327,13 +1483,23 @@ async fn cleanup_temp_file(rpc: &mut RpcTarget, temp_path: &str) {
 }
 
 fn build_virtual_download_response(plan: &DownloadPlan, body: Body) -> Response {
-    Response::builder()
+    let cache_control = if plan.inline && is_document_or_text_mime(plan.content_type) {
+        "no-store, no-transform"
+    } else {
+        "no-transform"
+    };
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, plan.content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::ACCEPT_RANGES, "none")
         .header(header::CONTENT_DISPOSITION, &plan.disposition)
-        .header(header::CACHE_CONTROL, "no-transform")
-        .header(X_ACCEL_BUFFERING, "no")
+        .header(header::CACHE_CONTROL, cache_control)
+        .header(X_ACCEL_BUFFERING, "no");
+    if plan.content_type == "image/svg+xml" || plan.content_type.starts_with("text/html") {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+    }
+    builder
         .body(body)
         .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
 }
@@ -1350,15 +1516,25 @@ fn join_windows_path(base: &str, child: &str) -> String {
 
 fn build_download_response(plan: &DownloadPlan, sha256: Option<&str>, body: Body) -> Response {
     let content_len = plan.len;
+    let cache_control = if plan.inline && is_document_or_text_mime(plan.content_type) {
+        "no-store, no-transform"
+    } else {
+        "no-transform"
+    };
     let mut builder = Response::builder()
         .status(plan.status)
         .header(header::CONTENT_TYPE, plan.content_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_LENGTH, content_len.to_string())
         .header(header::ETAG, &plan.etag)
         .header(header::CONTENT_DISPOSITION, &plan.disposition)
-        .header(header::CACHE_CONTROL, "no-transform")
+        .header(header::CACHE_CONTROL, cache_control)
         .header(X_ACCEL_BUFFERING, "no");
+
+    if plan.content_type == "image/svg+xml" || plan.content_type.starts_with("text/html") {
+        builder = builder.header(header::CONTENT_SECURITY_POLICY, "sandbox");
+    }
 
     if plan.is_range {
         builder = builder.header(
@@ -1503,6 +1679,7 @@ async fn prepare_download(
                     total_size,
                     modified_unix,
                     is_range: true,
+                    inline,
                     etag,
                     content_type,
                     disposition,
@@ -1521,6 +1698,7 @@ async fn prepare_download(
                     total_size,
                     modified_unix,
                     is_range: false,
+                    inline,
                     etag,
                     content_type,
                     disposition,
@@ -1535,6 +1713,7 @@ async fn prepare_download(
                 total_size,
                 modified_unix,
                 is_range: false,
+                inline,
                 etag,
                 content_type,
                 disposition,
@@ -1549,6 +1728,7 @@ async fn prepare_download(
             total_size,
             modified_unix,
             is_range: false,
+            inline,
             etag,
             content_type,
             disposition,
@@ -1887,6 +2067,189 @@ async fn fs_stat(State(state): State<LocalApiState>, Query(q): Query<PeerPathQue
         }
         Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
         Err(e) => rpc_err_response(e),
+    }
+}
+
+fn build_thumb_ok_response(mime: &str, etag: &str, bytes: Bytes) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::CONTENT_LENGTH, bytes.len().to_string())
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::ETAG, etag)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::from(bytes))
+        .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn build_thumb_not_modified_response(etag: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::NOT_MODIFIED)
+        .header(header::CACHE_CONTROL, "private, max-age=3600")
+        .header(header::ETAG, etag)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .body(Body::empty())
+        .unwrap_or_else(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+}
+
+fn is_unknown_op_error_msg(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("unknown variant")
+        || lower.contains("unknown op")
+        || lower.contains("unsupported rpc")
+        || lower.contains("unsupported file proxy operation")
+}
+
+fn classify_thumb_rpc_err(peer: &str, err: RpcError) -> Response {
+    match err {
+        RpcError::UnexpectedEof => {
+            mark_peer_thumb_unsupported(peer);
+            api_err(
+                StatusCode::NOT_IMPLEMENTED,
+                "remote peer does not support thumbnails",
+            )
+        }
+        RpcError::Remote(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            if is_unknown_op_error_msg(&lower) {
+                mark_peer_thumb_unsupported(peer);
+                api_err(StatusCode::NOT_IMPLEMENTED, msg)
+            } else if lower.contains("thumbnail busy") {
+                api_err(StatusCode::SERVICE_UNAVAILABLE, msg)
+            } else if lower.contains("thumbnail unsupported") {
+                api_err(StatusCode::UNSUPPORTED_MEDIA_TYPE, msg)
+            } else {
+                api_err(classify_rpc_message(&msg), msg)
+            }
+        }
+        other => api_err(StatusCode::BAD_GATEWAY, other.to_string()),
+    }
+}
+
+async fn fs_thumb(
+    State(state): State<LocalApiState>,
+    Query(q): Query<PeerThumbQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if is_peer_thumb_unsupported(&q.peer) {
+        return api_err(
+            StatusCode::NOT_IMPLEMENTED,
+            "remote peer does not support thumbnails",
+        );
+    }
+
+    let max_dim = clamp_thumb_dim(q.w);
+
+    let (rpc_opt, entry) = if let Some(cached) = direct_stat_cache_get(&q.peer, &q.path) {
+        (None, cached)
+    } else {
+        let mut rpc = match open_rpc_target(&state, &q.peer).await {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+        let entry = match rpc
+            .call(RpcOp::Stat {
+                path: q.path.clone(),
+            })
+            .await
+        {
+            Ok(RpcData::FileStat { entry }) => entry,
+            Ok(_) => {
+                rpc.close().await;
+                return api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response");
+            }
+            Err(e) => {
+                rpc.close().await;
+                return rpc_err_response(e);
+            }
+        };
+        if !entry.is_dir && entry.size > 0 {
+            direct_stat_cache_put(&q.peer, &q.path, &entry);
+        }
+        (Some(rpc), entry)
+    };
+
+    if entry.is_dir {
+        if let Some(rpc) = rpc_opt {
+            rpc.close().await;
+        }
+        return api_err(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "thumbnail unsupported: path is a directory",
+        );
+    }
+
+    let etag = format!("\"thumb-{}-{}-{}\"", entry.size, entry.modified_unix, max_dim);
+    if if_none_match_matches(&headers, &etag) {
+        if let Some(rpc) = rpc_opt {
+            rpc.close().await;
+        }
+        return build_thumb_not_modified_response(&etag);
+    }
+
+    let cache_key: ThumbCacheKey = (
+        q.peer.clone(),
+        q.path.clone(),
+        entry.size,
+        entry.modified_unix,
+        max_dim,
+    );
+    let cached_hit = direct_thumb_cache()
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.get(&cache_key));
+    if let Some(hit) = cached_hit {
+        if let Some(rpc) = rpc_opt {
+            rpc.close().await;
+        }
+        return build_thumb_ok_response(&hit.mime, &etag, hit.bytes);
+    }
+
+    let mut rpc = match rpc_opt {
+        Some(c) => c,
+        None => match open_rpc_target(&state, &q.peer).await {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        },
+    };
+
+    let res = rpc
+        .call(RpcOp::Thumbnail {
+            path: q.path.clone(),
+            max_dim,
+        })
+        .await;
+    rpc.close().await;
+
+    match res {
+        Ok(RpcData::Thumbnail { mime, data_b64, .. }) => {
+            let bytes = match BASE64.decode(&data_b64) {
+                Ok(b) => Bytes::from(b),
+                Err(e) => {
+                    return api_err(
+                        StatusCode::BAD_GATEWAY,
+                        format!("invalid base64 thumbnail: {e}"),
+                    );
+                }
+            };
+            let content_type = if mime.trim().is_empty() {
+                "image/jpeg".to_string()
+            } else {
+                mime
+            };
+            if let Ok(mut guard) = direct_thumb_cache().lock() {
+                guard.put(
+                    cache_key,
+                    CachedThumb {
+                        mime: content_type.clone(),
+                        bytes: bytes.clone(),
+                    },
+                );
+            }
+            build_thumb_ok_response(&content_type, &etag, bytes)
+        }
+        Ok(_) => api_err(StatusCode::BAD_GATEWAY, "unexpected RPC response"),
+        Err(e) => classify_thumb_rpc_err(&q.peer, e),
     }
 }
 
@@ -3405,5 +3768,238 @@ mod tests {
             "large direct video range must pipeline chunk 0 and chunk 1 concurrently"
         );
         assert_eq!(direct_stream_pipeline_depth(1, 10 * 1024 * 1024), 3);
+    }
+
+    #[test]
+    fn inline_document_preview_sets_no_store_and_security_headers() {
+        let pdf_inline = DownloadPlan {
+            status: StatusCode::OK,
+            start: 0,
+            end: 9,
+            len: 10,
+            total_size: 10,
+            modified_unix: 1,
+            is_range: false,
+            inline: true,
+            etag: "\"10-1\"".to_string(),
+            content_type: infer_mime_type("/docs/report.pdf"),
+            disposition: build_content_disposition_with_mode("/docs/report.pdf", true),
+        };
+        let resp = build_download_response(&pdf_inline, None, Body::empty());
+        assert_eq!(
+            resp.headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store, no-transform")
+        );
+        assert_eq!(
+            resp.headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+
+        let docx_inline = DownloadPlan {
+            inline: true,
+            content_type: infer_mime_type("/docs/spec.docx"),
+            ..pdf_inline
+        };
+        let resp_docx = build_download_response(&docx_inline, None, Body::empty());
+        assert_eq!(
+            resp_docx
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store, no-transform")
+        );
+
+        // Media inline keeps no-transform (allows browser range buffering)
+        let video_inline = DownloadPlan {
+            inline: true,
+            content_type: infer_mime_type("/videos/clip.mp4"),
+            ..docx_inline
+        };
+        let resp_video = build_download_response(&video_inline, None, Body::empty());
+        assert_eq!(
+            resp_video
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-transform")
+        );
+
+        // SVG inline gets sandbox CSP + nosniff
+        let svg_inline = DownloadPlan {
+            inline: true,
+            content_type: infer_mime_type("/icons/logo.svg"),
+            ..video_inline
+        };
+        let resp_svg = build_download_response(&svg_inline, None, Body::empty());
+        assert_eq!(
+            resp_svg
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("sandbox")
+        );
+        assert_eq!(
+            resp_svg
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+    }
+
+    #[tokio::test]
+    async fn local_api_thumb_auth_whitelist_etag_304_and_lru_cache() {
+        let empty = HeaderMap::new();
+        assert_eq!(
+            extract_local_api_token(
+                &empty,
+                &Method::GET,
+                "/local-api/fs/thumb",
+                Some("peer=a&token=thumb-tok")
+            )
+            .as_deref(),
+            Some("thumb-tok")
+        );
+        assert_eq!(
+            extract_local_api_token(
+                &empty,
+                &Method::POST,
+                "/local-api/fs/thumb",
+                Some("token=thumb-tok")
+            ),
+            None
+        );
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "p2p-local-api-thumb-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let img_path = tmp_dir.join("pic.bmp");
+        // Build a minimal valid 2x2 24-bit uncompressed BMP in memory (no extra crate dep needed in p2p-agent).
+        let mut bmp = Vec::with_capacity(54 + 16);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&(70u32).to_le_bytes()); // file size
+        bmp.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // DIB header size
+        bmp.extend_from_slice(&2i32.to_le_bytes()); // width
+        bmp.extend_from_slice(&2i32.to_le_bytes()); // height
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        bmp.extend_from_slice(&[0u8; 24]); // compression/etc
+        bmp.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0]); // row 0 (padded to 8)
+        bmp.extend_from_slice(&[0, 0, 255, 255, 255, 0, 0, 0]); // row 1 (padded to 8)
+        std::fs::write(&img_path, &bmp).unwrap();
+
+        let txt_path = tmp_dir.join("note.txt");
+        std::fs::write(&txt_path, b"not an image").unwrap();
+
+        let cfg = crate::config::AgentConfig {
+            device_id: "thumb-test-node".to_string(),
+            master_token: "thumb-secret".to_string(),
+            fs_enabled: true,
+            fs_allowed_roots: vec![tmp_dir.clone()],
+            ..crate::config::AgentConfig::default()
+        };
+        let manager = Arc::new(SessionManager::new(cfg).unwrap());
+        let state = LocalApiState {
+            manager,
+            controller: None,
+            master_token: "thumb-secret".to_string(),
+        };
+        let (addr, handle) = spawn_ephemeral_local_api(state).await.unwrap();
+        let client = reqwest::Client::new();
+
+        // 1. Missing token -> 401
+        let unauth = client
+            .get(format!("http://{addr}/local-api/fs/thumb"))
+            .query(&[
+                ("peer", "thumb-test-node"),
+                ("path", img_path.to_str().unwrap()),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Valid ?token= -> 200 JPEG with ETag + Cache-Control + nosniff
+        let ok_resp = client
+            .get(format!("http://{addr}/local-api/fs/thumb"))
+            .query(&[
+                ("peer", "thumb-test-node"),
+                ("path", img_path.to_str().unwrap()),
+                ("w", "160"),
+                ("token", "thumb-secret"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("private, max-age=3600")
+        );
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let etag = ok_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("ETag header")
+            .to_string();
+        assert!(etag.starts_with("\"thumb-"));
+        let body = ok_resp.bytes().await.unwrap();
+        assert!(body.starts_with(&[0xFF, 0xD8, 0xFF]));
+
+        // 3. Conditional If-None-Match -> 304 Not Modified
+        let resp_304 = client
+            .get(format!("http://{addr}/local-api/fs/thumb"))
+            .query(&[
+                ("peer", "thumb-test-node"),
+                ("path", img_path.to_str().unwrap()),
+                ("w", "160"),
+                ("token", "thumb-secret"),
+            ])
+            .header(header::IF_NONE_MATCH, &etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_304.status(), StatusCode::NOT_MODIFIED);
+
+        // 4. Unsupported file (.txt) -> 415 Unsupported Media Type
+        let resp_415 = client
+            .get(format!("http://{addr}/local-api/fs/thumb"))
+            .query(&[
+                ("peer", "thumb-test-node"),
+                ("path", txt_path.to_str().unwrap()),
+                ("token", "thumb-secret"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_415.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

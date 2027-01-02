@@ -979,6 +979,64 @@ object ControllerClient {
         return if (inline) "$base&inline=1" else base
     }
 
+    fun localApiThumbUrl(
+        localApiUrl: String?,
+        peerId: String,
+        remotePath: String,
+        token: String = "",
+        maxDim: Int = 160,
+        versionKey: String = ""
+    ): String? {
+        val cleanBase = localApiUrl?.trim()?.trimEnd('/').orEmpty()
+        val cleanPeer = peerId.trim()
+        if (cleanBase.isEmpty() || cleanPeer.isEmpty() || remotePath.isBlank()) return null
+        val dim = maxDim.coerceIn(32, 1024)
+        val sb = StringBuilder()
+            .append(cleanBase)
+            .append("/local-api/fs/thumb")
+            .append("?peer=").append(encodeQuery(cleanPeer))
+            .append("&path=").append(encodeQuery(remotePath))
+            .append("&w=").append(dim)
+        val cleanVersion = versionKey.trim()
+        if (cleanVersion.isNotEmpty()) {
+            sb.append("&v=").append(encodeQuery(cleanVersion))
+        }
+        val cleanToken = token.trim()
+        if (cleanToken.isNotEmpty()) {
+            sb.append("&token=").append(encodeQuery(cleanToken))
+        }
+        return sb.toString()
+    }
+
+    fun proxyFsThumbUrl(
+        controllerUrl: String?,
+        token: String?,
+        deviceId: String,
+        remotePath: String,
+        maxDim: Int = 160,
+        versionKey: String = ""
+    ): String? {
+        val cleanBase = controllerUrl?.trim()?.trimEnd('/').orEmpty()
+        val cleanToken = token?.trim().orEmpty()
+        val cleanDevice = deviceId.trim()
+        if (cleanBase.isEmpty() || cleanToken.isEmpty() || cleanDevice.isEmpty() || remotePath.isBlank()) {
+            return null
+        }
+        val dim = maxDim.coerceIn(32, 1024)
+        val sb = StringBuilder()
+            .append(cleanBase)
+            .append("/api/v1/proxy-fs/thumb")
+            .append("?device=").append(encodeQuery(cleanDevice))
+            .append("&path=").append(encodeQuery(remotePath))
+            .append("&w=").append(dim)
+        val cleanVersion = versionKey.trim()
+        if (cleanVersion.isNotEmpty()) {
+            sb.append("&v=").append(encodeQuery(cleanVersion))
+        }
+        sb.append("&token=").append(encodeQuery(cleanToken))
+        return sb.toString()
+    }
+
     private fun parseJsonStringMap(obj: JSONObject?): Map<String, String> {
         if (obj == null) return emptyMap()
         val result = LinkedHashMap<String, String>()
@@ -1188,14 +1246,106 @@ class BindStore(context: Context) {
         return next
     }
 
-    private fun normalizeShortcutKey(path: String): String {
-        val trimmed = path.trim().replace('/', '\\').trimEnd('\\')
-        return if (trimmed.length == 2 && trimmed[1] == ':') {
-            "$trimmed\\".lowercase()
-        } else {
-            trimmed.lowercase()
+    fun renameCustomShortcut(hostId: String, path: String, newLabel: String): List<ShortcutEntry> {
+        val cleanLabel = newLabel.trim()
+        if (hostId.isBlank() || cleanLabel.isEmpty()) return loadCustomShortcuts(hostId)
+        val normalizedTarget = normalizeShortcutKey(path)
+        val next = loadCustomShortcuts(hostId).map { sc ->
+            if (normalizeShortcutKey(sc.path) == normalizedTarget) {
+                sc.copy(label = cleanLabel)
+            } else {
+                sc
+            }
         }
+        saveCustomShortcuts(hostId, next)
+        return next
     }
+
+    fun loadShortcutPrefs(hostId: String): HostShortcutPrefs {
+        val cleanHost = hostId.trim()
+        if (cleanHost.isEmpty()) return HostShortcutPrefs()
+        val raw = prefs.getString("$KEY_SHORTCUT_PREFS_PREFIX$cleanHost", null) ?: return HostShortcutPrefs()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val hiddenArr = obj.optJSONArray("hidden")
+            val hidden = LinkedHashSet<String>()
+            if (hiddenArr != null) {
+                for (i in 0 until hiddenArr.length()) {
+                    val key = normalizeShortcutPathKey(hiddenArr.optString(i, ""))
+                    if (key.isNotEmpty()) hidden.add(key)
+                }
+            }
+            val labelsObj = obj.optJSONObject("labels")
+            val labels = LinkedHashMap<String, String>()
+            if (labelsObj != null) {
+                val keys = labelsObj.keys()
+                while (keys.hasNext()) {
+                    val rawKey = keys.next()
+                    val normKey = normalizeShortcutPathKey(rawKey)
+                    val label = labelsObj.optString(rawKey, "").trim()
+                    if (normKey.isNotEmpty() && label.isNotEmpty()) {
+                        labels[normKey] = label
+                    }
+                }
+            }
+            val orderArr = obj.optJSONArray("order")
+            val order = ArrayList<String>()
+            if (orderArr != null) {
+                for (i in 0 until orderArr.length()) {
+                    val key = normalizeShortcutPathKey(orderArr.optString(i, ""))
+                    if (key.isNotEmpty() && key !in order) order.add(key)
+                }
+            }
+            HostShortcutPrefs(
+                hiddenPaths = hidden,
+                labelOverrides = labels,
+                orderedPaths = order
+            )
+        }.getOrDefault(HostShortcutPrefs())
+    }
+
+    fun saveShortcutPrefs(hostId: String, prefsModel: HostShortcutPrefs) {
+        val cleanHost = hostId.trim()
+        if (cleanHost.isEmpty()) return
+        val hiddenArr = JSONArray()
+        prefsModel.hiddenPaths
+            .map { normalizeShortcutPathKey(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .forEach { hiddenArr.put(it) }
+
+        val labelsObj = JSONObject()
+        prefsModel.labelOverrides.forEach { (rawPath, rawLabel) ->
+            val key = normalizeShortcutPathKey(rawPath)
+            val label = rawLabel.trim()
+            if (key.isNotEmpty() && label.isNotEmpty()) {
+                labelsObj.put(key, label)
+            }
+        }
+
+        val orderArr = JSONArray()
+        prefsModel.orderedPaths
+            .map { normalizeShortcutPathKey(it) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .forEach { orderArr.put(it) }
+
+        val payload = JSONObject()
+            .put("hidden", hiddenArr)
+            .put("labels", labelsObj)
+            .put("order", orderArr)
+        prefs.edit()
+            .putString("$KEY_SHORTCUT_PREFS_PREFIX$cleanHost", payload.toString())
+            .apply()
+    }
+
+    fun clearShortcutPrefs(hostId: String) {
+        val cleanHost = hostId.trim()
+        if (cleanHost.isEmpty()) return
+        prefs.edit().remove("$KEY_SHORTCUT_PREFS_PREFIX$cleanHost").apply()
+    }
+
+    private fun normalizeShortcutKey(path: String): String = normalizeShortcutPathKey(path)
 
     fun loadDefaultHomeDir(hostId: String): String? {
         val cleanHost = hostId.trim()
@@ -1228,6 +1378,7 @@ class BindStore(context: Context) {
         private const val KEY_ENABLE_VPN_MODE = "enable_vpn_mode"
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_CUSTOM_SHORTCUTS_PREFIX = "custom_shortcuts_"
+        private const val KEY_SHORTCUT_PREFS_PREFIX = "shortcut_prefs_"
         private const val KEY_DEFAULT_HOME_PREFIX = "default_home_dir_"
     }
 }

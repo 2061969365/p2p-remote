@@ -26,6 +26,8 @@ pub struct DeviceCapabilities {
     pub tun_supported: bool,
     #[serde(default)]
     pub ota_update: bool,
+    #[serde(default)]
+    pub thumbnails: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

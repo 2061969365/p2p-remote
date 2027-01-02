@@ -16,6 +16,7 @@ import {
   classifyPreviewKind,
   compareSemver,
   computeBufferedAhead,
+  createBoundedMemoryCache,
   evaluateDeviceUpdate,
   evaluateSunshineTarget,
   filterFileEntries,
@@ -117,9 +118,47 @@ const POLL_SAFE_MS = 10000;
 const LIVE_REFRESH_MIN_INTERVAL_MS = 1000;
 const AUTO_BUFFER_RESUME_SECS = 1.2;
 const TEXT_PREVIEW_MAX_BYTES = 512 * 1024;
+const DOC_PREVIEW_CACHE_MAX_FILE_BYTES = 8 * 1024 * 1024;
+const THUMB_MAX_DIM = 160;
+const THUMB_FAILED_TTL_MS = 60_000;
 const VIDEO_PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2, 3];
 const VIDEO_CODEC_FALLBACK_EXTS = new Set(["mkv", "ts", "m2ts", "mts", "flv", "f4v", "avi", "wmv", "asf", "rmvb", "rm", "vob", "mpg", "mpeg", "3gp", "3g2", "mxf"]);
 const MPEGTS_EXTS = new Set(["ts", "m2ts", "mts"]);
+
+const docPreviewMemCache = createBoundedMemoryCache({
+  maxEntries: 8,
+  maxBytes: 16 * 1024 * 1024,
+  ttlMs: 5 * 60_000,
+});
+
+const thumbMemCache = createBoundedMemoryCache({
+  maxEntries: 160,
+  maxBytes: 3 * 1024 * 1024,
+  ttlMs: 10 * 60_000,
+});
+
+const thumbFailedCache = createBoundedMemoryCache({
+  maxEntries: 256,
+  maxBytes: 64 * 1024,
+  ttlMs: THUMB_FAILED_TTL_MS,
+});
+
+const thumbState = {
+  epoch: 0,
+  observer: null,
+  queue: [],
+  queuedKeys: new Set(),
+  inFlight: new Map(),
+  paused: false,
+};
+
+function clearRuntimePreviewCaches({ clearThumbs = true } = {}) {
+  docPreviewMemCache.clear();
+  if (clearThumbs) {
+    thumbMemCache.clear();
+    thumbFailedCache.clear();
+  }
+}
 
 const state = {
   route: "home",
@@ -211,6 +250,8 @@ function handleUnauthorized(message = "Master Token 未授权或已过期，请�
   state.unauthorizedHandled = true;
   disconnectEventStream();
   reschedulePolling();
+  resetThumbEngine();
+  clearRuntimePreviewCaches();
   state.devices = [];
   state.links = [];
   state.selectedDeviceId = "";
@@ -694,9 +735,13 @@ function openTokenModal({ allowCancel = false, error = "" } = {}) {
 
 // ---- Routing (#devices redirects cleanly to #home) ----
 function navigate(rawRoute) {
+  const prevRoute = state.route;
   const normalized = rawRoute === "devices" ? "home" : rawRoute;
   const target = VALID_ROUTES.has(normalized) ? normalized : "home";
   state.route = target;
+  if (prevRoute === "files" && target !== "files") {
+    resetThumbEngine();
+  }
   if (window.location.hash !== `#${target}`) {
     window.location.hash = `#${target}`;
   }
@@ -714,6 +759,9 @@ function navigate(rawRoute) {
   } else if (target === "files") {
     syncFileDeviceSelect();
     updateFileChannelUi();
+    if (state.fileEntries.length > 0 && !state.fileLoading) {
+      scheduleVisibleThumbnails();
+    }
     if (state.localAgentReachable !== true && !shouldSkipAutoProbe()) {
       probeLocalAgentStatus().then(() => {
         syncFileDeviceSelect();
@@ -2780,6 +2828,11 @@ function setFileLoading(active, text = "", reqSeq = state.fileRequestSeq) {
 
 async function loadFileRoots(deviceId) {
   const reqSeq = ++state.fileRequestSeq;
+  const prevDeviceId = state.fileDeviceId;
+  resetThumbEngine();
+  if (prevDeviceId && prevDeviceId !== deviceId) {
+    docPreviewMemCache.clear();
+  }
   state.fileDeviceId = deviceId;
   state.fileRoots = [];
   state.fileShortcuts = [];
@@ -3133,6 +3186,227 @@ function buildFsDownloadUrl(deviceId, path, channel = activeFsChannel(), { inlin
     : api.fsDownloadUrl(deviceId, path, { inline });
 }
 
+function buildEntryCacheKey(channel, deviceId, entry) {
+  return `${channel}|${deviceId}|${entry?.path || ""}|${entry?.size ?? 0}|${entry?.modified_unix ?? 0}`;
+}
+
+function buildFsThumbUrl(entry, maxDim = THUMB_MAX_DIM, { deviceId = state.fileDeviceId, channel = activeFsChannel() } = {}) {
+  if (!deviceId || !entry?.path) return "";
+  const version = `${entry.size ?? 0}-${entry.modified_unix ?? 0}`;
+  return channel === "proxy"
+    ? api.proxyFsThumbUrl(deviceId, entry.path, { maxDim, version })
+    : api.fsThumbUrl(deviceId, entry.path, { maxDim, version });
+}
+
+function arrayBufferToBase64(buffer) {
+  const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const parts = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    parts.push(String.fromCharCode.apply(null, slice));
+  }
+  return btoa(parts.join(""));
+}
+
+function disconnectThumbObserver() {
+  if (thumbState.observer) {
+    try {
+      thumbState.observer.disconnect();
+    } catch {
+      // Ignore disconnect errors.
+    }
+    thumbState.observer = null;
+  }
+}
+
+function cancelThumbLoads({ clearQueue = true } = {}) {
+  thumbState.epoch += 1;
+  if (clearQueue) {
+    thumbState.queue.length = 0;
+    thumbState.queuedKeys.clear();
+  }
+  for (const controller of thumbState.inFlight.keys()) {
+    try {
+      controller.abort();
+    } catch {
+      // Ignore abort errors.
+    }
+  }
+  thumbState.inFlight.clear();
+}
+
+function resetThumbEngine() {
+  disconnectThumbObserver();
+  cancelThumbLoads({ clearQueue: true });
+}
+
+function pauseThumbLoads({ abortInFlight = false } = {}) {
+  thumbState.paused = true;
+  if (abortInFlight) {
+    cancelThumbLoads({ clearQueue: true });
+  }
+}
+
+function resumeThumbLoads() {
+  thumbState.paused = false;
+  if (state.route === "files" && !state.fileLoading) {
+    scheduleVisibleThumbnails();
+    pumpThumbQueue();
+  }
+}
+
+function thumbMaxConcurrency() {
+  return activeFsChannel() === "proxy" ? 2 : 3;
+}
+
+function applyThumbToSlot(slotEl, dataUrl) {
+  if (!slotEl || !slotEl.isConnected || !dataUrl) return;
+  delete slotEl.dataset.thumbPending;
+  if (slotEl.querySelector(".file-thumb-img")) return;
+
+  const img = document.createElement("img");
+  img.className = "file-thumb-img";
+  img.alt = "";
+  img.decoding = "async";
+  img.addEventListener("load", () => {
+    if (!slotEl.isConnected) return;
+    img.classList.add("is-loaded");
+    slotEl.classList.add("has-thumb");
+  });
+  img.addEventListener("error", () => {
+    img.remove();
+    slotEl.classList.remove("has-thumb");
+  });
+  img.src = dataUrl;
+  slotEl.appendChild(img);
+}
+
+async function fetchThumbJob(job) {
+  const controller = new AbortController();
+  thumbState.inFlight.set(controller, job.key);
+  const epochAtStart = job.epoch;
+
+  try {
+    const res = await fetch(job.url, { signal: controller.signal });
+    if (controller.signal.aborted || epochAtStart !== thumbState.epoch) return;
+
+    if (res.status === 415 || res.status === 501 || res.status === 404) {
+      thumbFailedCache.set(job.key, 1, 64);
+      if (job.el.isConnected) {
+        delete job.el.dataset.thumbPending;
+      }
+      return;
+    }
+    if (res.status === 503 || !res.ok) {
+      return;
+    }
+
+    const buf = await res.arrayBuffer();
+    if (controller.signal.aborted || epochAtStart !== thumbState.epoch) return;
+    if (!buf || buf.byteLength === 0) return;
+
+    const rawCt = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+    const mime = /^image\/(jpeg|jpg|png|webp|gif)$/.test(rawCt)
+      ? (rawCt === "image/jpg" ? "image/jpeg" : rawCt)
+      : "image/jpeg";
+    const dataUrl = `data:${mime};base64,${arrayBufferToBase64(buf)}`;
+    thumbMemCache.set(job.key, dataUrl, dataUrl.length);
+    if (job.el.isConnected) {
+      applyThumbToSlot(job.el, dataUrl);
+    }
+  } catch {
+    // AbortError or transient network error: keep SVG icon fallback cleanly.
+  } finally {
+    thumbState.inFlight.delete(controller);
+    thumbState.queuedKeys.delete(job.key);
+    pumpThumbQueue();
+  }
+}
+
+function pumpThumbQueue() {
+  if (thumbState.paused || state.previewCtx || state.route !== "files") return;
+  const limit = thumbMaxConcurrency();
+  while (thumbState.inFlight.size < limit && thumbState.queue.length > 0) {
+    const job = thumbState.queue.shift();
+    if (!job || job.epoch !== thumbState.epoch) continue;
+    if (!job.el.isConnected || job.el.dataset.thumbPending !== "1") {
+      thumbState.queuedKeys.delete(job.key);
+      continue;
+    }
+    const cached = thumbMemCache.get(job.key);
+    if (cached) {
+      applyThumbToSlot(job.el, cached);
+      thumbState.queuedKeys.delete(job.key);
+      continue;
+    }
+    if (thumbFailedCache.get(job.key)) {
+      delete job.el.dataset.thumbPending;
+      thumbState.queuedKeys.delete(job.key);
+      continue;
+    }
+    fetchThumbJob(job);
+  }
+}
+
+function enqueueThumbElement(el) {
+  if (!el || !el.isConnected || el.dataset.thumbPending !== "1") return;
+  const key = el.dataset.thumbKey || "";
+  const url = el.dataset.thumbUrl || "";
+  if (!key || !url) return;
+
+  const cached = thumbMemCache.get(key);
+  if (cached) {
+    applyThumbToSlot(el, cached);
+    return;
+  }
+  if (thumbFailedCache.get(key)) {
+    delete el.dataset.thumbPending;
+    return;
+  }
+  if (thumbState.queuedKeys.has(key)) return;
+  thumbState.queuedKeys.add(key);
+  thumbState.queue.push({ el, key, url, epoch: thumbState.epoch });
+  pumpThumbQueue();
+}
+
+function scheduleVisibleThumbnails() {
+  disconnectThumbObserver();
+  thumbState.queue.length = 0;
+  thumbState.queuedKeys.clear();
+  if (state.route !== "files" || typeof document === "undefined") return;
+  const tbody = $("filesTableBody");
+  if (!tbody) return;
+  const nodes = tbody.querySelectorAll('[data-thumb-pending="1"]');
+  if (!nodes.length) return;
+
+  if (typeof IntersectionObserver === "function") {
+    const wrap = getFilesTableWrap();
+    let observerRoot = null;
+    if (wrap && typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+      const oy = window.getComputedStyle(wrap).overflowY;
+      if (oy && oy !== "visible") {
+        observerRoot = wrap;
+      }
+    }
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const item of entries) {
+          if (!item.isIntersecting) continue;
+          const el = item.target;
+          observer.unobserve(el);
+          enqueueThumbElement(el);
+        }
+      },
+      { root: observerRoot, rootMargin: "160px 0px", threshold: 0.01 },
+    );
+    thumbState.observer = observer;
+    nodes.forEach((node) => observer.observe(node));
+  } else {
+    Array.from(nodes).slice(0, 20).forEach((node) => enqueueThumbElement(node));
+  }
+}
+
 function triggerStaggeredBatchDownload() {
   const selectedFiles = state.fileEntries.filter(
     (e) => state.selectedFilePaths.has(e.path) && !e.is_dir,
@@ -3239,6 +3513,9 @@ async function loadFileList(
 ) {
   const scrollSnap = preserveView ? captureFilesScroll() : null;
   const switchingLocation = deviceId !== state.fileDeviceId || path !== state.filePath;
+  if (switchingLocation) {
+    resetThumbEngine();
+  }
   if (!preserveView) {
     if (switchingLocation) {
       state.selectedFilePaths.clear();
@@ -3304,11 +3581,25 @@ function fileTypeChipHtml(entry) {
     return `<span class="file-type-chip is-folder" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg></span>`;
   }
   const kind = classifyPreviewKind(entry.name);
-  if (kind === "video") {
-    return `<span class="file-type-chip is-video" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="14" height="14" rx="2"/><path d="M17 10l4-2.5v9L17 14"/></svg></span>`;
-  }
-  if (kind === "image") {
-    return `<span class="file-type-chip is-image" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-8 8"/></svg></span>`;
+  if (kind === "video" || kind === "image") {
+    const fallbackChip = kind === "video"
+      ? `<span class="file-type-chip is-video" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="5" width="14" height="14" rx="2"/><path d="M17 10l4-2.5v9L17 14"/></svg></span>`
+      : `<span class="file-type-chip is-image" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 16l-5-5-8 8"/></svg></span>`;
+    const channel = activeFsChannel();
+    const thumbKey = state.fileDeviceId ? buildEntryCacheKey(channel, state.fileDeviceId, entry) : "";
+    const cachedUrl = thumbKey ? thumbMemCache.get(thumbKey) : undefined;
+    const failed = thumbKey ? Boolean(thumbFailedCache.get(thumbKey)) : false;
+    const thumbUrl = !cachedUrl && !failed && thumbKey ? buildFsThumbUrl(entry, THUMB_MAX_DIM, { deviceId: state.fileDeviceId, channel }) : "";
+    const pendingAttrs = thumbUrl
+      ? ` data-thumb-pending="1" data-thumb-key="${escapeHtml(thumbKey)}" data-thumb-url="${escapeHtml(thumbUrl)}"`
+      : "";
+    const cachedImgHtml = cachedUrl
+      ? `<img class="file-thumb-img is-loaded" src="${escapeHtml(cachedUrl)}" alt="" decoding="async" />`
+      : "";
+    const playBadgeHtml = kind === "video"
+      ? `<span class="file-thumb-play" aria-hidden="true"><svg viewBox="0 0 12 12"><path d="M3.2 2.2v7.6L9.6 6 3.2 2.2Z"/></svg></span>`
+      : "";
+    return `<span class="file-thumb-slot is-${kind}${cachedUrl ? " has-thumb" : ""}" aria-hidden="true"${pendingAttrs}>${fallbackChip}${cachedImgHtml}${playBadgeHtml}</span>`;
   }
   if (kind === "audio") {
     return `<span class="file-type-chip is-audio" aria-hidden="true"><svg class="icon" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></span>`;
@@ -3385,6 +3676,20 @@ function teardownPreviewMedia() {
         // Ignore teardown errors.
       }
     });
+    body.querySelectorAll("iframe").forEach((frame) => {
+      try {
+        frame.src = "about:blank";
+      } catch {
+        // Ignore teardown errors.
+      }
+    });
+    body.querySelectorAll("img").forEach((img) => {
+      try {
+        img.src = "";
+      } catch {
+        // Ignore teardown errors.
+      }
+    });
     body.innerHTML = "";
   }
 }
@@ -3393,6 +3698,7 @@ function closePreviewModal() {
   teardownPreviewMedia();
   state.previewCtx = null;
   closeModal("filePreviewModal");
+  resumeThumbLoads();
 }
 
 function filenameExt(name) {
@@ -4629,14 +4935,137 @@ function appendMultilineText(parentEl, text) {
   });
 }
 
+function estimateDocxCacheBytes(blocks, fallbackBytes = 0) {
+  let bytes = 0;
+  const countRuns = (runs) => {
+    if (!Array.isArray(runs)) return;
+    for (const r of runs) {
+      bytes += String(r?.text ?? "").length * 2 + 32;
+    }
+  };
+  for (const block of Array.isArray(blocks) ? blocks : []) {
+    bytes += 48;
+    if (block.type === "table") {
+      for (const row of Array.isArray(block.rows) ? block.rows : []) {
+        for (const cell of Array.isArray(row) ? row : []) {
+          for (const p of Array.isArray(cell.paragraphs) ? cell.paragraphs : []) {
+            countRuns(p.runs);
+          }
+        }
+      }
+    } else {
+      countRuns(block.runs);
+    }
+  }
+  return Math.max(1024, bytes, Math.min(Number(fallbackBytes) || 0, DOC_PREVIEW_CACHE_MAX_FILE_BYTES));
+}
+
+function mountDocxBlocks(body, entry, rawUrl, blocks) {
+  const wrap = document.createElement("div");
+  wrap.className = "preview-office-wrap";
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "preview-office-toolbar";
+  const info = document.createElement("span");
+  info.className = "muted tabular";
+  info.textContent = `DOCX 纯前端只读预览 · ${blocks.length} 个段落/表格（仅文本与基础表格）`;
+  const dlLink = document.createElement("a");
+  dlLink.href = rawUrl;
+  dlLink.setAttribute("download", entry.name);
+  dlLink.className = "btn btn-sm preview-ghost-btn";
+  dlLink.textContent = "下载原文件";
+  toolbar.append(info, dlLink);
+  wrap.appendChild(toolbar);
+
+  const paper = document.createElement("article");
+  paper.className = "preview-docx-paper";
+
+  if (!blocks.length) {
+    const emptyP = document.createElement("p");
+    emptyP.className = "preview-docx-empty";
+    emptyP.textContent = "文档内容为空。";
+    paper.appendChild(emptyP);
+  } else {
+    for (const block of blocks) {
+      if (block.type === "heading") {
+        const level = Math.min(6, Math.max(1, Number(block.level) || 1));
+        const h = document.createElement(`h${level}`);
+        h.className = `preview-docx-heading is-h${level}`;
+        appendDocxRuns(h, block.runs);
+        paper.appendChild(h);
+      } else if (block.type === "table") {
+        const tblWrap = document.createElement("div");
+        tblWrap.className = "preview-docx-table-wrap";
+        const tbl = document.createElement("table");
+        tbl.className = "preview-docx-table";
+        const tbody = document.createElement("tbody");
+        block.rows.forEach((rowCells, rowIdx) => {
+          const tr = document.createElement("tr");
+          rowCells.forEach((cell) => {
+            const td = document.createElement(rowIdx === 0 ? "th" : "td");
+            const paras = Array.isArray(cell.paragraphs) ? cell.paragraphs : [];
+            paras.forEach((p, pIdx) => {
+              if (pIdx > 0 || paras.length > 1) {
+                const cp = document.createElement("p");
+                cp.className = "preview-docx-cell-p";
+                appendDocxRuns(cp, p.runs);
+                td.appendChild(cp);
+              } else {
+                appendDocxRuns(td, p.runs);
+              }
+            });
+            tr.appendChild(td);
+          });
+          tbody.appendChild(tr);
+        });
+        tbl.appendChild(tbody);
+        tblWrap.appendChild(tbl);
+        paper.appendChild(tblWrap);
+      } else {
+        const hasText = Array.isArray(block.runs) && block.runs.some((r) => String(r.text || "").length > 0);
+        if (!hasText) {
+          const spacer = document.createElement("p");
+          spacer.className = "preview-docx-spacer";
+          paper.appendChild(spacer);
+        } else {
+          const p = document.createElement("p");
+          p.className = block.isListItem ? "preview-docx-p is-list-item" : "preview-docx-p";
+          if (block.isListItem) {
+            const bullet = document.createElement("span");
+            bullet.className = "preview-docx-bullet";
+            bullet.textContent = "• ";
+            p.appendChild(bullet);
+          }
+          appendDocxRuns(p, block.runs);
+          paper.appendChild(p);
+        }
+      }
+    }
+  }
+
+  wrap.appendChild(paper);
+  body.replaceChildren(wrap);
+}
+
 async function renderDocxPreview(body, entry, inlineUrl, ctx) {
   const rawUrl = ctx.rawUrl || buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false });
+  const canCache = Number(entry.size) <= DOC_PREVIEW_CACHE_MAX_FILE_BYTES;
+  const cacheKey = canCache ? buildEntryCacheKey(ctx.channel, ctx.deviceId, entry) : "";
+  if (cacheKey) {
+    const cached = docPreviewMemCache.get(cacheKey);
+    if (cached && Array.isArray(cached.blocks)) {
+      mountDocxBlocks(body, entry, rawUrl, cached.blocks);
+      return;
+    }
+  }
+
   try {
     const arrayBuffer = await fetchOfficeArrayBuffer(body, entry, inlineUrl, ctx, "DOCX");
     if (!arrayBuffer || state.previewCtx !== ctx) return;
 
     const entries = await parseZipEntries(arrayBuffer, {
       filter: (path) => path === "word/document.xml",
+      signal: ctx.abortController?.signal,
     });
     if (state.previewCtx !== ctx) return;
 
@@ -4648,91 +5077,10 @@ async function renderDocxPreview(body, entry, inlineUrl, ctx) {
 
     const xmlText = new TextDecoder("utf-8", { fatal: false }).decode(docBytes);
     const { blocks } = parseDocxXml(xmlText);
-
-    const wrap = document.createElement("div");
-    wrap.className = "preview-office-wrap";
-
-    const toolbar = document.createElement("div");
-    toolbar.className = "preview-office-toolbar";
-    const info = document.createElement("span");
-    info.className = "muted tabular";
-    info.textContent = `DOCX 纯前端只读预览 · ${blocks.length} 个段落/表格（仅文本与基础表格）`;
-    const dlLink = document.createElement("a");
-    dlLink.href = rawUrl;
-    dlLink.setAttribute("download", entry.name);
-    dlLink.className = "btn btn-sm preview-ghost-btn";
-    dlLink.textContent = "下载原文件";
-    toolbar.append(info, dlLink);
-    wrap.appendChild(toolbar);
-
-    const paper = document.createElement("article");
-    paper.className = "preview-docx-paper";
-
-    if (!blocks.length) {
-      const emptyP = document.createElement("p");
-      emptyP.className = "preview-docx-empty";
-      emptyP.textContent = "文档内容为空。";
-      paper.appendChild(emptyP);
-    } else {
-      for (const block of blocks) {
-        if (block.type === "heading") {
-          const level = Math.min(6, Math.max(1, Number(block.level) || 1));
-          const h = document.createElement(`h${level}`);
-          h.className = `preview-docx-heading is-h${level}`;
-          appendDocxRuns(h, block.runs);
-          paper.appendChild(h);
-        } else if (block.type === "table") {
-          const tblWrap = document.createElement("div");
-          tblWrap.className = "preview-docx-table-wrap";
-          const tbl = document.createElement("table");
-          tbl.className = "preview-docx-table";
-          const tbody = document.createElement("tbody");
-          block.rows.forEach((rowCells, rowIdx) => {
-            const tr = document.createElement("tr");
-            rowCells.forEach((cell) => {
-              const td = document.createElement(rowIdx === 0 ? "th" : "td");
-              const paras = Array.isArray(cell.paragraphs) ? cell.paragraphs : [];
-              paras.forEach((p, pIdx) => {
-                if (pIdx > 0 || paras.length > 1) {
-                  const cp = document.createElement("p");
-                  cp.className = "preview-docx-cell-p";
-                  appendDocxRuns(cp, p.runs);
-                  td.appendChild(cp);
-                } else {
-                  appendDocxRuns(td, p.runs);
-                }
-              });
-              tr.appendChild(td);
-            });
-            tbody.appendChild(tr);
-          });
-          tbl.appendChild(tbody);
-          tblWrap.appendChild(tbl);
-          paper.appendChild(tblWrap);
-        } else {
-          const hasText = Array.isArray(block.runs) && block.runs.some((r) => String(r.text || "").length > 0);
-          if (!hasText) {
-            const spacer = document.createElement("p");
-            spacer.className = "preview-docx-spacer";
-            paper.appendChild(spacer);
-          } else {
-            const p = document.createElement("p");
-            p.className = block.isListItem ? "preview-docx-p is-list-item" : "preview-docx-p";
-            if (block.isListItem) {
-              const bullet = document.createElement("span");
-              bullet.className = "preview-docx-bullet";
-              bullet.textContent = "• ";
-              p.appendChild(bullet);
-            }
-            appendDocxRuns(p, block.runs);
-            paper.appendChild(p);
-          }
-        }
-      }
+    if (cacheKey && arrayBuffer.byteLength <= DOC_PREVIEW_CACHE_MAX_FILE_BYTES) {
+      docPreviewMemCache.set(cacheKey, { blocks }, estimateDocxCacheBytes(blocks, arrayBuffer.byteLength));
     }
-
-    wrap.appendChild(paper);
-    body.replaceChildren(wrap);
+    mountDocxBlocks(body, entry, rawUrl, blocks);
   } catch (err) {
     if (err?.name === "AbortError" || state.previewCtx !== ctx) return;
     renderOfficeFallbackBox(body, entry, rawUrl, `DOCX 预览失败：${humanizeError(err, "无法解析该文档")}`);
@@ -4798,8 +5146,81 @@ function buildXlsxTableElement(sheet) {
   return frag;
 }
 
+function estimateXlsxCacheBytes(sheets, fallbackBytes = 0) {
+  let bytes = 0;
+  for (const sheet of Array.isArray(sheets) ? sheets : []) {
+    bytes += 128;
+    for (const row of Array.isArray(sheet.rows) ? sheet.rows : []) {
+      bytes += 32;
+      for (const val of Array.isArray(row.values) ? row.values : []) {
+        bytes += String(val ?? "").length * 2 + 16;
+      }
+    }
+  }
+  return Math.max(1024, bytes, Math.min(Number(fallbackBytes) || 0, DOC_PREVIEW_CACHE_MAX_FILE_BYTES));
+}
+
+function mountXlsxSheets(body, entry, rawUrl, sheets) {
+  const wrap = document.createElement("div");
+  wrap.className = "preview-office-wrap preview-xlsx-wrap";
+
+  const toolbar = document.createElement("div");
+  toolbar.className = "preview-office-toolbar";
+  const info = document.createElement("span");
+  info.className = "muted tabular";
+  info.textContent = `XLSX 纯前端预览 · ${sheets.length} 个工作表（单表上限 ${OFFICE_XLSX_MAX_ROWS} 行）`;
+  const dlLink = document.createElement("a");
+  dlLink.href = rawUrl;
+  dlLink.setAttribute("download", entry.name);
+  dlLink.className = "btn btn-sm preview-ghost-btn";
+  dlLink.textContent = "下载原文件";
+  toolbar.append(info, dlLink);
+  wrap.appendChild(toolbar);
+
+  const tabsBar = document.createElement("div");
+  tabsBar.className = "preview-xlsx-tabs";
+  tabsBar.setAttribute("role", "tablist");
+  const sheetHost = document.createElement("div");
+  sheetHost.className = "preview-xlsx-sheet-host";
+
+  const selectSheet = (sheetIdx) => {
+    tabsBar.querySelectorAll(".preview-xlsx-tab").forEach((btn, i) => {
+      const active = i === sheetIdx;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    sheetHost.replaceChildren(buildXlsxTableElement(sheets[sheetIdx]));
+  };
+
+  sheets.forEach((sheet, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "preview-xlsx-tab";
+    btn.setAttribute("role", "tab");
+    btn.textContent = sheet.truncated
+      ? `${sheet.name} (${OFFICE_XLSX_MAX_ROWS}/${sheet.totalRows})`
+      : `${sheet.name} (${sheet.totalRows})`;
+    btn.addEventListener("click", () => selectSheet(idx));
+    tabsBar.appendChild(btn);
+  });
+
+  wrap.append(tabsBar, sheetHost);
+  selectSheet(0);
+  body.replaceChildren(wrap);
+}
+
 async function renderXlsxPreview(body, entry, inlineUrl, ctx) {
   const rawUrl = ctx.rawUrl || buildFsDownloadUrl(ctx.deviceId, entry.path, ctx.channel, { inline: false });
+  const canCache = Number(entry.size) <= DOC_PREVIEW_CACHE_MAX_FILE_BYTES;
+  const cacheKey = canCache ? buildEntryCacheKey(ctx.channel, ctx.deviceId, entry) : "";
+  if (cacheKey) {
+    const cached = docPreviewMemCache.get(cacheKey);
+    if (cached && Array.isArray(cached.sheets) && cached.sheets.length > 0) {
+      mountXlsxSheets(body, entry, rawUrl, cached.sheets);
+      return;
+    }
+  }
+
   try {
     const arrayBuffer = await fetchOfficeArrayBuffer(body, entry, inlineUrl, ctx, "XLSX");
     if (!arrayBuffer || state.previewCtx !== ctx) return;
@@ -4810,6 +5231,7 @@ async function renderXlsxPreview(body, entry, inlineUrl, ctx) {
         path === "xl/workbook.xml" ||
         path === "xl/_rels/workbook.xml.rels" ||
         /^xl\/worksheets\/sheet\d*\.xml$/i.test(path),
+      signal: ctx.abortController?.signal,
     });
     if (state.previewCtx !== ctx) return;
 
@@ -4821,52 +5243,10 @@ async function renderXlsxPreview(body, entry, inlineUrl, ctx) {
       return;
     }
 
-    const wrap = document.createElement("div");
-    wrap.className = "preview-office-wrap preview-xlsx-wrap";
-
-    const toolbar = document.createElement("div");
-    toolbar.className = "preview-office-toolbar";
-    const info = document.createElement("span");
-    info.className = "muted tabular";
-    info.textContent = `XLSX 纯前端预览 · ${sheets.length} 个工作表（单表上限 ${OFFICE_XLSX_MAX_ROWS} 行）`;
-    const dlLink = document.createElement("a");
-    dlLink.href = rawUrl;
-    dlLink.setAttribute("download", entry.name);
-    dlLink.className = "btn btn-sm preview-ghost-btn";
-    dlLink.textContent = "下载原文件";
-    toolbar.append(info, dlLink);
-    wrap.appendChild(toolbar);
-
-    const tabsBar = document.createElement("div");
-    tabsBar.className = "preview-xlsx-tabs";
-    tabsBar.setAttribute("role", "tablist");
-    const sheetHost = document.createElement("div");
-    sheetHost.className = "preview-xlsx-sheet-host";
-
-    const selectSheet = (sheetIdx) => {
-      tabsBar.querySelectorAll(".preview-xlsx-tab").forEach((btn, i) => {
-        const active = i === sheetIdx;
-        btn.classList.toggle("active", active);
-        btn.setAttribute("aria-selected", active ? "true" : "false");
-      });
-      sheetHost.replaceChildren(buildXlsxTableElement(sheets[sheetIdx]));
-    };
-
-    sheets.forEach((sheet, idx) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "preview-xlsx-tab";
-      btn.setAttribute("role", "tab");
-      btn.textContent = sheet.truncated
-        ? `${sheet.name} (${OFFICE_XLSX_MAX_ROWS}/${sheet.totalRows})`
-        : `${sheet.name} (${sheet.totalRows})`;
-      btn.addEventListener("click", () => selectSheet(idx));
-      tabsBar.appendChild(btn);
-    });
-
-    wrap.append(tabsBar, sheetHost);
-    selectSheet(0);
-    body.replaceChildren(wrap);
+    if (cacheKey && arrayBuffer.byteLength <= DOC_PREVIEW_CACHE_MAX_FILE_BYTES) {
+      docPreviewMemCache.set(cacheKey, { sheets }, estimateXlsxCacheBytes(sheets, arrayBuffer.byteLength));
+    }
+    mountXlsxSheets(body, entry, rawUrl, sheets);
   } catch (err) {
     if (err?.name === "AbortError" || state.previewCtx !== ctx) return;
     renderOfficeFallbackBox(body, entry, rawUrl, `XLSX 预览失败：${humanizeError(err, "无法解析该表格")}`);
@@ -4874,6 +5254,47 @@ async function renderXlsxPreview(body, entry, inlineUrl, ctx) {
 }
 
 async function renderTextPreview(body, entry, inlineUrl, ctx) {
+  const mountText = (text, { truncated, byteCount }) => {
+    ctx.textContent = text;
+    body.innerHTML = `
+      <div class="preview-text-wrap">
+        <div class="preview-text-toolbar">
+          <div class="btn-group">
+            ${truncated ? `<span class="preview-trunc-badge">已截断：仅显示前 512 KiB 内容</span>` : `<span class="muted tabular">${escapeHtml(formatBytes(byteCount))} 文本预览</span>`}
+          </div>
+          <button type="button" class="btn btn-sm preview-ghost-btn" id="btnPreviewCopyText">复制文本</button>
+        </div>
+        <pre class="preview-text-pre" id="previewTextPre"></pre>
+      </div>
+    `;
+    const pre = $("previewTextPre");
+    if (pre) pre.textContent = text;
+    $("btnPreviewCopyText")?.addEventListener("click", async (evt) => {
+      try {
+        await copyText(text);
+        const btn = evt.currentTarget;
+        const orig = btn.textContent;
+        btn.textContent = "已复制";
+        setTimeout(() => {
+          btn.textContent = orig;
+        }, 1600);
+        toast("已复制文本内容");
+      } catch {
+        toast("浏览器拒绝剪贴板访问", "warn");
+      }
+    });
+  };
+
+  const canCache = Number(entry.size) <= TEXT_PREVIEW_MAX_BYTES;
+  const cacheKey = canCache ? buildEntryCacheKey(ctx.channel, ctx.deviceId, entry) : "";
+  if (cacheKey) {
+    const cached = docPreviewMemCache.get(cacheKey);
+    if (cached && typeof cached.text === "string") {
+      mountText(cached.text, cached);
+      return;
+    }
+  }
+
   body.innerHTML = `<div class="preview-status-box"><span class="file-loading-state"><span class="btn-spinner" aria-hidden="true"></span><span>正在加载文本内容…</span></span></div>`;
   const controller = new AbortController();
   ctx.abortController = controller;
@@ -4945,34 +5366,10 @@ async function renderTextPreview(body, entry, inlineUrl, ctx) {
     }
 
     if (state.previewCtx !== ctx || controller.signal.aborted) return;
-    ctx.textContent = text;
-    body.innerHTML = `
-      <div class="preview-text-wrap">
-        <div class="preview-text-toolbar">
-          <div class="btn-group">
-            ${truncated ? `<span class="preview-trunc-badge">已截断：仅显示前 512 KiB 内容</span>` : `<span class="muted tabular">${escapeHtml(formatBytes(byteCount))} 文本预览</span>`}
-          </div>
-          <button type="button" class="btn btn-sm preview-ghost-btn" id="btnPreviewCopyText">复制文本</button>
-        </div>
-        <pre class="preview-text-pre" id="previewTextPre"></pre>
-      </div>
-    `;
-    const pre = $("previewTextPre");
-    if (pre) pre.textContent = text;
-    $("btnPreviewCopyText")?.addEventListener("click", async (evt) => {
-      try {
-        await copyText(text);
-        const btn = evt.currentTarget;
-        const orig = btn.textContent;
-        btn.textContent = "已复制";
-        setTimeout(() => {
-          btn.textContent = orig;
-        }, 1600);
-        toast("已复制文本内容");
-      } catch {
-        toast("浏览器拒绝剪贴板访问", "warn");
-      }
-    });
+    if (cacheKey && byteCount <= TEXT_PREVIEW_MAX_BYTES) {
+      docPreviewMemCache.set(cacheKey, { text, truncated, byteCount }, Math.max(byteCount, text.length * 2));
+    }
+    mountText(text, { truncated, byteCount });
   } catch (err) {
     if (err?.name === "AbortError" || state.previewCtx !== ctx) return;
     body.innerHTML = `<div class="preview-status-box">文本读取失败：${escapeHtml(humanizeError(err, "加载预览失败"))}</div>`;
@@ -4989,6 +5386,7 @@ function openFilePreview(entryOrPath) {
   teardownPreviewMedia();
   const entry = list[idx];
   const kind = classifyPreviewKind(entry.name);
+  pauseThumbLoads({ abortInFlight: kind === "video" });
   const deviceId = state.fileDeviceId;
   const channel = activeFsChannel();
   const inlineUrl = buildFsDownloadUrl(deviceId, entry.path, channel, { inline: true });
@@ -5167,6 +5565,7 @@ function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
   }
 
   const tbody = $("filesTableBody");
+  disconnectThumbObserver();
   if (state.fileLoading) {
     tbody.innerHTML = `<tr><td colspan="6" class="empty-state"><span class="file-loading-state"><span class="btn-spinner" aria-hidden="true"></span><span>${escapeHtml(state.fileLoadingText || "正在加载远端目录…")}</span></span></td></tr>`;
     renderBatchBar();
@@ -5244,6 +5643,7 @@ function renderFiles(errorMsg = "", { emptyHtml = "" } = {}) {
     })
     .join("");
   renderBatchBar();
+  scheduleVisibleThumbnails();
 }
 
 function openPromptModal(title, label, initialValue, onConfirm, validator = null) {
@@ -5645,6 +6045,8 @@ function bindEvents() {
       await api.verifyToken(token);
       api.setToken(token);
       disconnectEventStream();
+      resetThumbEngine();
+      clearRuntimePreviewCaches();
       state.unauthorizedHandled = false;
       closeModal("tokenModal");
       await refreshAll();
@@ -5951,6 +6353,7 @@ function bindEvents() {
     if (state.fileDeviceId) {
       loadFileRoots(state.fileDeviceId);
     } else {
+      resetThumbEngine();
       state.fileActiveChannel = mode === "proxy" ? "proxy" : "direct";
       state.fileChannelReason = mode === "auto" ? "" : "manual";
       updateFileChannelUi();
@@ -6429,6 +6832,16 @@ function bindEvents() {
   $("btnRefreshReleases").addEventListener("click", () =>
     withButtonLoading($("btnRefreshReleases"), "刷新中…", loadReleases),
   );
+
+  // Release pure-RAM preview & thumbnail caches cleanly on unload/pagehide
+  if (typeof window !== "undefined") {
+    const releaseCaches = () => {
+      resetThumbEngine();
+      clearRuntimePreviewCaches();
+    };
+    window.addEventListener("pagehide", releaseCaches);
+    window.addEventListener("beforeunload", releaseCaches);
+  }
 
   // Page Visibility pause / immediate resume for SSE + polling
   if (typeof document !== "undefined") {

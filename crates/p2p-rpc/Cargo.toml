@@ -8,7 +8,8 @@ description = "Remote file management and power-control RPC over encrypted P2P t
 [dependencies]
 p2p-proto.workspace = true
 p2p-tunnel.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "process"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

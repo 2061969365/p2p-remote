@@ -1780,6 +1780,21 @@ export class ConsoleApi {
     return `${this.localAgentOrigin}/local-api/fs/download?${q}`;
   }
 
+  fsThumbUrl(peerId, path, { maxDim = 160, version = "" } = {}) {
+    const w = Number.isFinite(Number(maxDim)) && Number(maxDim) > 0
+      ? Math.trunc(Number(maxDim))
+      : 160;
+    const q = new URLSearchParams({ peer: peerId, path, w: String(w) });
+    const ver = String(version ?? "").trim();
+    if (ver) {
+      q.set("v", ver);
+    }
+    if (this.token) {
+      q.set("token", this.token);
+    }
+    return `${this.localAgentOrigin}/local-api/fs/thumb?${q}`;
+  }
+
   // Controller opt-in emergency file-only proxy endpoints (requires allow_file_proxy = true)
   proxyFsRoots(deviceId) {
     const q = new URLSearchParams({ device: deviceId });
@@ -1857,6 +1872,129 @@ export class ConsoleApi {
     }
     return relPath;
   }
+
+  proxyFsThumbUrl(deviceId, path, { maxDim = 160, version = "" } = {}) {
+    const w = Number.isFinite(Number(maxDim)) && Number(maxDim) > 0
+      ? Math.trunc(Number(maxDim))
+      : 160;
+    const q = new URLSearchParams({ device: deviceId, path, w: String(w) });
+    const ver = String(version ?? "").trim();
+    if (ver) {
+      q.set("v", ver);
+    }
+    if (this.token) {
+      q.set("token", this.token);
+    }
+    const relPath = `/api/v1/proxy-fs/thumb?${q}`;
+    if (this.baseUrl) {
+      return `${this.baseUrl}${relPath}`;
+    }
+    if (typeof window !== "undefined" && window.location?.origin) {
+      return new URL(relPath, window.location.origin).toString();
+    }
+    return relPath;
+  }
+}
+
+/**
+ * Bounded pure-RAM LRU cache with both entry-count and byte-weight budgets plus optional TTL.
+ */
+export function createBoundedMemoryCache({
+  maxEntries = 32,
+  maxBytes = 8 * 1024 * 1024,
+  ttlMs = 5 * 60_000,
+  now = () => Date.now(),
+} = {}) {
+  const entryLimit = Number.isFinite(Number(maxEntries)) ? Math.max(0, Math.trunc(Number(maxEntries))) : 32;
+  const byteLimit = Number.isFinite(Number(maxBytes)) ? Math.max(0, Math.trunc(Number(maxBytes))) : 0;
+  const ttl = Number.isFinite(Number(ttlMs)) ? Math.max(0, Math.trunc(Number(ttlMs))) : 0;
+  const clock = typeof now === "function" ? now : () => Date.now();
+
+  const store = new Map();
+  let totalBytes = 0;
+
+  const isExpired = (rec, ts) => rec.expiresAt > 0 && rec.expiresAt <= ts;
+
+  const pruneExpired = (ts) => {
+    if (ttl <= 0 || store.size === 0) return;
+    for (const [key, rec] of store.entries()) {
+      if (isExpired(rec, ts)) {
+        store.delete(key);
+        totalBytes = Math.max(0, totalBytes - rec.bytes);
+      }
+    }
+  };
+
+  return {
+    get(key) {
+      const rec = store.get(key);
+      if (!rec) return undefined;
+      const ts = clock();
+      if (isExpired(rec, ts)) {
+        store.delete(key);
+        totalBytes = Math.max(0, totalBytes - rec.bytes);
+        return undefined;
+      }
+      store.delete(key);
+      store.set(key, rec);
+      return rec.value;
+    },
+
+    set(key, value, bytes = 0) {
+      const weight = Number.isFinite(Number(bytes)) ? Math.max(0, Math.trunc(Number(bytes))) : 0;
+      const existing = store.get(key);
+      if (existing) {
+        store.delete(key);
+        totalBytes = Math.max(0, totalBytes - existing.bytes);
+      }
+      if (entryLimit <= 0 || (byteLimit > 0 && weight > byteLimit)) {
+        return false;
+      }
+      const ts = clock();
+      pruneExpired(ts);
+
+      while (
+        store.size > 0 &&
+        (store.size >= entryLimit || (byteLimit > 0 && totalBytes + weight > byteLimit))
+      ) {
+        const oldestKey = store.keys().next().value;
+        const oldestRec = store.get(oldestKey);
+        store.delete(oldestKey);
+        if (oldestRec) {
+          totalBytes = Math.max(0, totalBytes - oldestRec.bytes);
+        }
+      }
+
+      const expiresAt = ttl > 0 ? ts + ttl : 0;
+      store.set(key, { value, bytes: weight, expiresAt });
+      totalBytes += weight;
+      return true;
+    },
+
+    delete(key) {
+      const existing = store.get(key);
+      if (!existing) return false;
+      store.delete(key);
+      totalBytes = Math.max(0, totalBytes - existing.bytes);
+      return true;
+    },
+
+    clear() {
+      store.clear();
+      totalBytes = 0;
+    },
+
+    stats() {
+      pruneExpired(clock());
+      return {
+        entries: store.size,
+        bytes: totalBytes,
+        maxEntries: entryLimit,
+        maxBytes: byteLimit,
+        ttlMs: ttl,
+      };
+    },
+  };
 }
 
 const PREVIEW_VIDEO_EXTS = new Set([
@@ -2009,7 +2147,20 @@ export function classifyPreviewKind(filename) {
   return "none";
 }
 
-async function inflateDeflateRaw(compressed, maxBytes = ZIP_DEFAULT_MAX_UNCOMPRESSED_BYTES) {
+function createZipAbortError() {
+  const err = new Error("ZIP 解压已取消");
+  err.name = "AbortError";
+  return err;
+}
+
+function throwIfZipAborted(signal) {
+  if (signal?.aborted) {
+    throw createZipAbortError();
+  }
+}
+
+async function inflateDeflateRaw(compressed, maxBytes = ZIP_DEFAULT_MAX_UNCOMPRESSED_BYTES, signal = null) {
+  throwIfZipAborted(signal);
   if (typeof DecompressionStream !== "function") {
     throw new Error("当前浏览器不支持 DecompressionStream(\"deflate-raw\")，无法在线解压预览 Office 文档，请下载后查看");
   }
@@ -2018,6 +2169,23 @@ async function inflateDeflateRaw(compressed, maxBytes = ZIP_DEFAULT_MAX_UNCOMPRE
   const reader = ds.readable.getReader();
   const chunks = [];
   let total = 0;
+
+  const onAbort = () => {
+    const abortErr = createZipAbortError();
+    try {
+      reader.cancel(abortErr).catch(() => {});
+    } catch {
+      // Ignore cancel errors.
+    }
+    try {
+      writer.abort(abortErr).catch(() => {});
+    } catch {
+      // Ignore abort errors.
+    }
+  };
+  if (signal) {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
 
   let writeFailed = null;
   const writePromise = (async () => {
@@ -2036,7 +2204,9 @@ async function inflateDeflateRaw(compressed, maxBytes = ZIP_DEFAULT_MAX_UNCOMPRE
 
   try {
     while (true) {
+      throwIfZipAborted(signal);
       const { done, value } = await reader.read();
+      throwIfZipAborted(signal);
       if (done) break;
       if (value && value.byteLength > 0) {
         total += value.byteLength;
@@ -2052,8 +2222,12 @@ async function inflateDeflateRaw(compressed, maxBytes = ZIP_DEFAULT_MAX_UNCOMPRE
       }
     }
   } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onAbort);
+    }
     await writePromise;
   }
+  throwIfZipAborted(signal);
   if (writeFailed) {
     throw writeFailed;
   }
@@ -2073,6 +2247,8 @@ async function inflateDeflateRaw(compressed, maxBytes = ZIP_DEFAULT_MAX_UNCOMPRE
  * Returns a Map<string, Uint8Array> keyed by normalized POSIX entry paths.
  */
 export async function parseZipEntries(arrayBuffer, options = {}) {
+  const signal = options?.signal || null;
+  throwIfZipAborted(signal);
   const bytes = arrayBuffer instanceof Uint8Array
     ? arrayBuffer
     : new Uint8Array(arrayBuffer);
@@ -2120,6 +2296,7 @@ export async function parseZipEntries(arrayBuffer, options = {}) {
   let pos = cdOffset;
 
   for (let idx = 0; idx < totalEntries && pos + 46 <= len; idx += 1) {
+    throwIfZipAborted(signal);
     if (view.getUint32(pos, true) !== 0x02014b50) {
       throw new Error("ZIP 中央目录记录损坏");
     }
@@ -2172,7 +2349,7 @@ export async function parseZipEntries(arrayBuffer, options = {}) {
       }
       data = compressed.slice();
     } else if (method === 8) {
-      data = await inflateDeflateRaw(compressed, maxTotalBytes - totalDecompressed);
+      data = await inflateDeflateRaw(compressed, maxTotalBytes - totalDecompressed, signal);
     } else {
       throw new Error(`不支持的 ZIP 压缩方式 (${method})：${entryName}`);
     }

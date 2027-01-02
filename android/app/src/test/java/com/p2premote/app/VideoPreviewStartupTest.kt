@@ -32,6 +32,15 @@ class VideoPreviewStartupTest {
     }
 
     @Test
+    fun tddVideoSeekUsesClosestSyncKeyframeSnapping() {
+        val src = readSource("src/main/java/com/p2premote/app/MediaAndDocPreview.kt")
+        assertTrue(
+            "ExoVideoPreviewPlayer must configure SeekParameters.CLOSEST_SYNC so video+audio lock immediately on seek",
+            src.contains("SeekParameters.CLOSEST_SYNC")
+        )
+    }
+
+    @Test
     fun tddStreamUrlRememberTracksDirectChannelAndLocalApiUrl() {
         val src = readSource("src/main/java/com/p2premote/app/MainActivity.kt")
         val marker = "val streamUrl = remember("

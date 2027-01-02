@@ -11,11 +11,15 @@ import android.graphics.pdf.PdfRenderer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
-import android.util.Xml
+import android.util.LruCache
 import android.view.LayoutInflater
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -97,6 +101,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -139,6 +144,7 @@ import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.SeekParameters
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -146,15 +152,22 @@ import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import org.xmlpull.v1.XmlPullParser
+import org.xml.sax.Attributes
+import org.xml.sax.InputSource
+import org.xml.sax.SAXException
+import org.xml.sax.helpers.DefaultHandler
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.net.HttpURLConnection
 import java.net.URL
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.zip.ZipInputStream
+import javax.xml.parsers.SAXParser
+import javax.xml.parsers.SAXParserFactory
 import kotlin.math.roundToInt
 
 private val PreviewCard = Color(0xFFFFFFFF)
@@ -234,13 +247,142 @@ private fun formatPlaybackDurationMs(ms: Long): String {
     }
 }
 
+object PreviewCacheManager {
+    private val sweepScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private const val TEMP_FILE_MAX_AGE_MS = 2L * 60_000L
+
+    fun previewDir(context: Context): File = File(context.cacheDir, "preview")
+
+    fun sweepPreviewCache(
+        context: Context,
+        maxAgeMs: Long = 30L * 60_000L,
+        maxTotalBytes: Long = 48L * 1024L * 1024L,
+        keepPaths: Set<String> = emptySet(),
+    ): Int {
+        return sweepPreviewDirectory(
+            dir = previewDir(context),
+            nowMs = System.currentTimeMillis(),
+            maxAgeMs = maxAgeMs,
+            maxTotalBytes = maxTotalBytes,
+            keepPaths = keepPaths,
+        )
+    }
+
+    fun sweepPreviewDirectory(
+        dir: File,
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = 30L * 60_000L,
+        maxTotalBytes: Long = 48L * 1024L * 1024L,
+        keepPaths: Set<String> = emptySet(),
+    ): Int {
+        if (!dir.exists() || !dir.isDirectory) return 0
+        val normalizedKeep = HashSet<String>(keepPaths.size * 2)
+        for (raw in keepPaths) {
+            if (raw.isBlank()) continue
+            normalizedKeep.add(raw)
+            val f = File(raw)
+            normalizedKeep.add(f.absolutePath)
+            runCatching { f.canonicalPath }.getOrNull()?.let { normalizedKeep.add(it) }
+        }
+
+        fun isKept(file: File): Boolean {
+            if (normalizedKeep.isEmpty()) return false
+            if (file.absolutePath in normalizedKeep) return true
+            val canonical = runCatching { file.canonicalPath }.getOrNull()
+            return canonical != null && canonical in normalizedKeep
+        }
+
+        val files = dir.listFiles()?.filter { it.isFile } ?: return 0
+        var deletedCount = 0
+        val survivors = ArrayList<File>(files.size)
+
+        for (file in files) {
+            if (isKept(file)) {
+                survivors.add(file)
+                continue
+            }
+            val lowerName = file.name.lowercase(Locale.US)
+            val isTemp = lowerName.endsWith(".part") || lowerName.endsWith(".tmp")
+            val ageMs = (nowMs - file.lastModified()).coerceAtLeast(0L)
+            if (isTemp && (maxAgeMs <= 0L || ageMs > TEMP_FILE_MAX_AGE_MS)) {
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    deletedCount += 1
+                }
+                continue
+            }
+            if (ageMs > maxAgeMs) {
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    deletedCount += 1
+                }
+                continue
+            }
+            survivors.add(file)
+        }
+
+        var totalBytes = survivors.sumOf { it.length().coerceAtLeast(0L) }
+        if (totalBytes > maxTotalBytes) {
+            val evictable = survivors
+                .filterNot { isKept(it) }
+                .sortedBy { it.lastModified() }
+            for (file in evictable) {
+                if (totalBytes <= maxTotalBytes) break
+                val fileSize = file.length().coerceAtLeast(0L)
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    deletedCount += 1
+                    totalBytes -= fileSize
+                }
+            }
+        }
+        return deletedCount
+    }
+
+    fun sweepAsync(context: Context, maxAgeMs: Long = 10L * 60_000L) {
+        val appContext = context.applicationContext ?: context
+        sweepScope.launch {
+            runCatching {
+                sweepPreviewCache(context = appContext, maxAgeMs = maxAgeMs)
+            }
+        }
+    }
+
+    fun deleteFileQuietly(file: File?) {
+        if (file == null) return
+        runCatching {
+            if (file.exists()) file.delete()
+        }
+        val parent = file.parentFile
+        if (parent != null) {
+            val siblingPart = File(parent, "${file.name}.part")
+            runCatching {
+                if (siblingPart.exists()) siblingPart.delete()
+            }
+        }
+    }
+}
+
+private const val OFFICE_IN_MEMORY_MAX_BYTES = 8L * 1024L * 1024L
+
+private val TextPreviewMemoryCache = object : LruCache<String, String>(4 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: String): Int {
+        return (value.length * 2).coerceAtLeast(1)
+    }
+}
+
+private val OfficeMemoryCache = object : LruCache<String, ByteArray>(12 * 1024 * 1024) {
+    override fun sizeOf(key: String, value: ByteArray): Int {
+        return value.size.coerceAtLeast(1)
+    }
+}
+
+private class PreviewSizeLimitExceededException : Exception("文件体积超过内存预览上限")
+
 private fun safePreviewCacheFile(
     context: Context,
     remotePath: String,
     fileName: String,
     modifiedUnix: Long = 0L
 ): File {
-    val dir = File(context.cacheDir, "preview").apply { mkdirs() }
+    val dir = PreviewCacheManager.previewDir(context).apply { mkdirs() }
     val digest = MessageDigest.getInstance("SHA-256")
         .digest("$remotePath|$modifiedUnix".toByteArray(Charsets.UTF_8))
         .joinToString("") { "%02x".format(it) }
@@ -356,6 +498,88 @@ internal fun describePlaybackError(error: PlaybackException, isAudio: Boolean): 
             "当前设备不支持该${label}编码硬解，建议点「外部播放器打开」或下载后播放"
         else -> "${label}暂时无法播放（${error.errorCodeName}），可重试、用外部播放器打开或下载后查看"
     }
+}
+
+internal suspend fun downloadBytesForPreview(
+    streamUrl: String?,
+    fallbackStreamUrl: String? = null,
+    authToken: String,
+    maxBytes: Long,
+    onProgress: (done: Long, total: Long) -> Unit
+): Result<ByteArray> = try {
+    val candidateUrls = listOfNotNull(
+        streamUrl?.takeIf { it.isNotBlank() },
+        fallbackStreamUrl?.takeIf { it.isNotBlank() && it != streamUrl }
+    )
+    if (candidateUrls.isEmpty()) {
+        Result.failure(IllegalStateException("无可用预览流地址"))
+    } else {
+        var lastResult: Result<ByteArray> = Result.failure(IllegalStateException("无可用预览流地址"))
+        for (candidateUrl in candidateUrls) {
+            lastResult = try {
+                val conn = (URL(candidateUrl).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = if (isLoopbackUrl(candidateUrl)) 2_500 else 10_000
+                    readTimeout = 45_000
+                    useCaches = false
+                    if (authToken.isNotBlank()) {
+                        setRequestProperty("Authorization", "Bearer ${authToken.trim()}")
+                    }
+                }
+                try {
+                    val code = conn.responseCode
+                    if (code !in 200..299) {
+                        error("HTTP $code")
+                    }
+                    val contentLen = conn.contentLengthLong
+                    if (contentLen > maxBytes) {
+                        throw PreviewSizeLimitExceededException()
+                    }
+                    val expected = contentLen.takeIf { it > 0L } ?: 0L
+                    val initialCapacity = if (expected in 1L..maxBytes) expected.toInt() else 64 * 1024
+                    val out = ByteArrayOutputStream(initialCapacity)
+                    val buf = ByteArray(64 * 1024)
+                    var done = 0L
+                    var lastReport = 0L
+                    conn.inputStream.use { input ->
+                        while (true) {
+                            currentCoroutineContext().ensureActive()
+                            val read = input.read(buf)
+                            if (read < 0) break
+                            if (read == 0) continue
+                            done += read
+                            if (done > maxBytes) {
+                                throw PreviewSizeLimitExceededException()
+                            }
+                            out.write(buf, 0, read)
+                            val now = System.currentTimeMillis()
+                            if (now - lastReport >= 100L) {
+                                onProgress(done, expected)
+                                lastReport = now
+                            }
+                        }
+                    }
+                    onProgress(done, expected.coerceAtLeast(done))
+                    Result.success(out.toByteArray())
+                } finally {
+                    conn.disconnect()
+                }
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (limitEx: PreviewSizeLimitExceededException) {
+                lastResult = Result.failure(limitEx)
+                break
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+            if (lastResult.isSuccess) break
+        }
+        lastResult
+    }
+} catch (ce: kotlinx.coroutines.CancellationException) {
+    throw ce
+} catch (t: Throwable) {
+    Result.failure(t)
 }
 
 internal suspend fun downloadFileForPreview(
@@ -650,7 +874,7 @@ internal fun ExoVideoPreviewPlayer(
 
     val exoPlayer = remember(activeStreamUrl, retryTick) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 60_000, 250, 500)
+            .setBufferDurationsMs(15_000, 60_000, 250, 1_200)
             .setTargetBufferBytes(48 * 1024 * 1024)
             .setPrioritizeTimeOverSizeThresholds(true)
             .setBackBuffer(5_000, true)
@@ -680,6 +904,7 @@ internal fun ExoVideoPreviewPlayer(
         effectiveMime?.let { mediaItemBuilder.setMimeType(it) }
 
         ExoPlayer.Builder(context, renderersFactory)
+            .setSeekParameters(SeekParameters.CLOSEST_SYNC)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(mediaSourceFactory)
             .build()
@@ -1930,7 +2155,8 @@ internal fun PdfDocumentPreview(
     activeChannel: String,
     hostId: String,
     onDownload: () -> Unit,
-    onNotify: (String, Boolean) -> Unit
+    onNotify: (String, Boolean) -> Unit,
+    fallbackStreamUrl: String? = null
 ) {
     val context = LocalContext.current
     var pdfFile by remember(entry.path) { mutableStateOf<File?>(null) }
@@ -1940,12 +2166,12 @@ internal fun PdfDocumentPreview(
     var totalBytes by remember(entry.path) { mutableStateOf(entry.size.coerceAtLeast(0L)) }
     var zoomScale by remember(entry.path) { mutableFloatStateOf(1.0f) }
 
-    LaunchedEffect(entry.path, streamUrl) {
+    LaunchedEffect(entry.path, streamUrl, fallbackStreamUrl) {
         isLoading = true
         loadError = null
         pdfFile = null
         val res = withContext(Dispatchers.IO) {
-            downloadFileForPreview(
+            val downloaded = downloadFileForPreview(
                 context = context.applicationContext,
                 entry = entry,
                 streamUrl = streamUrl,
@@ -1955,8 +2181,20 @@ internal fun PdfDocumentPreview(
                 onProgress = { done, total ->
                     bytesDone = done
                     totalBytes = total
-                }
+                },
+                fallbackStreamUrl = fallbackStreamUrl
             )
+            downloaded.onSuccess { file ->
+                if (!currentCoroutineContext().isActive) {
+                    PreviewCacheManager.deleteFileQuietly(file)
+                } else {
+                    PreviewCacheManager.sweepPreviewCache(
+                        context = context.applicationContext,
+                        keepPaths = setOf(file.absolutePath)
+                    )
+                }
+            }
+            downloaded
         }
         res.onSuccess { file ->
             pdfFile = file
@@ -1988,6 +2226,8 @@ internal fun PdfDocumentPreview(
             var pageCount by remember(activeFile.absolutePath) { mutableIntStateOf(0) }
             var openError by remember(activeFile.absolutePath) { mutableStateOf<String?>(null) }
             val closed = remember(activeFile.absolutePath) { java.util.concurrent.atomic.AtomicBoolean(false) }
+            var handedOffToExternalApp by remember(activeFile.absolutePath) { mutableStateOf(false) }
+            val handedOffRef = remember(activeFile.absolutePath) { java.util.concurrent.atomic.AtomicBoolean(false) }
 
             LaunchedEffect(activeFile.absolutePath) {
                 val opened = withContext(Dispatchers.IO) {
@@ -2002,6 +2242,9 @@ internal fun PdfDocumentPreview(
                                 runCatching { localRenderer.close() }
                                 runCatching { localPfd.close() }
                             }
+                            if (!handedOffRef.get()) {
+                                PreviewCacheManager.deleteFileQuietly(activeFile)
+                            }
                             Result.failure(kotlinx.coroutines.CancellationException("PDF preview disposed"))
                         } else {
                             Result.success(Triple(localPfd, localRenderer, count))
@@ -2014,10 +2257,13 @@ internal fun PdfDocumentPreview(
                 }
                 opened.onSuccess { (openedPfd, openedRenderer, count) ->
                     if (closed.get()) {
-                        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                        CoroutineScope(Dispatchers.IO).launch {
                             synchronized(renderLock) {
                                 runCatching { openedRenderer.close() }
                                 runCatching { openedPfd.close() }
+                            }
+                            if (!handedOffRef.get()) {
+                                PreviewCacheManager.deleteFileQuietly(activeFile)
                             }
                         }
                     } else {
@@ -2039,12 +2285,14 @@ internal fun PdfDocumentPreview(
                     val pfdToClose = pfd
                     renderer = null
                     pfd = null
-                    if (rendererToClose != null || pfdToClose != null) {
-                        kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
-                            synchronized(renderLock) {
-                                runCatching { rendererToClose?.close() }
-                                runCatching { pfdToClose?.close() }
-                            }
+                    val shouldDelete = !handedOffToExternalApp && !handedOffRef.get()
+                    CoroutineScope(Dispatchers.IO).launch {
+                        synchronized(renderLock) {
+                            runCatching { rendererToClose?.close() }
+                            runCatching { pfdToClose?.close() }
+                        }
+                        if (shouldDelete) {
+                            PreviewCacheManager.deleteFileQuietly(activeFile)
                         }
                     }
                 }
@@ -2099,6 +2347,8 @@ internal fun PdfDocumentPreview(
                         }
                         TextButton(
                             onClick = {
+                                handedOffToExternalApp = true
+                                handedOffRef.set(true)
                                 openWithSystemApp(
                                     context = context,
                                     file = activeFile,
@@ -2236,12 +2486,12 @@ private fun PdfPageItem(
 // Pure-Kotlin Zero-Dependency Office (.docx / .xlsx) Preview
 // ============================================================
 
-private sealed class DocxBlock {
+internal sealed class DocxBlock {
     data class Paragraph(val text: String) : DocxBlock()
     data class Table(val rows: List<List<String>>) : DocxBlock()
 }
 
-private data class XlsxSheet(
+internal data class XlsxSheet(
     val name: String,
     val rows: List<List<String>>,
     val maxColumns: Int,
@@ -2249,6 +2499,35 @@ private data class XlsxSheet(
 )
 
 private const val MAX_DOCX_XML_BYTES = 16 * 1024 * 1024
+
+private class StopXmlParsingException : SAXException()
+
+private fun newSafeSaxParser(): SAXParser {
+    val factory = SAXParserFactory.newInstance()
+    factory.isNamespaceAware = false
+    runCatching { factory.setFeature("http://xml.org/sax/features/external-general-entities", false) }
+    runCatching { factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+    runCatching { factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+    return factory.newSAXParser()
+}
+
+private fun saxLocalName(localName: String?, qName: String?): String {
+    val raw = if (!qName.isNullOrEmpty()) qName else localName.orEmpty()
+    return raw.substringAfter(':')
+}
+
+private fun saxAttr(attributes: Attributes?, name: String): String? {
+    if (attributes == null) return null
+    attributes.getValue(name)?.let { return it }
+    for (i in 0 until attributes.length) {
+        val qn = attributes.getQName(i)
+        val ln = attributes.getLocalName(i)
+        if (qn == name || ln == name || qn.substringAfter(':') == name) {
+            return attributes.getValue(i)
+        }
+    }
+    return null
+}
 
 internal fun trimIncompleteTrailingUtf8(bytes: ByteArray): ByteArray {
     if (bytes.isEmpty()) return bytes
@@ -2272,7 +2551,7 @@ internal fun trimIncompleteTrailingUtf8(bytes: ByteArray): ByteArray {
 }
 
 private fun readZipEntryBounded(zis: ZipInputStream, maxBytes: Int): ByteArray {
-    val out = java.io.ByteArrayOutputStream()
+    val out = ByteArrayOutputStream()
     val buf = ByteArray(16 * 1024)
     var total = 0
     while (true) {
@@ -2287,9 +2566,15 @@ private fun readZipEntryBounded(zis: ZipInputStream, maxBytes: Int): ByteArray {
     return out.toByteArray()
 }
 
-private fun parseDocxBlocks(file: File): List<DocxBlock> {
+internal fun parseDocxBlocks(bytes: ByteArray): List<DocxBlock> =
+    parseDocxBlocks(ByteArrayInputStream(bytes))
+
+internal fun parseDocxBlocks(file: File): List<DocxBlock> =
+    file.inputStream().buffered().use { parseDocxBlocks(it) }
+
+internal fun parseDocxBlocks(input: InputStream): List<DocxBlock> {
     var docXmlBytes: ByteArray? = null
-    ZipInputStream(file.inputStream().buffered()).use { zis ->
+    ZipInputStream(input).use { zis ->
         var entry = zis.nextEntry
         while (entry != null) {
             if (!entry.isDirectory && entry.name.equals("word/document.xml", ignoreCase = true)) {
@@ -2300,9 +2585,6 @@ private fun parseDocxBlocks(file: File): List<DocxBlock> {
         }
     }
     val xml = docXmlBytes ?: return emptyList()
-    val parser = Xml.newPullParser()
-    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-    parser.setInput(ByteArrayInputStream(xml), "UTF-8")
 
     val blocks = ArrayList<DocxBlock>()
     val currentPara = StringBuilder()
@@ -2314,153 +2596,141 @@ private fun parseDocxBlocks(file: File): List<DocxBlock> {
     var currentRow = ArrayList<String>()
     val currentCell = StringBuilder()
 
-    var event = parser.eventType
-    while (event != XmlPullParser.END_DOCUMENT) {
-        when (event) {
-            XmlPullParser.START_TAG -> {
-                val local = parser.name.orEmpty().substringAfter(':')
-                when (local) {
-                    "tbl" -> {
-                        inTable = true
-                        currentTableRows = ArrayList()
-                    }
-                    "tr" -> if (inTable) currentRow = ArrayList()
-                    "tc" -> if (inTable) {
-                        inCell = true
-                        currentCell.setLength(0)
-                    }
-                    "p" -> {
-                        inParagraph = true
-                        currentPara.setLength(0)
-                    }
-                    "t" -> inText = true
-                    "tab" -> if (inParagraph) currentPara.append('\t')
-                    "br" -> if (inParagraph) currentPara.append('\n')
+    val handler = object : DefaultHandler() {
+        override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+            when (saxLocalName(localName, qName)) {
+                "tbl" -> {
+                    inTable = true
+                    currentTableRows = ArrayList()
                 }
-            }
-            XmlPullParser.TEXT -> {
-                if (inText && inParagraph) {
-                    currentPara.append(parser.text.orEmpty())
+                "tr" -> if (inTable) currentRow = ArrayList()
+                "tc" -> if (inTable) {
+                    inCell = true
+                    currentCell.setLength(0)
                 }
+                "p" -> {
+                    inParagraph = true
+                    currentPara.setLength(0)
+                }
+                "t" -> inText = true
+                "tab" -> if (inParagraph) currentPara.append('\t')
+                "br" -> if (inParagraph) currentPara.append('\n')
             }
-            XmlPullParser.END_TAG -> {
-                val local = parser.name.orEmpty().substringAfter(':')
-                when (local) {
-                    "t" -> inText = false
-                    "p" -> {
-                        val line = currentPara.toString().trim()
-                        if (inCell) {
-                            if (line.isNotEmpty()) {
-                                if (currentCell.isNotEmpty()) currentCell.append('\n')
-                                currentCell.append(line)
-                            }
-                        } else if (!inTable && line.isNotEmpty()) {
-                            blocks.add(DocxBlock.Paragraph(line))
+        }
+
+        override fun characters(ch: CharArray?, start: Int, length: Int) {
+            if (inText && inParagraph && ch != null && length > 0) {
+                currentPara.append(ch, start, length)
+            }
+        }
+
+        override fun endElement(uri: String?, localName: String?, qName: String?) {
+            when (saxLocalName(localName, qName)) {
+                "t" -> inText = false
+                "p" -> {
+                    val line = currentPara.toString().trim()
+                    if (inCell) {
+                        if (line.isNotEmpty()) {
+                            if (currentCell.isNotEmpty()) currentCell.append('\n')
+                            currentCell.append(line)
                         }
-                        inParagraph = false
+                    } else if (!inTable && line.isNotEmpty()) {
+                        blocks.add(DocxBlock.Paragraph(line))
                     }
-                    "tc" -> {
-                        if (inTable) {
-                            currentRow.add(currentCell.toString().trim())
-                            inCell = false
-                        }
+                    inParagraph = false
+                }
+                "tc" -> {
+                    if (inTable) {
+                        currentRow.add(currentCell.toString().trim())
+                        inCell = false
                     }
-                    "tr" -> {
-                        if (inTable && currentRow.isNotEmpty()) {
-                            currentTableRows.add(currentRow.toList())
-                        }
+                }
+                "tr" -> {
+                    if (inTable && currentRow.isNotEmpty()) {
+                        currentTableRows.add(currentRow.toList())
                     }
-                    "tbl" -> {
-                        if (currentTableRows.isNotEmpty()) {
-                            blocks.add(DocxBlock.Table(currentTableRows.toList()))
-                        }
-                        inTable = false
+                }
+                "tbl" -> {
+                    if (currentTableRows.isNotEmpty()) {
+                        blocks.add(DocxBlock.Table(currentTableRows.toList()))
                     }
+                    inTable = false
                 }
             }
         }
-        event = parser.next()
     }
+
+    val source = InputSource(ByteArrayInputStream(xml)).apply { encoding = "UTF-8" }
+    newSafeSaxParser().parse(source, handler)
     return blocks
 }
 
 private fun parseXlsxSharedStrings(xmlBytes: ByteArray): List<String> {
     val result = ArrayList<String>()
-    val parser = Xml.newPullParser()
-    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-    parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
     var inItem = false
     var inText = false
     val sb = StringBuilder()
 
-    var event = parser.eventType
-    while (event != XmlPullParser.END_DOCUMENT) {
-        when (event) {
-            XmlPullParser.START_TAG -> {
-                val local = parser.name.orEmpty().substringAfter(':')
-                if (local == "si") {
-                    inItem = true
-                    sb.setLength(0)
-                } else if (local == "t" && inItem) {
-                    inText = true
-                }
-            }
-            XmlPullParser.TEXT -> {
-                if (inText && inItem) {
-                    sb.append(parser.text.orEmpty())
-                }
-            }
-            XmlPullParser.END_TAG -> {
-                val local = parser.name.orEmpty().substringAfter(':')
-                if (local == "t") {
-                    inText = false
-                } else if (local == "si") {
-                    result.add(sb.toString())
-                    inItem = false
-                }
+    val handler = object : DefaultHandler() {
+        override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+            val local = saxLocalName(localName, qName)
+            if (local == "si") {
+                inItem = true
+                sb.setLength(0)
+            } else if (local == "t" && inItem) {
+                inText = true
             }
         }
-        event = parser.next()
+
+        override fun characters(ch: CharArray?, start: Int, length: Int) {
+            if (inText && inItem && ch != null && length > 0) {
+                sb.append(ch, start, length)
+            }
+        }
+
+        override fun endElement(uri: String?, localName: String?, qName: String?) {
+            val local = saxLocalName(localName, qName)
+            if (local == "t") {
+                inText = false
+            } else if (local == "si") {
+                result.add(sb.toString())
+                inItem = false
+            }
+        }
     }
+
+    val source = InputSource(ByteArrayInputStream(xmlBytes)).apply { encoding = "UTF-8" }
+    newSafeSaxParser().parse(source, handler)
     return result
 }
 
 private fun parseXlsxWorkbookSheets(xmlBytes: ByteArray): List<Pair<String, String>> {
     val sheets = ArrayList<Pair<String, String>>() // name to r:id
-    val parser = Xml.newPullParser()
-    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-    parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
-    var event = parser.eventType
-    while (event != XmlPullParser.END_DOCUMENT) {
-        if (event == XmlPullParser.START_TAG) {
-            val local = parser.name.orEmpty().substringAfter(':')
-            if (local == "sheet") {
-                val name = parser.getAttributeValue(null, "name").orEmpty()
-                val rid = parser.getAttributeValue(null, "r:id")
-                    ?: parser.getAttributeValue(null, "id")
+    val handler = object : DefaultHandler() {
+        override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+            if (saxLocalName(localName, qName) == "sheet") {
+                val name = saxAttr(attributes, "name").orEmpty()
+                val rid = attributes?.getValue("r:id")
+                    ?: saxAttr(attributes, "id")
                     ?: ""
                 if (name.isNotBlank()) {
                     sheets.add(name to rid)
                 }
             }
         }
-        event = parser.next()
     }
+    val source = InputSource(ByteArrayInputStream(xmlBytes)).apply { encoding = "UTF-8" }
+    newSafeSaxParser().parse(source, handler)
     return sheets
 }
 
 private fun parseXlsxRels(xmlBytes: ByteArray): Map<String, String> {
     val map = HashMap<String, String>()
-    val parser = Xml.newPullParser()
-    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-    parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
-    var event = parser.eventType
-    while (event != XmlPullParser.END_DOCUMENT) {
-        if (event == XmlPullParser.START_TAG) {
-            val local = parser.name.orEmpty().substringAfter(':')
-            if (local == "Relationship") {
-                val id = parser.getAttributeValue(null, "Id").orEmpty()
-                val target = parser.getAttributeValue(null, "Target").orEmpty()
+    val handler = object : DefaultHandler() {
+        override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+            if (saxLocalName(localName, qName) == "Relationship") {
+                val id = saxAttr(attributes, "Id").orEmpty()
+                val target = saxAttr(attributes, "Target").orEmpty()
                 if (id.isNotBlank() && target.isNotBlank()) {
                     val normalized = when {
                         target.startsWith("/") -> target.trimStart('/')
@@ -2471,8 +2741,9 @@ private fun parseXlsxRels(xmlBytes: ByteArray): Map<String, String> {
                 }
             }
         }
-        event = parser.next()
     }
+    val source = InputSource(ByteArrayInputStream(xmlBytes)).apply { encoding = "UTF-8" }
+    newSafeSaxParser().parse(source, handler)
     return map
 }
 
@@ -2514,9 +2785,6 @@ private fun parseXlsxWorksheet(
     val rows = ArrayList<List<String>>()
     var maxColSeen = 0
     var truncated = false
-    val parser = Xml.newPullParser()
-    parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-    parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
 
     var inRow = false
     var inCell = false
@@ -2528,80 +2796,90 @@ private fun parseXlsxWorksheet(
     val cellText = StringBuilder()
     var rowMap = HashMap<Int, String>()
 
-    var event = parser.eventType
-    while (event != XmlPullParser.END_DOCUMENT) {
-        when (event) {
-            XmlPullParser.START_TAG -> {
-                val local = parser.name.orEmpty().substringAfter(':')
-                when (local) {
-                    "row" -> {
-                        if (rows.size >= maxRows) {
-                            truncated = true
-                            break
-                        }
-                        inRow = true
-                        rowMap = HashMap()
-                        nextColIdx = 0
+    val handler = object : DefaultHandler() {
+        override fun startElement(uri: String?, localName: String?, qName: String?, attributes: Attributes?) {
+            when (saxLocalName(localName, qName)) {
+                "row" -> {
+                    if (rows.size >= maxRows) {
+                        truncated = true
+                        throw StopXmlParsingException()
                     }
-                    "c" -> if (inRow) {
-                        inCell = true
-                        cellType = parser.getAttributeValue(null, "t").orEmpty()
-                        val ref = parser.getAttributeValue(null, "r").orEmpty()
-                        cellColIdx = excelColToIndex(ref) ?: nextColIdx
-                        nextColIdx = cellColIdx + 1
-                        cellText.setLength(0)
-                    }
-                    "v" -> if (inCell) inValue = true
-                    "t" -> if (inCell && cellType == "inlineStr") inInlineText = true
+                    inRow = true
+                    rowMap = HashMap()
+                    nextColIdx = 0
                 }
-            }
-            XmlPullParser.TEXT -> {
-                if (inValue || inInlineText) {
-                    cellText.append(parser.text.orEmpty())
+                "c" -> if (inRow) {
+                    inCell = true
+                    cellType = saxAttr(attributes, "t").orEmpty()
+                    val ref = saxAttr(attributes, "r").orEmpty()
+                    cellColIdx = excelColToIndex(ref) ?: nextColIdx
+                    nextColIdx = cellColIdx + 1
+                    cellText.setLength(0)
                 }
+                "v" -> if (inCell) inValue = true
+                "t" -> if (inCell && cellType == "inlineStr") inInlineText = true
             }
-            XmlPullParser.END_TAG -> {
-                val local = parser.name.orEmpty().substringAfter(':')
-                when (local) {
-                    "v" -> inValue = false
-                    "t" -> inInlineText = false
-                    "c" -> if (inCell) {
-                        val raw = cellText.toString()
-                        val resolved = when (cellType) {
-                            "s" -> raw.toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: raw
-                            "b" -> if (raw == "1" || raw.equals("true", true)) "TRUE" else "FALSE"
-                            else -> raw
-                        }
-                        if (cellColIdx in 0 until maxCols) {
-                            rowMap[cellColIdx] = resolved
-                            if (cellColIdx + 1 > maxColSeen) maxColSeen = cellColIdx + 1
-                        } else if (cellColIdx >= maxCols) {
-                            truncated = true
-                        }
-                        inCell = false
+        }
+
+        override fun characters(ch: CharArray?, start: Int, length: Int) {
+            if ((inValue || inInlineText) && ch != null && length > 0) {
+                cellText.append(ch, start, length)
+            }
+        }
+
+        override fun endElement(uri: String?, localName: String?, qName: String?) {
+            when (saxLocalName(localName, qName)) {
+                "v" -> inValue = false
+                "t" -> inInlineText = false
+                "c" -> if (inCell) {
+                    val raw = cellText.toString()
+                    val resolved = when (cellType) {
+                        "s" -> raw.toIntOrNull()?.let { sharedStrings.getOrNull(it) } ?: raw
+                        "b" -> if (raw == "1" || raw.equals("true", true)) "TRUE" else "FALSE"
+                        else -> raw
                     }
-                    "row" -> if (inRow) {
-                        if (rows.size < maxRows) {
-                            val width = ((rowMap.keys.maxOrNull() ?: -1) + 1).coerceIn(0, maxCols)
-                            val rowList = List(width) { col -> rowMap[col].orEmpty() }
-                            if (rowList.any { it.isNotEmpty() }) {
-                                rows.add(rowList)
-                            }
-                        } else {
-                            truncated = true
-                        }
-                        inRow = false
+                    if (cellColIdx in 0 until maxCols) {
+                        rowMap[cellColIdx] = resolved
+                        if (cellColIdx + 1 > maxColSeen) maxColSeen = cellColIdx + 1
+                    } else if (cellColIdx >= maxCols) {
+                        truncated = true
                     }
+                    inCell = false
+                }
+                "row" -> if (inRow) {
+                    if (rows.size < maxRows) {
+                        val width = ((rowMap.keys.maxOrNull() ?: -1) + 1).coerceIn(0, maxCols)
+                        val rowList = List(width) { col -> rowMap[col].orEmpty() }
+                        if (rowList.any { it.isNotEmpty() }) {
+                            rows.add(rowList)
+                        }
+                    } else {
+                        truncated = true
+                    }
+                    inRow = false
                 }
             }
         }
-        event = parser.next()
     }
+
+    try {
+        val source = InputSource(ByteArrayInputStream(xmlBytes)).apply { encoding = "UTF-8" }
+        newSafeSaxParser().parse(source, handler)
+    } catch (_: StopXmlParsingException) {
+        // Reached maxRows cap cleanly
+    }
+
     val finalCols = maxColSeen.coerceAtLeast(1)
     return XlsxSheet(name = name, rows = rows, maxColumns = finalCols, truncated = truncated)
 }
 
-private fun parseXlsxWorkbook(file: File): List<XlsxSheet> {
+internal fun parseXlsxWorkbook(bytes: ByteArray): List<XlsxSheet> =
+    parseXlsxWorkbook(ByteArrayInputStream(bytes))
+
+internal fun parseXlsxWorkbook(file: File): List<XlsxSheet> =
+    file.inputStream().buffered().use { parseXlsxWorkbook(it) }
+
+internal fun parseXlsxWorkbook(input: InputStream): List<XlsxSheet> {
     var sharedStringsBytes: ByteArray? = null
     var workbookBytes: ByteArray? = null
     var relsBytes: ByteArray? = null
@@ -2617,7 +2895,7 @@ private fun parseXlsxWorkbook(file: File): List<XlsxSheet> {
         return bytes
     }
 
-    ZipInputStream(file.inputStream().buffered()).use { zis ->
+    ZipInputStream(input).use { zis ->
         var entry = zis.nextEntry
         while (entry != null) {
             if (!entry.isDirectory) {
@@ -2664,6 +2942,13 @@ private fun parseXlsxWorkbook(file: File): List<XlsxSheet> {
         }
 }
 
+private class OfficeLoadOutcome(
+    val file: File?,
+    val bytes: ByteArray?,
+    val blocks: List<DocxBlock>,
+    val sheets: List<XlsxSheet>
+)
+
 @Composable
 internal fun OfficeDocumentPreview(
     entry: FileEntry,
@@ -2673,10 +2958,17 @@ internal fun OfficeDocumentPreview(
     activeChannel: String,
     hostId: String,
     onDownload: () -> Unit,
-    onNotify: (String, Boolean) -> Unit
+    onNotify: (String, Boolean) -> Unit,
+    fallbackStreamUrl: String? = null
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val cacheKey = remember(entry.path, entry.size, entry.modifiedUnix) {
+        "${entry.path}|${entry.size}|${entry.modifiedUnix}"
+    }
     var cachedFile by remember(entry.path) { mutableStateOf<File?>(null) }
+    var inMemoryBytes by remember(entry.path) { mutableStateOf<ByteArray?>(null) }
+    var handedOffToExternalApp by remember(entry.path) { mutableStateOf(false) }
     var docxBlocks by remember(entry.path) { mutableStateOf<List<DocxBlock>>(emptyList()) }
     var xlsxSheets by remember(entry.path) { mutableStateOf<List<XlsxSheet>>(emptyList()) }
     var selectedSheetIdx by remember(entry.path) { mutableIntStateOf(0) }
@@ -2691,45 +2983,150 @@ internal fun OfficeDocumentPreview(
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     }
 
-    LaunchedEffect(entry.path, streamUrl, kind) {
+    DisposableEffect(cachedFile) {
+        val fileToClean = cachedFile
+        onDispose {
+            if (fileToClean != null && !handedOffToExternalApp) {
+                PreviewCacheManager.deleteFileQuietly(fileToClean)
+            }
+        }
+    }
+
+    LaunchedEffect(entry.path, streamUrl, fallbackStreamUrl, kind) {
         isLoading = true
         loadError = null
         cachedFile = null
+        inMemoryBytes = null
+        handedOffToExternalApp = false
         docxBlocks = emptyList()
         xlsxSheets = emptyList()
         selectedSheetIdx = 0
 
         val res = withContext(Dispatchers.IO) {
             try {
-                val file = downloadFileForPreview(
-                    context = context.applicationContext,
-                    entry = entry,
-                    streamUrl = streamUrl,
-                    authToken = authToken,
-                    activeChannel = activeChannel,
-                    hostId = hostId,
-                    onProgress = { done, total ->
-                        bytesDone = done
-                        totalBytes = total
+                // 1. Check in-memory LRU cache first (zero disk I/O, zero network)
+                val cachedBytes = OfficeMemoryCache.get(cacheKey)
+                if (cachedBytes != null) {
+                    val outcome = if (kind == "docx") {
+                        OfficeLoadOutcome(
+                            file = null,
+                            bytes = cachedBytes,
+                            blocks = parseDocxBlocks(cachedBytes),
+                            sheets = emptyList()
+                        )
+                    } else {
+                        OfficeLoadOutcome(
+                            file = null,
+                            bytes = cachedBytes,
+                            blocks = emptyList(),
+                            sheets = parseXlsxWorkbook(cachedBytes)
+                        )
                     }
-                ).getOrThrow()
-
-                val parsed = if (kind == "docx") {
-                    Triple(file, parseDocxBlocks(file), emptyList<XlsxSheet>())
-                } else {
-                    Triple(file, emptyList<DocxBlock>(), parseXlsxWorkbook(file))
+                    return@withContext Result.success(outcome)
                 }
-                Result.success(parsed)
+
+                // 2. Pure in-memory HTTP loading for small files (<= 8 MiB) or unknown size staying <= 8 MiB
+                val hasHttpUrl = !streamUrl.isNullOrBlank() || !fallbackStreamUrl.isNullOrBlank()
+                val tryInMemory = hasHttpUrl && entry.size <= OFFICE_IN_MEMORY_MAX_BYTES
+                var fellBackToDisk = false
+                if (tryInMemory) {
+                    val memResult = downloadBytesForPreview(
+                        streamUrl = streamUrl,
+                        fallbackStreamUrl = fallbackStreamUrl,
+                        authToken = authToken,
+                        maxBytes = OFFICE_IN_MEMORY_MAX_BYTES,
+                        onProgress = { done, total ->
+                            bytesDone = done
+                            totalBytes = if (total > 0L) total else entry.size.coerceAtLeast(0L)
+                        }
+                    )
+                    if (memResult.isSuccess) {
+                        val bytes = memResult.getOrThrow()
+                        if (bytes.size.toLong() <= OFFICE_IN_MEMORY_MAX_BYTES) {
+                            OfficeMemoryCache.put(cacheKey, bytes)
+                        }
+                        val outcome = if (kind == "docx") {
+                            OfficeLoadOutcome(
+                                file = null,
+                                bytes = bytes,
+                                blocks = parseDocxBlocks(bytes),
+                                sheets = emptyList()
+                            )
+                        } else {
+                            OfficeLoadOutcome(
+                                file = null,
+                                bytes = bytes,
+                                blocks = emptyList(),
+                                sheets = parseXlsxWorkbook(bytes)
+                            )
+                        }
+                        return@withContext Result.success(outcome)
+                    }
+                    val err = memResult.exceptionOrNull()
+                    val canUseJniFallback = activeChannel == "direct" &&
+                        hostId.isNotBlank() &&
+                        P2pForegroundService.isEngineActive()
+                    if (err is PreviewSizeLimitExceededException || canUseJniFallback) {
+                        fellBackToDisk = true
+                    } else {
+                        return@withContext Result.failure(err ?: IllegalStateException("下载预览文档失败"))
+                    }
+                }
+
+                // 3. Disk-backed download for large files (> 8 MiB), size overflow, or JNI fallback
+                if (!tryInMemory || fellBackToDisk) {
+                    val file = downloadFileForPreview(
+                        context = context.applicationContext,
+                        entry = entry,
+                        streamUrl = streamUrl,
+                        authToken = authToken,
+                        activeChannel = activeChannel,
+                        hostId = hostId,
+                        onProgress = { done, total ->
+                            bytesDone = done
+                            totalBytes = total
+                        },
+                        fallbackStreamUrl = fallbackStreamUrl
+                    ).getOrThrow()
+
+                    if (!currentCoroutineContext().isActive) {
+                        PreviewCacheManager.deleteFileQuietly(file)
+                        throw kotlinx.coroutines.CancellationException("Office preview cancelled")
+                    }
+                    PreviewCacheManager.sweepPreviewCache(
+                        context = context.applicationContext,
+                        keepPaths = setOf(file.absolutePath)
+                    )
+
+                    val outcome = if (kind == "docx") {
+                        OfficeLoadOutcome(
+                            file = file,
+                            bytes = null,
+                            blocks = parseDocxBlocks(file),
+                            sheets = emptyList()
+                        )
+                    } else {
+                        OfficeLoadOutcome(
+                            file = file,
+                            bytes = null,
+                            blocks = emptyList(),
+                            sheets = parseXlsxWorkbook(file)
+                        )
+                    }
+                    return@withContext Result.success(outcome)
+                }
+                Result.failure(IllegalStateException("无可用预览流地址"))
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (t: Throwable) {
                 Result.failure(t)
             }
         }
-        res.onSuccess { (file, blocks, sheets) ->
-            cachedFile = file
-            docxBlocks = blocks
-            xlsxSheets = sheets
+        res.onSuccess { outcome ->
+            cachedFile = outcome.file
+            inMemoryBytes = outcome.bytes
+            docxBlocks = outcome.blocks
+            xlsxSheets = outcome.sheets
         }.onFailure { err ->
             loadError = err.message ?: "解析 Office 文档失败"
         }
@@ -2744,14 +3141,15 @@ internal fun OfficeDocumentPreview(
                 totalBytes = totalBytes
             )
         }
-        loadError != null || cachedFile == null -> {
+        loadError != null || (cachedFile == null && inMemoryBytes == null) -> {
             PreviewErrorBody(
                 message = loadError ?: "无法解析文档",
                 onDownload = onDownload
             )
         }
         else -> {
-            val file = cachedFile!!
+            val activeCachedFile = cachedFile
+            val activeInMemoryBytes = inMemoryBytes
             Column(modifier = Modifier.fillMaxWidth()) {
                 // Action header
                 Row(
@@ -2805,13 +3203,48 @@ internal fun OfficeDocumentPreview(
                 ) {
                     Button(
                         onClick = {
-                            openWithSystemApp(
-                                context = context,
-                                file = file,
-                                mimeType = mimeType,
-                                chooserTitle = "用 WPS / Office 打开",
-                                onNotify = onNotify
-                            )
+                            if (activeCachedFile != null) {
+                                handedOffToExternalApp = true
+                                openWithSystemApp(
+                                    context = context,
+                                    file = activeCachedFile,
+                                    mimeType = mimeType,
+                                    chooserTitle = "用 WPS / Office 打开",
+                                    onNotify = onNotify
+                                )
+                            } else if (activeInMemoryBytes != null) {
+                                coroutineScope.launch {
+                                    val written = withContext(Dispatchers.IO) {
+                                        runCatching {
+                                            val target = safePreviewCacheFile(
+                                                context = context.applicationContext,
+                                                remotePath = entry.path,
+                                                fileName = entry.name,
+                                                modifiedUnix = entry.modifiedUnix
+                                            )
+                                            target.writeBytes(activeInMemoryBytes)
+                                            PreviewCacheManager.sweepPreviewCache(
+                                                context = context.applicationContext,
+                                                keepPaths = setOf(target.absolutePath)
+                                            )
+                                            target
+                                        }
+                                    }
+                                    written.onSuccess { outFile ->
+                                        handedOffToExternalApp = true
+                                        cachedFile = outFile
+                                        openWithSystemApp(
+                                            context = context,
+                                            file = outFile,
+                                            mimeType = mimeType,
+                                            chooserTitle = "用 WPS / Office 打开",
+                                            onNotify = onNotify
+                                        )
+                                    }.onFailure { err ->
+                                        onNotify("准备外部打开文件失败：${err.message ?: "写入缓存失败"}", true)
+                                    }
+                                }
+                            }
                         },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(10.dp),
@@ -3049,37 +3482,46 @@ internal fun SelectableTextPreview(
     activeChannel: String,
     hostId: String,
     onDownload: () -> Unit,
-    onNotify: (String, Boolean) -> Unit
+    onNotify: (String, Boolean) -> Unit,
+    fallbackStreamUrl: String? = null
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    var content by remember(entry.path, streamUrl) { mutableStateOf("") }
-    var truncated by remember(entry.path, streamUrl) { mutableStateOf(false) }
-    var isLoading by remember(entry.path, streamUrl) { mutableStateOf(true) }
-    var loadError by remember(entry.path, streamUrl) { mutableStateOf<String?>(null) }
+    val cacheKey = remember(entry.path, entry.size, entry.modifiedUnix) {
+        "${entry.path}|${entry.size}|${entry.modifiedUnix}"
+    }
+    var content by remember(entry.path, streamUrl, fallbackStreamUrl) { mutableStateOf("") }
+    var truncated by remember(entry.path, streamUrl, fallbackStreamUrl) { mutableStateOf(false) }
+    var isLoading by remember(entry.path, streamUrl, fallbackStreamUrl) { mutableStateOf(true) }
+    var loadError by remember(entry.path, streamUrl, fallbackStreamUrl) { mutableStateOf<String?>(null) }
 
     val maxPreviewBytes = 256 * 1024
 
-    LaunchedEffect(entry.path, streamUrl) {
+    LaunchedEffect(entry.path, streamUrl, fallbackStreamUrl) {
         isLoading = true
         loadError = null
         content = ""
         truncated = false
         val loaded = withContext(Dispatchers.IO) {
-            val cacheFile = safePreviewCacheFile(context, "${entry.path}#txt256k", entry.name, entry.modifiedUnix)
-            if (cacheFile.exists() && cacheFile.length() > 0L) {
-                val cached = runCatching {
-                    val raw = cacheFile.readBytes()
-                    val isCut = entry.size > maxPreviewBytes.toLong()
-                    raw.toString(Charsets.UTF_8) to isCut
-                }
-                if (cached.isSuccess) return@withContext cached
+            // Pure in-memory LRU cache hit (zero disk I/O)
+            val cachedText = TextPreviewMemoryCache.get(cacheKey)
+            if (cachedText != null) {
+                val isCut = entry.size > maxPreviewBytes.toLong() ||
+                    (entry.size <= 0L && cachedText.toByteArray(Charsets.UTF_8).size >= maxPreviewBytes)
+                return@withContext Result.success(cachedText to isCut)
             }
-            val httpAttempt = if (!streamUrl.isNullOrBlank()) {
-                runCatching {
-                    val conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+
+            val candidateUrls = listOfNotNull(
+                streamUrl?.takeIf { it.isNotBlank() },
+                fallbackStreamUrl?.takeIf { it.isNotBlank() && it != streamUrl }
+            )
+            var httpAttempt: Result<Pair<String, Boolean>> =
+                Result.failure(IllegalStateException("无可用预览流地址"))
+            for (candidateUrl in candidateUrls) {
+                httpAttempt = try {
+                    val conn = (URL(candidateUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
-                        connectTimeout = if (isLoopbackUrl(streamUrl)) 2_500 else 8_000
+                        connectTimeout = if (isLoopbackUrl(candidateUrl)) 2_500 else 8_000
                         readTimeout = 30_000
                         useCaches = false
                         if (authToken.isNotBlank()) {
@@ -3093,12 +3535,13 @@ internal fun SelectableTextPreview(
                         val contentRange = conn.getHeaderField("Content-Range").orEmpty()
                         val totalFromRange = contentRange.substringAfter('/', "").toLongOrNull() ?: -1L
                         val contentLen = conn.contentLengthLong
-                        val out = java.io.ByteArrayOutputStream()
+                        val out = ByteArrayOutputStream()
                         val buf = ByteArray(64 * 1024)
                         var totalRead = 0
                         var hitCap = false
                         conn.inputStream.use { input ->
                             while (true) {
+                                currentCoroutineContext().ensureActive()
                                 val remaining = (maxPreviewBytes + 1) - totalRead
                                 if (remaining <= 0) {
                                     hitCap = true
@@ -3121,14 +3564,18 @@ internal fun SelectableTextPreview(
                             (contentLen > maxPreviewBytes.toLong())
                         val rawBytes = out.toByteArray()
                         val safeBytes = if (isCut) trimIncompleteTrailingUtf8(rawBytes) else rawBytes
-                        runCatching { cacheFile.writeBytes(safeBytes) }
-                        safeBytes.toString(Charsets.UTF_8) to isCut
+                        val text = safeBytes.toString(Charsets.UTF_8)
+                        TextPreviewMemoryCache.put(cacheKey, text)
+                        Result.success(text to isCut)
                     } finally {
                         conn.disconnect()
                     }
+                } catch (ce: kotlinx.coroutines.CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    Result.failure(t)
                 }
-            } else {
-                Result.failure(IllegalStateException("无可用预览流地址"))
+                if (httpAttempt.isSuccess) break
             }
 
             if (httpAttempt.isSuccess) {
@@ -3139,9 +3586,10 @@ internal fun SelectableTextPreview(
                 P2pForegroundService.isEngineActive() &&
                 entry.size <= 16L * 1024L * 1024L
             ) {
-                val tempFile = File(context.cacheDir, "preview/txt_${System.currentTimeMillis()}.tmp").apply {
-                    parentFile?.mkdirs()
-                }
+                val tempFile = File(
+                    PreviewCacheManager.previewDir(context.applicationContext).apply { mkdirs() },
+                    "txt_${System.currentTimeMillis()}.tmp"
+                )
                 try {
                     runCatching {
                         val raw = P2pForegroundService.withActiveHandle { h ->
@@ -3165,10 +3613,12 @@ internal fun SelectableTextPreview(
                         val isCut = len > maxPreviewBytes.toLong()
                         val rawBytes = if (off < buf.size) buf.copyOfRange(0, off) else buf
                         val safeBytes = if (isCut) trimIncompleteTrailingUtf8(rawBytes) else rawBytes
-                        safeBytes.toString(Charsets.UTF_8) to isCut
+                        val text = safeBytes.toString(Charsets.UTF_8)
+                        TextPreviewMemoryCache.put(cacheKey, text)
+                        text to isCut
                     }
                 } finally {
-                    runCatching { tempFile.delete() }
+                    PreviewCacheManager.deleteFileQuietly(tempFile)
                 }
             } else {
                 httpAttempt

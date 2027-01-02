@@ -8,7 +8,7 @@ pub mod server;
 pub mod wire;
 
 pub use error::RpcError;
-pub use fs_client::{RpcClient, DEFAULT_CHUNK_SIZE};
+pub use fs_client::{RpcClient, ThumbnailPayload, DEFAULT_CHUNK_SIZE};
 pub use fs_server::{discover_os_roots, FsPolicy, MAX_READ_CHUNK_LEN, MAX_WRITE_CHUNK_LEN};
 pub use power_server::{
     format_power_command, handle_power_action_async, handle_power_action_async_with_confirmation,

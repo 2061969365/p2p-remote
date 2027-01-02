@@ -91,6 +91,7 @@ pub async fn build_router(state: AppState) -> Router {
         )
         .route("/api/v1/proxy-fs/list", get(proxy_fs::proxy_fs_list))
         .route("/api/v1/proxy-fs/stat", get(proxy_fs::proxy_fs_stat))
+        .route("/api/v1/proxy-fs/thumb", get(proxy_fs::proxy_fs_thumb))
         .route(
             "/api/v1/proxy-fs/download",
             get(proxy_fs::proxy_fs_download).head(proxy_fs::proxy_fs_download_head),

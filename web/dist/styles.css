@@ -3012,6 +3012,79 @@ tbody tr:last-child td {
   color: #475569;
 }
 
+/* Windows-Explorer-style image & video thumbnail slot (fixed size, zero layout shift) */
+.file-thumb-slot {
+  position: relative;
+  width: 34px;
+  height: 34px;
+  border-radius: 7px;
+  flex-shrink: 0;
+  overflow: hidden;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--surface-inset);
+  border: 1px solid var(--hairline);
+}
+
+.file-thumb-slot .file-type-chip {
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+}
+
+.file-thumb-slot .file-type-chip .icon {
+  width: 16px;
+  height: 16px;
+}
+
+.file-thumb-img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+  opacity: 0;
+  transition: opacity 0.18s ease;
+  z-index: 1;
+  pointer-events: none;
+}
+
+.file-thumb-img.is-loaded {
+  opacity: 1;
+}
+
+.file-thumb-play {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.76);
+  color: #FFFFFF;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 2;
+  opacity: 0;
+  pointer-events: none;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.35);
+  transition: opacity 0.18s ease;
+}
+
+.file-thumb-slot.has-thumb .file-thumb-play {
+  opacity: 1;
+}
+
+.file-thumb-play svg {
+  width: 8px;
+  height: 8px;
+  fill: currentColor;
+  margin-left: 1px;
+}
+
 /* Sticky batch action bar */
 .file-batch-bar {
   position: sticky;
@@ -4139,6 +4212,10 @@ tbody tr:last-child td {
     overflow: visible;
     border: none;
     background: transparent;
+  }
+  .file-thumb-slot {
+    width: 36px;
+    height: 36px;
   }
   .files-table {
     display: block;

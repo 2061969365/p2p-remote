@@ -67,6 +67,7 @@ mod tests {
                 power_control: true,
                 tun_supported: true,
                 ota_update: true,
+                thumbnails: true,
             },
         }
     }
@@ -727,6 +728,26 @@ mod tests {
         }))
         .expect("legacy DeviceCapabilities");
         assert!(!legacy_caps.ota_update);
+        assert!(!legacy_caps.thumbnails);
+
+        roundtrip(&RpcRequest {
+            id: 99,
+            op: RpcOp::Thumbnail {
+                path: "/photos/pic.jpg".to_string(),
+                max_dim: 160,
+            },
+        });
+        roundtrip(&RpcResponse {
+            id: 99,
+            ok: true,
+            error: None,
+            data: Some(RpcData::Thumbnail {
+                mime: "image/jpeg".to_string(),
+                data_b64: "AAAA".to_string(),
+                width: 160,
+                height: 90,
+            }),
+        });
 
         let cmd = ControllerToAgent::UpdateCommand {
             job_id: "upd-42".to_string(),

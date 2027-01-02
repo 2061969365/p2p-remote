@@ -238,6 +238,21 @@ impl Store {
         Ok(devices)
     }
 
+    pub fn get_device(&self, device_id: &str) -> Result<Option<DeviceInfo>, StoreError> {
+        let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT json FROM devices WHERE device_id = ?1",
+                params![device_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(json) => Ok(Some(serde_json::from_str(&json)?)),
+            None => Ok(None),
+        }
+    }
+
     pub fn delete_device(&self, device_id: &str) -> Result<bool, StoreError> {
         let conn = self.conn.lock().map_err(|_| StoreError::LockPoisoned)?;
         let changed = conn.execute(

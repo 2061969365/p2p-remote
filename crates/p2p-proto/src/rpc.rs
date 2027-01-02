@@ -65,6 +65,10 @@ pub enum RpcOp {
         path: String,
         recursive: bool,
     },
+    Thumbnail {
+        path: String,
+        max_dim: u32,
+    },
     PowerAction {
         action: PowerActionKind,
         delay_secs: u32,
@@ -104,6 +108,12 @@ pub enum RpcData {
         sha256_verified: Option<bool>,
     },
     Unit,
+    Thumbnail {
+        mime: String,
+        data_b64: String,
+        width: u32,
+        height: u32,
+    },
     Power {
         result: PowerResult,
     },

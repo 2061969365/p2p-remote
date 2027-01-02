@@ -34,6 +34,7 @@ fn sample_device(id: &str, name: &str, os: DeviceOs) -> DeviceInfo {
             power_control: true,
             tun_supported: true,
             ota_update: true,
+            thumbnails: true,
         },
     }
 }

@@ -85,3 +85,177 @@ internal fun normalizePathForComparison(path: String?): String {
     val stripped = trimmed.trimEnd('/', '\\')
     return if (stripped.isEmpty()) "/" else stripped
 }
+
+data class HostShortcutPrefs(
+    val hiddenPaths: Set<String> = emptySet(),
+    val labelOverrides: Map<String, String> = emptyMap(),
+    val orderedPaths: List<String> = emptyList(),
+)
+
+/**
+ * Normalizes a remote shortcut/folder path into a stable cross-channel key:
+ * - Preserves Unix root `"/"` (never collapses it to `""`)
+ * - Normalizes Windows slashes (`/` -> `\`), drive-letter case (`C:` / `c:/` -> `c:\`),
+ *   and lowercase comparison for Windows paths
+ * - Strips trailing slashes (except `"/"` and `"X:\"`) and trims whitespace.
+ */
+private val MULTI_BACKSLASH_REGEX = Regex("\\\\+")
+private val MULTI_SLASH_REGEX = Regex("/+")
+
+internal fun normalizeShortcutPathKey(path: String): String {
+    val trimmed = path.trim()
+    if (trimmed.isEmpty()) return ""
+    val isDrivePath = trimmed.length >= 2 && trimmed[0].isLetter() && trimmed[1] == ':'
+    val isUncPath = trimmed.startsWith("\\\\")
+    val isWindowsStyle = isDrivePath || isUncPath || (!trimmed.startsWith("/") && trimmed.contains('\\'))
+    if (isWindowsStyle) {
+        val unified = trimmed.replace('/', '\\')
+        val collapsed = if (isUncPath) {
+            "\\\\" + MULTI_BACKSLASH_REGEX.replace(unified.drop(2)) { "\\" }
+        } else {
+            MULTI_BACKSLASH_REGEX.replace(unified) { "\\" }
+        }
+        val stripped = collapsed.trimEnd('\\')
+        if (stripped.isEmpty()) {
+            return if (isUncPath) "\\\\" else "\\"
+        }
+        return if (stripped.length == 2 && stripped[0].isLetter() && stripped[1] == ':') {
+            "${stripped}\\".lowercase(Locale.US)
+        } else {
+            stripped.lowercase(Locale.US)
+        }
+    }
+    val collapsed = MULTI_SLASH_REGEX.replace(trimmed) { "/" }
+    val stripped = collapsed.trimEnd('/')
+    return if (stripped.isEmpty()) "/" else stripped
+}
+
+/**
+ * Pushes [fromPath] onto the navigation origin stack when transitioning to a distinct [toPath].
+ * `null` represents File Manager Home. Duplicate/same-path transitions are ignored,
+ * and stack depth is capped at [maxDepth].
+ */
+internal fun pushNavigationOrigin(
+    stack: List<String?>,
+    fromPath: String?,
+    toPath: String?,
+    maxDepth: Int = 64
+): List<String?> {
+    if (maxDepth <= 0) return emptyList()
+    val isSameLocation = when {
+        fromPath == null && toPath == null -> true
+        fromPath == null || toPath == null -> false
+        else -> normalizeShortcutPathKey(fromPath) == normalizeShortcutPathKey(toPath)
+    }
+    if (isSameLocation) return stack
+    val updated = stack + fromPath
+    return if (updated.size > maxDepth) updated.takeLast(maxDepth) else updated
+}
+
+/**
+ * Pops the most recent navigation origin from [stack], returning `Pair(topEntry, remainingStack)`
+ * or `null` when [stack] is empty.
+ */
+internal fun popNavigationOrigin(stack: List<String?>): Pair<String?, List<String?>>? {
+    if (stack.isEmpty()) return null
+    return stack.last() to stack.dropLast(1)
+}
+
+/**
+ * Resolves the visible common shortcuts for a device by filtering hidden paths,
+ * applying per-path label overrides (keyed by normalized path so Direct Chinese and
+ * Proxy English labels map to the same entry), and sorting by custom order while
+ * keeping newly discovered entries at the end in discovery order.
+ */
+internal fun resolveVisibleShortcuts(
+    discovered: List<ShortcutEntry>,
+    prefs: HostShortcutPrefs
+): List<ShortcutEntry> {
+    val hidden = prefs.hiddenPaths
+        .map { normalizeShortcutPathKey(it) }
+        .filter { it.isNotEmpty() }
+        .toSet()
+    val labels = LinkedHashMap<String, String>(prefs.labelOverrides.size)
+    prefs.labelOverrides.forEach { (rawPath, rawLabel) ->
+        val key = normalizeShortcutPathKey(rawPath)
+        val cleanLabel = rawLabel.trim()
+        if (key.isNotEmpty() && cleanLabel.isNotEmpty()) {
+            labels[key] = cleanLabel
+        }
+    }
+    val orderIndex = LinkedHashMap<String, Int>(prefs.orderedPaths.size)
+    prefs.orderedPaths.forEach { rawPath ->
+        val key = normalizeShortcutPathKey(rawPath)
+        if (key.isNotEmpty() && key !in orderIndex) {
+            orderIndex[key] = orderIndex.size
+        }
+    }
+
+    val indexed = discovered.mapIndexedNotNull { idx, entry ->
+        val key = normalizeShortcutPathKey(entry.path)
+        if (key.isNotEmpty() && key in hidden) {
+            null
+        } else {
+            val overridden = labels[key]
+            val resolved = if (overridden != null) entry.copy(label = overridden) else entry
+            Triple(resolved, orderIndex[key], idx)
+        }
+    }
+
+    return indexed
+        .sortedWith(
+            compareBy<Triple<ShortcutEntry, Int?, Int>> { it.second == null }
+                .thenBy { it.second ?: Int.MAX_VALUE }
+                .thenBy { it.third }
+        )
+        .map { it.first }
+}
+
+/**
+ * Returns auto-discovered shortcut entries that are currently hidden by [prefs].
+ */
+internal fun resolveHiddenShortcuts(
+    discovered: List<ShortcutEntry>,
+    prefs: HostShortcutPrefs
+): List<ShortcutEntry> {
+    val hidden = prefs.hiddenPaths
+        .map { normalizeShortcutPathKey(it) }
+        .filter { it.isNotEmpty() }
+        .toSet()
+    if (hidden.isEmpty()) return emptyList()
+    val labels = LinkedHashMap<String, String>(prefs.labelOverrides.size)
+    prefs.labelOverrides.forEach { (rawPath, rawLabel) ->
+        val key = normalizeShortcutPathKey(rawPath)
+        val cleanLabel = rawLabel.trim()
+        if (key.isNotEmpty() && cleanLabel.isNotEmpty()) {
+            labels[key] = cleanLabel
+        }
+    }
+    return discovered.mapNotNull { entry ->
+        val key = normalizeShortcutPathKey(entry.path)
+        if (key.isNotEmpty() && key in hidden) {
+            val overridden = labels[key]
+            if (overridden != null) entry.copy(label = overridden) else entry
+        } else {
+            null
+        }
+    }
+}
+
+/**
+ * Moves an item within [visible] from [fromIndex] to [toIndex] and returns the updated
+ * normalized `orderedPaths` list.
+ */
+internal fun moveShortcutOrder(
+    visible: List<ShortcutEntry>,
+    fromIndex: Int,
+    toIndex: Int
+): List<String> {
+    if (fromIndex !in visible.indices || toIndex !in visible.indices || fromIndex == toIndex) {
+        return visible.map { normalizeShortcutPathKey(it.path) }.filter { it.isNotEmpty() }
+    }
+    val mutable = visible.toMutableList()
+    val moved = mutable.removeAt(fromIndex)
+    mutable.add(toIndex, moved)
+    return mutable.map { normalizeShortcutPathKey(it.path) }.filter { it.isNotEmpty() }
+}

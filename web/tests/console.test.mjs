@@ -27,6 +27,7 @@ import {
   columnRefToIndex,
   compareSemver,
   computeBufferedAhead,
+  createBoundedMemoryCache,
   evaluateDeviceUpdate,
   evaluateSunshineTarget,
   explainError,
@@ -2264,4 +2265,141 @@ test("TDD v0.2.29: Web video startup avoids premature compat double-fetch and mi
     app.includes("stashInitialSize: 64 * 1024"),
     "mpegts.js stashInitialSize should be 64 KiB for faster first-frame append",
   );
+});
+
+test("createBoundedMemoryCache enforces LRU eviction, byte budget, TTL expiration, delete, and clear", () => {
+  let clock = 1000;
+  const cache = createBoundedMemoryCache({
+    maxEntries: 3,
+    maxBytes: 100,
+    ttlMs: 500,
+    now: () => clock,
+  });
+
+  // Entry-count LRU eviction (get promotes MRU)
+  assert.equal(cache.set("a", "val-a", 20), true);
+  assert.equal(cache.set("b", "val-b", 20), true);
+  assert.equal(cache.set("c", "val-c", 20), true);
+  assert.equal(cache.get("a"), "val-a"); // promotes "a", so "b" is now LRU
+  assert.equal(cache.set("d", "val-d", 20), true);
+  assert.equal(cache.get("b"), undefined);
+  assert.equal(cache.get("a"), "val-a");
+  assert.equal(cache.get("c"), "val-c");
+  assert.equal(cache.get("d"), "val-d");
+  assert.equal(cache.stats().entries, 3);
+  assert.equal(cache.stats().bytes, 60);
+
+  // Byte-budget eviction
+  assert.equal(cache.set("big", "val-big", 70), true);
+  assert.equal(cache.stats().bytes <= 100, true);
+  assert.equal(cache.get("big"), "val-big");
+  assert.equal(cache.get("a"), undefined); // evicted for byte budget
+
+  // Oversized entry exceeding maxBytes is rejected without corrupting accounting
+  const before = cache.stats();
+  assert.equal(cache.set("huge", "too-big", 200), false);
+  assert.deepEqual(cache.stats(), before);
+
+  // Replacing an existing key updates byte total cleanly
+  assert.equal(cache.set("big", "val-big-2", 50), true);
+  assert.equal(cache.get("big"), "val-big-2");
+
+  // Delete decrements entry and byte counts
+  assert.equal(cache.delete("big"), true);
+  assert.equal(cache.delete("big"), false);
+  assert.equal(cache.get("big"), undefined);
+
+  // TTL expiration
+  assert.equal(cache.set("ephemeral", "temp", 15), true);
+  clock += 499;
+  assert.equal(cache.get("ephemeral"), "temp");
+  clock += 1;
+  assert.equal(cache.get("ephemeral"), undefined);
+  assert.equal(cache.stats().entries, 0);
+  assert.equal(cache.stats().bytes, 0);
+
+  // Clear resets everything
+  cache.set("x", 1, 10);
+  cache.set("y", 2, 10);
+  cache.clear();
+  assert.equal(cache.stats().entries, 0);
+  assert.equal(cache.stats().bytes, 0);
+});
+
+test("parseZipEntries stops promptly with AbortError when AbortSignal is aborted", async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const buf = new Uint8Array(64).buffer;
+  await assert.rejects(
+    () => parseZipEntries(buf, { signal: controller.signal }),
+    (err) => err?.name === "AbortError",
+  );
+});
+
+test("ConsoleApi fsThumbUrl and proxyFsThumbUrl construct exact direct and proxy thumbnail URLs", () => {
+  const api = new ConsoleApi({ baseUrl: "https://ctrl.example.com/" });
+  api.localAgentOrigin = "http://127.0.0.1:18800";
+  api.setToken("tok+thumb=1");
+
+  const directUrl = api.fsThumbUrl("win-host-01", "D:\\Photos\\cat pic.jpg", {
+    maxDim: 160,
+    version: "102400-1700000000",
+  });
+  assert.ok(directUrl.startsWith("http://127.0.0.1:18800/local-api/fs/thumb?"));
+  const parsedDirect = new URL(directUrl);
+  assert.equal(parsedDirect.searchParams.get("peer"), "win-host-01");
+  assert.equal(parsedDirect.searchParams.get("path"), "D:\\Photos\\cat pic.jpg");
+  assert.equal(parsedDirect.searchParams.get("w"), "160");
+  assert.equal(parsedDirect.searchParams.get("v"), "102400-1700000000");
+  assert.equal(parsedDirect.searchParams.get("token"), "tok+thumb=1");
+
+  const proxyUrl = api.proxyFsThumbUrl("linux-01", "/srv/media/clip.mp4", {
+    maxDim: 120,
+    version: "2048-1700000099",
+  });
+  assert.ok(proxyUrl.startsWith("https://ctrl.example.com/api/v1/proxy-fs/thumb?"));
+  const parsedProxy = new URL(proxyUrl);
+  assert.equal(parsedProxy.searchParams.get("device"), "linux-01");
+  assert.equal(parsedProxy.searchParams.get("path"), "/srv/media/clip.mp4");
+  assert.equal(parsedProxy.searchParams.get("w"), "120");
+  assert.equal(parsedProxy.searchParams.get("v"), "2048-1700000099");
+  assert.equal(parsedProxy.searchParams.get("token"), "tok+thumb=1");
+
+  // Default maxDim = 160 and omits empty version param
+  const minimalUrl = api.fsThumbUrl("peer-2", "/a.png");
+  const parsedMinimal = new URL(minimalUrl);
+  assert.equal(parsedMinimal.searchParams.get("w"), "160");
+  assert.equal(parsedMinimal.searchParams.has("v"), false);
+});
+
+test("Preview RAM cache, clean iframe/img teardown, lazy thumbnails, and strict Web safety invariants", async () => {
+  const app = await readFile(resolve(DIST_DIR, "app.js"), "utf8");
+  const css = await readFile(resolve(DIST_DIR, "styles.css"), "utf8");
+
+  // Strict invariants preserved
+  assert.equal(app.includes("URL.createObjectURL"), false, "app.js must never use URL.createObjectURL");
+  const pdfBlockMatch = app.match(/function renderPdfPreview\([\s\S]*?\n\}/);
+  assert.ok(pdfBlockMatch && !pdfBlockMatch[0].includes("sandbox="), "PDF iframe must not set sandbox=");
+
+  // teardownPreviewMedia clears iframe.src and img.src before clearing DOM
+  const teardownMatch = app.match(/function teardownPreviewMedia\(\)[\s\S]*?\n\}/);
+  assert.ok(teardownMatch, "teardownPreviewMedia must exist");
+  assert.ok(teardownMatch[0].includes('frame.src = "about:blank"'), "teardownPreviewMedia must reset iframe.src to about:blank");
+  assert.ok(teardownMatch[0].includes('img.src = ""'), "teardownPreviewMedia must reset img.src to empty string");
+
+  // RAM document preview cache & lifecycle cleanup
+  assert.ok(app.includes("docPreviewMemCache = createBoundedMemoryCache"));
+  assert.ok(app.includes("thumbMemCache = createBoundedMemoryCache"));
+  assert.ok(app.includes("signal: ctx.abortController?.signal"));
+  assert.ok(app.includes('window.addEventListener("pagehide"'));
+  assert.ok(app.includes('window.addEventListener("beforeunload"'));
+
+  // Lazy thumbnail engine & styling
+  assert.ok(app.includes("buildFsThumbUrl"));
+  assert.ok(app.includes("new IntersectionObserver"));
+  assert.ok(app.includes("pauseThumbLoads"));
+  assert.ok(app.includes("resumeThumbLoads"));
+  assert.ok(css.includes(".file-thumb-slot"));
+  assert.ok(css.includes(".file-thumb-img"));
+  assert.ok(css.includes(".file-thumb-play"));
 });
